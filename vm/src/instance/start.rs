@@ -94,14 +94,18 @@ fn qemu_of(
         .graphics(graphics)
         .ports(&ports);
 
-    // Note(cc): the overlay must come before the cloud-init ISO. OVMF picks
-    // a boot device by scanning attached drives in PCI bus order; we want it
-    // to find the overlay's ESP first. cloud-init.iso has no EFI bootloader
-    // (it's a plain Rock Ridge / Joliet ISO from `mkisofs -RJ`), so OVMF
-    // would skip it regardless - but the order is still load-bearing if the
-    // ISO ever grows an El-Torito EFI entry.
-    qemu.virtio_drive("overlay-disk", "qcow2", &paths.overlay_image_path())
-        .virtio_drive("cloud-init", "raw", &paths.cloud_init_image_path());
+    // The overlay is the disk the firmware boots, by its `bootindex`, and
+    // both disks come before the share's device, so that each has one PCI
+    // slot whether or not the VM has a share: `Qemu::virtio_drive` says
+    // what a disk whose slot moved did to a boot. A VM is started with the
+    // share asked for now, which may not be the one it was made with.
+    qemu.virtio_drive(
+        "overlay-disk",
+        "qcow2",
+        &paths.overlay_image_path(),
+        Some(0),
+    )
+    .virtio_drive("cloud-init", "raw", &paths.cloud_init_image_path(), None);
 
     if share.is_some() {
         qemu.share(&paths.share_socket_path(), share::TAG);
@@ -203,6 +207,49 @@ mod tests {
             args.iter()
                 .any(|arg| arg.contains("memory-backend-memfd") && arg.contains("share=on")),
             "{args:?}"
+        );
+    }
+
+    /// A VM is started with the share asked for now, so one made with
+    /// none may gain the device, and one made with one may lose it. Its
+    /// disks keep their place on the command line before the device, which
+    /// is their PCI slot, and the firmware is told which one to boot.
+    #[test]
+    fn the_disks_of_a_vm_are_given_before_the_share_s_device_and_alike_with_no_share_and_the_overlay_is_the_one_the_firmware_boots()
+     {
+        let disks = |args: &[String]| -> Vec<String> {
+            args.iter()
+                .filter(|arg| arg.starts_with("if=none,") || arg.starts_with("virtio-blk-pci,"))
+                .cloned()
+                .collect()
+        };
+        let with = args_of(Some("/home/mikey/repos/desk"));
+        let without = args_of(None);
+
+        assert_eq!(
+            disks(&with),
+            [
+                "if=none,id=overlay-disk-drive,node-name=overlay-disk,format=qcow2,\
+                 file=/data/vm/instances/desk/overlay.qcow2",
+                "virtio-blk-pci,drive=overlay-disk-drive,bootindex=0",
+                "if=none,id=cloud-init-drive,node-name=cloud-init,format=raw,\
+                 file=/data/vm/instances/desk/cloud-init.iso",
+                "virtio-blk-pci,drive=cloud-init-drive",
+            ]
+        );
+        assert_eq!(disks(&with), disks(&without));
+        let place = |start: &str| {
+            with.iter()
+                .rposition(|arg| arg.starts_with(start))
+                .expect("the argument is there")
+        };
+        assert!(
+            place("virtio-blk-pci,") < place("vhost-user-fs-pci,"),
+            "{with:?}"
+        );
+        assert!(
+            !with.iter().any(|arg| arg.contains("if=virtio")),
+            "a disk whose device QEMU places itself: {with:?}"
         );
     }
 

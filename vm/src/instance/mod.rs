@@ -41,7 +41,8 @@ use crate::{
 
 /// Inputs for [`Vm::run`]: which instance to (re)use, what [`Machine`] image
 /// to run, any additional guest ports to forward beyond SSH, who the
-/// VM's login is, and the directory of this machine the VM mounts.
+/// VM's login is, the directory of this machine the VM mounts, and the id
+/// the VM may still be kept under.
 pub struct VmOptions<'a> {
     pub instance_id: &'a str,
     pub machine: &'a Machine,
@@ -52,8 +53,31 @@ pub struct VmOptions<'a> {
     pub login: Option<&'a User>,
     /// The directory of this machine the guest mounts at the path it has
     /// here, read-only: an absolute path. `None` for a VM that mounts
-    /// none. A VM that is there already is held to it ([`OtherShare`]).
+    /// none. A VM that is there already and stopped is started with it,
+    /// whatever it mounted before, and one that runs with another is
+    /// refused ([`OtherShare`]).
     pub share: Option<&'a Path>,
+    /// The id the caller named this VM by before, where it has changed
+    /// how it names one: a VM kept there is moved to `instance_id`
+    /// ([`FormerId`]). `None` for a caller whose ids never changed.
+    pub formerly: Option<FormerId<'a>>,
+}
+
+/// An id a caller named its VMs by before, which more than one of its
+/// VMs may have had, and what says that the VM kept there is this one.
+///
+/// A VM kept under `id` is moved to the id asked for now, with every file
+/// of it, where no VM is there yet and the kept one mounts `mounts` or
+/// nothing: a VM that mounts another directory is another's, and is left
+/// as it is. One that runs is not moved, and is refused by name
+/// ([`RunsUnderFormerId`]).
+#[derive(Debug, Clone, Copy)]
+pub struct FormerId<'a> {
+    /// The id of before.
+    pub id: &'a str,
+    /// The directory of this machine a VM kept under `id` mounts where it
+    /// is the one asked for and mounts one.
+    pub mounts: &'a Path,
 }
 
 #[derive(Error, Debug)]
@@ -132,6 +156,16 @@ pub enum VmError {
     #[error("failed to remove instance dir")]
     RemoveDir(#[source] fs::FsError),
 
+    /// The directory of a VM kept under its former id could not be given
+    /// the name of the id asked for now. The VM is where it was.
+    #[error("failed to move the VM kept under its former id: {0}")]
+    MoveFormer(#[source] fs::FsError),
+
+    /// The VM is kept under its former id and runs, so it was not moved
+    /// to the id asked for now. The refusal is the whole message.
+    #[error("{0}")]
+    RunsUnderFormerId(#[from] Box<RunsUnderFormerId>),
+
     #[error("failed to read pid")]
     ReadPid(#[source] FsError),
 
@@ -157,9 +191,9 @@ pub enum VmError {
     #[error("{0}")]
     OtherLoginPassword(#[from] Box<OtherLoginPassword>),
 
-    /// The VM that is there was made to mount another directory of this
-    /// machine than the one asked for now, or none where one is asked, or
-    /// one where none is. The refusal is the whole message.
+    /// The VM that is there runs, and was started to mount another
+    /// directory of this machine than the one asked for now, or none where
+    /// one is asked, or one where none is. The refusal is the whole message.
     #[error("{0}")]
     OtherShare(#[from] Box<OtherShare>),
 
@@ -184,29 +218,27 @@ pub enum VmError {
     Share(#[from] ShareError),
 }
 
-/// The refusal of a VM whose share is not the one asked for now. What a
-/// VM mounts is fixed when the VM is made, so such a VM is made again or
-/// not used.
+/// The refusal of a VM that runs with another share than the one asked
+/// for now. QEMU is given a VM's share as it starts, and the guest mounts
+/// it at each run, so a VM that is stopped is started with the share
+/// asked, and one that runs is stopped by a person first: it keeps its
+/// disk.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub struct OtherShare {
     /// The instance id of the VM.
     pub id: String,
-    /// The VM's directory, which a person removes to have the VM made again.
-    pub dir: PathBuf,
-    /// The directory the VM was made to mount, `None` for none.
+    /// The directory the VM was started to mount, `None` for none.
     pub kept: Option<PathBuf>,
     /// The directory asked for now, `None` for none.
     pub given: Option<PathBuf>,
-    /// The process of the VM's QEMU where it runs, which a person ends
-    /// before the directory is removed.
-    pub qemu: Option<i32>,
+    /// The process of the VM's QEMU, which a person ends.
+    pub qemu: i32,
 }
 
 impl Display for OtherShare {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
             id,
-            dir,
             kept,
             given,
             qemu,
@@ -217,12 +249,48 @@ impl Display for OtherShare {
         };
         write!(
             f,
-            "the VM `{id}` was made to mount {}, and is now asked to mount {}: what a VM \
-             mounts is fixed when the VM is made, and no session was opened. ",
+            "the VM `{id}` runs, and was started to mount {}, and is now asked to mount {}: \
+             what a VM mounts is fixed when the VM is started, and no session was opened. Stop \
+             the VM with `kill {qemu}`, its QEMU process, and run this again: the VM is started \
+             to mount what is asked, and keeps its disk. No command of lusid stops a VM",
             mounts(kept),
             mounts(given),
-        )?;
-        made_again(f, *qemu, dir)
+        )
+    }
+}
+
+/// The refusal of a VM that is kept under its former id and runs. A VM
+/// is moved to the id asked for now by the name of its directory, which
+/// its QEMU and the daemon of its share were started with, so one that
+/// runs is stopped by a person first: it keeps its disk.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub struct RunsUnderFormerId {
+    /// The id the VM is kept under.
+    pub former: String,
+    /// The id asked for now.
+    pub id: String,
+    /// The directory the VM is moved to once it is stopped.
+    pub dir: PathBuf,
+    /// The process of the VM's QEMU, which a person ends.
+    pub qemu: i32,
+}
+
+impl Display for RunsUnderFormerId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            former,
+            id,
+            dir,
+            qemu,
+        } = self;
+        write!(
+            f,
+            "the VM `{former}` runs, and is kept under the id an earlier lusid named it by: it \
+             is now named `{id}`, and a VM that runs is not moved, so no session was opened. \
+             Stop the VM with `kill {qemu}`, its QEMU process, and run this again: the VM is \
+             moved to {}, started there, and keeps its disk. No command of lusid stops a VM",
+            dir.display()
+        )
     }
 }
 
@@ -464,9 +532,15 @@ impl Vm {
     /// A VM that is given a share (`options.share`) is returned with it
     /// mounted in the guest, read-only, at the path it has on this
     /// machine. Its daemon is started before its QEMU, and looked for
-    /// before anything is made. So is a VM that is there with another
-    /// share, or with none, or with one where none is asked, refused
-    /// ([`OtherShare`]), and a VM that runs with its daemon gone.
+    /// before anything is made. A VM that is there and stopped is started
+    /// with the share asked, or with none where none is, whatever it
+    /// mounted before. One that runs with another share, or with none, or
+    /// with one where none is asked, is refused ([`OtherShare`]), and so
+    /// is a VM that runs with its daemon gone.
+    ///
+    /// A VM kept under the id the caller named it by before
+    /// (`options.formerly`) is moved to `options.instance_id` first, with
+    /// its files, or refused where it runs ([`RunsUnderFormerId`]).
     pub async fn run(ctx: &mut BaseContext, options: VmOptions<'_>) -> Result<Vm, VmError> {
         Self::run_on(ctx, options, &Places::of_this_machine()).await
     }
@@ -484,19 +558,23 @@ impl Vm {
             ports,
             login,
             share,
+            formerly,
         } = options;
         debug_assert!(share.is_none_or(Path::is_absolute));
 
         let paths = Paths::new(ctx.paths().clone());
         let _lock = StartLock::take(&paths.instance_lock(instance_id)).await?;
 
+        if let Some(former) = formerly {
+            Vm::move_from_former_id(&paths, former, instance_id).await?;
+        }
         let kept = Vm::load_or_clear(&paths.instance_dir(instance_id)).await?;
         // A kept VM is started as it was made, whatever its entry says now.
         let arch = kept.as_ref().map_or(machine.arch, |vm| vm.arch);
         let mut ctx = Context::create(ctx, arch, places, share.is_some())?;
 
         let instance = match kept {
-            Some(instance) => {
+            Some(mut instance) => {
                 let given = asked_login(login, &image_user(machine).await?);
                 if instance.has_another_login_than(&given) {
                     return Err(Box::new(OtherLogin {
@@ -525,14 +603,26 @@ impl Vm {
                     .into());
                 }
                 if instance.share.as_deref() != share {
-                    return Err(Box::new(OtherShare {
-                        id: instance.id.clone(),
-                        dir: instance.dir.clone(),
-                        kept: instance.share.clone(),
-                        given: share.map(Path::to_path_buf),
-                        qemu: instance.qemu_pid().await?.map(Pid::as_raw),
-                    })
-                    .into());
+                    if let Some(qemu) = instance.qemu_pid().await? {
+                        return Err(Box::new(OtherShare {
+                            id: instance.id.clone(),
+                            kept: instance.share.clone(),
+                            given: share.map(Path::to_path_buf),
+                            qemu: qemu.as_raw(),
+                        })
+                        .into());
+                    }
+                    // QEMU is given the share at each start and the guest
+                    // mounts it at each run, so a VM that is stopped takes
+                    // the share asked with no change to its disk.
+                    tracing::info!(
+                        vm = %instance.id,
+                        was = ?instance.share,
+                        now = ?share,
+                        "the VM is stopped, and is started with the share asked for now"
+                    );
+                    instance.share = share.map(Path::to_path_buf);
+                    instance.save().await?;
                 }
                 instance
             }
@@ -619,6 +709,66 @@ impl Vm {
         Ok(setup_instance(ctx, options).await?)
     }
 
+    /// Move the VM kept under `former.id` to `instance_id`, with every
+    /// file of it, where it is the VM asked for ([`FormerId`]). Call it
+    /// under the [`StartLock`] of `instance_id`: the lock of `former.id`
+    /// is taken here, against a lusid that still names the VM so.
+    ///
+    /// Nothing is moved where a VM is there under `instance_id` already,
+    /// where none is kept under `former.id`, or where the one kept there
+    /// mounts another directory than `former.mounts`. A VM that runs is
+    /// refused: its QEMU and its daemon hold the directory's name.
+    async fn move_from_former_id(
+        paths: &Paths,
+        former: FormerId<'_>,
+        instance_id: &str,
+    ) -> Result<(), VmError> {
+        let dir = paths.instance_dir(instance_id);
+        if former.id == instance_id || Vm::load(&dir).await?.is_some() {
+            return Ok(());
+        }
+        let _lock = StartLock::take(&paths.instance_lock(former.id)).await?;
+        let Some(kept) = Vm::load(&paths.instance_dir(former.id)).await? else {
+            return Ok(());
+        };
+        if kept
+            .share
+            .as_deref()
+            .is_some_and(|share| share != former.mounts)
+        {
+            return Ok(());
+        }
+        if let Some(qemu) = kept.qemu_pid().await? {
+            return Err(Box::new(RunsUnderFormerId {
+                former: kept.id,
+                id: instance_id.to_owned(),
+                dir,
+                qemu: qemu.as_raw(),
+            })
+            .into());
+        }
+
+        share::end_daemon(&kept.paths()).await?;
+        // What a setup that was cut left under the new id.
+        fs::remove_path(&dir)
+            .await
+            .map_err(VmError::RemoveHalfMade)?;
+        fs::rename_file(&kept.dir, &dir)
+            .await
+            .map_err(VmError::MoveFormer)?;
+        tracing::info!(
+            from = %kept.dir.display(),
+            to = %dir.display(),
+            "the VM was kept under its former id, and is moved to the id asked for now"
+        );
+        let moved = Vm {
+            id: instance_id.to_owned(),
+            dir,
+            ..kept
+        };
+        moved.save().await
+    }
+
     /// The VM an instance directory holds. Where it holds none, clears the
     /// directory away and returns `None`.
     ///
@@ -638,28 +788,47 @@ impl Vm {
     /// nothing removed: it may be a newer lusid's, with a VM's disk beside
     /// it.
     async fn load_or_clear(instance_dir: &Path) -> Result<Option<Self>, VmError> {
-        let state_path = VmPaths::new(instance_dir).state();
-        let saved = fs::path_exists(&state_path)
-            .await
-            .map_err(VmError::StateExists)?;
-        if saved {
-            let state_str = fs::read_file_to_string(&state_path)
-                .await
-                .map_err(VmError::StateRead)?;
-            if !state_str.is_empty() {
-                let instance = serde_json::from_str(&state_str).map_err(VmError::StateSerde)?;
-                return Ok(Some(instance));
-            }
-            tracing::warn!(
-                state = %state_path.display(),
-                "the VM's state is empty, as after a machine that went down in its setup: \
-                 removing the instance to make the VM again"
-            );
+        if let Some(instance) = Vm::load(instance_dir).await? {
+            return Ok(Some(instance));
         }
         fs::remove_path(instance_dir)
             .await
             .map_err(VmError::RemoveHalfMade)?;
         Ok(None)
+    }
+
+    /// The VM an instance directory holds, or `None` where it holds none:
+    /// no `state.json`, or an empty one. Nothing is removed.
+    ///
+    /// The VM's directory is the one it is read in, and its id that
+    /// directory's name, whatever the state holds of either: a directory
+    /// that was moved ([`move_from_former_id`](Self::move_from_former_id))
+    /// and whose state was not written after holds those of before.
+    async fn load(instance_dir: &Path) -> Result<Option<Self>, VmError> {
+        let state_path = VmPaths::new(instance_dir).state();
+        let saved = fs::path_exists(&state_path)
+            .await
+            .map_err(VmError::StateExists)?;
+        if !saved {
+            return Ok(None);
+        }
+        let state_str = fs::read_file_to_string(&state_path)
+            .await
+            .map_err(VmError::StateRead)?;
+        if state_str.is_empty() {
+            tracing::warn!(
+                state = %state_path.display(),
+                "the VM's state is empty, as after a machine that went down in its setup: \
+                 the instance holds no made VM"
+            );
+            return Ok(None);
+        }
+        let mut instance: Vm = serde_json::from_str(&state_str).map_err(VmError::StateSerde)?;
+        instance.dir = instance_dir.to_path_buf();
+        if let Some(id) = instance_dir.file_name().and_then(|name| name.to_str()) {
+            instance.id = id.to_owned();
+        }
+        Ok(Some(instance))
     }
 
     /// Write `state.json`, the last step of a setup and the one that says
@@ -1393,17 +1562,38 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         ctx: &mut BaseContext,
         places: &Places,
     ) -> Result<Vm, VmError> {
+        boot_as("machine", None, machine, share, ctx, places).await
+    }
+
+    /// Run the VM `instance_id` of the entry `machine`, given `share`,
+    /// which may still be kept under `formerly`.
+    async fn boot_as(
+        instance_id: &str,
+        formerly: Option<FormerId<'_>>,
+        machine: &Machine,
+        share: Option<&str>,
+        ctx: &mut BaseContext,
+        places: &Places,
+    ) -> Result<Vm, VmError> {
         let options = VmOptions {
-            instance_id: "machine",
+            instance_id,
             machine,
             ports: Vec::new(),
             login: None,
             share: share.map(Path::new),
+            formerly,
         };
 
         tokio::time::timeout(BUDGET, Vm::run_on(ctx, options, places))
             .await
             .expect("the boot ended")
+    }
+
+    /// The VM `id` of `ctx` as its state holds it.
+    async fn kept_as(ctx: &BaseContext, id: &str) -> Option<Vm> {
+        Vm::load(&Paths::new(ctx.paths().clone()).instance_dir(id))
+            .await
+            .expect("read the state")
     }
 
     /// The daemon is started first, since QEMU connects to it as it
@@ -1487,35 +1677,87 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         assert_eq!(order(scratch.path()), ["qemu"]);
     }
 
-    /// Each kept VM is down. Neither its daemon nor its QEMU is started.
+    /// Each kept VM is down, as one a lusid of before the mount made, one
+    /// whose entry lost its `remote`, and one whose entry gained one. QEMU
+    /// is given the share at each start, so the VM takes the one asked: the
+    /// stand-in for QEMU is gone at once, which ends the boot.
     #[tokio::test]
-    async fn a_kept_vm_whose_share_is_not_the_one_asked_is_refused_by_an_error_that_names_the_vm_and_both_directories()
+    async fn a_stopped_vm_kept_with_another_share_than_the_one_asked_or_with_none_is_started_with_the_share_asked_and_its_files_are_left()
+     {
+        for (kept, given) in [
+            (None, Some(SHARE)),
+            (Some("/home/mikey/repos/other"), Some(SHARE)),
+            (Some(SHARE), None),
+        ] {
+            let (scratch, mut ctx, places) = a_vm_made_with_the_share(kept).await;
+            let overlay = VmPaths::new(&instance_dir(&ctx)).overlay_image_path();
+            std::fs::write(&overlay, b"an overlay").expect("the overlay");
+
+            let error = boot_with(&entry(), given, &mut ctx, &places)
+                .await
+                .expect_err("QEMU is gone");
+
+            assert!(
+                matches!(&error, VmError::QemuEnded { .. }),
+                "{kept:?} {given:?}: {error:?}"
+            );
+            let order = order(scratch.path());
+            match given {
+                Some(share) => {
+                    assert_eq!(order.len(), 2, "{order:?}");
+                    assert!(
+                        order[0].starts_with(&format!("virtiofsd --shared-dir {share} ")),
+                        "{order:?}"
+                    );
+                    assert_eq!(order[1], "qemu");
+                }
+                None => assert_eq!(order, ["qemu"], "{kept:?}"),
+            }
+            let vm = kept_as(&ctx, "machine").await.expect("the VM is kept");
+            assert_eq!(vm.share.as_deref(), given.map(Path::new), "{kept:?}");
+            assert_eq!(
+                std::fs::read(&overlay).expect("the overlay"),
+                b"an overlay",
+                "the VM lost its disk"
+            );
+        }
+    }
+
+    /// The VM runs. What its QEMU was started with is not changed under
+    /// it: nothing is started, no session opened, and its state is left.
+    #[tokio::test]
+    async fn a_running_vm_whose_share_is_not_the_one_asked_is_refused_by_an_error_that_names_the_vm_both_directories_and_how_the_vm_is_stopped()
      {
         for (kept, given, names) in [
             (
                 None,
                 Some(SHARE),
-                "was made to mount no directory of this machine, and is now asked to mount \
+                "was started to mount no directory of this machine, and is now asked to mount \
                  this machine's /home/mikey/repos/desk:",
             ),
             (
                 Some("/home/mikey/repos/other"),
                 Some(SHARE),
-                "was made to mount this machine's /home/mikey/repos/other, and is now asked \
+                "was started to mount this machine's /home/mikey/repos/other, and is now asked \
                  to mount this machine's /home/mikey/repos/desk:",
             ),
             (
                 Some(SHARE),
                 None,
-                "was made to mount this machine's /home/mikey/repos/desk, and is now asked to \
-                 mount no directory of this machine:",
+                "was started to mount this machine's /home/mikey/repos/desk, and is now asked \
+                 to mount no directory of this machine:",
             ),
         ] {
             let (scratch, mut ctx, places) = a_vm_made_with_the_share(kept).await;
+            let vm = kept_as(&ctx, "machine").await.expect("the VM");
+            let (_socket, mut qemu) = a_running_qemu_of(&vm);
 
             let error = boot_with(&entry(), given, &mut ctx, &places)
                 .await
-                .expect_err("the VM's share is another");
+                .expect_err("the VM runs with another share");
+            let pid = qemu.id() as i32;
+            drop(qemu.stdin.take());
+            qemu.wait().expect("the stand-in for QEMU ended");
 
             let VmError::OtherShare(refusal) = &error else {
                 panic!("{kept:?} {given:?}: not a refusal of the share: {error:?}");
@@ -1524,28 +1766,205 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
                 **refusal,
                 OtherShare {
                     id: "machine".to_owned(),
-                    dir: instance_dir(&ctx),
                     kept: kept.map(PathBuf::from),
                     given: given.map(PathBuf::from),
-                    qemu: None,
+                    qemu: pid,
                 }
             );
-            let message = error.to_string();
-            assert!(
-                message.starts_with(&format!("the VM `machine` {names}")),
-                "{message}"
-            );
-            assert!(
-                message.ends_with(&format!(
-                    "To have the VM made again, with its disk lost: remove its directory, {}, \
-                     the VM being stopped, and run this again. No command of lusid stops or \
-                     removes a VM",
-                    instance_dir(&ctx).display()
-                )),
-                "{message}"
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the VM `machine` runs, and {names} what a VM mounts is fixed when the VM \
+                     is started, and no session was opened. Stop the VM with `kill {pid}`, its \
+                     QEMU process, and run this again: the VM is started to mount what is \
+                     asked, and keeps its disk. No command of lusid stops a VM"
+                )
             );
             assert!(order(scratch.path()).is_empty(), "{kept:?} {given:?}");
+            let vm = kept_as(&ctx, "machine").await.expect("the VM is kept");
+            assert_eq!(vm.share.as_deref(), kept.map(Path::new));
         }
+    }
+
+    /// The id a test's VM is asked for by, where `machine` is its former
+    /// id: the id of before and something after it.
+    const NEW_ID: &str = "machine-0a1b2c3d";
+
+    /// The former id of a test's VM, whose VM is the one asked for where
+    /// it mounts [`SHARE`] or nothing.
+    fn formerly_machine() -> Option<FormerId<'static>> {
+        Some(FormerId {
+            id: "machine",
+            mounts: Path::new(SHARE),
+        })
+    }
+
+    /// A VM an earlier lusid made, under its machine's id alone: one made
+    /// before a VM could mount a directory, one made to mount this
+    /// project, and one made to mount it whose entry has gained a `remote`
+    /// since, so that no share is asked. Each is down. It is found: moved
+    /// to the id asked for, with its disk, and started there with the
+    /// share asked.
+    #[tokio::test]
+    async fn a_stopped_vm_kept_under_its_former_id_is_moved_to_the_id_asked_for_with_its_files_and_started_there()
+     {
+        for (kept, given) in [
+            (None, Some(SHARE)),
+            (Some(SHARE), Some(SHARE)),
+            (Some(SHARE), None),
+        ] {
+            let (scratch, mut ctx, places) = a_vm_made_with_the_share(kept).await;
+            let former_dir = instance_dir(&ctx);
+            std::fs::write(
+                VmPaths::new(&former_dir).overlay_image_path(),
+                b"an overlay",
+            )
+            .expect("the overlay");
+
+            let error = boot_as(
+                NEW_ID,
+                formerly_machine(),
+                &entry(),
+                given,
+                &mut ctx,
+                &places,
+            )
+            .await
+            .expect_err("QEMU is gone");
+
+            assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
+            assert!(!former_dir.exists(), "{kept:?}: the VM is in two places");
+            let vm = kept_as(&ctx, NEW_ID).await.expect("the VM is kept");
+            let dir = Paths::new(ctx.paths().clone()).instance_dir(NEW_ID);
+            assert_eq!((vm.id.as_str(), &vm.dir), (NEW_ID, &dir));
+            assert_eq!(vm.share.as_deref(), given.map(Path::new), "{kept:?}");
+            assert_eq!(
+                std::fs::read(vm.paths().overlay_image_path()).expect("the overlay"),
+                b"an overlay",
+                "the VM lost its disk"
+            );
+            let state = std::fs::read_to_string(vm.paths().state()).expect("the state");
+            assert!(
+                state.contains(&format!("\"id\": \"{NEW_ID}\"")),
+                "the state names the VM as it was: {state}"
+            );
+            let order = order(scratch.path());
+            if given.is_none() {
+                assert_eq!(order, ["qemu"], "{kept:?}");
+                continue;
+            }
+            assert_eq!(order.len(), 2, "{order:?}");
+            assert!(
+                order[0].starts_with(&format!(
+                    "virtiofsd --shared-dir {SHARE} --socket-path {} ",
+                    vm.paths().share_socket_path().display()
+                )),
+                "{order:?}"
+            );
+        }
+    }
+
+    /// The VM runs under its former id. Its QEMU holds the directory's
+    /// name, so it is not moved: nothing is started, no VM is made under
+    /// the id asked for, and every file of it is left.
+    #[tokio::test]
+    async fn a_running_vm_kept_under_its_former_id_is_refused_by_an_error_that_names_it_and_how_it_is_stopped_and_its_files_are_left()
+     {
+        let (scratch, mut ctx, places) = a_vm_made_with_the_share(None).await;
+        let vm = kept_as(&ctx, "machine").await.expect("the VM");
+        std::fs::write(vm.paths().overlay_image_path(), b"an overlay").expect("the overlay");
+        let (_socket, mut qemu) = a_running_qemu_of(&vm);
+
+        let error = boot_as(
+            NEW_ID,
+            formerly_machine(),
+            &entry(),
+            Some(SHARE),
+            &mut ctx,
+            &places,
+        )
+        .await
+        .expect_err("the VM runs under its former id");
+        let pid = qemu.id();
+        drop(qemu.stdin.take());
+        qemu.wait().expect("the stand-in for QEMU ended");
+
+        let dir = Paths::new(ctx.paths().clone()).instance_dir(NEW_ID);
+        assert_eq!(
+            error.to_string(),
+            format!(
+                "the VM `machine` runs, and is kept under the id an earlier lusid named it by: \
+                 it is now named `{NEW_ID}`, and a VM that runs is not moved, so no session was \
+                 opened. Stop the VM with `kill {pid}`, its QEMU process, and run this again: \
+                 the VM is moved to {}, started there, and keeps its disk. No command of lusid \
+                 stops a VM",
+                dir.display()
+            )
+        );
+        assert!(order(scratch.path()).is_empty(), "something was started");
+        assert!(!dir.exists(), "a VM was made under the id asked for");
+        assert_eq!(
+            std::fs::read(vm.paths().overlay_image_path()).expect("the overlay"),
+            b"an overlay"
+        );
+        assert!(kept_as(&ctx, "machine").await.is_some());
+    }
+
+    /// Two projects had one machine id, and the VM kept under it mounts
+    /// the other's directory: it is the other project's, which finds it by
+    /// its own run. And a VM that is there under the id asked for is the
+    /// one asked for, whatever the former id holds.
+    #[tokio::test]
+    async fn a_vm_kept_under_the_former_id_that_mounts_another_directory_is_left_as_it_is_and_so_is_one_where_the_id_asked_for_holds_a_vm()
+     {
+        let (_scratch, ctx, _places) =
+            a_vm_made_with_the_share(Some("/home/mikey/repos/other")).await;
+        let paths = Paths::new(ctx.paths().clone());
+        let former = formerly_machine().expect("a former id");
+
+        Vm::move_from_former_id(&paths, former, NEW_ID)
+            .await
+            .expect("nothing to move");
+
+        assert!(!paths.instance_dir(NEW_ID).exists());
+        let left = kept_as(&ctx, "machine").await.expect("the other's VM");
+        assert_eq!(
+            left.share.as_deref(),
+            Some(Path::new("/home/mikey/repos/other"))
+        );
+
+        let (_scratch, ctx, _places) = a_vm_made_with_the_share(None).await;
+        let paths = Paths::new(ctx.paths().clone());
+        let dir = paths.instance_dir(NEW_ID);
+        std::fs::create_dir_all(&dir).expect("the instance directory");
+        vm_in(&dir).save().await.expect("save the state");
+
+        Vm::move_from_former_id(&paths, former, NEW_ID)
+            .await
+            .expect("nothing to move");
+
+        assert!(kept_as(&ctx, "machine").await.is_some());
+        assert!(kept_as(&ctx, NEW_ID).await.is_some());
+    }
+
+    /// A directory that was moved and whose state was not written after,
+    /// as by a lusid that ended between the two, holds the directory and
+    /// the id of before.
+    #[tokio::test]
+    async fn a_vm_is_read_with_the_directory_it_is_read_in_and_that_directory_s_name_as_its_id() {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let before = scratch.path().join("machine");
+        std::fs::create_dir(&before).expect("the instance directory");
+        vm_in(&before).save().await.expect("save the state");
+        let dir = scratch.path().join(NEW_ID);
+        std::fs::rename(&before, &dir).expect("move the directory");
+
+        let vm = Vm::load(&dir)
+            .await
+            .expect("read the state")
+            .expect("the VM");
+
+        assert_eq!((vm.id.as_str(), &vm.dir), (NEW_ID, &dir));
     }
 
     /// The state of a VM made before a VM could mount a directory.

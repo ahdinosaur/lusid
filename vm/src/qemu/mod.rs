@@ -86,13 +86,48 @@ impl Qemu {
         self
     }
 
-    /// Add a virtio drive with explicit node name, format and file path.
-    pub fn virtio_drive(&mut self, node_name: &str, format: &str, file: &Path) -> &mut Self {
+    /// Add a virtio drive with explicit node name, format and file path,
+    /// as a drive and the device that holds it. A drive with a `bootindex`
+    /// is one the firmware is told to boot, the lowest index first.
+    ///
+    /// The device is named here, and not left to `if=virtio`, for two
+    /// things `-drive` alone cannot say:
+    ///
+    /// - **Its place.** QEMU gives a device named with `-device` its PCI
+    ///   slot in the order of the command line, and one `if=virtio` makes
+    ///   only after all of those. So a disk added here before the share's
+    ///   device ([`share`](Self::share)) has one slot with a share and
+    ///   without.
+    /// - **`bootindex`.** OVMF keeps its boot entries by PCI path in the
+    ///   VM's NVRAM. A disk whose slot moved is in none of them, and with
+    ///   no `bootindex` such a VM ended in the UEFI shell, with no disk
+    ///   booted. With it the VM boots wherever the disk's slot was before.
+    ///
+    /// Seen with Debian's QEMU 1:10.0.13+ds-0+deb13u1 and its OVMF, over a
+    /// Debian 13 guest: a VM first booted with its disks in slots 5 and 6
+    /// and then started with them in 6 and 7, and the other way about.
+    pub fn virtio_drive(
+        &mut self,
+        node_name: &str,
+        format: &str,
+        file: &Path,
+        bootindex: Option<u8>,
+    ) -> &mut Self {
         let file = file.display();
-        self.command.args([
-            "-drive",
-            &format!("if=virtio,node-name={node_name},format={format},file={file}"),
-        ]);
+        let bootindex = bootindex
+            .map(|index| format!(",bootindex={index}"))
+            .unwrap_or_default();
+        self.command
+            .args([
+                "-drive",
+                &format!(
+                    "if=none,id={node_name}-drive,node-name={node_name},format={format},file={file}"
+                ),
+            ])
+            .args([
+                "-device",
+                &format!("virtio-blk-pci,drive={node_name}-drive{bootindex}"),
+            ]);
 
         self
     }

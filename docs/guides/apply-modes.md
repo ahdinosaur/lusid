@@ -24,7 +24,7 @@ With `--dev`, boot a local QEMU VM matching the machine spec, and apply there ov
 lusid --config ./lusid.toml apply my-server --dev
 ```
 
-The first run downloads a cloud image for the machine's `arch` + `os` combination (around 400 MB for Debian, 700 MB for Arch); subsequent runs reuse it. The VM persists between runs - re-applying to the same machine reuses the same VM.
+The first run downloads a cloud image for the machine's `arch` + `os` combination (around 400 MB for Debian, 700 MB for Arch); subsequent runs reuse it. The VM persists between runs - re-applying to the same machine reuses the same VM. A VM is one project's: two projects that each name a machine `my-server` each have a VM, and so do two checkouts of one project. See [`--dev`](../reference/cli.md#--dev) for how a VM is kept.
 
 Open an interactive shell on the VM:
 

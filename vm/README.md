@@ -74,7 +74,12 @@ A VM's share is one directory of this machine that the guest mounts at the path 
   - A path that holds files in the guest already is not mounted over: the login's home, `/`, a system directory. The run fails with the path's name.
   - Root's part runs under `sudo -n`, or under `sudo -S` with the login's password on its stdin where the login has one.
   - A guest that does not mount the share fails the run (`ShareError::NotMounted`), with what the mount wrote.
-- **The share is fixed when the VM is made**, and kept in `state.json`. [`Vm::run`] refuses a VM kept with another share than the one it is handed, with none where one is asked, or with one where none is (`OtherShare`), as it refuses another login and with the same way out. A `state.json` with no share is a VM that mounts nothing.
+- **The share is fixed when the VM is started**, and kept in `state.json`. QEMU is given it at each start and the guest mounts it at each run, so nothing of it is on the VM's disk.
+  - **A VM that is stopped is started with the share [`Vm::run`] is handed**, whatever it was kept with: one where it had none, as a VM an earlier lusid made, none where it had one, or another directory's. Its state is written first, and its disk is left as it is. A VM that is handed no share is started with no daemon and no device, so it mounts nothing.
+  - **A VM that runs with another share is refused** (`OtherShare`), with none where one is asked and with one where none is too, before a session is opened. The refusal names the VM, both directories and the `kill` that stops it. The next run starts it with the share asked, and it keeps its disk.
+  - A share can be added to a VM as it runs, and taken from it: on QEMU 10.0.13 the QMP commands `chardev-add` and `device_add` of a `vhost-user-fs-pci` gave a Debian 13 guest that was started with none a share it mounted, and `device_del` and `chardev-remove` took it away once the guest had unmounted it, the daemon ending by itself. That is not built: a VM meets another share only when its entry gains or loses a `remote`, or once after an earlier lusid, and a person's one `kill` is less to keep than a QMP client.
+  - **A VM boots with a share and without, whichever it was made with.** OVMF keeps its boot entries by PCI path in the VM's NVRAM, and a device QEMU is given moves the ones after it. A Debian 13 VM that was first booted with no share and then started with the share's device ahead of its disks ended in the UEFI shell, with no disk booted. So QEMU is given both disks as devices of their own before the share's device, which keeps their slots, and the overlay with `bootindex=0`, which boots it wherever its slot was at the boot before (`Qemu::virtio_drive`). Both were booted on QEMU 10.0.13 with Debian's OVMF: a Debian 13 VM made with no share and started with one, and a VM an earlier lusid made with one, whose disks moved from slots 6 and 7 to 5 and 6, for a Debian 13 guest and for an Arch one.
+  - A `state.json` with no share is a VM that mounts nothing.
 - **A guest of each image mounts it**, Debian's and Arch's: each was booted with a share, and its kernel has virtiofs built in, so the guest loads no module. An image added to `images.toml` is booted with a share first, for its login's uid and its kernel.
 - **No `virtiofsd` is refused by name**, before a setup, with the package and each place that was looked in ("Dependencies"). Only a VM with a share looks for it.
 - **The guest reads the whole directory**, as the user who started the VM reads it. What must not enter a guest must not lie in the share: the caller sees to that.
@@ -147,6 +152,16 @@ An instance's directory is under the data directory, which may be one another us
   second start of the same instance, from any process, waits for the first
   and then finds the VM it made. The lock is the kernel's, so it goes with
   the process that holds it, however that ends. The file is never removed.
+
+## A VM kept under a former id
+
+A caller that changes how it names its VMs says so with `VmOptions::formerly`: the id of before, and the directory a VM kept there mounts where it is the one asked for (`FormerId`). `lusid` named a dev VM by its machine's id alone, and now names it by its project too, so two projects with one machine id each have a VM.
+
+- **A VM kept under the former id is found**: [`Vm::run`] moves it to the id it is asked for, where no VM is there yet, by one rename of its directory, and writes its state after. Every file of it goes along, its disk and its key among them. Both ids' locks are held, so a lusid that still names the VM by the former id waits.
+- **Whose it is.** A VM kept there that mounts the directory the caller names is the caller's, and so is one that mounts nothing: nothing says who made that one, and the first project that asks for the id takes it, as every project found it before. One that mounts another directory is another project's, and is left for that project's run.
+- **One that runs is refused** (`RunsUnderFormerId`), before anything is started or made: its QEMU and its daemon were started with the directory's name. The refusal names the VM, the id it is asked for by, the `kill` that stops it and the directory it is moved to. The next run moves it, and it keeps its disk.
+- **A VM is read where it lies.** Its directory is the one its `state.json` is read in, and its id that directory's name, whatever the state holds of either. So a move that was cut between the rename and the state's write leaves a VM that reads whole.
+- **What is asked now does not say whose it is.** A VM kept under the former id that mounts the caller's directory is moved where the caller now asks for no share too, as for an entry that has gained a `remote` since, and is then started with none.
 
 ## File layout
 

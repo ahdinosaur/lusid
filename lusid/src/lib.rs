@@ -70,7 +70,7 @@ use lusid_apply::Read;
 use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs, StreamReader};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
-use lusid_machine::Remote;
+use lusid_machine::{Machine, Remote};
 use lusid_plan::SelectionName;
 use lusid_secrets::cli::{CliEnv as SecretsCliEnv, CliError as SecretsCliError, SecretsCommand};
 use lusid_secrets::{
@@ -82,7 +82,7 @@ use lusid_ssh::{
     SshKeypairError, SshVolume, load_private_key,
 };
 use lusid_system::{Arch, Hostname};
-use lusid_vm::{Vm, VmError, VmOptions};
+use lusid_vm::{FormerId, Vm, VmError, VmOptions};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
@@ -99,7 +99,7 @@ use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
     Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Way, WayIn, Worker,
-    WorkerCommand, dev_share, dev_worker, run_worker, staged_secrets, start_here,
+    WorkerCommand, dev_share, dev_vm_id, dev_worker, run_worker, staged_secrets, start_here,
     start_reader_here, way_in,
 };
 use crate::tui::{
@@ -3263,6 +3263,55 @@ pub(crate) fn share_of_the_dev_vm<'a>(
     Ok(share)
 }
 
+/// The dev VM of the machine `machine_id` names, whose entry is
+/// `machine`: made where there is none, started where it is stopped, and
+/// given `share`, what [`share_of_the_dev_vm`] gave. The one place
+/// `lusid` asks `lusid-vm` for a dev VM, so that every road names the VM
+/// one way and makes it with one login.
+///
+/// - The VM is kept under [`dev_vm_id`], which holds the project: two
+///   projects with one machine id each have a VM.
+/// - Its login is the one the entry's worker gives ([`DevWorker::login`]).
+/// - A VM an earlier `lusid` made is kept under the machine's id alone.
+///   `lusid-vm` is told so (`VmOptions::formerly`), and moves that VM to
+///   its new name where it mounts this project or nothing, or refuses it
+///   by name where it runs.
+async fn dev_vm(
+    config: &Config,
+    machine_id: &str,
+    machine: &Machine,
+    share: Option<&Path>,
+) -> Result<Vm, AppError> {
+    let project = config.root();
+    let mut ctx = Context::create(project).map_err(AppError::DevContext)?;
+    let instance_id = dev_vm_id(machine_id, project);
+    let options = asked_of_lusid_vm(&instance_id, project, machine_id, machine, share);
+    Ok(Vm::run(&mut ctx, options).await?)
+}
+
+/// What [`dev_vm`] asks of `lusid-vm` for the dev VM of the machine
+/// `machine_id` names in the project at `project`, a pure function:
+/// `instance_id` is [`dev_vm_id`] of the two.
+fn asked_of_lusid_vm<'a>(
+    instance_id: &'a str,
+    project: &'a Path,
+    machine_id: &'a str,
+    machine: &'a Machine,
+    share: Option<&'a Path>,
+) -> VmOptions<'a> {
+    VmOptions {
+        instance_id,
+        machine,
+        ports: vec![],
+        login: dev_worker(machine).login(),
+        share,
+        formerly: Some(FormerId {
+            id: machine_id,
+            mounts: project,
+        }),
+    }
+}
+
 /// Boot the dev VM of the machine `machine_id` names, a local QEMU VM
 /// matching the machine spec, where it is not running, and connect to it
 /// over SSH as its login. A VM that does not exist yet is made first, with
@@ -3281,17 +3330,9 @@ pub(crate) async fn boot_dev(
 ) -> Result<DevVm<Ssh>, AppError> {
     let share = share_of_the_dev_vm(config, machine_id, identity)?;
     let MachineConfig { machine, .. } = config.get_machine(machine_id)?;
-    let mut ctx = Context::create(config.root()).map_err(AppError::DevContext)?;
     let worker = embedded::embedded_lusid_apply(machine.arch)?;
 
-    let options = VmOptions {
-        instance_id: machine_id,
-        machine: &machine,
-        ports: vec![],
-        login: dev_worker(&machine).login(),
-        share,
-    };
-    let vm = Vm::run(&mut ctx, options).await?;
+    let vm = dev_vm(config, machine_id, &machine, share).await?;
 
     let keypair = vm.ssh_keypair().await?;
 
@@ -3700,19 +3741,7 @@ async fn ssh_dev(
         params: _,
     } = config.get_machine(&machine_id)?;
 
-    let root = config.path.parent().unwrap();
-    let mut ctx = Context::create(root).map_err(AppError::DevContext)?;
-
-    let instance_id = &machine_id;
-    let ports = vec![];
-    let options = VmOptions {
-        instance_id,
-        machine: &machine,
-        ports,
-        login: dev_worker(&machine).login(),
-        share,
-    };
-    let vm = Vm::run(&mut ctx, options).await?;
+    let vm = dev_vm(&config, &machine_id, &machine, share).await?;
 
     let mut ssh = Ssh::connect(SshConnectOptions {
         private_key: vm.ssh_keypair().await?.private_key,
@@ -5431,6 +5460,31 @@ setup: (params, system) =>
     /// the symlink's own directory.
     fn link_in(project: &Path, link: &str, to: &str) {
         std::os::unix::fs::symlink(to, project.join(link)).expect("create the symlink");
+    }
+
+    /// Two projects each name a machine `web`. Each is asked a VM of its
+    /// own of `lusid-vm`, and told the id an earlier `lusid` kept the VM
+    /// under and its own directory, by which a VM kept there is its own.
+    /// That holds for an entry with a `remote`, which mounts nothing.
+    #[test]
+    fn two_projects_with_one_machine_id_each_ask_lusid_vm_for_a_vm_of_their_own_and_name_the_machine_s_id_as_its_former_id()
+     {
+        let MachineConfig { machine, .. } = web_entry(None);
+        let desk = Path::new("/home/mikey/repos/desk");
+        let other = Path::new("/home/mikey/repos/other");
+        let (desk_id, other_id) = (dev_vm_id("web", desk), dev_vm_id("web", other));
+
+        let asked = asked_of_lusid_vm(&desk_id, desk, "web", &machine, Some(desk));
+        let asked_by_other = asked_of_lusid_vm(&other_id, other, "web", &machine, None);
+
+        assert_ne!(asked.instance_id, asked_by_other.instance_id);
+        assert_eq!(asked.instance_id, "web-e8c63926");
+        assert_eq!(asked.share, Some(desk));
+        assert_eq!(asked_by_other.share, None);
+        for (asked, project) in [(asked, desk), (asked_by_other, other)] {
+            let former = asked.formerly.expect("the id of before");
+            assert_eq!((former.id, former.mounts), ("web", project));
+        }
     }
 
     /// The config of a project at `project` whose one machine, `web`, has

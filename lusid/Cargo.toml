@@ -37,6 +37,8 @@ rmcp = { version = "3.12.1", default-features = false, features = ["macros", "se
 secrecy.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+# For the name of a dev VM, which holds a digest of its project's path.
+sha2.workspace = true
 shell-words = "1.1.1"
 thiserror.workspace = true
 # `net` gives `AsyncFd`, which watches a pipe for a reader that has gone.

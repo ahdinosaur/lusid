@@ -16,10 +16,13 @@
 
 use std::{
     ffi::OsString,
+    fmt::Write as _,
+    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     pin::Pin,
 };
 
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
 use lusid_apply::{Read, SetName};
@@ -147,6 +150,32 @@ pub(crate) fn dev_worker(machine: &Machine) -> DevWorker<'_> {
 /// that lies in the share.
 pub(crate) fn dev_share<'a>(machine: &Machine, project: &'a Path) -> Option<&'a Path> {
     machine.remote.is_none().then_some(project)
+}
+
+/// The id `lusid-vm` keeps the dev VM of the machine `machine_id` names
+/// under, a pure function of that id and the project's directory,
+/// `project`: the machine's id, a `-`, and the first eight hex digits of
+/// the SHA-256 of the project's path, as `Config::root` spells it, byte
+/// for byte.
+///
+/// A dev VM is one project's machine: it mounts that project, and holds
+/// the managed set that project's runs keep. So two projects with one
+/// machine id each have a VM, and so do two checkouts of one project. A
+/// project that is moved is another project by this, and makes its VM
+/// again.
+///
+/// The digest is one a later `lusid` computes the same, or that `lusid`
+/// would not find the VMs this one made. A machine's id alone is the
+/// name an earlier `lusid` kept a VM under: `dev_vm` in `lusid/src/lib.rs`
+/// hands `lusid-vm` both.
+pub(crate) fn dev_vm_id(machine_id: &str, project: &Path) -> String {
+    let digest = Sha256::digest(project.as_os_str().as_bytes());
+    let mut id = format!("{machine_id}-");
+    for byte in &digest[..4] {
+        // A write to a `String` does not fail.
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
 }
 
 /// The name of the user who needs no `sudo`.
@@ -1319,6 +1348,24 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         );
         // An entry that says neither leaves the image's login.
         assert_eq!(dev_worker(&with(false, None)), DevWorker::ImagesLogin);
+    }
+
+    #[test]
+    fn two_projects_with_one_machine_id_each_have_a_dev_vm_of_their_own_and_one_project_has_the_same_one_at_every_run()
+     {
+        let desk = dev_vm_id("desk", Path::new("/home/mikey/repos/desk"));
+        let other = dev_vm_id("desk", Path::new("/home/mikey/repos/other"));
+
+        assert_ne!(desk, other);
+        assert!(desk.starts_with("desk-") && other.starts_with("desk-"));
+        assert_eq!(desk, dev_vm_id("desk", Path::new("/home/mikey/repos/desk")));
+        // Held as text: a `lusid` that named this VM otherwise would not
+        // find the VM this one made.
+        assert_eq!(desk, "desk-e8c63926");
+        assert_ne!(
+            desk,
+            dev_vm_id("web-a", Path::new("/home/mikey/repos/desk"))
+        );
     }
 
     #[test]

@@ -19,7 +19,8 @@
 //! 3. **Start** - for a VM with a share, start the `virtiofsd` that serves
 //!    it first, and wait until it listens. Then spawn `qemu-system-<arch>`
 //!    daemonized, with the overlay and
-//!    cloud-init ISO as virtio drives, UEFI pflash, a QMP socket, and a
+//!    cloud-init ISO as virtio drives, the overlay as the one the firmware
+//!    boots, UEFI pflash, a QMP socket, and a
 //!    user-mode NIC forwarding the guest's port 22 to a freshly-picked host
 //!    port (plus any caller-supplied [`VmPort`]s). OVMF boots the overlay's
 //!    ESP via the UEFI removable-media fallback path, so the guest's own
@@ -43,8 +44,10 @@
 //! if qemu isn't already running. A VM that was made with another login than
 //! the caller asks for now is refused ([`OtherLogin`]): the login is fixed
 //! when the VM is made. So is its password, the entry's `vm.login_password`
-//! ([`OtherLoginPassword`]), and its share ([`OtherShare`]). The crate
-//! README, "The share", has what a share is and what is refused.
+//! ([`OtherLoginPassword`]). Its share is fixed when the VM is started: a VM
+//! that is stopped is started with the share asked for now, and one that
+//! runs with another is refused ([`OtherShare`]). The crate README, "The
+//! share", has what a share is and what is refused.
 //!
 //! ## What a start reads of an instance
 //!
@@ -65,6 +68,12 @@
 //!   was told to. A state that holds
 //!   bytes and does not parse is refused and nothing is removed: it may be
 //!   a newer lusid's, with a VM's disk beside it.
+//! - **The VM's directory and id are where it is read**, whatever its state
+//!   holds of either. A VM kept under the id its caller named it by before
+//!   ([`FormerId`]) is moved to the id asked for now, by one rename of its
+//!   directory under the locks of both ids, and its state written after.
+//!   One that runs is refused ([`RunsUnderFormerId`]), and one that mounts
+//!   another directory than the caller says is another's, and left.
 //! - **A cached image that fails its check is fetched again**, in the same
 //!   setup: a machine that goes down in an image's download can leave the
 //!   image's name, or the sums file's, with part of its bytes. The setup
@@ -118,6 +127,7 @@ mod share;
 mod utils;
 
 pub use instance::{
-    OtherLogin, OtherLoginPassword, OtherShare, PasswordDiffers, Vm, VmError, VmOptions,
+    FormerId, OtherLogin, OtherLoginPassword, OtherShare, PasswordDiffers, RunsUnderFormerId, Vm,
+    VmError, VmOptions,
 };
 pub use share::ShareError;
