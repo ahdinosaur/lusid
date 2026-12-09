@@ -22,6 +22,7 @@ use crate::{
     instance::{Vm, VmPort},
     paths::ExecutablePaths,
     qemu::{Qemu, QemuError},
+    share,
 };
 
 #[derive(Error, Debug)]
@@ -30,15 +31,26 @@ pub enum VmStartError {
     Qemu(#[from] QemuError),
 }
 
-pub(super) async fn instance_start(
+/// What ran of a start: a VM's settings, for the log.
+struct Started {
+    memory_in_gb: u64,
+    cpus: CpuCount,
+    graphics: bool,
+    kvm: bool,
+}
+
+/// The QEMU of `instance` as it is started, but for `-daemonize`. A VM
+/// with a share is given the socket its daemon listens on, and a device
+/// the guest mounts by the daemon's tag. A VM with none is given neither.
+fn qemu_of(
     executables: &ExecutablePaths,
     instance: &Vm,
     graphics: Option<bool>,
-) -> Result<(), VmStartError> {
+) -> (Qemu, Started) {
     let Vm {
         id: _instance_id,
         dir: _instance_dir,
-        arch,
+        arch: _,
         linux: _,
         user: _,
         home: _,
@@ -51,6 +63,7 @@ pub(super) async fn instance_start(
         ports,
         kvm,
         ready_check: _,
+        share,
     } = instance;
     let paths = instance.paths();
 
@@ -90,19 +103,118 @@ pub(super) async fn instance_start(
     qemu.virtio_drive("overlay-disk", "qcow2", &paths.overlay_image_path())
         .virtio_drive("cloud-init", "raw", &paths.cloud_init_image_path());
 
+    if share.is_some() {
+        qemu.share(&paths.share_socket_path(), share::TAG);
+    }
+
+    let started = Started {
+        memory_in_gb: memory_size_in_gb,
+        cpus: cpu_count,
+        graphics,
+        kvm,
+    };
+    (qemu, started)
+}
+
+pub(super) async fn instance_start(
+    executables: &ExecutablePaths,
+    instance: &Vm,
+    graphics: Option<bool>,
+) -> Result<(), VmStartError> {
+    let (qemu, started) = qemu_of(executables, instance, graphics);
+
     tracing::debug!(cmd = ?qemu, "spawning QEMU");
 
     qemu.start().await?;
 
     tracing::info!(
-        arch=?arch,
-        memory_gb=memory_size_in_gb,
-        cpus=%cpu_count,
-        ssh_port=%ssh_port,
-        graphics=graphics,
-        kvm=kvm,
+        arch=?instance.arch,
+        memory_gb=started.memory_in_gb,
+        cpus=%started.cpus,
+        ssh_port=%instance.ssh_port,
+        graphics=started.graphics,
+        kvm=started.kvm,
+        share=?instance.share,
         "VM process started"
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use lusid_system::Arch;
+
+    use super::*;
+    use crate::instance::VmPaths;
+    use crate::paths::Places;
+
+    /// The programs of a VM, each a path that no test here runs.
+    fn executables() -> ExecutablePaths {
+        let dir = tempfile::tempdir().expect("a scratch directory");
+        for program in ["qemu-system-x86_64", "qemu-img", "mkisofs"] {
+            let file = dir.path().join(program);
+            std::fs::write(&file, "").expect("a stand-in");
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+                .expect("make the stand-in executable");
+        }
+        let places = Places {
+            path: Some(dir.path().as_os_str().to_owned()),
+            virtiofsd: Vec::new(),
+        };
+        ExecutablePaths::on(Arch::X86_64, &places, false).expect("each program is there")
+    }
+
+    fn args_of(share: Option<&str>) -> Vec<String> {
+        let mut vm = crate::instance::tests::vm_in(Path::new("/data/vm/instances/desk"));
+        vm.share = share.map(PathBuf::from);
+        qemu_of(&executables(), &vm, Some(false)).0.args()
+    }
+
+    /// The device's tag is the one the guest's mount names, and the socket
+    /// the one the daemon is told to listen on.
+    #[test]
+    fn the_qemu_of_a_vm_with_a_share_has_the_daemon_s_socket_and_a_virtiofs_device_with_the_daemon_s_tag()
+     {
+        let args = args_of(Some("/home/mikey/repos/desk"));
+
+        let socket = VmPaths::new(Path::new("/data/vm/instances/desk")).share_socket_path();
+        assert_eq!(socket, Path::new("/data/vm/instances/desk/share/fs.sock"));
+        let given = |flag: &str, value: &str| {
+            args.windows(2)
+                .any(|pair| pair[0] == flag && pair[1] == value)
+        };
+        assert!(
+            given(
+                "-chardev",
+                "socket,id=share0,path=/data/vm/instances/desk/share/fs.sock"
+            ),
+            "{args:?}"
+        );
+        assert!(
+            given("-device", "vhost-user-fs-pci,chardev=share0,tag=share"),
+            "{args:?}"
+        );
+        assert_eq!(share::TAG, "share");
+        // The device reads the guest's memory, which is shared.
+        assert!(
+            args.iter()
+                .any(|arg| arg.contains("memory-backend-memfd") && arg.contains("share=on")),
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn the_qemu_of_a_vm_with_no_share_has_neither_a_socket_nor_a_virtiofs_device() {
+        let args = args_of(None);
+
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "-chardev" || arg.contains("vhost-user-fs")),
+            "{args:?}"
+        );
+    }
 }

@@ -97,7 +97,8 @@ use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
     Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Way, WayIn, Worker,
-    WorkerCommand, dev_worker, run_worker, staged_secrets, start_here, start_reader_here, way_in,
+    WorkerCommand, dev_share, dev_worker, run_worker, staged_secrets, start_here,
+    start_reader_here, way_in,
 };
 use crate::tui::{
     Canceling, PassedOn, PassedTo, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
@@ -596,6 +597,22 @@ pub enum AppError {
     )]
     SshToThisMachine { machine_id: String },
 
+    /// The identity `lusid` would read lies in the project, which the dev
+    /// VM of the machine mounts whole. No VM was made, started or reached.
+    #[error(
+        "the identity {} lies in the project, {}, which the dev VM of {machine_id:?} mounts \
+         whole: the key that opens the project's secrets would be a file the guest reads, so \
+         no VM was booted. Keep the identity outside the project, and name it with \
+         `--identity` or `LUSID_IDENTITY`",
+        identity.display(),
+        project.display()
+    )]
+    IdentityInTheShare {
+        machine_id: String,
+        identity: PathBuf,
+        project: PathBuf,
+    },
+
     #[error("HOME env var is unset and no `ssh_key` configured for remote machine")]
     HomeUnset,
 
@@ -1012,6 +1029,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
     };
     let no_tui = cli.no_tui;
     let pick = |output: OutputArgs| Renderer::pick(output.json, no_tui, is_tty_stdout());
+    let given_identity = cli.identity;
     match cli.command {
         Cmd::Check { machine_id, json } => cmd_check(config, machine_id, secrets_dir, json).await,
         Cmd::Preview {
@@ -1073,6 +1091,13 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             cancel,
         } => {
             let way = machine.way_in(&config)?;
+            if way == WayIn::Dev {
+                // A read is handed no identity, and its dev VM mounts the
+                // project all the same: the identity a run would read
+                // must not lie there.
+                let identity = resolve_identity_path(given_identity.as_deref());
+                share_of_the_dev_vm(&config, &machine.machine_id, identity.as_deref())?;
+            }
             let from = from.unwrap_or(0);
             if let (true, Some(run)) = (cancel, &run) {
                 let id = machine.machine_id.clone();
@@ -1099,7 +1124,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         }
         Cmd::Ssh { machine } => {
             let way = machine.way_in(&config)?;
-            cmd_ssh(way, config, machine.machine_id).await
+            cmd_ssh(way, config, machine.machine_id, identity_path).await
         }
         Cmd::Machines { command } => match command {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
@@ -2712,10 +2737,15 @@ impl<S: Session> RemoteWay<'_, S> {
 /// `ssh <machine>`: open an interactive shell on the machine `machine_id`
 /// names, or in its dev VM, by `way`, the way in that [`way_in_to`] read.
 /// A machine that is this one is refused: no shell is opened on it.
-async fn cmd_ssh(way: WayIn, config: Config, machine_id: String) -> Result<(), AppError> {
+async fn cmd_ssh(
+    way: WayIn,
+    config: Config,
+    machine_id: String,
+    identity_path: Option<PathBuf>,
+) -> Result<(), AppError> {
     match way {
         WayIn::Local => Err(AppError::SshToThisMachine { machine_id }),
-        WayIn::Dev => ssh_dev(config, machine_id).await,
+        WayIn::Dev => ssh_dev(config, machine_id, identity_path).await,
         WayIn::Remote => ssh_remote(config, machine_id).await,
     }
 }
@@ -3156,6 +3186,48 @@ impl<S: Session> DevVm<S> {
     }
 }
 
+/// Whether `identity` is a file a guest that mounts `project` reads: one
+/// that lies in the project once every link on the way to either is
+/// followed. A link in the project to a key outside it is no such file:
+/// the guest is handed the link's text, and follows it in its own disk.
+fn lies_in(project: &Path, identity: &Path) -> bool {
+    let real = |path: &Path| {
+        std::fs::canonicalize(path)
+            .or_else(|_| std::path::absolute(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+    real(identity).starts_with(real(project))
+}
+
+/// The directory the dev VM of the machine `machine_id` names mounts: the
+/// project for an entry with no `remote`, and none for one with one
+/// ([`dev_share`]). The one place a road into a dev VM reads it, before
+/// the VM is made, started or reached.
+///
+/// The guest reads every file of a project it mounts. So where
+/// `identity`, the key `lusid` would read to open the project's secrets,
+/// lies in the project, the road is refused by name: the operator's
+/// identity enters no guest. An entry with a `remote` mounts nothing, and
+/// is not refused.
+pub(crate) fn share_of_the_dev_vm<'a>(
+    config: &'a Config,
+    machine_id: &str,
+    identity: Option<&Path>,
+) -> Result<Option<&'a Path>, AppError> {
+    let MachineConfig { machine, .. } = config.get_machine(machine_id)?;
+    let share = dev_share(&machine, config.root());
+    if let (Some(project), Some(identity)) = (share, identity)
+        && lies_in(project, identity)
+    {
+        return Err(AppError::IdentityInTheShare {
+            machine_id: machine_id.to_owned(),
+            identity: identity.to_path_buf(),
+            project: project.to_path_buf(),
+        });
+    }
+    Ok(share)
+}
+
 /// Boot the dev VM of the machine `machine_id` names, a local QEMU VM
 /// matching the machine spec, where it is not running, and connect to it
 /// over SSH as its login. A VM that does not exist yet is made first, with
@@ -3164,7 +3236,15 @@ impl<S: Session> DevVm<S> {
 /// every road into a dev VM but the shell's ([`ssh_dev`]), which boots
 /// the VM itself: a shell needs no worker, and this refuses a machine
 /// whose architecture this `lusid` embeds none for.
-pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<Ssh>, AppError> {
+///
+/// The VM mounts what [`share_of_the_dev_vm`] gives, which refuses
+/// `identity`, the key `lusid` would read, where it lies in the share.
+pub(crate) async fn boot_dev(
+    config: &Config,
+    machine_id: &str,
+    identity: Option<&Path>,
+) -> Result<DevVm<Ssh>, AppError> {
+    let share = share_of_the_dev_vm(config, machine_id, identity)?;
     let MachineConfig { machine, .. } = config.get_machine(machine_id)?;
     let mut ctx = Context::create(config.root()).map_err(AppError::DevContext)?;
     let worker = embedded::embedded_lusid_apply(machine.arch)?;
@@ -3174,6 +3254,7 @@ pub(crate) async fn boot_dev(config: &Config, machine_id: &str) -> Result<DevVm<
         machine: &machine,
         ports: vec![],
         login: dev_worker(&machine).login(),
+        share,
     };
     let vm = Vm::run(&mut ctx, options).await?;
 
@@ -3221,9 +3302,10 @@ async fn run_dev<Out>(
 where
     Out: PassedTo,
 {
+    share_of_the_dev_vm(&config, &machine_id, identity_path.as_deref())?;
     let entry = config.get_machine(&machine_id)?;
     stage::refused_before_the_reach(config.root(), &entry, &secrets_dir, &mode).await?;
-    let vm = boot_dev(&config, &machine_id).await?;
+    let vm = boot_dev(&config, &machine_id, identity_path.as_deref()).await?;
     run_in_dev_vm(
         vm,
         config,
@@ -3532,8 +3614,15 @@ impl<S: Session> DevWay<'_, S> {
 /// already exists) and attach the local TTY to a remote interactive shell
 /// via `Ssh::terminal`. No TUI, no apply - just a shell inside the guest,
 /// as the VM's login: the user the entry declares where a run's worker is
-/// that user ([`DevWorker::login`]), and else the image's own.
-async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
+/// that user ([`DevWorker::login`]), and else the image's own. The VM
+/// mounts what a run's does ([`share_of_the_dev_vm`]), so the shell is
+/// refused as a run is where `identity_path` lies in the share.
+async fn ssh_dev(
+    config: Config,
+    machine_id: String,
+    identity_path: Option<PathBuf>,
+) -> Result<(), AppError> {
+    let share = share_of_the_dev_vm(&config, &machine_id, identity_path.as_deref())?;
     let MachineConfig {
         plan: _,
         machine,
@@ -3551,6 +3640,7 @@ async fn ssh_dev(config: Config, machine_id: String) -> Result<(), AppError> {
         machine: &machine,
         ports,
         login: dev_worker(&machine).login(),
+        share,
     };
     let vm = Vm::run(&mut ctx, options).await?;
 
@@ -4548,6 +4638,106 @@ mod tests {
                 "the worker ended".to_owned(),
                 "close".to_owned(),
             ]
+        );
+    }
+
+    /// A project that holds a key, as one a person keeps beside the
+    /// secrets it opens, and the key's path.
+    fn a_project_that_holds_an_identity() -> (tempfile::TempDir, PathBuf) {
+        let project = scratch_project(&[("keys/id_ed25519", "a private key\n")]);
+        let identity = project.path().join("keys/id_ed25519");
+        (project, identity)
+    }
+
+    /// The guest reads every file of a project it mounts, so the key that
+    /// opens the project's secrets must not be one. An entry with a
+    /// `remote` mounts nothing, and its dev VM is staged a copy by the
+    /// run, which stages no identity.
+    #[test]
+    fn the_dev_vm_of_an_entry_with_no_remote_is_given_the_project_and_refused_an_identity_that_lies_in_it_and_the_dev_vm_of_an_entry_with_a_remote_is_given_none_and_not_refused()
+     {
+        let (project, inside) = a_project_that_holds_an_identity();
+        let elsewhere = scratch_project(&[("id_ed25519", "another private key\n")]);
+        let outside = elsewhere.path().join("id_ed25519");
+        let with_none = config_of(project.path(), local_entry(Some("deploy")));
+        let with_a_remote = config_of(project.path(), web_entry(None));
+        let share = |config: &Config, identity: Option<&Path>| {
+            share_of_the_dev_vm(config, "web", identity).map(|share| share.map(Path::to_path_buf))
+        };
+
+        let refused = share(&with_none, Some(&inside)).expect_err("the identity is in the share");
+        assert!(
+            matches!(
+                &refused,
+                AppError::IdentityInTheShare { machine_id, identity, project: mounted }
+                    if machine_id == "web" && *identity == inside && mounted == project.path()
+            ),
+            "{refused:?}"
+        );
+        let message = refused.to_string();
+        assert!(
+            message.contains("the dev VM of \"web\" mounts whole")
+                && message.contains("no VM was booted")
+                && message.contains(&inside.display().to_string()),
+            "{message}"
+        );
+
+        let mounted = Some(project.path().to_path_buf());
+        assert_eq!(share(&with_none, Some(&outside)).unwrap(), mounted);
+        assert_eq!(share(&with_none, None).unwrap(), mounted);
+        assert_eq!(share(&with_a_remote, Some(&inside)).unwrap(), None);
+
+        // A path outside the project that leads into it names a file the
+        // guest reads. A link in the project to a key outside it does
+        // not: the guest is handed the link's text.
+        link_in(elsewhere.path(), "leads-in", inside.to_str().unwrap());
+        let leads_in = elsewhere.path().join("leads-in");
+        assert!(share(&with_none, Some(&leads_in)).is_err());
+        link_in(project.path(), "leads-out", outside.to_str().unwrap());
+        let leads_out = project.path().join("leads-out");
+        assert_eq!(share(&with_none, Some(&leads_out)).unwrap(), mounted);
+    }
+
+    /// The refusal is the run's first step: nothing of a VM is made,
+    /// started or reached on this machine, where the test has no VM.
+    #[tokio::test]
+    async fn a_dev_run_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
+     {
+        let (project, identity) = a_project_that_holds_an_identity();
+        let config = config_of(project.path(), local_entry(Some("deploy")));
+        let mut events = Vec::new();
+        let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
+
+        let refused = run_dev(
+            config,
+            "web".to_owned(),
+            project.path().join("secrets"),
+            Some(identity),
+            Mode::Parse,
+            renderer,
+        )
+        .await
+        .expect_err("the identity is in the share");
+
+        assert!(
+            matches!(refused, AppError::IdentityInTheShare { .. }),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_shell_in_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
+     {
+        let (project, identity) = a_project_that_holds_an_identity();
+        let config = config_of(project.path(), local_entry(Some("deploy")));
+
+        let refused = ssh_dev(config, "web".to_owned(), Some(identity))
+            .await
+            .expect_err("the identity is in the share");
+
+        assert!(
+            matches!(refused, AppError::IdentityInTheShare { .. }),
+            "{refused:?}"
         );
     }
 

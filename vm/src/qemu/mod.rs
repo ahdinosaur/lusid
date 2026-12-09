@@ -140,6 +140,32 @@ impl Qemu {
         self
     }
 
+    /// Give the guest the directory the daemon behind `socket` serves, as
+    /// a virtiofs device the guest mounts by `tag`. The daemon listens on
+    /// the socket before QEMU is started, and the guest's memory is shared
+    /// with it, which [`memory`](Self::memory) sets up.
+    pub fn share(&mut self, socket: &Path, tag: &str) -> &mut Self {
+        let socket = socket.display();
+        self.command
+            .args(["-chardev", &format!("socket,id=share0,path={socket}")])
+            .args([
+                "-device",
+                &format!("vhost-user-fs-pci,chardev=share0,tag={tag}"),
+            ]);
+        self
+    }
+
+    /// The arguments QEMU is started with, but the `-daemonize` that
+    /// [`start`](Self::start) adds.
+    #[cfg(test)]
+    pub fn args(&self) -> Vec<String> {
+        self.command
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect()
+    }
+
     pub fn pid_file<P: AsRef<Path>>(&mut self, path: P) -> &mut Self {
         self.command.arg("-pidfile").arg(path.as_ref());
         self

@@ -35,9 +35,12 @@ reachable over SSH at `127.0.0.1:<ssh_port>`. Behind that single call:
    ends the wait with an error, with none of its words: a QEMU that has
    detached writes its stderr to `/dev/null`.
 
+A VM with a share ("The share") has its `virtiofsd` started before step 4,
+and the share mounted in the guest after step 5, at every run.
+
 [`Vm::stop`] kills qemu via `SIGKILL` on the pid in `qemu.pid`, and does
 nothing where no QEMU of the instance runs; [`Vm::remove`] deletes the whole
-instance directory.
+instance directory. Each ends the daemon of the VM's share where one runs.
 
 ## The login
 
@@ -52,12 +55,39 @@ A VM's login is the user a session is opened as. The caller picks it with `VmOpt
 - **The caller refuses a password where its worker would be root.** This crate gives any login the password its entry holds. `lusid` refuses such an entry as it loads `lusid.toml`.
 - **A home that is in the image already is left whose it was.** `useradd` makes a home that is not there, with its parents, and does not take over one that is.
 
+## The share
+
+A VM's share is one directory of this machine that the guest mounts at the path it has here, read-only. The caller picks it with `VmOptions::share`, an absolute path, and `None` is a VM that mounts nothing. [`share.rs`](src/share.rs) has the daemon and the mount.
+
+- **The mechanism is virtiofs.** One `virtiofsd` serves the directory over a socket in the instance's directory, and QEMU is given that socket and a `vhost-user-fs-pci` device with the tag `share`. The guest's memory is shared with the daemon, which every VM's is (`Qemu::memory`).
+- **The daemon is started before QEMU**, at each start of the VM, as the user who starts it. A start waits until the daemon listens, and a daemon that ends first fails the start with what it wrote. It leads a process group of its own and outlives `lusid`, as QEMU does.
+- **Its command line** is `daemon_args`, a pure function: `--shared-dir`, `--socket-path`, `--readonly`, `--cache never`, `--translate-uid map:1000:<uid>:1` and `--translate-gid map:1000:<gid>:1`, the uid and gid being those of the user who starts the VM.
+  - `--readonly` refuses every write on this machine's side, so a root in the guest that mounts the share again as writable writes nothing.
+  - The translation shows this user's files as those of the guest's uid and gid 1000. In Debian 13's image the image's own login is 1000 and 1000, and so is a login the seed names with a primary group the image lacks. A login whose primary group the image holds already, as `users`, has the uid 1000 and that group's gid: it owns the files and reads their group as the number 1000. A file of another group of this machine is the guest's `nogroup`'s.
+  - Under the default `--cache auto` the guest read a file that was renamed over, which is how an editor saves, as it was before, for up to two seconds, and a file written in place at once. Under `never` it reads both at once. `virtiofsd --help` says a shared file is mapped under `never` only with `--allow-mmap`, which is not given: what a program in the guest that maps a file of the share meets was not seen.
+- **The daemon ends with its QEMU.** It serves one connection and ends when that closes: a QEMU that is killed, as by the `kill` a refusal names, and a guest that powers off, take it along. [`Vm::stop`] and [`Vm::remove`] end one that is still there, each process of its group.
+- **Whether it runs** is read from the process `share/fs.pid` names: it is the daemon where its command line, in `/proc`, holds the instance's socket. A start of a VM ends a daemon that is still there, removes what it left and starts one anew.
+- **A VM that runs with its daemon gone is refused** (`VmError::ShareDaemonGone`) before a session is opened: a read of the share in such a guest never returns. The refusal names the VM and the `kill` that stops it. The next run starts the VM again, with a daemon of its own and its disk as it was.
+- **The guest mounts the share at every run**, where it is not mounted: `mount -t virtiofs -o ro share <path>`, over a session of the VM's login. `mount_line` is the shell line, a pure function. A guest that was started again inside a running QEMU has lost the mount until the next run.
+  - A login whose uid is not 1000 is refused there, since it would not own the files.
+  - Where the path lies under the login's home, the login makes the directories above the mount, so they are its own. Elsewhere root makes them.
+  - A path that holds files in the guest already is not mounted over: the login's home, `/`, a system directory. The run fails with the path's name.
+  - Root's part runs under `sudo -n`, or under `sudo -S` with the login's password on its stdin where the login has one.
+  - A guest that does not mount the share fails the run (`ShareError::NotMounted`), with what the mount wrote.
+- **The share is fixed when the VM is made**, and kept in `state.json`. [`Vm::run`] refuses a VM kept with another share than the one it is handed, with none where one is asked, or with one where none is (`OtherShare`), as it refuses another login and with the same way out. A `state.json` with no share is a VM that mounts nothing.
+- **A Debian guest alone so far.** A share for a guest of another system is refused before a VM is made (`VmError::NoShareIn`).
+- **No `virtiofsd` is refused by name**, before a setup, with the package and each place that was looked in ("Dependencies"). Only a VM with a share looks for it.
+- **The guest reads the whole directory**, as the user who started the VM reads it. What must not enter a guest must not lie in the share: the caller sees to that.
+
+Seen with Debian's `virtiofsd` 1.13.2-1+deb13u1 and `qemu-system-x86` 1:10.0.13+ds-0+deb13u1 on Linux 6.12, and a Debian 13 guest on Linux 6.12.
+
 ## Another user of the machine
 
-An instance's directory is under the data directory, which may be one another user of the machine can enter: lusid sets no mode on it or on a directory above it. This section holds for a user who can enter the directory and cannot write in it, as under a umask that leaves a new directory to its owner to write. Two things are kept from that user, and the last line says what is not.
+An instance's directory is under the data directory, which may be one another user of the machine can enter: lusid sets no mode on it or on a directory above it. This section holds for a user who can enter the directory and cannot write in it, as under a umask that leaves a new directory to its owner to write. Three things are kept from that user, and the last line says what is not.
 
 - **The private key.** Its file is its owner's alone from its first byte (`SshKeypair::save` in `lusid-ssh`).
 - **The VM's SSH port.** A session into a VM is held to no host key, so whoever listens on `127.0.0.1:<ssh_port>` is taken for the VM, and is handed what a run stages. QEMU listens there from before it detaches until it ends, and nobody else can listen there meanwhile. Where another process holds the port first, QEMU ends before it detaches, with `Could not set up host forwarding rule`, and the start fails with those words before anything connects. Seen with Debian's `qemu-system-x86` 1:10.0.13+ds-0+deb13u1 on Linux 6.12, for a holder on `127.0.0.1` and on every address.
+- **The share.** Whoever connects to the daemon's socket first reads the share. The socket, the daemon's pid file and its log lie in `<instance_dir>/share/`, which lusid makes its owner's alone, mode `0700`, before the daemon is started.
 - **What is not held.** A QEMU that ends by itself between its start and the connect leaves the port to whoever takes it next. Another user cannot signal it; a machine that runs out of memory may end it.
 
 ## What a start reads of an instance
@@ -127,8 +157,9 @@ An instance's directory is under the data directory, which may be one another us
 
 ## Dependencies
 
-External binaries looked up on `PATH` at context init, before a setup. A
-missing one is refused by its name (see [`ExecutablePaths`](src/paths.rs)):
+External binaries looked up at context init, before a setup. A missing one
+is refused by its name (see [`ExecutablePaths`](src/paths.rs)). On the
+`PATH`:
 
 - `qemu-system-<arch>` for the VM's arch alone: `qemu-system-x86_64` for an
   x86-64 VM, `qemu-system-aarch64` for an aarch64 one. A kept VM is
@@ -136,12 +167,19 @@ missing one is refused by its name (see [`ExecutablePaths`](src/paths.rs)):
 - `qemu-img` (qemu)
 - `mkisofs` (genisoimage)
 
+For a VM with a share alone:
+
+- `virtiofsd`, on the `PATH`, then at `/usr/libexec/virtiofsd`, where
+  Debian's package puts it, on no `PATH`, then at `/usr/lib/virtiofsd`,
+  where Arch's does (`Places::of_this_machine`). The refusal names each
+  place.
+
 OVMF firmware is read from `/usr/share/OVMF/OVMF_{CODE,VARS}_4M.fd`.
 
 ### Debian
 
 ```shell
-sudo apt install qemu-system ovmf genisoimage
+sudo apt install qemu-system ovmf genisoimage virtiofsd
 sudo usermod -aG kvm $USER
 ```
 

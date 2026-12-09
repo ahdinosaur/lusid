@@ -38,11 +38,13 @@ The VM's login has a `sudo` that asks nothing, so a run there asks nobody. To re
 
 An agent runs the same loop through [`lusid mcp`](../reference/cli.md#mcp). Its tool `plan_rehearse` applies the plan in the machine's dev VM with nobody asked, and runs it nowhere else. Where the VM is not up, the server boots it, and the tool says that it is booting until it is ready: see [the reference](../reference/cli.md#plan_rehearse).
 
+The dev VM of an entry with no `remote` mounts the project's directory at the path it has on this machine, read-only, so a shell there reads the project as it stands now: [the reference](../reference/cli.md#--dev) says what the guest reads and what is refused. A run there does not read the mount yet.
+
 A run in the VM goes to its end whatever becomes of lusid, as a run on this machine does. Each run reads a copy of the project that lusid stages for it alone, and removes that copy at its end. So a `linked` file or directory, which points at its source, points at nothing once the run has ended: use `sourced` in a plan you rehearse here.
 
 ### Resources / prerequisites
 
-You need QEMU and mkisofs installed locally - see [installation](../installation.md#for-dev-vms-local-qemu).
+You need QEMU and mkisofs installed locally, and `virtiofsd` for an entry with no `remote` - see [installation](../installation.md#for-dev-vms-local-qemu).
 
 ## Remote
 

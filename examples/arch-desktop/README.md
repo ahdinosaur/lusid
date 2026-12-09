@@ -33,6 +33,8 @@ user create <username> ──► command chpasswd <username>:<password> ──�
 
 ## Try it (local dev VM)
 
+> `--dev` of this example is refused for now. The machine has no `remote`, so its dev VM would mount this directory, and lusid mounts one in a Debian guest alone so far. The steps below hold again once it mounts one in an Arch guest.
+
 From the repo root. The first run downloads the Arch cloud image (~700 MB)
 and takes a few minutes; later runs reuse it.
 

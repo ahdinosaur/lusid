@@ -15,6 +15,7 @@ use lusid_fs::{self as fs, FsError};
 use lusid_machine::{Machine, MachineVmOptions};
 use lusid_ssh::{SshKeypair, SshKeypairError};
 use lusid_system::User;
+use std::path::Path;
 use thiserror::Error;
 
 use crate::utils::get_free_tcp_port;
@@ -37,6 +38,8 @@ pub struct VmSetupOptions<'a> {
     pub ports: Vec<VmPort>,
     /// The login the VM is made with, or `None` for the image's own.
     pub login: Option<&'a User>,
+    /// The directory of this machine the VM mounts, or `None` for none.
+    pub share: Option<&'a Path>,
 }
 
 #[derive(Error, Debug)]
@@ -77,6 +80,7 @@ pub async fn setup_instance(
         machine,
         ports,
         login,
+        share,
     } = options;
 
     let source_image = get_image(ctx, machine).await?;
@@ -139,5 +143,6 @@ pub async fn setup_instance(
         // defaults this to `true`, which will fail on such hosts.
         kvm: None,
         ready_check,
+        share: share.map(Path::to_path_buf),
     })
 }

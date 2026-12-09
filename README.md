@@ -26,7 +26,7 @@ Download `lusid` from [latest releases](https://github.com/ahdinosaur/lusid/rele
 
 The `lusid-apply` worker, which will execute the plan (on your local, virtual, or remote machine) is **embedded** into the `lusid` program at build-time.
 
-For `--dev` (a run or a shell in a local VM) you also need QEMU and image-building tools - see the [examples prerequisites](./examples/README.md#prerequisites).
+For `--dev` (a run or a shell in a local VM) you also need QEMU, image-building tools and `virtiofsd` - see the [examples prerequisites](./examples/README.md#prerequisites).
 
 ### Create a plan
 

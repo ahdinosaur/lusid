@@ -82,16 +82,18 @@ If you want to apply plans inside a local VM, install QEMU and the image-buildin
 - **Debian**
 
   ```sh
-  sudo apt install qemu-system-x86 qemu-utils genisoimage ovmf
+  sudo apt install qemu-system-x86 qemu-utils genisoimage ovmf virtiofsd
   ```
 
 - **Arch**
 
   ```sh
-  sudo pacman -S qemu-full cdrtools
+  sudo pacman -S qemu-full cdrtools virtiofsd
   ```
 
 A dev VM runs the QEMU of its machine's `arch`: `qemu-system-x86_64` for `x86-64`, and `qemu-system-aarch64` for `aarch64`. lusid looks for that one, `qemu-img` and `mkisofs` on the `PATH`, and refuses a `--dev` run by the name of the one that is missing.
+
+The dev VM of an entry with no `remote` mounts the project's directory, and `virtiofsd` is the program that serves it. lusid looks for it on the `PATH`, then at `/usr/libexec/virtiofsd`, where Debian's package puts it, then at `/usr/lib/virtiofsd`, where Arch's does. Where none of the three holds it, `--dev` is refused by its name before a VM is made, with each place that was looked in. The dev VM of an entry with a `remote` mounts nothing and needs no `virtiofsd`.
 
 You don't need these to apply to a real machine you already own, without `--dev`.
 

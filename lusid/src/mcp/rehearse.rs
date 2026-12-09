@@ -77,7 +77,11 @@ pub(super) trait DevVms: Send + Sync + 'static {
 }
 
 /// The dev VMs lusid keeps on this machine, each a QEMU VM (`lusid_vm`).
-pub(super) struct Qemu;
+pub(super) struct Qemu {
+    /// The identity the server reads to open the project's secrets. A VM
+    /// that mounts the project is not booted where it lies there.
+    pub identity_path: Option<PathBuf>,
+}
 
 impl DevVms for Qemu {
     type Session = Ssh;
@@ -87,7 +91,7 @@ impl DevVms for Qemu {
         config: Config,
         machine_id: String,
     ) -> impl Future<Output = Result<DevVm<Ssh>, AppError>> + Send + 'static {
-        booted_and_ready(config, machine_id)
+        booted_and_ready(config, machine_id, self.identity_path.clone())
     }
 }
 
@@ -95,8 +99,16 @@ impl DevVms for Qemu {
 /// wait out the guest's first boot. That wait is made here, and not left
 /// to the run's start, so that the start of a run in a VM this gave is
 /// short.
-async fn booted_and_ready(config: Config, machine_id: String) -> Result<DevVm<Ssh>, AppError> {
-    let mut vm = boot_dev(&config, &machine_id).await?;
+///
+/// The boot is handed `identity_path`, the server's identity, whatever
+/// the call is: a VM that mounts the project is refused where the
+/// identity lies there, for a read of the records too.
+async fn booted_and_ready(
+    config: Config,
+    machine_id: String,
+    identity_path: Option<PathBuf>,
+) -> Result<DevVm<Ssh>, AppError> {
+    let mut vm = boot_dev(&config, &machine_id, identity_path.as_deref()).await?;
     vm.ready().await?;
     Ok(vm)
 }
@@ -1653,5 +1665,45 @@ setup: (params, system) =>
         );
         let taken = rehearsed.steps.taken();
         assert_eq!(taken, [""; 0], "the session took no step");
+    }
+
+    /// The server's boot is handed its identity, whatever the call that
+    /// waits on it. The refusal is its first step: nothing of a VM is
+    /// made, started or reached on this machine, where the test has none.
+    #[tokio::test]
+    async fn the_server_s_boot_of_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
+     {
+        let project = tempfile::tempdir().expect("a scratch project");
+        let identity = project.path().join("id_ed25519");
+        std::fs::write(&identity, "a private key\n").expect("the key");
+        let machine = toml::from_str(
+            r#"
+hostname = "desk"
+arch = "x86-64"
+os = { type = "linux", linux = "debian", debian = 13 }
+"#,
+        )
+        .expect("the test's entry is one");
+        let entry = crate::config::MachineConfig {
+            machine,
+            plan: lusid_plan::PlanId::Path(PathBuf::from("plans/desk.lusid")),
+            set: "desk".parse().expect("the test's set is a name"),
+            params: None,
+        };
+        let config = Config {
+            path: project.path().join("lusid.toml"),
+            machines: BTreeMap::from([("desk".to_owned(), entry)]),
+            log: "info".to_owned(),
+        };
+
+        let refused = match booted_and_ready(config, "desk".to_owned(), Some(identity)).await {
+            Ok(_) => panic!("a VM was booted"),
+            Err(refused) => refused,
+        };
+
+        assert!(
+            matches!(refused, AppError::IdentityInTheShare { .. }),
+            "{refused:?}"
+        );
     }
 }

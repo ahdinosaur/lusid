@@ -138,6 +138,9 @@ pub async fn serve(
     identity_path: Option<PathBuf>,
     reading: bool,
 ) -> Result<(), McpError> {
+    let vms = rehearse::Qemu {
+        identity_path: identity_path.clone(),
+    };
     let server = Server {
         at_start: config,
         secrets_dir,
@@ -146,7 +149,7 @@ pub async fn serve(
         one_run: Mutex::new(()),
         previewed: std::sync::Mutex::default(),
         cancels: std::sync::Mutex::default(),
-        dev_vms: Boots::of(rehearse::Qemu, rehearse::BOOT_WAIT),
+        dev_vms: Boots::of(vms, rehearse::BOOT_WAIT),
     };
     let session = match server.serve(stdio()).await {
         Ok(session) => session,

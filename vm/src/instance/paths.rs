@@ -14,6 +14,13 @@
 //!   qemu.pid                - pid of the daemonized qemu process
 //!   qmp.sock                - QMP control socket; a connect to it is how
 //!                             lusid reads whether qemu runs
+//!   share/                  - the files of the daemon that serves the VM
+//!                             its share, its owner's alone; there only
+//!                             for a VM with a share that was started
+//!     fs.sock               - the socket QEMU reaches the daemon on
+//!     fs.pid                - the daemon's first process, which leads its
+//!                             process group
+//!     fs.log                - what the daemon wrote
 //! ```
 //!
 //! `ovmf_*_system_path` point at the read-only firmware files shipped by the
@@ -79,5 +86,23 @@ impl<'a> VmPaths<'a> {
 
     pub fn qemu_qmp_socket_path(&self) -> PathBuf {
         self.instance_dir.join("qmp.sock")
+    }
+
+    /// The directory of the share's daemon, its owner's alone: whoever
+    /// reaches the socket in it reads the share.
+    pub fn share_dir(&self) -> PathBuf {
+        self.instance_dir.join("share")
+    }
+
+    pub fn share_socket_path(&self) -> PathBuf {
+        self.share_dir().join("fs.sock")
+    }
+
+    pub fn share_pid_path(&self) -> PathBuf {
+        self.share_dir().join("fs.pid")
+    }
+
+    pub fn share_log_path(&self) -> PathBuf {
+        self.share_dir().join("fs.log")
     }
 }

@@ -133,6 +133,22 @@ pub(crate) fn dev_worker(machine: &Machine) -> DevWorker<'_> {
     }
 }
 
+/// The directory the dev VM of `machine` mounts, a pure function of the
+/// machine's entry and the project's directory, `project`.
+///
+/// - An entry with no `remote` is a machine `lusid` runs on, where a plan
+///   reads the project where it stands. Its dev VM mounts the project at
+///   the path it has here, read-only.
+/// - An entry with a `remote` is reached over SSH, and is handed a copy.
+///   Its dev VM mounts nothing.
+///
+/// Every road into a dev VM hands `Vm::run` this, through
+/// `share_of_the_dev_vm` in `lusid/src/lib.rs`, which refuses an identity
+/// that lies in the share.
+pub(crate) fn dev_share<'a>(machine: &Machine, project: &'a Path) -> Option<&'a Path> {
+    machine.remote.is_none().then_some(project)
+}
+
 /// The name of the user who needs no `sudo`.
 pub(crate) const ROOT: &str = "root";
 
@@ -1281,6 +1297,15 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         );
         // An entry that says neither leaves the image's login.
         assert_eq!(dev_worker(&with(false, None)), DevWorker::ImagesLogin);
+    }
+
+    #[test]
+    fn the_dev_vm_of_an_entry_with_no_remote_mounts_the_project_and_the_dev_vm_of_one_with_a_remote_mounts_nothing()
+     {
+        let project = Path::new("/home/mikey/repos/desk");
+
+        assert_eq!(dev_share(&entry("desk", false), project), Some(project));
+        assert_eq!(dev_share(&entry("web-a", true), project), None);
     }
 
     /// `None` is the image's own login, of which the VM's seed says

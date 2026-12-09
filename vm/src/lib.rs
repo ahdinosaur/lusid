@@ -11,11 +11,14 @@
 //!    ([`image`]), build a qcow2 overlay on top of it, convert OVMF UEFI vars to
 //!    qcow2, mint an ed25519 SSH keypair, and produce a cloud-init ISO seeding
 //!    hostname + authorized key + `openssh` package, and the login where the
-//!    caller gives one in the place of the image's own.
+//!    caller gives one in the place of the image's own. A share the caller
+//!    gives is kept in the state.
 //! 2. **Save** - sync what the setup wrote to the disk, then serialize
 //!    [`Vm`] to `<instance_dir>/state.json`, written last, synced, and whole
 //!    or not at all. That file alone says the setup ended.
-//! 3. **Start** - spawn `qemu-system-<arch>` daemonized, with the overlay and
+//! 3. **Start** - for a VM with a share, start the `virtiofsd` that serves
+//!    it first, and wait until it listens. Then spawn `qemu-system-<arch>`
+//!    daemonized, with the overlay and
 //!    cloud-init ISO as virtio drives, UEFI pflash, a QMP socket, and a
 //!    user-mode NIC forwarding the guest's port 22 to a freshly-picked host
 //!    port (plus any caller-supplied [`VmPort`]s). OVMF boots the overlay's
@@ -28,14 +31,20 @@
 //!    as QEMU answers on its QMP socket. A QEMU that ends once it has
 //!    detached is an error with none of its words, which it wrote to
 //!    `/dev/null`.
-//! 5. **Stop** - `SIGKILL` the qemu pid stored in `<instance_dir>/qemu.pid`,
-//!    and nothing where no QEMU of the instance runs.
+//! 5. **Mount** - for a VM with a share, at each run: over SSH as the VM's
+//!    login, mount the share in the guest where it is not mounted, at the
+//!    path it has on this machine, read-only. A guest that does not mount
+//!    it is an error.
+//! 6. **Stop** - `SIGKILL` the qemu pid stored in `<instance_dir>/qemu.pid`,
+//!    and nothing where no QEMU of the instance runs. The share's daemon is
+//!    ended where one runs.
 //!
 //! Subsequent runs with the same `instance_id` skip setup and only re-`start`
 //! if qemu isn't already running. A VM that was made with another login than
 //! the caller asks for now is refused ([`OtherLogin`]): the login is fixed
 //! when the VM is made. So is its password, the entry's `vm.login_password`
-//! ([`OtherLoginPassword`]).
+//! ([`OtherLoginPassword`]), and its share ([`OtherShare`]). The crate
+//! README, "The share", has what a share is and what is refused.
 //!
 //! ## What a start reads of an instance
 //!
@@ -80,23 +89,35 @@
 //!   `<instance_dir>/qmp.sock`, which QEMU listens on for as long as it runs.
 //!   `qemu.pid` does not say so: it outlives its process, and its number may
 //!   by then be another's.
+//! - **The daemon of a VM's share runs** where the process
+//!   `<instance_dir>/share/fs.pid` names holds the instance's socket in its
+//!   command line. A start of a VM begins a daemon anew, and ends one that
+//!   is still there. A VM that runs with no daemon is refused
+//!   ([`VmError::ShareDaemonGone`]): a read of the share there never
+//!   returns.
 //! - **One start at a time.** A run holds a lock on `<data_dir>/vm/locks/<id>`
 //!   from before it looks to after the VM answers. A second run of the same
 //!   instance, from any process, waits for it and then finds the VM the first
 //!   one made. The lock goes with the process that holds it.
 //!
-//! ## Dependencies (must be on `PATH`)
+//! ## Dependencies
 //!
 //! The QEMU of the VM's arch (`qemu-system-x86_64` or `qemu-system-aarch64`,
-//! and not the other), `qemu-img` and `mkisofs` (genisoimage), looked for
-//! before a setup. A missing one is refused by its name. See the crate
-//! README for install instructions.
+//! and not the other), `qemu-img` and `mkisofs` (genisoimage), each on the
+//! `PATH`, looked for before a setup. A VM with a share needs `virtiofsd`
+//! too, looked for on the `PATH` and then where a distribution's package
+//! puts it. A missing one is refused by its name. See the crate README for
+//! install instructions.
 
 mod context;
 mod image;
 mod instance;
 mod paths;
 mod qemu;
+mod share;
 mod utils;
 
-pub use instance::{OtherLogin, OtherLoginPassword, PasswordDiffers, Vm, VmError, VmOptions};
+pub use instance::{
+    OtherLogin, OtherLoginPassword, OtherShare, PasswordDiffers, Vm, VmError, VmOptions,
+};
+pub use share::ShareError;

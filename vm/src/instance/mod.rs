@@ -4,7 +4,7 @@ mod setup;
 mod start;
 
 use self::lock::*;
-use self::paths::*;
+pub(crate) use self::paths::VmPaths;
 use self::setup::*;
 use self::start::*;
 
@@ -12,14 +12,12 @@ use lusid_ctx::Context as BaseContext;
 use lusid_fs::{self as fs, FsError};
 use lusid_machine::{LoginPassword, Machine};
 use lusid_ssh::{SshKeypair, SshKeypairError};
-use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize, User};
+use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize, Os, User};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
 use serde::{Deserialize, Serialize};
-use std::env;
-use std::ffi::OsString;
 use std::io::ErrorKind;
 use std::num::ParseIntError;
 use std::time::Duration;
@@ -36,13 +34,14 @@ use tokio::time::sleep;
 use crate::{
     context::{Context, ContextError},
     image::{VmImageError, image_user},
-    paths::Paths,
+    paths::{Paths, Places},
+    share::{self, ShareError},
     utils::is_tcp_port_open,
 };
 
 /// Inputs for [`Vm::run`]: which instance to (re)use, what [`Machine`] image
-/// to run, any additional guest ports to forward beyond SSH, and who the
-/// VM's login is.
+/// to run, any additional guest ports to forward beyond SSH, who the
+/// VM's login is, and the directory of this machine the VM mounts.
 pub struct VmOptions<'a> {
     pub instance_id: &'a str,
     pub machine: &'a Machine,
@@ -51,6 +50,10 @@ pub struct VmOptions<'a> {
     /// name, its home and its primary group. `None` for the image's own
     /// login. A VM that is there already is held to it ([`OtherLogin`]).
     pub login: Option<&'a User>,
+    /// The directory of this machine the guest mounts at the path it has
+    /// here, read-only: an absolute path. `None` for a VM that mounts
+    /// none. A VM that is there already is held to it ([`OtherShare`]).
+    pub share: Option<&'a Path>,
 }
 
 #[derive(Error, Debug)]
@@ -153,6 +156,92 @@ pub enum VmError {
     /// none. The refusal is the whole message.
     #[error("{0}")]
     OtherLoginPassword(#[from] Box<OtherLoginPassword>),
+
+    /// The VM that is there was made to mount another directory of this
+    /// machine than the one asked for now, or none where one is asked, or
+    /// one where none is. The refusal is the whole message.
+    #[error("{0}")]
+    OtherShare(#[from] Box<OtherShare>),
+
+    /// A directory is asked for a guest lusid mounts none in yet. No VM
+    /// was made or started.
+    #[error(
+        "the VM `{id}` would mount this machine's {}, and lusid mounts a directory in a \
+         Debian guest alone so far, not in one of {os}: no VM was made or started",
+        share.display()
+    )]
+    NoShareIn { id: String, share: PathBuf, os: Os },
+
+    /// The VM runs and the daemon that serves its share does not, so a
+    /// read of the share in the guest would never return.
+    #[error(
+        "the VM `{id}` runs, and the `virtiofsd` that serves it this machine's {} is gone, so \
+         a read of that directory in the VM would hang: no session was opened. Stop the VM \
+         with `kill {qemu}`, its QEMU process, and run this again: the VM is started with a \
+         daemon of its own, and keeps its disk. No command of lusid stops a VM",
+        share.display()
+    )]
+    ShareDaemonGone {
+        id: String,
+        share: PathBuf,
+        qemu: i32,
+    },
+
+    /// The share's daemon could not be started or ended, or the guest did
+    /// not mount the share.
+    #[error(transparent)]
+    Share(#[from] ShareError),
+}
+
+/// Whether lusid mounts a share in a guest of `os`.
+///
+/// Note(cc): Debian alone, where the mount was booted and read. The
+/// trigger to add another: its image booted with a share, for its login's
+/// uid and a kernel that has virtiofs.
+fn mounts_a_share(os: &Os) -> bool {
+    matches!(os, Os::Linux(Linux::Debian { .. }))
+}
+
+/// The refusal of a VM whose share is not the one asked for now. What a
+/// VM mounts is fixed when the VM is made, so such a VM is made again or
+/// not used.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub struct OtherShare {
+    /// The instance id of the VM.
+    pub id: String,
+    /// The VM's directory, which a person removes to have the VM made again.
+    pub dir: PathBuf,
+    /// The directory the VM was made to mount, `None` for none.
+    pub kept: Option<PathBuf>,
+    /// The directory asked for now, `None` for none.
+    pub given: Option<PathBuf>,
+    /// The process of the VM's QEMU where it runs, which a person ends
+    /// before the directory is removed.
+    pub qemu: Option<i32>,
+}
+
+impl Display for OtherShare {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            id,
+            dir,
+            kept,
+            given,
+            qemu,
+        } = self;
+        let mounts = |share: &Option<PathBuf>| match share {
+            Some(share) => format!("this machine's {}", share.display()),
+            None => "no directory of this machine".to_owned(),
+        };
+        write!(
+            f,
+            "the VM `{id}` was made to mount {}, and is now asked to mount {}: what a VM \
+             mounts is fixed when the VM is made, and no session was opened. ",
+            mounts(kept),
+            mounts(given),
+        )?;
+        made_again(f, *qemu, dir)
+    }
 }
 
 /// How a person has a VM that is refused made again, the end of the
@@ -363,6 +452,11 @@ pub struct Vm {
     /// first-boot races (cloud-init `packages:`, mirror refreshers) that
     /// hold OS-level package locks. Idempotent on re-runs.
     pub ready_check: Option<String>,
+    /// The directory of this machine the guest mounts at the path it has
+    /// here, read-only. `None` for a VM that mounts none, as in the state
+    /// of a VM made before a VM could mount one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<PathBuf>,
 }
 
 impl Vm {
@@ -384,24 +478,42 @@ impl Vm {
     /// is one whose login was made with another password than the entry's
     /// `vm.login_password`, or with one where the entry gives none
     /// ([`OtherLoginPassword`]).
+    ///
+    /// A VM that is given a share (`options.share`) is returned with it
+    /// mounted in the guest, read-only, at the path it has on this
+    /// machine. Its daemon is started before its QEMU, and looked for
+    /// before anything is made. So is a VM that is there with another
+    /// share, or with none, or with one where none is asked, refused
+    /// ([`OtherShare`]), and a VM that runs with its daemon gone.
     pub async fn run(ctx: &mut BaseContext, options: VmOptions<'_>) -> Result<Vm, VmError> {
-        Self::run_on(ctx, options, env::var_os("PATH")).await
+        Self::run_on(ctx, options, &Places::of_this_machine()).await
     }
 
-    /// [`run`](Self::run), with the VM's programs found in `path`, a list
-    /// as `PATH` holds one. A test hands its own, since `PATH` is the whole
-    /// process's.
+    /// [`run`](Self::run), with the VM's programs found in `places`. A
+    /// test hands its own, so that it runs no program of its machine.
     async fn run_on(
         ctx: &mut BaseContext,
         options: VmOptions<'_>,
-        path: Option<OsString>,
+        places: &Places,
     ) -> Result<Vm, VmError> {
         let VmOptions {
             instance_id,
             machine,
             ports,
             login,
+            share,
         } = options;
+        debug_assert!(share.is_none_or(Path::is_absolute));
+
+        if let Some(share) = share
+            && !mounts_a_share(&machine.os)
+        {
+            return Err(VmError::NoShareIn {
+                id: instance_id.to_owned(),
+                share: share.to_path_buf(),
+                os: machine.os.clone(),
+            });
+        }
 
         let paths = Paths::new(ctx.paths().clone());
         let _lock = StartLock::take(&paths.instance_lock(instance_id)).await?;
@@ -409,7 +521,7 @@ impl Vm {
         let kept = Vm::load_or_clear(&paths.instance_dir(instance_id)).await?;
         // A kept VM is started as it was made, whatever its entry says now.
         let arch = kept.as_ref().map_or(machine.arch, |vm| vm.arch);
-        let mut ctx = Context::create(ctx, arch, path)?;
+        let mut ctx = Context::create(ctx, arch, places, share.is_some())?;
 
         let instance = match kept {
             Some(instance) => {
@@ -440,6 +552,16 @@ impl Vm {
                     })
                     .into());
                 }
+                if instance.share.as_deref() != share {
+                    return Err(Box::new(OtherShare {
+                        id: instance.id.clone(),
+                        dir: instance.dir.clone(),
+                        kept: instance.share.clone(),
+                        given: share.map(Path::to_path_buf),
+                        qemu: instance.qemu_pid().await?.map(Pid::as_raw),
+                    })
+                    .into());
+                }
                 instance
             }
             None => {
@@ -448,6 +570,7 @@ impl Vm {
                     machine,
                     ports,
                     login,
+                    share,
                 };
                 let inst = Vm::setup(&mut ctx, setup_options).await?;
                 inst.save().await?;
@@ -461,7 +584,19 @@ impl Vm {
             // started so the next time.
             let graphics = machine.vm.as_ref().and_then(|vm| vm.graphics);
             instance.start(&mut ctx, graphics).await?;
-            instance.wait_for_ssh().await?;
+        } else if let Some(share) = &instance.share
+            && share::running_daemon(&instance.paths()).is_none()
+            && let Some(qemu) = instance.qemu_pid().await?
+        {
+            return Err(VmError::ShareDaemonGone {
+                id: instance.id.clone(),
+                share: share.clone(),
+                qemu: qemu.as_raw(),
+            });
+        }
+
+        if let Some(share) = &instance.share {
+            share::mount(&instance, share).await?;
         }
 
         Ok(instance)
@@ -579,15 +714,37 @@ impl Vm {
     }
 
     /// Delete the instance directory (overlay, OVMF vars, cloud-init, keypair,
-    /// state). The caller is responsible for [`stop`](Self::stop)ping qemu
-    /// first; removing a running instance's dir is undefined behaviour.
+    /// state), once the daemon of its share is ended where one runs. The
+    /// caller is responsible for [`stop`](Self::stop)ping qemu first;
+    /// removing a running instance's dir is undefined behaviour.
     pub async fn remove(self) -> Result<(), VmError> {
+        share::end_daemon(&self.paths()).await?;
         fs::remove_dir(self.dir).await.map_err(VmError::RemoveDir)?;
         Ok(())
     }
 
+    /// Start the VM, and wait until it answers on its SSH port: the
+    /// share's daemon first, for a VM with a share, since QEMU connects to
+    /// it as it starts. A start that fails ends the daemon it started.
     async fn start(&self, ctx: &mut Context, graphics: Option<bool>) -> Result<(), VmError> {
-        Ok(instance_start(ctx.executables(), self, graphics).await?)
+        let executables = ctx.executables();
+        if let Some(share) = &self.share {
+            let virtiofsd = executables
+                .virtiofsd()
+                .ok_or(ShareError::DaemonNotLookedFor)?;
+            share::start_daemon(virtiofsd, &self.paths(), share).await?;
+        }
+        let started = async {
+            instance_start(executables, self, graphics).await?;
+            self.wait_for_ssh().await
+        };
+        let started = started.await;
+        if started.is_err()
+            && let Err(error) = share::end_daemon(&self.paths()).await
+        {
+            tracing::warn!(%error, "the daemon of a VM that did not start was not ended");
+        }
+        started
     }
 
     /// Whether this instance's QEMU process is there: whether something
@@ -625,7 +782,9 @@ impl Vm {
 
     /// Kill the qemu process via `SIGKILL` on the pid stored in `qemu.pid`.
     /// Does nothing where no QEMU of this instance runs: the pid a dead one
-    /// left may be another process's by now.
+    /// left may be another process's by now. The daemon of the VM's share
+    /// is ended too, where one runs: it ends with its QEMU by itself, and
+    /// this does not wait on that.
     ///
     /// Note(cc): this is an unconditional hard kill - no `SIGTERM` grace
     /// period, no QMP `system_powerdown`. Fine for the dev workflow (overlay
@@ -635,6 +794,7 @@ impl Vm {
         if let Some(pid) = self.qemu_pid().await? {
             kill(pid, Some(Signal::SIGKILL)).map_err(VmError::KillPid)?;
         }
+        share::end_daemon(&self.paths()).await?;
         Ok(())
     }
 
@@ -708,7 +868,7 @@ mod tests {
     const BUDGET: Duration = Duration::from_secs(300);
 
     /// A VM as a setup that ended would describe it, in `dir`.
-    fn vm_in(dir: &Path) -> Vm {
+    pub(super) fn vm_in(dir: &Path) -> Vm {
         Vm {
             id: "machine".to_owned(),
             dir: dir.to_path_buf(),
@@ -725,6 +885,7 @@ mod tests {
             ports: Vec::new(),
             kvm: None,
             ready_check: None,
+            share: None,
         }
     }
 
@@ -1117,12 +1278,20 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         .expect("the test's entry is one")
     }
 
-    /// A `PATH` of one directory under `scratch`, in which the shell
-    /// script `qemu` stands in for the QEMU of an x86-64 VM, and an empty
-    /// one for each other program a VM needs.
-    fn path_whose_qemu_is(scratch: &Path, qemu: &str) -> OsString {
+    /// The shell script `script` as a program at `file`.
+    fn stand_in(file: &Path, script: &str) {
         use std::os::unix::fs::PermissionsExt;
 
+        std::fs::write(file, format!("#!/bin/sh\n{script}\n")).expect("write a stand-in");
+        std::fs::set_permissions(file, std::fs::Permissions::from_mode(0o755))
+            .expect("make the stand-in executable");
+    }
+
+    /// Places of the test's own: a `PATH` of one directory under
+    /// `scratch`, in which the shell script `qemu` stands in for the QEMU
+    /// of an x86-64 VM, and an empty one for each other program a VM
+    /// needs. No place holds a `virtiofsd`.
+    fn path_whose_qemu_is(scratch: &Path, qemu: &str) -> Places {
         let dir = scratch.join("bin");
         std::fs::create_dir(&dir).expect("the directory of the stand-ins");
         for (program, script) in [
@@ -1130,19 +1299,86 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
             ("qemu-img", ""),
             ("mkisofs", ""),
         ] {
-            let file = dir.join(program);
-            std::fs::write(&file, format!("#!/bin/sh\n{script}\n")).expect("write a stand-in");
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o755))
-                .expect("make the stand-in executable");
+            stand_in(&dir.join(program), script);
         }
-        dir.into_os_string()
+        Places {
+            path: Some(dir.into_os_string()),
+            virtiofsd: vec![scratch.join("libexec/virtiofsd")],
+        }
+    }
+
+    /// Put a stand-in for `virtiofsd` at the place of `places` for it,
+    /// which is on no `PATH`, as Debian's is. It writes a line into
+    /// `<scratch>/order` with its arguments, makes a file where it is told
+    /// to listen, and stays, as the daemon does, for the test's budget at
+    /// most.
+    fn with_a_virtiofsd(scratch: &Path, places: &Places) {
+        let file = &places.virtiofsd[0];
+        std::fs::create_dir(file.parent().expect("a directory")).expect("the directory");
+        let order = scratch.join("order");
+        stand_in(
+            file,
+            &format!(
+                "echo \"virtiofsd $*\" >> {order}\n\
+                 while [ $# -gt 0 ]; do [ \"$1\" = --socket-path ] && socket=$2; shift; done\n\
+                 : > \"$socket\"\n\
+                 sleep {budget}",
+                order = shell_words::quote(&order.to_string_lossy()),
+                budget = BUDGET.as_secs(),
+            ),
+        );
+    }
+
+    /// A QEMU that writes a line into `<scratch>/order`, and is gone once
+    /// it has detached, which ends the boot.
+    fn qemu_that_says_it_started(scratch: &Path) -> String {
+        format!(
+            "echo qemu >> {}; exit 0",
+            shell_words::quote(&scratch.join("order").to_string_lossy())
+        )
+    }
+
+    /// What the stand-ins wrote as they started, a line each, in order.
+    fn order(scratch: &Path) -> Vec<String> {
+        std::fs::read_to_string(scratch.join("order"))
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_owned)
+            .collect()
     }
 
     /// A scratch family of lusid's directories that holds the VM `machine`,
     /// made already and not running, and the `PATH` on which `qemu` stands
     /// in for its QEMU. Nothing listens on the VM's SSH port.
-    async fn a_made_vm_whose_qemu_is(qemu: &str) -> (tempfile::TempDir, BaseContext, OsString) {
+    async fn a_made_vm_whose_qemu_is(qemu: &str) -> (tempfile::TempDir, BaseContext, Places) {
         a_vm_made_with_the_login_password(None, qemu).await
+    }
+
+    /// The directory a test's VM mounts. Nothing reads it: no daemon of
+    /// the tests serves one.
+    const SHARE: &str = "/home/mikey/repos/desk";
+
+    /// A scratch family that holds the VM `machine`, made with `share`
+    /// and not running, a QEMU that says it started, and a `virtiofsd`.
+    async fn a_vm_made_with_the_share(
+        share: Option<&str>,
+    ) -> (tempfile::TempDir, BaseContext, Places) {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let ctx = context_in(scratch.path());
+        let dir = Paths::new(ctx.paths().clone()).instance_dir("machine");
+        std::fs::create_dir_all(&dir).expect("the instance directory");
+        let mut vm = vm_in(&dir);
+        vm.share = share.map(PathBuf::from);
+        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.save().await.expect("save the state");
+        let places = path_whose_qemu_is(scratch.path(), &qemu_that_says_it_started(scratch.path()));
+        with_a_virtiofsd(scratch.path(), &places);
+        (scratch, ctx, places)
+    }
+
+    /// The paths of the VM `machine` of `ctx`.
+    fn instance_dir(ctx: &BaseContext) -> PathBuf {
+        Paths::new(ctx.paths().clone()).instance_dir("machine")
     }
 
     /// [`a_made_vm_whose_qemu_is`], for a VM whose login was made with the
@@ -1150,7 +1386,7 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     async fn a_vm_made_with_the_login_password(
         login_password: Option<&str>,
         qemu: &str,
-    ) -> (tempfile::TempDir, BaseContext, OsString) {
+    ) -> (tempfile::TempDir, BaseContext, Places) {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let ctx = context_in(scratch.path());
         let dir = Paths::new(ctx.paths().clone()).instance_dir("machine");
@@ -1164,27 +1400,312 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     }
 
     /// Run the VM `machine`, with its programs found in `path`.
-    async fn boot(ctx: &mut BaseContext, path: &OsString) -> Result<Vm, VmError> {
+    async fn boot(ctx: &mut BaseContext, path: &Places) -> Result<Vm, VmError> {
         boot_of(&entry(), ctx, path).await
     }
 
     /// Run the VM `machine` of the entry `machine`, with its programs found
-    /// in `path`.
+    /// in `path`, and no share.
     async fn boot_of(
         machine: &Machine,
         ctx: &mut BaseContext,
-        path: &OsString,
+        path: &Places,
+    ) -> Result<Vm, VmError> {
+        boot_with(machine, None, ctx, path).await
+    }
+
+    /// Run the VM `machine` of the entry `machine`, given `share`.
+    async fn boot_with(
+        machine: &Machine,
+        share: Option<&str>,
+        ctx: &mut BaseContext,
+        places: &Places,
     ) -> Result<Vm, VmError> {
         let options = VmOptions {
             instance_id: "machine",
             machine,
             ports: Vec::new(),
             login: None,
+            share: share.map(Path::new),
         };
 
-        tokio::time::timeout(BUDGET, Vm::run_on(ctx, options, Some(path.clone())))
+        tokio::time::timeout(BUDGET, Vm::run_on(ctx, options, places))
             .await
             .expect("the boot ended")
+    }
+
+    /// The daemon is started first, since QEMU connects to it as it
+    /// starts, and a kept VM that is started again gets one again. The
+    /// stand-in for QEMU is gone at once, which fails the start, and the
+    /// daemon the start made is ended with it.
+    #[tokio::test]
+    async fn a_vm_with_a_share_has_its_daemon_started_before_its_qemu_with_the_share_and_a_start_that_fails_ends_it()
+     {
+        let (scratch, mut ctx, places) = a_vm_made_with_the_share(Some(SHARE)).await;
+
+        let error = boot_with(&entry(), Some(SHARE), &mut ctx, &places)
+            .await
+            .expect_err("QEMU is gone");
+
+        assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
+        let order = order(scratch.path());
+        let dir = instance_dir(&ctx);
+        let socket = VmPaths::new(&dir).share_socket_path();
+        assert_eq!(order.len(), 2, "{order:?}");
+        assert!(
+            order[0].starts_with(&format!(
+                "virtiofsd --shared-dir {SHARE} --socket-path {} --readonly ",
+                socket.display()
+            )),
+            "{order:?}"
+        );
+        assert_eq!(order[1], "qemu");
+        assert_eq!(share::running_daemon(&VmPaths::new(&dir)), None);
+        let mode = std::fs::metadata(VmPaths::new(&dir).share_dir())
+            .expect("the daemon's directory")
+            .permissions();
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&mode) & 0o777,
+            0o700,
+            "the daemon's directory is its owner's alone"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_vm_with_no_share_starts_no_daemon() {
+        let (scratch, mut ctx, places) = a_vm_made_with_the_share(None).await;
+
+        let error = boot(&mut ctx, &places).await.expect_err("QEMU is gone");
+
+        assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
+        assert_eq!(order(scratch.path()), ["qemu"]);
+        assert!(!VmPaths::new(&instance_dir(&ctx)).share_dir().exists());
+    }
+
+    /// No VM is there yet, so a setup would come next. The refusal comes
+    /// before it: nothing of the instance is made, and no QEMU started.
+    #[tokio::test]
+    async fn with_no_virtiofsd_where_lusid_looks_a_vm_with_a_share_is_refused_before_its_setup_and_its_qemu_and_a_vm_with_no_share_starts()
+     {
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let mut ctx = context_in(scratch.path());
+        let places = path_whose_qemu_is(scratch.path(), &qemu_that_says_it_started(scratch.path()));
+
+        let error = boot_with(&entry(), Some(SHARE), &mut ctx, &places)
+            .await
+            .expect_err("no virtiofsd is there");
+
+        let message = error.to_string();
+        assert!(
+            message.contains("needs `virtiofsd`")
+                && message.contains("install the package `virtiofsd`")
+                && message.contains(&places.virtiofsd[0].display().to_string()),
+            "{message}"
+        );
+        assert!(!instance_dir(&ctx).exists(), "a part of the VM was made");
+        assert!(order(scratch.path()).is_empty(), "QEMU was started");
+
+        let (scratch, mut ctx, places) = a_vm_made_with_the_share(None).await;
+        let places = Places {
+            virtiofsd: Vec::new(),
+            ..places
+        };
+        let error = boot(&mut ctx, &places).await.expect_err("QEMU is gone");
+        assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
+        assert_eq!(order(scratch.path()), ["qemu"]);
+    }
+
+    /// Each kept VM is down. Neither its daemon nor its QEMU is started.
+    #[tokio::test]
+    async fn a_kept_vm_whose_share_is_not_the_one_asked_is_refused_by_an_error_that_names_the_vm_and_both_directories()
+     {
+        for (kept, given, names) in [
+            (
+                None,
+                Some(SHARE),
+                "was made to mount no directory of this machine, and is now asked to mount \
+                 this machine's /home/mikey/repos/desk:",
+            ),
+            (
+                Some("/home/mikey/repos/other"),
+                Some(SHARE),
+                "was made to mount this machine's /home/mikey/repos/other, and is now asked \
+                 to mount this machine's /home/mikey/repos/desk:",
+            ),
+            (
+                Some(SHARE),
+                None,
+                "was made to mount this machine's /home/mikey/repos/desk, and is now asked to \
+                 mount no directory of this machine:",
+            ),
+        ] {
+            let (scratch, mut ctx, places) = a_vm_made_with_the_share(kept).await;
+
+            let error = boot_with(&entry(), given, &mut ctx, &places)
+                .await
+                .expect_err("the VM's share is another");
+
+            let VmError::OtherShare(refusal) = &error else {
+                panic!("{kept:?} {given:?}: not a refusal of the share: {error:?}");
+            };
+            assert_eq!(
+                **refusal,
+                OtherShare {
+                    id: "machine".to_owned(),
+                    dir: instance_dir(&ctx),
+                    kept: kept.map(PathBuf::from),
+                    given: given.map(PathBuf::from),
+                    qemu: None,
+                }
+            );
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!("the VM `machine` {names}")),
+                "{message}"
+            );
+            assert!(
+                message.ends_with(&format!(
+                    "To have the VM made again, with its disk lost: remove its directory, {}, \
+                     the VM being stopped, and run this again. No command of lusid stops or \
+                     removes a VM",
+                    instance_dir(&ctx).display()
+                )),
+                "{message}"
+            );
+            assert!(order(scratch.path()).is_empty(), "{kept:?} {given:?}");
+        }
+    }
+
+    /// The state of a VM made before a VM could mount a directory.
+    #[test]
+    fn a_state_that_holds_no_share_reads_as_a_vm_that_mounts_none() {
+        let state = serde_json::to_value(vm_in(Path::new("/data/vm/instances/machine")))
+            .expect("the state");
+        assert_eq!(state.get("share"), None, "{state}");
+
+        let vm: Vm = serde_json::from_value(state).expect("a VM of a state with no share");
+
+        assert_eq!(vm.share, None);
+    }
+
+    /// A process that stands in for a running QEMU of `vm`: a listener on
+    /// its QMP socket, and its pid in the file. It ends when its stdin
+    /// does, which is when the test lets go of it.
+    fn a_running_qemu_of(vm: &Vm) -> (UnixListener, std::process::Child) {
+        let socket = UnixListener::bind(vm.paths().qemu_qmp_socket_path()).expect("the socket");
+        let qemu = Command::new("cat")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("start a process");
+        std::fs::write(vm.paths().qemu_pid_path(), format!("{}\n", qemu.id()))
+            .expect("the pid file");
+        (socket, qemu)
+    }
+
+    #[tokio::test]
+    async fn stop_ends_the_daemon_of_the_vm_s_share() {
+        let (_scratch, ctx, places) = a_vm_made_with_the_share(Some(SHARE)).await;
+        let vm = Vm::load_or_clear(&instance_dir(&ctx))
+            .await
+            .expect("read the state")
+            .expect("the VM");
+        let (_socket, mut qemu) = a_running_qemu_of(&vm);
+        let paths = vm.paths();
+        let started = share::start_daemon(&places.virtiofsd[0], &paths, Path::new(SHARE));
+        tokio::time::timeout(BUDGET, started)
+            .await
+            .expect("the start ended")
+            .expect("start the stand-in");
+        let before = share::running_daemon(&vm.paths());
+
+        let stopped = tokio::time::timeout(BUDGET, vm.stop())
+            .await
+            .expect("the stop ended");
+        qemu.wait().expect("the stand-in for QEMU ended");
+
+        assert!(before.is_some(), "the stand-in for the daemon did not run");
+        stopped.expect("stop the VM");
+        assert_eq!(share::running_daemon(&vm.paths()), None);
+    }
+
+    /// The VM's QEMU runs, and no daemon of the instance does: what a
+    /// daemon that was killed leaves. A read of the share in such a guest
+    /// never returns, so nothing is started and no session opened.
+    #[tokio::test]
+    async fn a_vm_that_runs_with_the_daemon_of_its_share_gone_is_refused_by_name_with_how_the_vm_is_stopped()
+     {
+        let (scratch, mut ctx, places) = a_vm_made_with_the_share(Some(SHARE)).await;
+        let vm = Vm::load_or_clear(&instance_dir(&ctx))
+            .await
+            .expect("read the state")
+            .expect("the VM");
+        let (_socket, mut qemu) = a_running_qemu_of(&vm);
+
+        let error = boot_with(&entry(), Some(SHARE), &mut ctx, &places)
+            .await
+            .expect_err("the daemon is gone");
+        let pid = qemu.id();
+        drop(qemu.stdin.take());
+        qemu.wait().expect("the stand-in for QEMU ended");
+
+        assert!(
+            matches!(&error, VmError::ShareDaemonGone { id, qemu, .. } if id == "machine" && *qemu == pid as i32),
+            "{error:?}"
+        );
+        let message = error.to_string();
+        assert!(
+            message.contains(
+                "the `virtiofsd` that serves it this machine's /home/mikey/repos/desk is gone"
+            ) && message.contains(&format!("Stop the VM with `kill {pid}`, its QEMU process")),
+            "{message}"
+        );
+        assert!(order(scratch.path()).is_empty(), "something was started");
+    }
+
+    /// An Arch guest is given no share yet. One that is asked none, as for
+    /// an entry with a `remote`, is started as before.
+    #[tokio::test]
+    async fn a_vm_of_an_arch_machine_that_is_given_a_share_is_refused_by_name_before_a_vm_is_made_and_one_given_none_is_started()
+     {
+        let arch: Machine = toml::from_str(
+            r#"
+hostname = "machine"
+arch = "x86-64"
+os = { type = "linux", linux = "arch" }
+"#,
+        )
+        .expect("the test's entry is one");
+        let scratch = tempfile::tempdir().expect("a scratch directory");
+        let mut ctx = context_in(scratch.path());
+        let places = path_whose_qemu_is(scratch.path(), &qemu_that_says_it_started(scratch.path()));
+        with_a_virtiofsd(scratch.path(), &places);
+
+        let error = boot_with(&arch, Some(SHARE), &mut ctx, &places)
+            .await
+            .expect_err("an Arch guest mounts no share yet");
+
+        assert_eq!(
+            error.to_string(),
+            "the VM `machine` would mount this machine's /home/mikey/repos/desk, and lusid \
+             mounts a directory in a Debian guest alone so far, not in one of linux-arch: no VM \
+             was made or started"
+        );
+        assert!(!instance_dir(&ctx).exists(), "a part of the VM was made");
+        assert!(order(scratch.path()).is_empty(), "something was started");
+
+        let dir = instance_dir(&ctx);
+        std::fs::create_dir_all(&dir).expect("the instance directory");
+        let mut vm = vm_in(&dir);
+        vm.linux = Linux::Arch;
+        vm.user = "arch".to_owned();
+        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.save().await.expect("save the state");
+        let error = boot_of(&arch, &mut ctx, &places)
+            .await
+            .expect_err("QEMU is gone");
+        assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
+        assert_eq!(order(scratch.path()), ["qemu"]);
     }
 
     /// Each kept VM is down, and the QEMU that stands in would leave a
