@@ -163,6 +163,7 @@ remote = { host = "10.0.0.5", user = "deploy", port = 2222, ssh_key = "~/.ssh/wo
 
 ```toml
 vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
+vm = { graphics = false, login_password = "rehearsal" }
 ```
 
 | Key | Type | Default | What |
@@ -171,6 +172,20 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `memory_size` | integer (bytes) | backend default | RAM in bytes (e.g. `4294967296` = 4 GiB). |
 | `disk_size` | integer (bytes) | backend default | Virtual size of the guest root disk overlay. Raise this when the plan installs a lot of software - cloud images ship with a small partition. |
 | `graphics` | bool | `true` | Open a QEMU display window. Set false for a VM with no desktop, and on a machine with no display, where QEMU ends at once with `gtk initialization failed`. Read at each start of the VM. The other keys are read when the VM is made. |
+| `login_password` | string | none | A password for the login of the machine's dev VM, whose `sudo` then asks for it. With none, the login's `sudo` asks nothing. See below. |
+
+A key that is none of these is refused as `lusid.toml` loads. So a misspelled key stops the load, and no VM is made as if the key were not written.
+
+#### `login_password`
+
+A dev VM is made with a login whose `sudo` asks nothing, so that a run there asks nobody. `login_password` makes the VM with a login that has this password and a `sudo` that asks for it, to rehearse a machine whose `sudo` asks, as a workstation's does.
+
+- **It is no secret, and never the password of a real machine.** It stands in `lusid.toml` as text, which the project keeps, and in the VM's directory on this machine. It is the throwaway password of a throwaway VM: make one up for it.
+- **It is not empty and holds no control character or line break.** One that is either is refused as the file loads, by the key.
+- **Whose password it is.** The login of the VM, who is the worker there: the entry's [`user`](#user), or the user of the cloud image where the entry declares none. The login is still reached over SSH by the VM's own key alone.
+- **Refused where the worker in the VM is root**: an entry with a [`remote`](#remote), and one that declares the user root. The VM's login starts that worker under `sudo -n`, which a `sudo` that asks refuses. The file does not load, and the error names the machine and the key.
+- **Read when the VM is made.** A VM that is there, made with no password where the entry now gives one, with one where it gives none, or with another, is refused before it is started or reached, as a VM made with another login is. The error says how the VM is removed: see [`--dev`](./cli.md#--dev).
+- **A run does not answer it yet.** Every privileged step of a run is `sudo -n`, so in such a VM a step that needs root fails by `sudo`'s own words, `sudo: a password is required`.
 
 ## ⚠️ Don't put secrets in `params`
 

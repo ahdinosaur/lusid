@@ -85,7 +85,9 @@ pub async fn setup_instance(
         cpu_count,
         disk_size,
         graphics: _,
+        login_password,
     } = machine.vm.clone().unwrap_or_default();
+    let login_password = login_password.map(String::from);
 
     let VmImage {
         arch,
@@ -114,6 +116,7 @@ pub async fn setup_instance(
         &machine.hostname,
         &ssh_keypair.public_key,
         login,
+        login_password.as_deref(),
     )
     .await?;
 
@@ -125,6 +128,7 @@ pub async fn setup_instance(
         user: login.map_or(user, |login| login.name.clone()),
         home: login.map(|login| login.home.clone()),
         primary_group: login.map(|login| login.primary_group.clone()),
+        login_password,
         ssh_port,
         memory_size,
         cpu_count,

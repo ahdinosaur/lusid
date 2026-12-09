@@ -34,7 +34,8 @@
 //! Subsequent runs with the same `instance_id` skip setup and only re-`start`
 //! if qemu isn't already running. A VM that was made with another login than
 //! the caller asks for now is refused ([`OtherLogin`]): the login is fixed
-//! when the VM is made.
+//! when the VM is made. So is its password, the entry's `vm.login_password`
+//! ([`OtherLoginPassword`]).
 //!
 //! ## What a start reads of an instance
 //!
@@ -98,4 +99,4 @@ mod paths;
 mod qemu;
 mod utils;
 
-pub use instance::{OtherLogin, Vm, VmError, VmOptions};
+pub use instance::{OtherLogin, OtherLoginPassword, PasswordDiffers, Vm, VmError, VmOptions};

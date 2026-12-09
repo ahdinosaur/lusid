@@ -34,6 +34,8 @@ lusid --config ./lusid.toml ssh my-server --dev
 
 This is the iteration loop: change your plan, `lusid apply my-server --dev`, see what happens, repeat - without touching real hardware.
 
+The VM's login has a `sudo` that asks nothing, so a run there asks nobody. To rehearse a machine whose `sudo` asks for a password, give the VM's login one with [`vm = { login_password = "..." }`](../reference/lusid-toml.md#login_password) in the machine's entry: a made-up password for this VM alone, which is no secret. A run does not answer it yet, so a step that needs root fails there with `sudo: a password is required`.
+
 An agent runs the same loop through [`lusid mcp`](../reference/cli.md#mcp). Its tool `plan_rehearse` applies the plan in the machine's dev VM with nobody asked, and runs it nowhere else. Where the VM is not up, the server boots it, and the tool says that it is booting until it is ready: see [the reference](../reference/cli.md#plan_rehearse).
 
 A run in the VM goes to its end whatever becomes of lusid, as a run on this machine does. Each run reads a copy of the project that lusid stages for it alone, and removes that copy at its end. So a `linked` file or directory, which points at its source, points at nothing once the run has ended: use `sourced` in a plan you rehearse here.

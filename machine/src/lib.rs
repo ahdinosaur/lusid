@@ -12,6 +12,7 @@ use std::path::PathBuf;
 
 use lusid_system::{Arch, CpuCount, DiskSize, Hostname, MemorySize, Os, User};
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
 /// Declarative spec of a machine we want to provision.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -29,8 +30,10 @@ pub struct Machine {
 }
 
 /// VM-specific knobs when `Machine::vm` is `Some`. All fields are optional so
-/// defaults can apply per-backend.
+/// defaults can apply per-backend. A key it does not name is refused: one
+/// misspelled would else be a VM made without what the key asks.
 #[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MachineVmOptions {
     pub memory_size: Option<MemorySize>,
     pub cpu_count: Option<CpuCount>,
@@ -40,6 +43,65 @@ pub struct MachineVmOptions {
     /// filesystem to fill the disk on first boot.
     pub disk_size: Option<DiskSize>,
     pub graphics: Option<bool>,
+    /// The password of the VM's login, whose `sudo` then asks for it. With
+    /// none the login's `sudo` asks nothing. Read when the VM is made.
+    pub login_password: Option<LoginPassword>,
+}
+
+/// The password of a dev VM's login: text that is not empty and holds no
+/// control character or line break, so that it is one line wherever it is
+/// handed on.
+///
+/// It is no secret. It stands in the project's `lusid.toml`, for a VM that
+/// is thrown away, so nothing here keeps it out of a log or an error.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
+pub struct LoginPassword(String);
+
+/// Why a `login_password` is refused. Each names the key, since the error is
+/// shown beside the entry and not beside the key.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoginPasswordError {
+    /// A login with an empty password is not one `sudo` asks. Leave the
+    /// key out for a `sudo` that asks nothing.
+    #[error(
+        "a `login_password` must not be empty: leave the key out for a `sudo` that asks nothing"
+    )]
+    Empty,
+
+    /// A line break would end the password where it is handed on a line:
+    /// a control character, or one of Unicode's two separators, which YAML
+    /// reads as line breaks.
+    #[error("a `login_password` must hold no control character, as a line break")]
+    ControlCharacter,
+}
+
+impl LoginPassword {
+    /// The password, as the entry writes it.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl TryFrom<String> for LoginPassword {
+    type Error = LoginPasswordError;
+
+    fn try_from(password: String) -> Result<Self, Self::Error> {
+        if password.is_empty() {
+            return Err(LoginPasswordError::Empty);
+        }
+        let breaks_a_line = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        if password.chars().any(breaks_a_line) {
+            return Err(LoginPasswordError::ControlCharacter);
+        }
+        Ok(Self(password))
+    }
+}
+
+impl From<LoginPassword> for String {
+    fn from(password: LoginPassword) -> Self {
+        password.0
+    }
 }
 
 /// SSH connection details. A machine with them is reached over SSH by
@@ -271,6 +333,69 @@ user = {user}
                 .to_string();
         assert!(group.contains("`primary_group`"), "{group}");
         assert!(!group.contains("`name`"), "{group}");
+    }
+
+    /// An entry whose `vm` is the inline table `vm`, read from text.
+    fn entry_with_vm(vm: &str) -> Result<Machine, toml::de::Error> {
+        toml::from_str(&format!(
+            r#"
+hostname = "web-a"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+vm = {vm}
+"#
+        ))
+    }
+
+    #[test]
+    fn a_vm_s_login_password_is_read_as_written_and_is_none_where_the_key_is_left_out() {
+        let password = |vm: &str| {
+            let machine = entry_with_vm(vm).unwrap_or_else(|e| panic!("{vm}: {e}"));
+            machine.vm.unwrap().login_password
+        };
+
+        assert_eq!(password("{ graphics = false }"), None);
+        for written in ["rehearsal", "two words: and a colon", "12345", "päss"] {
+            let read = password(&format!(r#"{{ login_password = "{written}" }}"#));
+            assert_eq!(read.as_ref().map(LoginPassword::as_str), Some(written));
+        }
+    }
+
+    #[test]
+    fn a_login_password_that_is_empty_or_holds_a_control_character_is_refused_by_the_key() {
+        let empty = entry_with_vm(r#"{ login_password = "" }"#)
+            .unwrap_err()
+            .to_string();
+        assert!(empty.contains("`login_password`"), "{empty}");
+        assert!(empty.contains("must not be empty"), "{empty}");
+
+        // As TOML spells each in a basic string.
+        for password in [
+            r"one\ntwo",
+            r"tab\tbed",
+            r"nul\u0000",
+            r"line\u2028",
+            r"par\u2029",
+        ] {
+            let refused = entry_with_vm(&format!(r#"{{ login_password = "{password}" }}"#))
+                .expect_err(&format!("{password:?} is taken"))
+                .to_string();
+            assert!(refused.contains("`login_password`"), "{refused}");
+            assert!(refused.contains("control character"), "{refused}");
+        }
+    }
+
+    /// A key of `vm` that is misspelled would else be a VM made as if it
+    /// were not written, as one with no password.
+    #[test]
+    fn a_key_the_vm_table_does_not_name_is_refused() {
+        let refused = entry_with_vm(r#"{ login_pasword = "rehearsal" }"#)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            refused.contains("unknown field `login_pasword`"),
+            "{refused}"
+        );
     }
 
     #[test]

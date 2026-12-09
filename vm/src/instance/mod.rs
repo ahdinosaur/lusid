@@ -10,7 +10,7 @@ use self::start::*;
 
 use lusid_ctx::Context as BaseContext;
 use lusid_fs::{self as fs, FsError};
-use lusid_machine::Machine;
+use lusid_machine::{LoginPassword, Machine};
 use lusid_ssh::{SshKeypair, SshKeypairError};
 use lusid_system::{Arch, CpuCount, DiskSize, Linux, MemorySize, User};
 use nix::{
@@ -147,6 +147,35 @@ pub enum VmError {
     /// for now. The refusal is the whole message.
     #[error("{0}")]
     OtherLogin(#[from] Box<OtherLogin>),
+
+    /// The VM that is there was made with another password for its login
+    /// than the one its entry gives now, or with one where the entry gives
+    /// none. The refusal is the whole message.
+    #[error("{0}")]
+    OtherLoginPassword(#[from] Box<OtherLoginPassword>),
+}
+
+/// How a person has a VM that is refused made again, the end of the
+/// refusal: by the `kill` that ends its QEMU where it runs, then the
+/// directory to remove.
+fn made_again(f: &mut fmt::Formatter<'_>, qemu: Option<i32>, dir: &Path) -> fmt::Result {
+    write!(f, "To have the VM made again, with its disk lost: ")?;
+    match qemu {
+        Some(pid) => write!(
+            f,
+            "stop it with `kill {pid}`, its QEMU process, then remove its directory, {}",
+            dir.display()
+        )?,
+        None => write!(
+            f,
+            "remove its directory, {}, the VM being stopped",
+            dir.display()
+        )?,
+    }
+    write!(
+        f,
+        ", and run this again. No command of lusid stops or removes a VM"
+    )
 }
 
 /// The refusal of a VM whose login is not the one asked for now. A VM's
@@ -187,27 +216,86 @@ impl Display for OtherLogin {
         write!(
             f,
             "the VM `{id}` was made with the login {}, and its machine's entry now gives {}: \
-             a VM's login is fixed when the VM is made, and no session was opened. \
-             To have the VM made again, with its disk lost: ",
+             a VM's login is fixed when the VM is made, and no session was opened. ",
             user(kept),
             user(given),
         )?;
-        match qemu {
-            Some(pid) => write!(
-                f,
-                "stop it with `kill {pid}`, its QEMU process, then remove its directory, {}",
-                dir.display()
-            )?,
-            None => write!(
-                f,
-                "remove its directory, {}, the VM being stopped",
-                dir.display()
-            )?,
+        made_again(f, *qemu, dir)
+    }
+}
+
+/// The refusal of a VM whose login was made with another password than its
+/// entry gives now. The seed gives the password and the `sudo` rule that
+/// goes with it, and is read when the VM is made, so such a VM is made
+/// again or not used.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub struct OtherLoginPassword {
+    /// The instance id of the VM.
+    pub id: String,
+    /// The VM's directory, which a person removes to have the VM made again.
+    pub dir: PathBuf,
+    /// How the password the entry gives now differs from the VM's.
+    pub differs: PasswordDiffers,
+    /// The process of the VM's QEMU where it runs, which a person ends
+    /// before the directory is removed.
+    pub qemu: Option<i32>,
+}
+
+/// How the login password an entry gives differs from the one its VM was
+/// made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasswordDiffers {
+    /// The VM was made with none, and the entry gives one.
+    NowGiven,
+
+    /// The VM was made with one, and the entry gives none.
+    NoLongerGiven,
+
+    /// Each has one, and they are two.
+    Another,
+}
+
+impl PasswordDiffers {
+    /// How `given`, the password an entry gives now, differs from `kept`,
+    /// the one its VM was made with, or `None` where it does not.
+    fn of(kept: Option<&str>, given: Option<&str>) -> Option<Self> {
+        match (kept, given) {
+            (None, None) => None,
+            (None, Some(_)) => Some(Self::NowGiven),
+            (Some(_), None) => Some(Self::NoLongerGiven),
+            (Some(kept), Some(given)) => (kept != given).then_some(Self::Another),
         }
+    }
+}
+
+impl Display for OtherLoginPassword {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self {
+            id,
+            dir,
+            differs,
+            qemu,
+        } = self;
+        let differs = match differs {
+            PasswordDiffers::NowGiven => {
+                "with a login whose `sudo` asks nothing, and its machine's entry now gives \
+                 the login a password, `vm.login_password`"
+            }
+            PasswordDiffers::NoLongerGiven => {
+                "with a password for its login, and its machine's entry now gives none, \
+                 with no `vm.login_password`"
+            }
+            PasswordDiffers::Another => {
+                "with another password for its login than its machine's entry now gives \
+                 as `vm.login_password`"
+            }
+        };
         write!(
             f,
-            ", and run this again. No command of lusid stops or removes a VM"
-        )
+            "the VM `{id}` was made {differs}: a login's password and whether its `sudo` \
+             asks for it are fixed when the VM is made, and no session was opened. "
+        )?;
+        made_again(f, *qemu, dir)
     }
 }
 
@@ -254,6 +342,11 @@ pub struct Vm {
     /// The primary group of a login the caller gave, `None` as `home` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_group: Option<String>,
+    /// The password the login was given when the VM was made, whose `sudo`
+    /// then asks for it. `None` for a login whose `sudo` asks nothing, as
+    /// in the state of a VM made before a login could be given one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub login_password: Option<String>,
     /// Host-side TCP port forwarded to the guest's port 22. Chosen once at
     /// setup time via [`get_free_tcp_port`](crate::utils::get_free_tcp_port)
     /// and persisted so reruns stay reachable at the same address.
@@ -287,7 +380,10 @@ impl Vm {
     /// another waits its turn, and then finds the VM the first one made.
     ///
     /// A VM that is there with another login than `options.login` asks for
-    /// is refused ([`OtherLogin`]) before it is started or reached.
+    /// is refused ([`OtherLogin`]) before it is started or reached, and so
+    /// is one whose login was made with another password than the entry's
+    /// `vm.login_password`, or with one where the entry gives none
+    /// ([`OtherLoginPassword`]).
     pub async fn run(ctx: &mut BaseContext, options: VmOptions<'_>) -> Result<Vm, VmError> {
         Self::run_on(ctx, options, env::var_os("PATH")).await
     }
@@ -324,6 +420,22 @@ impl Vm {
                         dir: instance.dir.clone(),
                         kept: instance.login(),
                         given,
+                        qemu: instance.qemu_pid().await?.map(Pid::as_raw),
+                    })
+                    .into());
+                }
+                let given = machine
+                    .vm
+                    .as_ref()
+                    .and_then(|vm| vm.login_password.as_ref())
+                    .map(LoginPassword::as_str);
+                if let Some(differs) =
+                    PasswordDiffers::of(instance.login_password.as_deref(), given)
+                {
+                    return Err(Box::new(OtherLoginPassword {
+                        id: instance.id.clone(),
+                        dir: instance.dir.clone(),
+                        differs,
                         qemu: instance.qemu_pid().await?.map(Pid::as_raw),
                     })
                     .into());
@@ -605,6 +717,7 @@ mod tests {
             user: "debian".to_owned(),
             home: None,
             primary_group: None,
+            login_password: None,
             ssh_port: 2222,
             memory_size: None,
             cpu_count: None,
@@ -723,6 +836,59 @@ mod tests {
              /data/vm/instances/desk, the VM being stopped, and run this again. No command of \
              lusid stops or removes a VM"
         );
+    }
+
+    #[test]
+    fn the_refusal_of_a_vm_whose_login_password_differs_says_how_it_differs_and_how_the_vm_is_made_again_and_holds_no_password()
+     {
+        let refusal = |differs, qemu| {
+            OtherLoginPassword {
+                id: "desk".to_owned(),
+                dir: PathBuf::from("/data/vm/instances/desk"),
+                differs,
+                qemu,
+            }
+            .to_string()
+        };
+
+        assert_eq!(
+            refusal(PasswordDiffers::NowGiven, Some(4242)),
+            "the VM `desk` was made with a login whose `sudo` asks nothing, and its machine's \
+             entry now gives the login a password, `vm.login_password`: a login's password and \
+             whether its `sudo` asks for it are fixed when the VM is made, and no session was \
+             opened. To have the VM made again, with its disk lost: stop it with `kill 4242`, \
+             its QEMU process, then remove its directory, /data/vm/instances/desk, and run this \
+             again. No command of lusid stops or removes a VM"
+        );
+        assert_eq!(
+            refusal(PasswordDiffers::NoLongerGiven, None),
+            "the VM `desk` was made with a password for its login, and its machine's entry now \
+             gives none, with no `vm.login_password`: a login's password and whether its `sudo` \
+             asks for it are fixed when the VM is made, and no session was opened. To have the \
+             VM made again, with its disk lost: remove its directory, /data/vm/instances/desk, \
+             the VM being stopped, and run this again. No command of lusid stops or removes a VM"
+        );
+        assert_eq!(
+            refusal(PasswordDiffers::Another, None),
+            "the VM `desk` was made with another password for its login than its machine's \
+             entry now gives as `vm.login_password`: a login's password and whether its `sudo` \
+             asks for it are fixed when the VM is made, and no session was opened. To have the \
+             VM made again, with its disk lost: remove its directory, /data/vm/instances/desk, \
+             the VM being stopped, and run this again. No command of lusid stops or removes a VM"
+        );
+    }
+
+    /// The state of a VM made before a login could be given a password
+    /// holds none, and still reads.
+    #[test]
+    fn a_state_that_holds_no_login_password_reads_as_a_vm_whose_login_has_none() {
+        let state = serde_json::to_value(vm_in(Path::new("/data/vm/instances/machine")))
+            .expect("the state");
+        assert_eq!(state.get("login_password"), None, "{state}");
+
+        let vm: Vm = serde_json::from_value(state).expect("a VM of a state with no password");
+
+        assert_eq!(vm.login_password, None);
     }
 
     /// What a setup leaves when it is cut after the overlay and before the
@@ -935,13 +1101,19 @@ mod tests {
     /// The entry of a Debian 13 x86-64 machine, whose image `images.toml`
     /// holds.
     fn entry() -> Machine {
-        toml::from_str(
+        entry_with("")
+    }
+
+    /// That entry, with the lines `lines` beside its facts.
+    fn entry_with(lines: &str) -> Machine {
+        toml::from_str(&format!(
             r#"
 hostname = "machine"
 arch = "x86-64"
-os = { type = "linux", linux = "debian", debian = 13 }
-"#,
-        )
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+{lines}
+"#
+        ))
         .expect("the test's entry is one")
     }
 
@@ -970,11 +1142,21 @@ os = { type = "linux", linux = "debian", debian = 13 }
     /// made already and not running, and the `PATH` on which `qemu` stands
     /// in for its QEMU. Nothing listens on the VM's SSH port.
     async fn a_made_vm_whose_qemu_is(qemu: &str) -> (tempfile::TempDir, BaseContext, OsString) {
+        a_vm_made_with_the_login_password(None, qemu).await
+    }
+
+    /// [`a_made_vm_whose_qemu_is`], for a VM whose login was made with the
+    /// password `login_password`.
+    async fn a_vm_made_with_the_login_password(
+        login_password: Option<&str>,
+        qemu: &str,
+    ) -> (tempfile::TempDir, BaseContext, OsString) {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let ctx = context_in(scratch.path());
         let dir = Paths::new(ctx.paths().clone()).instance_dir("machine");
         std::fs::create_dir_all(&dir).expect("the instance directory");
         let mut vm = vm_in(&dir);
+        vm.login_password = login_password.map(str::to_owned);
         vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
         vm.save().await.expect("save the state");
         let path = path_whose_qemu_is(scratch.path(), qemu);
@@ -983,10 +1165,19 @@ os = { type = "linux", linux = "debian", debian = 13 }
 
     /// Run the VM `machine`, with its programs found in `path`.
     async fn boot(ctx: &mut BaseContext, path: &OsString) -> Result<Vm, VmError> {
-        let machine = entry();
+        boot_of(&entry(), ctx, path).await
+    }
+
+    /// Run the VM `machine` of the entry `machine`, with its programs found
+    /// in `path`.
+    async fn boot_of(
+        machine: &Machine,
+        ctx: &mut BaseContext,
+        path: &OsString,
+    ) -> Result<Vm, VmError> {
         let options = VmOptions {
             instance_id: "machine",
-            machine: &machine,
+            machine,
             ports: Vec::new(),
             login: None,
         };
@@ -994,6 +1185,67 @@ os = { type = "linux", linux = "debian", debian = 13 }
         tokio::time::timeout(BUDGET, Vm::run_on(ctx, options, Some(path.clone())))
             .await
             .expect("the boot ended")
+    }
+
+    /// Each kept VM is down, and the QEMU that stands in would leave a
+    /// file where it was started.
+    #[tokio::test]
+    async fn a_kept_vm_whose_login_password_is_not_the_one_its_entry_gives_is_refused_by_name_before_its_qemu_is_started()
+     {
+        let with_password =
+            |password: &str| entry_with(&format!(r#"vm = {{ login_password = "{password}" }}"#));
+        for (kept, given, differs) in [
+            (None, with_password("rehearsal"), PasswordDiffers::NowGiven),
+            (Some("rehearsal"), entry(), PasswordDiffers::NoLongerGiven),
+            (
+                Some("rehearsal"),
+                with_password("another"),
+                PasswordDiffers::Another,
+            ),
+        ] {
+            let (scratch, mut ctx, path) =
+                a_vm_made_with_the_login_password(kept, "touch \"$(dirname \"$0\")/started\"")
+                    .await;
+
+            let error = boot_of(&given, &mut ctx, &path)
+                .await
+                .expect_err("the VM's login password is another");
+
+            let VmError::OtherLoginPassword(refusal) = &error else {
+                panic!("{differs:?}: not a refusal of the login's password: {error:?}");
+            };
+            assert_eq!(
+                **refusal,
+                OtherLoginPassword {
+                    id: "machine".to_owned(),
+                    dir: Paths::new(ctx.paths().clone()).instance_dir("machine"),
+                    differs,
+                    qemu: None,
+                }
+            );
+            assert!(
+                !scratch.path().join("bin/started").exists(),
+                "{differs:?}: the refused VM's QEMU was started"
+            );
+        }
+    }
+
+    /// A VM whose login password is the entry's is started as any kept VM
+    /// is: the stand-in is gone once it has detached, which ends the boot.
+    #[tokio::test]
+    async fn a_kept_vm_whose_login_password_is_the_one_its_entry_gives_is_started() {
+        let (_scratch, mut ctx, path) =
+            a_vm_made_with_the_login_password(Some("rehearsal"), "exit 0").await;
+        let machine = entry_with(r#"vm = { login_password = "rehearsal" }"#);
+
+        let error = boot_of(&machine, &mut ctx, &path)
+            .await
+            .expect_err("QEMU is gone");
+
+        assert!(
+            matches!(&error, VmError::QemuEnded { id } if id == "machine"),
+            "not the end of the VM's QEMU: {error:?}"
+        );
     }
 
     /// The stand-in writes what Debian's `qemu-system-x86` 10.0.13 was seen

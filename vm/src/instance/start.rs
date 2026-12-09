@@ -43,6 +43,7 @@ pub(super) async fn instance_start(
         user: _,
         home: _,
         primary_group: _,
+        login_password: _,
         ssh_port,
         memory_size,
         cpu_count,

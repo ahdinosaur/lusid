@@ -19,6 +19,7 @@ use lusid_plan::{PlanId, PlanNameError};
 use lusid_system::{Arch, Hostname, Os};
 
 use crate::Cli;
+use crate::reach::{DevWorker, dev_worker};
 
 /// The log level where neither `--log`, `LUSID_LOG` nor `lusid.toml` gives
 /// one.
@@ -79,6 +80,18 @@ pub enum ConfigError {
         #[source]
         source: SetNameError,
     },
+
+    /// An entry that gives its dev VM's login a password, where the worker
+    /// in that VM is root: the login starts that worker under `sudo -n`,
+    /// which a `sudo` that asks for a password refuses.
+    #[error(
+        "machine {machine_id:?}: `vm.login_password` gives the login of its dev VM a `sudo` \
+         that asks for a password, and the worker in that VM is root, since its entry has a \
+         `remote` or declares the user `root`: the login starts that worker under `sudo -n`, \
+         which such a `sudo` refuses. Take `login_password` out of its `vm`, or rehearse a \
+         `sudo` that asks under an entry with no `remote` whose `user` is not `root`"
+    )]
+    LoginPasswordWhereTheWorkerIsRoot { machine_id: String },
 
     #[error("failed to get hostname: {0}")]
     GetHostname(#[source] io::Error),
@@ -366,6 +379,15 @@ impl Config {
                         source,
                     }
                 })?;
+                let login_password = machine
+                    .vm
+                    .as_ref()
+                    .is_some_and(|vm| vm.login_password.is_some());
+                if login_password && dev_worker(&machine) == DevWorker::Root {
+                    return Err(ConfigError::LoginPasswordWhereTheWorkerIsRoot {
+                        machine_id: name.clone(),
+                    });
+                }
                 let config = MachineConfig {
                     machine,
                     plan,
@@ -484,6 +506,61 @@ plan = "./plan.lusid"
         std::fs::write(dir.path().join("lusid.toml"), toml).expect("write lusid.toml");
         let cli = Cli::try_parse_from(["lusid", "machines", "list"]).expect("the command reads");
         Config::load(dir.path(), &cli).await
+    }
+
+    /// The worker in such an entry's dev VM is root, whom the VM's login
+    /// starts under `sudo -n`.
+    #[tokio::test]
+    async fn a_login_password_for_an_entry_whose_dev_worker_is_root_does_not_load_and_the_error_names_the_entry_and_the_key()
+     {
+        let password = r#"vm = { login_password = "rehearsal" }"#;
+        for whose_worker_is_root in [
+            r#"remote = { host = "web-a.lan", user = "deploy" }"#,
+            r#"user = { name = "root", home = "/root", primary_group = "root" }"#,
+        ] {
+            let lines = format!("set = \"web\"\n{password}\n{whose_worker_is_root}");
+            let error = load_entry("web", &lines)
+                .await
+                .expect_err(&format!("refused: {whose_worker_is_root}"));
+
+            let ConfigError::LoginPasswordWhereTheWorkerIsRoot { machine_id } = &error else {
+                panic!("{whose_worker_is_root}: refused for its login password, not: {error}");
+            };
+            assert_eq!(machine_id, "web");
+            let message = error.to_string();
+            assert!(
+                message.starts_with(r#"machine "web": `vm.login_password`"#),
+                "{message}"
+            );
+            assert!(message.contains("`sudo -n`"), "{message}");
+
+            // The same entry loads with no password.
+            let lines = format!("set = \"web\"\n{whose_worker_is_root}");
+            load_entry("web", &lines).await.expect("the entry loads");
+        }
+    }
+
+    /// The login of such an entry's dev VM is the worker: the user the
+    /// entry declares, or the image's own.
+    #[tokio::test]
+    async fn a_login_password_for_an_entry_whose_dev_worker_is_its_vm_s_login_loads() {
+        for whose_worker_is_the_login in [
+            r#"user = { name = "deploy", home = "/srv/deploy", primary_group = "deploy" }"#,
+            "",
+        ] {
+            let lines = format!(
+                "set = \"web\"\nvm = {{ login_password = \"rehearsal\" }}\n{whose_worker_is_the_login}"
+            );
+            let config = load_entry("web", &lines)
+                .await
+                .unwrap_or_else(|error| panic!("{whose_worker_is_the_login}: {error}"));
+
+            let vm = config.machines["web"].machine.vm.as_ref().expect("the vm");
+            assert_eq!(
+                vm.login_password.as_ref().map(|password| password.as_str()),
+                Some("rehearsal")
+            );
+        }
     }
 
     #[tokio::test]
