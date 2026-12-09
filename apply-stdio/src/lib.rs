@@ -138,7 +138,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 40;
+pub const STREAM_VERSION: u32 = 41;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -492,12 +492,22 @@ pub enum AppUpdate {
     /// asks a front end that answers for it. An apply or a preview that
     /// has a privileged step authenticates to `sudo` before its first
     /// probe, so before any change and before any
-    /// [`AppUpdate::EpochReady`], and sends this where `sudo` then asks: at
-    /// most once in a run. On a machine whose `sudo` asks nothing, and in a
-    /// run with no privileged step, it is never sent.
+    /// [`AppUpdate::EpochReady`], and sends this where `sudo` then asks.
+    /// On a machine whose `sudo` asks nothing, and in a run with no
+    /// privileged step, it is never sent.
+    ///
+    /// `sudo` asks again where the password it was given is wrong, as
+    /// often as the machine's sudoers allows, three times unless it says
+    /// otherwise. Each time is an ask of its own, with a `token` of its
+    /// own, and `after_wrong_password` is true in each but the first: the
+    /// password given at the ask before it was wrong. Once `sudo` has had
+    /// enough the run ends as [`RunEnding::Failed`], with the kind
+    /// [`RunErrorKind::Environment`] and how many passwords `sudo` was
+    /// given in its message, before anything is probed or changed.
     ///
     /// `prompt` is what `sudo` asked with, as `[sudo] password for me:`,
-    /// for a front end to show. No event holds a password.
+    /// for a front end to show. No event holds a password, a wrong one
+    /// neither.
     ///
     /// It is answered by one [`SudoPassword`] line that holds `token`, or
     /// refused by an [`AskAnswer`] that holds it and says `abort`, which
@@ -510,6 +520,7 @@ pub enum AppUpdate {
     SudoAsks {
         token: AskToken,
         prompt: String,
+        after_wrong_password: bool,
     },
 
     /// A run held to a change set, on a machine that is not booted, found
@@ -4352,8 +4363,17 @@ mod tests {
                 AppUpdate::SudoAsks {
                     token: AskToken::of([0xa5; AskToken::BYTES]),
                     prompt: "[sudo] password for me:".into(),
+                    after_wrong_password: false,
                 },
-                r#"{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:"}}"#,
+                r#"{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:","after_wrong_password":false}}"#,
+            ),
+            (
+                AppUpdate::SudoAsks {
+                    token: AskToken::of([0x5a; AskToken::BYTES]),
+                    prompt: "[sudo] password for me:".into(),
+                    after_wrong_password: true,
+                },
+                r#"{"SudoAsks":{"token":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a","prompt":"[sudo] password for me:","after_wrong_password":true}}"#,
             ),
             (
                 AppUpdate::UnknownsAppliedOffline {

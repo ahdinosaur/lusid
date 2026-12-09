@@ -242,7 +242,7 @@ Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a 
 
 - **Where `sudo` wants no password**, as on a server and in a dev VM, nothing is asked, and nothing of it is in the run's stream. An agent works alone there.
 - **Where `sudo` wants one**, the run asks for it: its stream holds the event `SudoAsks`, with `sudo`'s own prompt, and the plain log the line `[sudo asks] for a password: [sudo] password for me:`. The password is given by a front end that answers, on the run's road or on the stdin of a worker it started with `--answers`, as one line of JSON that holds the ask's token. [`lusid-apply`](../../lusid-apply/README.md#the-passwords-ask) has the line.
-- **`sudo` is then asked no more by that run**: it keeps what it granted for the run's worker, for as long as the machine's `timestamp_timeout` says, fifteen minutes unless the machine says otherwise. A step of the run that comes after `sudo` has let the grant go fails by `sudo`'s own words, `sudo: a password is required`: the run asks once, at its start, and never part way through.
+- **`sudo` is then asked no more by that run**: it keeps what it granted for the run's worker, for as long as the machine's `timestamp_timeout` says, fifteen minutes unless the machine says otherwise. A step of the run that comes after `sudo` has let the grant go fails by `sudo`'s own words, `sudo: a password is required`: the run asks at its start alone, and never part way through.
 - **`--yes` is no password.** It answers every ask about a change, and not this one.
 - **Nobody there.** The plain log, `--json` and the MCP tools show no ask a person could answer, so a run under one of them that `sudo` asks for a password ends as one that needs approval, before anything is probed or changed, and lusid exits `4`:
 
@@ -252,13 +252,14 @@ Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a 
   ```
 
 - **The TUI cannot take a password yet.** Its screen answers the ask with a no as it reads it, says why on its stderr page, and the run ends as aborted, with nothing changed. So on a machine whose `sudo` asks, a run with a step under `sudo` is given its password only by a front end that writes the line itself.
-- **A wrong password ends the run** as failed, before anything is probed or changed, with what `sudo` said, and lusid exits `2`:
+- **A wrong password is asked again.** `sudo` asks again after a wrong password, and the run asks again with it: a second `SudoAsks`, with a token of its own, that says it follows a wrong password, and in the plain log the line `[sudo asks] again, the password it was given was wrong: [sudo] password for me:`. The right password then lets the run go on. A wrong password is kept out of every event, record and log as the right one is.
+- **`sudo` says how often**, and lusid holds no number for it: three times unless the machine's sudoers sets another `passwd_tries`. Once `sudo` has had enough, the run ends as failed, before anything is probed or changed, and lusid exits `2`. The error says how many passwords `sudo` was given, and what `sudo` said:
 
   ```text
-  run failed (environment): the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo said:
+  run failed (environment): the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo asked for the password 3 times and granted nothing: the password was wrong each time, or this user may not run a command as root. sudo said:
   Sorry, try again.
-  sudo: no password was provided
-  sudo: 1 incorrect password attempt
+  Sorry, try again.
+  sudo: 3 incorrect password attempts
   ```
 
 - **A refusal** ends the run as aborted, as a no to any ask does, and lusid exits `130`.
@@ -1199,7 +1200,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `OperationOutput` | What an operation printed, and what the stream left out of it: see below. |
   | `ResourceApplyFailed` | The `atom` an operation failed for, and the `error`. |
   | `UnknownsAppliedOffline` | The `epoch`, counted from `1`, in which a run held to a change set applies changes with no approval, since the machine is not booted and the preview could not know them: how many atoms the epoch holds, `atoms_total`, how many of them those are, `atoms_changed`, their keys under `atoms`, the first sixteen, and how many handlers they fire, `handlers_total`. |
-  | `SudoAsks` | `sudo` asked the run for a password, as it started: the `prompt` `sudo` asked with. No entry holds a password, and no tool gives one. |
+  | `SudoAsks` | `sudo` asked the run for a password, as it started: the `prompt` `sudo` asked with, and `after_wrong_password`, true where `sudo` asks again after a wrong one. No entry holds a password, and no tool gives one. |
   | `EpochReady` | The `epoch`, counted from `1`, which `ask` it is, and how many atoms the epoch holds, `atoms_total`, how many of them would change, `atoms_changed`, and how many handlers a yes would approve, `handlers_total`. A run under `--yes` writes the event too, and answers it itself. |
   | `ChangeSet` | A preview's change set: its `digest`, its `counts` and its `selection`, as `plan_preview` has them. The entries of a past preview's change set are in no result. |
   | `RunEnded` | `how`. The result's `ended` has the rest. |
@@ -1678,7 +1679,7 @@ For a program that reads it:
 | --- | --- |
 | `0` | The apply or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. An apply [on a terminal](#on-a-terminal) whose preview found nothing to change counts too. |
 | `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a probe or an operation that failed. |
-| `2` | The environment is wrong: `sudo` did not grant a run that has [a step that needs root](#a-step-that-needs-root), as where the password it was given is wrong, lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. Or an apply is [in flight](#a-run-goes-on-without-lusid) on the machine: the final event's kind is then `ApplyInFlight`, which names that run. |
+| `2` | The environment is wrong: `sudo` did not grant a run that has [a step that needs root](#a-step-that-needs-root), as where each password it was given is wrong, lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. Or an apply is [in flight](#a-run-goes-on-without-lusid) on the machine: the final event's kind is then `ApplyInFlight`, which names that run. |
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer. An apply of a change set asks about a change the preview could not know, and an apply under `--step` before each epoch. A run with [a step that needs root](#a-step-that-needs-root) asks for the password `sudo` wants, as it starts, before anything is probed. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |
 | `130` | The run was aborted. At an ask, a per-epoch one, the one about a change the preview could not know or the one for the password `sudo` wants, the operator said no. Or the run was [canceled](#canceling-a-run), by `runs <machine> <run> --cancel`, by `x` in [the TUI of that command](#a-run-on-a-terminal), or by `SIGTERM` or `SIGINT` to its worker, and stopped before the next thing it would have started. The final event says which, and where the run stood. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |

@@ -563,14 +563,15 @@ pub enum ApplyError {
     SudoNotStarted(#[source] lusid_cmd::CommandError),
 
     /// The run has a privileged step, and `sudo` did not grant it root as
-    /// the run started: the password it was given is wrong, `sudo` asked
-    /// for more than the one password a run gives, or this user may not
-    /// run a command as root. `said` is what `sudo` wrote. Nothing was
-    /// probed and nothing changed.
-    #[error(
-        "the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo said:\n{said}"
-    )]
-    SudoNotGranted { said: String },
+    /// the run started. `passwords` is how many times `sudo` asked and was
+    /// given a password, counted as it happened: `sudo` asks again after a
+    /// wrong one, as often as the machine's sudoers allows, so more than
+    /// none says that the password was wrong each time, or that `sudo`
+    /// took the last and this user may not run a command as root. With
+    /// none, `sudo` refused and asked for nothing. `said` is what `sudo`
+    /// wrote, which says which. Nothing was probed and nothing changed.
+    #[error("{}", format_sudo_not_granted(*passwords, said))]
+    SudoNotGranted { passwords: usize, said: String },
 
     /// The worker cannot take the signals that stop a run, so the run did
     /// not go on: a signal would end it with no final event. The system
@@ -634,6 +635,20 @@ impl From<MergeError> for ApplyError {
             MergeError::Cycle(cycle) => cycle.into(),
         }
     }
+}
+
+/// The message of [`ApplyError::SudoNotGranted`]: `passwords` is how many
+/// passwords `sudo` was given, and `said` what it wrote.
+fn format_sudo_not_granted(passwords: usize, said: &str) -> String {
+    let opening = "the run has a step that needs root, and sudo did not grant it, before anything was probed or changed.";
+    let asked = match passwords {
+        0 => String::new(),
+        1 => " sudo asked for the password once and granted nothing: the password was wrong, or this user may not run a command as root.".to_owned(),
+        times => format!(
+            " sudo asked for the password {times} times and granted nothing: the password was wrong each time, or this user may not run a command as root."
+        ),
+    };
+    format!("{opening}{asked} sudo said:\n{said}")
 }
 
 /// Build the operator-facing message for [`ApplyError::Aborted`]: where
@@ -1990,9 +2005,14 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 ///   needs approval, as at an ask about a change. A cancel and a signal
 ///   are heard while the ask stands. In each the helper is given nothing,
 ///   and `sudo` ends by itself, having run nothing.
-/// - `sudo` asks once of the run: where it asks again, as after a wrong
-///   password, it is given nothing, and the run ends as failed with what
-///   `sudo` said.
+/// - `sudo` asks again where the password was wrong, as often as its own
+///   `passwd_tries` allows, and says nothing of it to its helper: the
+///   second ask of the one `sudo` is the sign. Each is a new ask of the
+///   run, with a token of its own, whose event says that it follows a
+///   wrong password. A wrong password joins the redactor as the right
+///   one does: it is often a letter from it. Once `sudo` has had enough,
+///   it ends having granted nothing, and the run ends as failed, with how
+///   many passwords `sudo` was given, as counted here, and what it said.
 ///
 /// `total` is how many epochs the run has, for an ending's message.
 async fn authenticate(
@@ -2014,25 +2034,37 @@ async fn authenticate(
         .map_err(ApplyError::SudoNotStarted)?;
     // How the ask ended, where it got no password.
     let mut unanswered = None;
+    // How many passwords `sudo` was given: each ask after the first
+    // follows one that `sudo` did not take.
+    let mut passwords = 0;
     loop {
         match sudo.next().await.map_err(ApplyError::SudoNotStarted)? {
             Step::Ended { granted, said } => {
                 return match (unanswered, granted) {
                     (Some(ended), _) => Err(ended),
                     (None, true) => Ok(()),
-                    (None, false) => Err(ApplyError::SudoNotGranted { said }),
+                    (None, false) => Err(ApplyError::SudoNotGranted { passwords, said }),
                 };
             }
             Step::Asks { .. } if !sudo.can_be_answered() => {
                 debug!("sudo asks again, and the run has given what it gives: nothing more");
             }
             Step::Asks { prompt } => {
-                info!("sudo wants a password: asking whoever is there to answer");
+                let after_wrong_password = passwords > 0;
+                if after_wrong_password {
+                    info!(
+                        passwords,
+                        "sudo asks again, so the password it was given was wrong: asking again"
+                    );
+                } else {
+                    info!("sudo wants a password: asking whoever is there to answer");
+                }
                 let token = ask_token()?;
                 stops.listener.stand().await;
                 emit(AppUpdate::SudoAsks {
                     token: token.clone(),
                     prompt,
+                    after_wrong_password,
                 })
                 .await?;
                 let asked = tokio::select! {
@@ -2044,6 +2076,7 @@ async fn authenticate(
                     Some(Asked::Password(Password(password))) => {
                         redactor.hold(password.clone());
                         sudo.give(password.expose_secret()).await;
+                        passwords += 1;
                         continue;
                     }
                     None => aborted(AbortedBy::Signal),
@@ -3127,8 +3160,8 @@ mod tests {
     fn a_run_that_sudo_did_not_grant_ends_as_failed_by_its_environment_with_what_sudo_said_redacted()
      {
         let error = ApplyError::SudoNotGranted {
-            said: "Sorry, try again.\nsudo: hunter2hunter2: 1 incorrect password attempt"
-                .to_owned(),
+            passwords: 1,
+            said: "sudo: hunter2hunter2: 1 incorrect password attempt".to_owned(),
         };
         let redactor = redactor_of(&["hunter2hunter2"]);
         let ending = error_ending(
@@ -3146,8 +3179,19 @@ mod tests {
         assert_eq!(
             error.message,
             "the run has a step that needs root, and sudo did not grant it, before anything \
-             was probed or changed. sudo said:\nSorry, try again.\nsudo: <redacted>: 1 incorrect \
-             password attempt"
+             was probed or changed. sudo asked for the password once and granted nothing: the \
+             password was wrong, or this user may not run a command as root. sudo said:\nsudo: \
+             <redacted>: 1 incorrect password attempt"
+        );
+    }
+
+    /// A `sudo` that refused and asked for nothing is given no count.
+    #[test]
+    fn the_message_of_a_run_that_sudo_did_not_grant_names_no_password_where_sudo_asked_for_none() {
+        assert_eq!(
+            format_sudo_not_granted(0, "sudo: a password is required"),
+            "the run has a step that needs root, and sudo did not grant it, before anything \
+             was probed or changed. sudo said:\nsudo: a password is required"
         );
     }
 

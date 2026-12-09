@@ -25,7 +25,11 @@
 //! starts `sudo -A true` with that mark, and reads its stderr. `sudo` that
 //! wants no password runs `true` and no helper, and the run has asked
 //! nobody. `sudo` that wants one runs the helper, the run asks its front
-//! end, and writes the answer on the stdin. `sudo` keeps what it granted
+//! end, and writes the answer on the stdin. Where the password is wrong,
+//! `sudo` runs the helper again, as often as its `passwd_tries` allows,
+//! three times unless the machine's sudoers says otherwise: each helper
+//! reads one line of the one stdin, so the run asks again for each, and
+//! holds no number for how often `sudo` may. `sudo` keeps what it granted
 //! for the process that started it, which has no terminal: seen with sudo
 //! 1.9.16p2, a second `sudo -A` of the same parent runs no helper, and one
 //! started by a child of that parent does. The command is `true` and not
@@ -189,8 +193,10 @@ fn hand_over(mut from: impl Read, mut to: impl Write) -> i32 {
 #[derive(Debug)]
 pub(crate) enum Step {
     /// `sudo` wants a password: its helper asks the run, with `sudo`'s
-    /// prompt. It comes again where `sudo` asks again, as after a wrong
-    /// password.
+    /// prompt. It comes again where `sudo` asks again, which it does after
+    /// a password it did not take: `sudo` says nothing to its helper, so a
+    /// second helper of the one `sudo` is how a run tells that the
+    /// password it handed over was wrong.
     Asks { prompt: String },
 
     /// `sudo` has ended. `granted` is whether it ran the command, and
@@ -204,10 +210,12 @@ const SAID_MAX: usize = 8 * 1024;
 /// The one `sudo` a run authenticates with, in flight: `sudo -A true`,
 /// whose helper takes the password from the stdin the run holds.
 ///
-/// The run reads it with [`next`](Self::next) to its end, and at an
-/// [`Step::Asks`] either [`gives`](Self::give) the password or
-/// [`gives nothing`](Self::give_nothing), each once: the stdin is closed
-/// by either, so a helper `sudo` runs after it is given nothing.
+/// The run reads it with [`next`](Self::next) to its end, and at each
+/// [`Step::Asks`] either [`gives`](Self::give) a password or
+/// [`gives nothing`](Self::give_nothing). The stdin stays open after a
+/// password, for the helper `sudo` runs where that one was wrong, and is
+/// closed by giving nothing, so a helper `sudo` runs after that is given
+/// nothing either.
 pub(crate) struct Authenticating {
     stdin: Option<ChildStdin>,
     stderr: ChildStderr,
@@ -245,8 +253,8 @@ impl Authenticating {
         })
     }
 
-    /// Whether the run can still answer: neither a password nor nothing
-    /// was given yet.
+    /// Whether the run can still answer: it has not given nothing, and
+    /// `sudo` has not ended.
     pub(crate) fn can_be_answered(&self) -> bool {
         self.stdin.is_some()
     }
@@ -311,19 +319,28 @@ impl Authenticating {
         self.said.push('\n');
     }
 
-    /// Hand `password` to the helper that asked, as one line, and close
-    /// the stdin: a helper `sudo` runs after this one is given nothing.
-    /// The line is zeroed once it is written. A write that fails is a
-    /// `sudo` that has gone, which its end says.
+    /// Hand `password` to the helper that asked, as one line, which is
+    /// all that helper reads. The stdin stays open: `sudo` runs a helper
+    /// again where this password is wrong, and that one reads the line the
+    /// run gives next. So `password` holds no line end, which the run's
+    /// listener holds: what came after one would answer the next helper,
+    /// whose ask nobody has answered. It holds no carriage return and no
+    /// NUL either, at which `sudo` would cut it. The line is zeroed once
+    /// it is written. A write that fails is a `sudo` that has gone, which its
+    /// end says.
     pub(crate) async fn give(&mut self, password: &str) {
-        let Some(mut stdin) = self.stdin.take() else {
+        debug_assert!(
+            !password.contains(['\n', '\r', '\0']),
+            "a password `sudo` would take a part of was not refused as it was read"
+        );
+        let Some(stdin) = self.stdin.as_mut() else {
             return;
         };
         let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
         line.extend_from_slice(password.as_bytes());
         line.push(b'\n');
         let _ = stdin.write_all(&line).await;
-        let _ = stdin.shutdown().await;
+        let _ = stdin.flush().await;
     }
 
     /// Give the helper that asked no password: close the stdin, which the

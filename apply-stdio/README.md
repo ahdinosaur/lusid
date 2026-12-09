@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":40}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":41}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":40}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":41}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -317,19 +317,20 @@ Outline:
    - A run of the whole plan sends none. Neither does a run that ends
      before it has worked the part out, as one whose selection names
      nothing does.
-   `SudoAsks { token, prompt }` - the password's ask, sent at most once, after `PipelineInfo` and before `RunCovers` and the first probe, by an apply or a preview that has a step under `sudo` on a machine whose `sudo` wants a password:
+   `SudoAsks { token, prompt, after_wrong_password }` - the password's ask, sent after `PipelineInfo` and before `RunCovers` and the first probe, by an apply or a preview that has a step under `sudo` on a machine whose `sudo` wants a password:
 
    ```json
-   {"SudoAsks":{"token":"9f86d081884c7d659a2feaa0c55ad015","prompt":"[sudo] password for me:"}}
+   {"SudoAsks":{"token":"9f86d081884c7d659a2feaa0c55ad015","prompt":"[sudo] password for me:","after_wrong_password":false}}
    ```
 
    - Such a run authenticates to `sudo` before anything else it does on the machine. Where `sudo` asks nothing, the event is not sent, and a run with no step under `sudo` sends none either. [`lusid-apply`](../lusid-apply/README.md#the-passwords-ask) says which runs have such a step.
    - `token` is the ask's own name, an `AskToken`, as an `EpochReady` holds one (4d). `prompt` is what `sudo` asked with, for a front end to show.
-   - **No event holds a password.** A front end that is attached as one that answers gives it by one line back, a `SudoPassword`, which holds the ask's token: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"password","password":"<the password>"}`. A line with a key more than those three is no password's line. `SudoPassword::line` builds the line, and refuses one longer than a line can be, `LINE_MAX`, 4096 bytes: a password of some four thousand bytes.
+   - **No event holds a password.** A front end that is attached as one that answers gives it by one line back, a `SudoPassword`, which holds the ask's token: `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"password","password":"<the password>"}`. A line with a key more than those three is no password's line, and one whose password holds a line end, a carriage return or a NUL is no answer: `sudo` would take a part of it. `SudoPassword::line` builds the line, and refuses one longer than a line can be, `LINE_MAX`, 4096 bytes: a password of some four thousand bytes.
    - A front end refuses with an `AskAnswer` that holds the token and says `"abort"`, and the run ends as `Aborted`, with `at` as `"SudoAsk"`. One that says `"apply"` is no answer: a yes is no password, so `--yes` answers no such ask either.
    - A front end that shows the ask says that it is there with a `Beat`, as at an `EpochReady`.
-   - With nobody there to answer, the run ends as `NeedsApproval`, with `ask` as `"Sudo"` (5), before any probe. Where the password is wrong, it ends as `Failed`, with the kind `Environment`, before any probe.
-   - The producer hands the password to `sudo` and keeps it out of every event, its record and its log. From then on its redactor holds it, so the output of an op and an error's message hold `<redacted>` in its place.
+   - **It is sent again where the password was wrong**, as often as the machine's `sudo` asks, three times unless its sudoers says otherwise. Each is an ask of its own, with a `token` of its own, and `after_wrong_password` is `true` in each but a run's first: the password given at the ask before it was wrong. A front end shows that, and answers with a line that holds the new token.
+   - With nobody there to answer, the run ends as `NeedsApproval`, with `ask` as `"Sudo"` (5), before any probe. Once `sudo` has asked as often as it will and taken no password, the run ends as `Failed`, with the kind `Environment`, before any probe: the message says how many passwords `sudo` was given, and what `sudo` said.
+   - The producer hands the password to `sudo` and keeps it out of every event, its record and its log. From then on its redactor holds it, so the output of an op and an error's message hold `<redacted>` in its place. A wrong password is kept the same way.
 
 4. Per resource epoch, in strict order:
 

@@ -490,10 +490,13 @@ enum EventEntry {
         handlers_total: usize,
     },
 
-    /// `sudo` asked the run for a password, with this prompt. The entry
-    /// leaves the ask's token out, and no entry holds a password.
+    /// `sudo` asked the run for a password, with this prompt, and
+    /// `after_wrong_password` says whether it asks again, after a wrong
+    /// one. The entry leaves the ask's token out, and no entry holds a
+    /// password.
     SudoAsks {
         prompt: String,
+        after_wrong_password: bool,
     },
 
     /// The changes an epoch applied with no approval, since the machine
@@ -767,8 +770,13 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             atoms_changed: summary.atoms_changed,
             handlers_total: summary.handlers.len(),
         },
-        AppUpdate::SudoAsks { prompt, .. } => EventEntry::SudoAsks {
+        AppUpdate::SudoAsks {
+            prompt,
+            after_wrong_password,
+            ..
+        } => EventEntry::SudoAsks {
             prompt: shorten("prompt", &prompt, shortened),
+            after_wrong_password,
         },
         AppUpdate::UnknownsAppliedOffline {
             resource_epoch,
@@ -1682,12 +1690,14 @@ mod tests {
     }
 
     #[test]
-    fn the_entry_of_the_password_s_ask_holds_sudo_s_prompt_and_no_token() {
+    fn the_entry_of_the_password_s_ask_holds_sudo_s_prompt_whether_it_follows_a_wrong_password_and_no_token()
+     {
         let events = vec![
-            AppUpdate::StreamVersion { version: 40 },
+            AppUpdate::StreamVersion { version: 41 },
             AppUpdate::SudoAsks {
                 token: lusid_apply_stdio::AskToken::of([7; 16]),
                 prompt: "[sudo] password for me:".into(),
+                after_wrong_password: true,
             },
             AppUpdate::RunEnded(RunEnding::NeedsApproval {
                 resource_epoch: 0,
@@ -1701,6 +1711,7 @@ mod tests {
         let asks = &read["events"][1];
         assert_eq!(asks["event"], "SudoAsks", "{read}");
         assert_eq!(asks["prompt"], "[sudo] password for me:", "{read}");
+        assert_eq!(asks["after_wrong_password"], true, "{read}");
         assert!(asks.get("token").is_none(), "{read}");
         assert_eq!(read["ended"]["ask"], "sudo-password", "{read}");
     }

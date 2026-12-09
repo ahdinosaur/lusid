@@ -11434,6 +11434,7 @@ mod tests {
         events.push(AppUpdate::SudoAsks {
             token: token_of(7),
             prompt: "[sudo] password for me:".into(),
+            after_wrong_password: false,
         });
         events.push(AppUpdate::RunEnded(RunEnding::Aborted {
             resource_epoch: 0,

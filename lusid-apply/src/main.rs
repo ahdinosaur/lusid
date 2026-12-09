@@ -298,9 +298,10 @@ struct Cli {
     ///
     /// On an apply or a preview, the answers are to this run's asks: an
     /// apply's asks about a change, which `--yes` answers in their place,
-    /// and the one ask every such run may make, for the password `sudo`
-    /// wants, `SudoAsks`. That one is answered by a line that holds its
-    /// `token` and the password, as
+    /// and the ask every such run may make, for the password `sudo`
+    /// wants, `SudoAsks`, which comes again, with a token of its own,
+    /// where `sudo` asks again after a wrong password. That one is
+    /// answered by a line that holds its `token` and the password, as
     /// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"password","password":"<the password>"}`,
     /// and refused by an `"abort"`. So beside `--preview` and beside
     /// `--yes` this flag means one thing: whoever started the worker

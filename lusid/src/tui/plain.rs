@@ -392,7 +392,18 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
         // As an epoch's ask: this log gives no password, so the run ends
         // at the ask as one that needs approval, unless a front end that
         // answers is attached to it.
-        AppUpdate::SudoAsks { prompt, .. } => Some(format!("[sudo asks] for a password: {prompt}")),
+        AppUpdate::SudoAsks {
+            prompt,
+            after_wrong_password: false,
+            ..
+        } => Some(format!("[sudo asks] for a password: {prompt}")),
+        AppUpdate::SudoAsks {
+            prompt,
+            after_wrong_password: true,
+            ..
+        } => Some(format!(
+            "[sudo asks] again, the password it was given was wrong: {prompt}"
+        )),
         AppUpdate::UnknownsAppliedOffline {
             resource_epoch,
             summary,
@@ -1906,10 +1917,20 @@ mod tests {
         let asks = AppUpdate::SudoAsks {
             token: AskToken::of([7; AskToken::BYTES]),
             prompt: "[sudo] password for me:".into(),
+            after_wrong_password: false,
         };
         assert_eq!(
             digest(&asks, &AppView::default()).as_deref(),
             Some("[sudo asks] for a password: [sudo] password for me:")
+        );
+        let again = AppUpdate::SudoAsks {
+            token: AskToken::of([8; AskToken::BYTES]),
+            prompt: "[sudo] password for me:".into(),
+            after_wrong_password: true,
+        };
+        assert_eq!(
+            digest(&again, &AppView::default()).as_deref(),
+            Some("[sudo asks] again, the password it was given was wrong: [sudo] password for me:")
         );
 
         let unanswered = RunEnding::NeedsApproval {

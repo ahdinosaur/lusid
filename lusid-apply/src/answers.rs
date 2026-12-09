@@ -758,6 +758,18 @@ fn said_by_the_lines_of(
                     token,
                     wants: Wants::Password,
                 }) if given.token == *token => {
+                    // One line is what a helper of `sudo` reads, so a
+                    // password of two would answer two asks. And `sudo`
+                    // takes a password as far as its first carriage
+                    // return, seen with sudo 1.9.16p2, and a NUL ends a
+                    // string in C: past either, `sudo` would be granted
+                    // by another text than the one the redactor holds.
+                    if given.password.expose_secret().contains(['\n', '\r', '\0']) {
+                        warn!(
+                            "a front end gave a password that holds a line end, a carriage return or a NUL, which sudo cannot be handed whole and is read as no answer"
+                        );
+                        return Some(Took::Answer(Answered::NotAnAnswer));
+                    }
                     return Some(Took::Password(Password(Secret::new(given.password))));
                 }
                 _ => debug!(
@@ -2637,7 +2649,7 @@ mod tests {
     }
 
     #[test]
-    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_and_a_line_too_long_are_no_answer_a_beat_keeps_it_and_a_password_for_another_ask_is_dropped()
+    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_a_line_too_long_and_a_password_sudo_would_cut_are_no_answer_a_beat_keeps_it_and_a_password_for_another_ask_is_dropped()
      {
         assert_eq!(
             said_at_the_password_s_ask(&no(1)),
@@ -2660,6 +2672,14 @@ mod tests {
             said_at_the_password_s_ask(&too_long),
             Some(Took::Answer(Answered::NotAnAnswer))
         );
+        // A password `sudo` would take a part of.
+        for cut in ["first\nsecond", "first\rsecond", "first\0second"] {
+            assert_eq!(
+                said_at_the_password_s_ask(&password_for(1, cut)),
+                Some(Took::Answer(Answered::NotAnAnswer)),
+                "{cut:?}"
+            );
+        }
         // And an ask about a change takes no password for its answer.
         let mut buffered = password_for(1, "x").into_bytes();
         let asked = token(1);

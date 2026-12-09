@@ -418,17 +418,44 @@ mod tests {
             .unwrap();
         let asks = reader
             .read(
-                br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:"}}}"#,
+                br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:","after_wrong_password":false}}}"#,
             )
             .unwrap()
             .expect("an event");
         assert!(matches!(
             asks.event,
-            AppUpdate::SudoAsks { prompt, .. } if prompt == "[sudo] password for me:"
+            AppUpdate::SudoAsks { prompt, after_wrong_password: false, .. }
+                if prompt == "[sudo] password for me:"
         ));
+        // The ask `sudo` makes again says that it follows a wrong
+        // password, and holds a token of its own.
+        let again = reader
+            .read(
+                br#"{"seq":2,"at":"2026-12-06T02:36:43Z","event":{"SudoAsks":{"token":"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a","prompt":"[sudo] password for me:","after_wrong_password":true}}}"#,
+            )
+            .unwrap()
+            .expect("an event");
+        assert!(matches!(
+            again.event,
+            AppUpdate::SudoAsks {
+                after_wrong_password: true,
+                ..
+            }
+        ));
+        // An ask that does not say which it is, as version 40 wrote one,
+        // is no event of this version.
+        let mut another = StreamReader::new();
+        another
+            .read(version_line(STREAM_VERSION).as_bytes())
+            .unwrap();
+        another
+            .read(
+                br#"{"seq":1,"at":"2026-12-06T02:36:43Z","event":{"SudoAsks":{"token":"a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5","prompt":"[sudo] password for me:"}}}"#,
+            )
+            .unwrap_err();
         reader
             .read(
-                br#"{"seq":2,"at":"2026-12-06T02:36:43Z","event":{"RunEnded":{"NeedsApproval":{"resource_epoch":0,"ask":"Sudo","differences":[]}}}}"#,
+                br#"{"seq":3,"at":"2026-12-06T02:36:43Z","event":{"RunEnded":{"NeedsApproval":{"resource_epoch":0,"ask":"Sudo","differences":[]}}}}"#,
             )
             .unwrap()
             .expect("an event");

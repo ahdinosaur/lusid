@@ -1,7 +1,7 @@
 //! The probes that run a program under `sudo: true`, each run whole
 //! against a stub `sudo`, the worker as the helper `sudo` asks for a
-//! password, and a run that asks its front end for that password. The
-//! stub exits as `sudo(8)` says `sudo` does, so these hold what a run
+//! password, and a run that asks its front end for that password, once
+//! more after each wrong one. The stub exits as `sudo(8)` says `sudo` does, so these hold what a run
 //! makes of an ending under `sudo`, and nothing of `sudo` itself. No test
 //! here has root, and none starts this machine's own `sudo`.
 
@@ -95,14 +95,15 @@ const PASSWORD: &str = "rehearsal-hunter2";
 ///   from the helper's stdout.
 /// - Where it reads none it runs nothing, says so and exits 1.
 /// - Where it reads a wrong one it says `Sorry, try again.` and asks again,
-///   three times at most.
+///   `tries` times at most, as its `passwd_tries` says: three on a machine
+///   whose sudoers names no other number.
 /// - Where it reads [`PASSWORD`] it grants, and keeps that for the process
 ///   that started it: a later start by the same parent asks nothing.
 ///
 /// It appends to `asked`, a line for each time it asked: what the helper
 /// wrote on its stdout, in brackets, how the helper exited, and the
 /// helper's mark. Its grants are files beside `asked`.
-fn wants_a_password(asked: &Path) -> String {
+fn wants_a_password_within(tries: u32, asked: &Path) -> String {
     format!(
         "#!/bin/sh
 [ \"$1\" = -A ] || {{ echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }}
@@ -121,7 +122,7 @@ if [ ! -e \"$granted\" ]; then
     fi
     [ \"$password\" = '{PASSWORD}' ] && break
     wrong=$((wrong + 1))
-    [ $wrong -lt 3 ] || {{ echo 'sudo: 3 incorrect password attempts' >&2; exit 1; }}
+    [ $wrong -lt {tries} ] || {{ echo \"sudo: $wrong incorrect password attempts\" >&2; exit 1; }}
     echo 'Sorry, try again.' >&2
   done
   : > \"$granted\"
@@ -130,6 +131,12 @@ exec \"$@\"
 ",
         asked = asked.display()
     )
+}
+
+/// A `sudo` that wants a password and asks for it three times at most, as
+/// [`wants_a_password_within`] has it.
+fn wants_a_password(asked: &Path) -> String {
+    wants_a_password_within(3, asked)
 }
 
 /// A `sudo` whose grant has run out by the run's second call of it: it
@@ -489,8 +496,20 @@ fn first(run: &Run, name: &str) -> Option<usize> {
 /// what the stub wrote of each time it asked its helper.
 fn where_sudo_asks(item: &str, args: &[&str], answers: &[Say]) -> (Run, String) {
     let scratch = Scratch::where_a_program_runs();
+    where_sudo_asks_within(3, &scratch, item, args, answers)
+}
+
+/// As [`where_sudo_asks`], in `scratch`, on a machine whose `sudo` asks
+/// `tries` times at most.
+fn where_sudo_asks_within(
+    tries: u32,
+    scratch: &Scratch,
+    item: &str,
+    args: &[&str],
+    answers: &[Say],
+) -> (Run, String) {
     let asked = scratch.dir.path().join("asked");
-    let sudo = wants_a_password(&asked);
+    let sudo = wants_a_password_within(tries, &asked);
     let run = run_worker_with_programs_answering(
         scratch.dir.path(),
         &format!("{PLAN}{item}"),
@@ -817,32 +836,205 @@ fn with_no_front_end_that_answers_a_run_that_sudo_asks_for_a_password_ends_as_ne
     }
 }
 
+/// Three passwords `sudo` does not take, none of them a part of another
+/// or of [`PASSWORD`].
+const WRONG: [&str; 3] = ["mistyped-hunter3", "rehearsal-hunter4", "caps-lock-HUNTER2"];
+
+/// Whether each ask of `run`, in order, says that it follows a wrong
+/// password.
+fn each_follows_a_wrong_password(run: &Run) -> Vec<bool> {
+    run.events_named(ASKS)
+        .iter()
+        .map(|ask| {
+            ask["after_wrong_password"]
+                .as_bool()
+                .expect("an ask says whether it follows a wrong password")
+        })
+        .collect()
+}
+
 #[test]
-fn a_wrong_password_ends_the_run_as_failed_with_what_sudo_said_no_operation_run_and_one_ask_in_its_stream()
+fn a_wrong_password_and_then_the_right_one_give_two_asks_the_second_of_which_says_it_follows_a_wrong_password_and_the_run_succeeds()
  {
     let (run, asked) = where_sudo_asks(
         COMMAND_INSTALL,
         &["--yes", "--answers"],
-        &[password("not-the-password")],
+        &[password(WRONG[0]), password(PASSWORD)],
     );
 
-    assert_eq!(run.code, Some(2), "{run}");
-    let error = ending_error(&run);
-    assert_eq!(error["kind"], "Environment", "{run}");
-    let message = error["message"].as_str().expect("a message");
-    for said in ["Sorry, try again.", "sudo: 1 incorrect password attempt"] {
-        assert!(message.contains(said), "{run}");
-    }
-    assert!(!message.contains("not-the-password"), "{run}");
-    assert!(!message.contains("sudo asks:"), "{run}");
-    assert_eq!(run.events_named(ASKS).len(), 1, "{run}");
-    assert_started_nothing(&run);
-    // `sudo` asked again, and was given nothing the second time.
-    assert_eq!(
-        asked,
-        format!("{}{HANDED_NOTHING}", handed("not-the-password")),
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded: Value = serde_json::from_str(SUCCEEDED_WITH_CHANGES).unwrap();
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    assert_eq!(each_follows_a_wrong_password(&run), [false, true], "{run}");
+    // Each ask is one of its own, and both stand ahead of every probe.
+    let asks = run.events_named(ASKS);
+    assert_ne!(asks[0]["token"], asks[1]["token"], "{run}");
+    assert_eq!(asks[1]["prompt"], PROMPT.trim_end(), "{run}");
+    let last_ask = run
+        .events
+        .iter()
+        .rposition(|event| event.get(ASKS).is_some())
+        .expect("an ask");
+    assert!(
+        first(&run, PROBE_STARTS).is_some_and(|probe| last_ask < probe),
         "{run}"
     );
+    // The one `sudo` was handed each password, by a helper of its own.
+    assert_eq!(
+        asked,
+        format!("{}{}", handed(WRONG[0]), handed(PASSWORD)),
+        "{run}"
+    );
+}
+
+/// The run ended as failed by its environment, exit 2, having made no
+/// probe and run no operation: the message of its error.
+fn message_of_a_run_sudo_did_not_grant(run: &Run) -> &str {
+    assert_eq!(run.code, Some(2), "{run}");
+    let error = ending_error(run);
+    assert_eq!(error["kind"], "Environment", "{run}");
+    assert_started_nothing(run);
+    error["message"].as_str().expect("a message")
+}
+
+#[test]
+fn under_a_sudo_of_three_tries_three_wrong_passwords_end_the_run_as_failed_with_no_operation_run_three_asks_in_its_stream_and_an_error_that_says_three()
+ {
+    let (run, asked) = where_sudo_asks(
+        COMMAND_INSTALL,
+        &["--yes", "--answers"],
+        &WRONG.map(password),
+    );
+
+    let message = message_of_a_run_sudo_did_not_grant(&run);
+    assert!(
+        message.contains("sudo asked for the password 3 times and granted nothing"),
+        "{run}"
+    );
+    assert!(message.contains("the password was wrong"), "{run}");
+    // What `sudo` said is there, and what the helper said is not.
+    assert!(message.contains("Sorry, try again."), "{run}");
+    assert!(!message.contains("sudo asks:"), "{run}");
+    assert_eq!(
+        each_follows_a_wrong_password(&run),
+        [false, true, true],
+        "{run}"
+    );
+    assert_eq!(asked, WRONG.map(handed).concat(), "{run}");
+}
+
+/// The number is how many passwords this run handed over, and no number
+/// the run holds for what `sudo` allows.
+#[test]
+fn under_a_sudo_of_two_tries_two_wrong_passwords_end_the_run_as_failed_with_two_asks_and_an_error_that_says_two()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let (run, asked) = where_sudo_asks_within(
+        2,
+        &scratch,
+        COMMAND_INSTALL,
+        &["--yes", "--answers"],
+        &[password(WRONG[0]), password(WRONG[1])],
+    );
+
+    let message = message_of_a_run_sudo_did_not_grant(&run);
+    assert!(
+        message.contains("sudo asked for the password 2 times and granted nothing"),
+        "{run}"
+    );
+    assert_eq!(each_follows_a_wrong_password(&run), [false, true], "{run}");
+    assert_eq!(
+        asked,
+        format!("{}{}", handed(WRONG[0]), handed(WRONG[1])),
+        "{run}"
+    );
+}
+
+/// A front end that gives a wrong password and then leaves has answered
+/// the first ask and not the second.
+#[test]
+fn a_front_end_that_leaves_after_a_wrong_password_ends_the_run_as_needing_approval_at_the_second_ask()
+ {
+    let (run, asked) = where_sudo_asks(
+        COMMAND_INSTALL,
+        &["--yes", "--answers"],
+        &[password(WRONG[0])],
+    );
+
+    assert_needs_the_password(&run);
+    assert_eq!(each_follows_a_wrong_password(&run), [false, true], "{run}");
+    assert_eq!(
+        asked,
+        format!("{}{HANDED_NOTHING}", handed(WRONG[0])),
+        "{run}"
+    );
+}
+
+/// Each helper reads one line, so a password of two lines would answer
+/// two helpers, the second with an ask nobody answered. And `sudo` takes
+/// a password as far as its first carriage return, so it would grant on
+/// a text the redactor does not hold. Each is no answer, and nothing of
+/// it reaches `sudo`, though what stands before the cut is the password.
+#[test]
+fn a_password_that_holds_a_line_end_or_a_carriage_return_is_no_answer_and_ends_the_run_as_aborted_with_nothing_handed_to_sudo()
+ {
+    for cut in ['\n', '\r'] {
+        let cut_by_sudo = format!("{PASSWORD}{cut}second-line");
+        let (run, asked) = where_sudo_asks(
+            COMMAND_INSTALL,
+            &["--yes", "--answers", "--log", "debug"],
+            &[password(&cut_by_sudo)],
+        );
+
+        assert_eq!(run.code, Some(130), "{cut:?}: {run}");
+        let aborted = json!({ "RunEnded": { "Aborted": {
+            "resource_epoch": 0,
+            "at": "SudoAsk",
+            "by": "NotAnAnswer",
+        } } });
+        assert_eq!(run.events.last(), Some(&aborted), "{cut:?}: {run}");
+        assert_eq!(run.events_named(ASKS).len(), 1, "{cut:?}: {run}");
+        assert_started_nothing(&run);
+        assert_eq!(asked, HANDED_NOTHING, "{cut:?}: {run}");
+        assert!(run.stderr.contains("holds a line end"), "{cut:?}: {run}");
+        assert!(!run.stderr.contains(PASSWORD), "{cut:?}: {run}");
+        assert!(!run.stdout.contains(PASSWORD), "{cut:?}: {run}");
+    }
+}
+
+/// A wrong password is often a letter from the right one, and is kept as
+/// the right one is: out of the stream, the record and the log, for a run
+/// that is then given the right one and for one that never is.
+#[test]
+fn no_wrong_password_is_in_the_run_s_stream_its_record_or_the_worker_s_log_at_debug() {
+    let then_right = [password(WRONG[0]), password(WRONG[1]), password(PASSWORD)];
+    let each_wrong = WRONG.map(password);
+    let cases = [
+        ("then the right one", &then_right[..], Some(0)),
+        ("each wrong", &each_wrong[..], Some(2)),
+    ];
+    for (case, answers, code) in cases {
+        let scratch = Scratch::where_a_program_runs();
+        let (run, _) = where_sudo_asks_within(
+            3,
+            &scratch,
+            COMMAND_INSTALL,
+            &["--yes", "--answers", "--log", "debug"],
+            answers,
+        );
+
+        assert_eq!(run.code, code, "{case}: {run}");
+        assert_eq!(run.events_named(ASKS).len(), 3, "{case}: {run}");
+        let record = every_record(scratch.dir.path());
+        for given in WRONG.into_iter().chain([PASSWORD]) {
+            assert!(!run.stdout.contains(given), "{case}: the stream: {run}");
+            assert!(!run.stderr.contains(given), "{case}: the log: {run}");
+            assert!(!record.contains(given), "{case}: the record: {record}");
+        }
+        // The log did run at debug, and says that `sudo` asked again.
+        assert!(run.stderr.contains("DEBUG"), "{case}: {run}");
+        assert!(run.stderr.contains("sudo asks again"), "{case}: {run}");
+    }
 }
 
 /// A no to the password's ask, and a yes, which is no password.
@@ -889,10 +1081,10 @@ fn a_cancel_ends_a_run_that_waits_on_a_password_as_aborted_and_ends_the_sudo_tha
     assert_eq!(asked, HANDED_NOTHING, "{stderr}");
 }
 
-/// A `command` under `sudo: true` whose install prints [`PASSWORD`], and
+/// A `command` under `sudo: true` whose install prints `password`, and
 /// whose text does not hold it: what a plan names itself is the plan's.
-fn command_that_prints_the_password() -> String {
-    let (first, second) = PASSWORD.split_once('-').expect("the password has a `-`");
+fn command_that_prints(password: &str) -> String {
+    let (first, second) = password.split_once('-').expect("the password has a `-`");
     COMMAND_INSTALL.replace(
         r#"install: "true""#,
         &format!(r#"install: "printf 'the password is %s-%s, as given' {first} {second}""#),
@@ -902,7 +1094,7 @@ fn command_that_prints_the_password() -> String {
 #[test]
 fn a_command_that_prints_the_password_has_redacted_in_its_place_on_the_stream() {
     let (run, _) = where_sudo_asks(
-        &command_that_prints_the_password(),
+        &command_that_prints(PASSWORD),
         &["--yes", "--answers"],
         &[password(PASSWORD)],
     );
@@ -915,6 +1107,26 @@ fn a_command_that_prints_the_password_has_redacted_in_its_place_on_the_stream() 
     );
     assert!(!printed.contains(PASSWORD), "{printed}");
     assert!(!run.stdout.contains(PASSWORD), "{run}");
+}
+
+/// The redactor holds a wrong password for the rest of the run, as it
+/// holds the right one.
+#[test]
+fn a_command_that_prints_a_wrong_password_the_run_was_given_has_redacted_in_its_place_on_the_stream()
+ {
+    let (run, _) = where_sudo_asks(
+        &command_that_prints(WRONG[0]),
+        &["--yes", "--answers"],
+        &[password(WRONG[0]), password(PASSWORD)],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let printed = printed(&run);
+    assert!(
+        printed.contains("the password is <redacted>, as given"),
+        "{printed}: {run}"
+    );
+    assert!(!run.stdout.contains(WRONG[0]), "{run}");
 }
 
 /// The worker, started as `sudo` starts the helper of the one start a run
