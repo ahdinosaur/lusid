@@ -542,7 +542,9 @@ fn left_owed_line(app: &AppView) -> Option<String> {
 /// an `[unknown]` line among them, at its key's place. Then each plan item
 /// whose `on_change` handlers would fire has a `[would fire]` line: the
 /// item's path, its operations as the plan declares them, and the atoms
-/// whose change fires them, each named as every line names one.
+/// whose change fires them, each named as every line names one. Handlers
+/// an apply before left owed are shown as owed: the line names the run
+/// that left them, and the atoms they would run for.
 ///
 /// A preview of a machine that is not booted says what an apply would
 /// leave: an atom has a `[would leave]` line after its own, or by itself
@@ -603,8 +605,12 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
             .iter()
             .map(|atom| atom_name(app, atom))
             .collect();
+        let fired_by = match &handler.owed {
+            Some(run) => format!("left owed by the run {run}, for"),
+            None => "on a change of".to_owned(),
+        };
         lines.push(format!(
-            "[would fire] {}: {}, on a change of {}{}",
+            "[would fire] {}: {}, {fired_by} {}{}",
             handler.item,
             operations_of(handler),
             atoms.join(", "),
@@ -629,6 +635,12 @@ pub(crate) fn counts(change_set: &ChangeSet) -> String {
         change_set.answers().len(),
         change_set.handlers().len(),
     )
+}
+
+/// How many plan items a change set holds the handlers of as owed.
+fn owed_handlers(change_set: &ChangeSet) -> usize {
+    let handlers = change_set.handlers().iter();
+    handlers.filter(|handler| handler.owed.is_some()).count()
 }
 
 /// What a run of a part of the plan covers, as its `[selection]` line
@@ -800,7 +812,9 @@ fn failed_probe_line(ending: &RunEnding, app: &AppView) -> Option<String> {
 ///
 /// A preview that succeeded says what it found, from its change set: its
 /// run changed nothing, which is all its final event says. Where an atom
-/// is unknown, the line counts those too.
+/// is unknown, the line counts those too. Where no atom would change and
+/// a handler is left owed, an apply has something to do, and the line
+/// says so.
 ///
 /// A failed operation names its atoms as a `[failed]` line does, by key
 /// and label, and so does a failed probe its one atom. A plan error says
@@ -810,7 +824,12 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
     match ending {
         RunEnding::Succeeded { had_changes } => match &app.change_set {
             Some(change_set) => match (change_set.count_changes(), change_set.count_unknown()) {
-                (0, 0) => "run succeeded: nothing would change".to_string(),
+                (0, 0) => match owed_handlers(change_set) {
+                    0 => "run succeeded: nothing would change".to_string(),
+                    owed => format!(
+                        "run succeeded: no atom would change, {owed} handler(s) left owed would fire"
+                    ),
+                },
                 (n, 0) => format!("run succeeded: {n} atom(s) would change"),
                 (n, unknown) => {
                     format!("run succeeded: {n} atom(s) would change, {unknown} unknown")
@@ -1708,6 +1727,52 @@ mod tests {
                 "[would change] file:/c FilePresent(/c): removed, follows a change: Group::Delete(name = web)",
                 "[would fire] web/conf: Systemd::Reload(nginx.service), on a change of file:/a FilePresent(/a), file:/c FilePresent(/c)",
             ]
+        );
+    }
+
+    /// Handlers that an apply before left owed have a `[would fire]` line
+    /// that says so, with the run that left them and the atoms they would
+    /// run for. Where no atom would change, the preview's last line says
+    /// that an apply still has them to fire.
+    #[test]
+    fn digest_change_set_shows_an_owed_handler_as_one_and_the_last_line_counts_it_where_no_atom_changes()
+     {
+        let reload = Operation::Systemd(SystemdOperation::Reload {
+            name: "nginx.service".into(),
+            user: false,
+        });
+        let change_set = ChangeSet::new(
+            vec![answer("/a", false, None)],
+            vec![FiredHandler {
+                item: "web/conf".parse().expect("a path"),
+                atoms: vec![key("/a")],
+                operations: vec![reload],
+                left_offline: vec![],
+                owed: Some("20261206-023643-123-apply".parse().expect("a run's name")),
+            }],
+        );
+        let digest_of_set = change_set.digest().to_string();
+        let view = three_leaf_view();
+
+        let lines = digest(&AppUpdate::ChangeSet(change_set.clone()), &view).unwrap();
+
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "[change set] {digest_of_set}: 0 of 1 atom(s) would change, 1 handler(s) would fire"
+                )
+                .as_str(),
+                "[would fire] web/conf: Systemd::Reload(nginx.service), left owed by the run \
+                 20261206-023643-123-apply, for file:/a FilePresent(/a)",
+            ]
+        );
+        let previewed = view
+            .update(AppUpdate::ChangeSet(change_set))
+            .expect("the fold takes a change set");
+        assert_eq!(
+            ending_line(&RunEnding::Succeeded { had_changes: false }, &previewed),
+            "run succeeded: no atom would change, 1 handler(s) left owed would fire"
         );
     }
 

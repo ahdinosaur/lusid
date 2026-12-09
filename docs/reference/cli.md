@@ -528,7 +528,8 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
   - A no at that prompt leaves the handler owed, and so does a handler that fails again.
   - An item the plan no longer gives an `on_change`, or no longer holds, is dropped, and the log says so. So taking the `on_change` out of the plan forgives what is owed.
   - A run whose [selection](#selecting-a-part-of-a-plan) leaves the item out, and a run of another plan file, carry it on as it is.
-  - `apply <machine>` on a terminal with none of the three flags, `--change-set <file>` and the MCP tool `change_set_apply` apply a change set. Such an apply fires a handler where one of its own changes does, and carries on what is owed beside that.
+  - `--change-set <file>` and the MCP tool `change_set_apply` apply a change set. A [preview](#preview) reads what is owed and its change set holds each such handler as owed, so an apply of that change set fires it. An owed handler the change set does not hold as owed stays owed, and the apply goes on.
+  - `apply <machine>` on a terminal with none of the three flags applies its preview's change set, and asks only where the preview found an atom that would change or is unknown. So it fires an owed handler where the preview found that too, and its screen shows the handler as one that fires, with no word that it is owed. With nothing else to change it applies nothing, and the handler stays owed.
   - What is owed is kept per machine and per user of the worker, and a `--local` run's is this user's. An apply after lusid was upgraded to another version of the stream cannot read the record before it: it says so, with a `[not read]` line, and what that record left owed is forgotten.
   - [A build](#the-record-of-a-build) fires nothing a build before it left owed.
 - **The run says that it was told, as it is told.** Its record holds one event for it, `RunToldToStop`, written while what the run has out still runs. The plain log has a `[told to stop]` line for it, the TUI's header reads `stopping`, and `run_events` has an entry.
@@ -595,6 +596,7 @@ run succeeded: 2 atom(s) would change
 - `follows a change` marks a prediction: the atom is in a later epoch than an atom that would change, so an apply would probe it again after that change, and may find another answer.
 - Each plan item whose handlers would fire has a `[would fire]` line: the item's [path](./plan-syntax.md#paths), its `on_change` operations, and the atoms whose change fires them, each named as on its own line.
 - An atom that would not change has no line, unless an apply would leave something of it, see below. Where nothing would change, the `[change set]` line stands alone and the final line reads `run succeeded: nothing would change`.
+- A handler that an apply before [left owed](#canceling-a-run) has a `[would fire]` line that says so, with the run that left it and the atoms it would run for, as `[would fire] motd: Command(echo reloaded), left owed by the run 20261206-023643-123-apply, for file:/srv/www/motd ...`. An apply of the change set fires it though no atom of the item changes, and an atom of a later epoch is marked `follows a change`. Where no atom would change the final line reads `run succeeded: no atom would change, 1 handler(s) left owed would fire`. The terminal UI shows such a handler as any that would fire, with no word that it is owed. A preview of a machine that is not booted reads nothing of what is owed.
 - A preview of a machine that is [not booted](./resources.md#offline) says what an apply would leave. An atom that wants what such a machine cannot be given has a `[would leave]` line, after its `[would change]` line or by itself where it would not change, as `[would leave] systemd:nginx.service ...: not started: nothing can start on a machine that is not booted`. A `[would fire]` line gives the operations an apply would run, and ends with those that are nothing to do there, after `; nothing to do on a machine that is not booted:`. It reads `no operation` where the item has no other.
 - An atom that is unknown has an `[unknown]` line, at its key's place among the `[would change]` lines. The `[change set]` line and the final line then count those atoms too:
 
@@ -1601,7 +1603,7 @@ An apply of a plan whose item has lost its `on_change` drops what it carried in 
 An apply that cannot read the record before it carries nothing in, and says so in the `[carried in]` line's place:
 
 ```
-[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 41, and this worker reads version 42. Nothing is carried in from it, and what it left owed is forgotten
+[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 42, and this worker reads version 43. Nothing is carried in from it, and what it left owed is forgotten
 ```
 
 - `[carried in]` names each item whose handlers are owed, with the run that left it, and the plan file of one that another plan file's run left. An apply that carried nothing in has no such line.

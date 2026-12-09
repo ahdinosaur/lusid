@@ -2420,34 +2420,129 @@ fn an_apply_with_no_yes_asks_before_it_fires_an_owed_handler_and_a_no_leaves_it_
     assert_eq!(approved.events.last(), Some(&succeeded(true)), "{approved}");
 }
 
-/// An apply held to a change set fires no handler the apply before left
-/// owed: no preview showed it, so the change set does not hold it. It
-/// says what it carried in, runs nothing for it and leaves it owed, and
-/// the next apply under `--yes` carries it in from that run's record and
-/// fires it.
+/// The change set `preview` sent, written to a file in `scratch`. Returns
+/// the file's path.
+fn change_set_file(scratch: &Scratch, preview: &Run) -> String {
+    let path = scratch.dir.path().join("change-set.json");
+    let found = preview.events_named("ChangeSet")[0].to_string();
+    fs::write(&path, found).expect("write the change set");
+    path.to_str().expect("a scratch path is UTF-8").to_owned()
+}
+
+/// The handlers the change set of `preview` holds.
+fn handlers_held(preview: &Run) -> Value {
+    preview.events_named("ChangeSet")[0]["handlers"].clone()
+}
+
+/// A preview reads what the newest apply left owed, as an apply does. Its
+/// change set names the handler as owed, with the run that left it and
+/// the atoms it would run for, though no atom would change. The preview
+/// carries nothing: it writes no line of it, and its record leaves
+/// nothing owed for a later run to read. A parse reads no record.
 #[test]
-fn an_apply_held_to_a_change_set_carries_what_is_owed_on_and_the_apply_under_yes_after_it_fires_it()
-{
+fn a_preview_after_a_run_stopped_between_a_change_and_its_handler_names_the_handler_as_owed_in_its_change_set_and_carries_nothing()
+ {
     let scratch = Scratch::new();
     let first = stopped_between_a_change_and_its_handlers(&scratch);
     let plan = three_operations_plan(&scratch.target(), "true");
+
     let preview = scratch.preview(&plan);
-    // A preview and a parse read no record, and say nothing of it.
+
+    let change_set = &preview.events_named("ChangeSet")[0];
+    assert_eq!(
+        change_set["answers"][0]["answer"],
+        json!({ "NoChange": {} }),
+        "{preview}"
+    );
+    let held = handlers_held(&preview);
+    assert_eq!(held.as_array().map(Vec::len), Some(1), "{preview}");
+    assert_eq!(held[0]["item"], "made", "{preview}");
+    assert_eq!(held[0]["owed"], first.as_str(), "{preview}");
+    assert_eq!(held[0]["atoms"], json!([made_key(&scratch)]), "{preview}");
+    assert_eq!(
+        held[0]["operations"].as_array().map(Vec::len),
+        Some(2),
+        "{preview}"
+    );
+    assert_eq!(preview.events.last(), Some(&succeeded(false)), "{preview}");
+    assert_eq!(scratch.target_holds(), ["made"], "{preview}");
     let parse = scratch.run(&plan, &["--parse-only"]);
     assert_eq!(parse.code, Some(0), "{parse}");
-    for reads_nothing in [&preview, &parse] {
-        let said = reads_nothing.events_named("HandlersCarriedIn");
-        assert!(said.is_empty(), "{reads_nothing}");
+    for carries_nothing in [&preview, &parse] {
+        let said = carries_nothing.events_named("HandlersCarriedIn");
+        assert!(said.is_empty(), "{carries_nothing}");
     }
-    let change_set = scratch.dir.path().join("change-set.json");
-    let found = preview.events_named("ChangeSet")[0].to_string();
-    fs::write(&change_set, found).expect("write the change set");
+    // The newest record is the parse's, and the one before it the
+    // preview's.
+    let mut kept = records(scratch.dir.path());
+    kept.pop();
+    let (_, record) = kept.pop().expect("the preview's record");
+    assert_eq!(left_owed(&record), [] as [&str; 0], "{record}");
+}
 
-    let path = change_set.to_str().expect("a scratch path is UTF-8");
-    let held = scratch.run(&plan, &["--change-set", path]);
+/// An apply held to a change set that holds a handler as owed fires it,
+/// with no atom changed and nothing asked: it carried the handler in from
+/// the stopped run's record, past the preview's. The handler runs once,
+/// the item is settled, and nothing is owed after.
+#[test]
+fn an_apply_of_a_change_set_that_holds_a_handler_as_owed_runs_the_handler_once_and_leaves_nothing_owed()
+ {
+    let scratch = Scratch::new();
+    let first = stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let path = change_set_file(&scratch, &scratch.preview(&plan));
+
+    let held = scratch.run(&plan, &["--change-set", &path]);
 
     assert_eq!(held.code, Some(0), "{held}");
     assert_eq!(carried_in(&held)["items"], made_left_by(&first), "{held}");
+    // The two handlers, each once, and no operation of a change.
+    assert_eq!(operations_started(&held), 2, "{held}");
+    assert!(held.events_named(AT_THE_ASK).is_empty(), "{held}");
+    assert_eq!(
+        items_named(&held.events, "HandlersSettled"),
+        [json!(["made"])],
+        "{held}"
+    );
+    assert_eq!(held.events.last(), Some(&succeeded(true)), "{held}");
+    assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{held}");
+    assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
+
+    // Nothing is owed, so a preview holds no handler and an apply runs
+    // none.
+    assert_eq!(handlers_held(&scratch.preview(&plan)), json!([]));
+    let after = scratch.run(&plan, &["--yes"]);
+    assert_eq!(operations_started(&after), 0, "{after}");
+    assert_eq!(carried_in(&after)["items"], json!([]), "{after}");
+}
+
+/// An apply held to a change set that does not hold an owed handler has
+/// no approval for it. Every atom is as approved, so the run fires
+/// nothing, goes on and ends as succeeded with no change. The handler
+/// stays owed, and the next apply under `--yes` fires it. Leaving a
+/// handler unfired does nothing that was not approved, so the run does
+/// not stop as not as approved.
+#[test]
+fn an_apply_held_to_a_change_set_that_does_not_hold_an_owed_handler_leaves_it_owed_and_ends_as_succeeded()
+ {
+    let scratch = Scratch::new();
+    let plan = three_operations_plan(&scratch.target(), "true");
+    // A preview of a machine that is as wanted: nothing owed, no change.
+    scratch.apply(&plan);
+    let preview = scratch.preview(&plan);
+    assert_eq!(handlers_held(&preview), json!([]), "{preview}");
+    let path = change_set_file(&scratch, &preview);
+    // Then the file is taken away by hand, and an apply that makes it
+    // again is stopped before its handlers.
+    for made in ["made", "one", "two"] {
+        fs::remove_file(scratch.target().join(made)).expect("remove the file");
+    }
+    let stopped = stopped_between_a_change_and_its_handlers(&scratch);
+
+    let held = scratch.run(&plan, &["--change-set", &path]);
+
+    assert_eq!(held.code, Some(0), "{held}");
+    assert_eq!(carried_in(&held)["items"], made_left_by(&stopped), "{held}");
     assert_eq!(operations_started(&held), 0, "{held}");
     assert_eq!(held.events.last(), Some(&succeeded(false)), "{held}");
     assert_eq!(scratch.target_holds(), ["made"], "{held}");
@@ -2456,8 +2551,93 @@ fn an_apply_held_to_a_change_set_carries_what_is_owed_on_and_the_apply_under_yes
     let after = scratch.run(&plan, &["--yes"]);
 
     assert_eq!(after.code, Some(0), "{after}");
-    assert_eq!(carried_in(&after)["items"], made_left_by(&first), "{after}");
+    assert_eq!(
+        carried_in(&after)["items"],
+        made_left_by(&stopped),
+        "{after}"
+    );
     assert_eq!(scratch.target_holds(), ["made", "one", "two"], "{after}");
+}
+
+/// An apply held to a change set drops what is owed for an item the plan
+/// gives no handlers to fire now, and says so, as any apply does: a drop
+/// runs nothing, so it needs no approval.
+#[test]
+fn an_apply_held_to_a_change_set_drops_what_is_owed_for_an_item_with_no_on_change_now() {
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = made_with_no_handler_plan(&scratch.target());
+    let path = change_set_file(&scratch, &scratch.preview(&plan));
+
+    let held = scratch.run(&plan, &["--change-set", &path]);
+
+    assert_eq!(held.code, Some(0), "{held}");
+    assert_eq!(
+        items_named(&held.events, "HandlersDropped"),
+        [json!([{ "item": "made", "why": "NoOnChange" }])],
+        "{held}"
+    );
+    assert_eq!(operations_started(&held), 0, "{held}");
+    assert_eq!(left_owed(&newest_record(&scratch)), [] as [&str; 0]);
+}
+
+/// A change set's digest covers the mark of an owed handler, and the mark
+/// is the same from one preview to the next: two previews of one machine
+/// with one thing owed give one digest, and a preview of the same machine
+/// once nothing is owed gives another.
+#[test]
+fn two_previews_of_one_machine_with_one_handler_owed_give_one_digest_and_another_once_nothing_is_owed()
+ {
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let digest = |preview: &Run| preview.events_named("ChangeSet")[0]["digest"].clone();
+
+    let one = scratch.preview(&plan);
+    let other = scratch.preview(&plan);
+
+    assert_eq!(digest(&one), digest(&other), "{one}\n{other}");
+    assert_eq!(handlers_held(&one), handlers_held(&other));
+
+    scratch.apply(&plan);
+    let settled = scratch.preview(&plan);
+    assert_ne!(digest(&one), digest(&settled), "{settled}");
+}
+
+/// A change set that marks a handler which a run in between settled fires
+/// nothing for the mark: an apply fires only what it carried in.
+#[test]
+fn an_apply_of_a_change_set_whose_owed_handler_a_run_in_between_settled_fires_nothing_for_the_mark()
+{
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+    let path = change_set_file(&scratch, &scratch.preview(&plan));
+    scratch.apply(&plan);
+    for fired in ["one", "two"] {
+        fs::remove_file(scratch.target().join(fired)).expect("remove the file");
+    }
+
+    let held = scratch.run(&plan, &["--change-set", &path]);
+
+    assert_eq!(held.code, Some(0), "{held}");
+    assert_eq!(operations_started(&held), 0, "{held}");
+    assert_eq!(held.events.last(), Some(&succeeded(false)), "{held}");
+    assert_eq!(scratch.target_holds(), ["made"], "{held}");
+}
+
+/// A preview told its machine is not booted reads no record, as an apply
+/// told so reads none: its change set holds no owed handler.
+#[test]
+fn a_preview_told_offline_reads_no_record_and_its_change_set_holds_no_owed_handler() {
+    let scratch = Scratch::new();
+    stopped_between_a_change_and_its_handlers(&scratch);
+    let plan = three_operations_plan(&scratch.target(), "true");
+
+    let offline = scratch.run(&plan, &["--offline", "--preview"]);
+
+    assert_eq!(offline.code, Some(0), "{offline}");
+    assert_eq!(handlers_held(&offline), json!([]), "{offline}");
 }
 
 /// Where an approved change of an apply held to a change set fires the
@@ -2471,13 +2651,9 @@ fn an_apply_held_to_a_change_set_whose_own_change_fires_an_owed_handler_settles_
     // the item's handlers.
     fs::remove_file(scratch.target().join("made")).expect("remove the file");
     let plan = three_operations_plan(&scratch.target(), "true");
-    let preview = scratch.preview(&plan);
-    let change_set = scratch.dir.path().join("change-set.json");
-    let found = preview.events_named("ChangeSet")[0].to_string();
-    fs::write(&change_set, found).expect("write the change set");
+    let path = change_set_file(&scratch, &scratch.preview(&plan));
 
-    let path = change_set.to_str().expect("a scratch path is UTF-8");
-    let held = scratch.run(&plan, &["--change-set", path]);
+    let held = scratch.run(&plan, &["--change-set", &path]);
 
     assert_eq!(held.code, Some(0), "{held}");
     assert_eq!(carried_in(&held)["items"], made_left_by(&first), "{held}");

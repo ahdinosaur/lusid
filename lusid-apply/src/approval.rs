@@ -189,6 +189,10 @@ impl Approved {
     /// and that did not change is one whose predicted change was not
     /// needed ([`difference`](Self::difference)), and fires nothing: the
     /// handlers fire for the others with the operations approved.
+    ///
+    /// Handlers the change set holds as owed, and that the run carried
+    /// in, are held for every atom: the mark approves the item's handlers
+    /// whole, since they fire whichever atoms changed.
     pub(crate) fn holds_for(&self, fired: &FiredHandler, atom: &AtomKey) -> bool {
         debug_assert!(
             fired.atoms.contains(atom),
@@ -196,11 +200,25 @@ impl Approved {
             fired.item,
         );
         let approved = self.handlers.get(&fired.item);
+        debug_assert!(
+            fired.owed.is_none() || approved.is_some_and(|approved| approved.owed.is_some()),
+            "a run held to a change set has due as carried in only what the change set holds as owed",
+        );
         approved.is_some_and(|approved| {
+            let owed = fired.owed.is_some();
             written_alike(&approved.operations, &fired.operations)
                 && written_alike(&approved.left_offline, &fired.left_offline)
-                && approved.atoms.contains(atom)
+                && (owed || approved.atoms.contains(atom))
         })
+    }
+
+    /// Whether the change set holds the handlers of `item` as owed: its
+    /// preview found them left owed by an apply before it, and showed
+    /// them so. The operations it holds for an item are the plan's
+    /// ([`Approved::of`]).
+    pub(crate) fn holds_as_owed(&self, item: &PlanPath) -> bool {
+        let held = self.handlers.get(item);
+        held.is_some_and(|held| held.owed.is_some())
     }
 }
 

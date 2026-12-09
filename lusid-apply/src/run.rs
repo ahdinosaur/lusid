@@ -46,20 +46,27 @@
 //!   of a run that stops at any point between the two says what the run
 //!   leaves owed. On a machine that is not booted, an item whose every
 //!   handler is nothing to do there is never owed.
-//! - **What is carried in.** An apply that asks, or runs under `--yes`,
-//!   is handed ([`Writes::Asked`]) the items of its plan file whose handlers the apply before
-//!   left owed, each by its path. The core matches each to the plan as it
-//!   is now. An item the plan gives handlers, of which the run covers an
-//!   atom, has them due in the on-change phase of its last epoch the run
-//!   covers, as a change would have them: once, with what this run's own
-//!   changes fire, behind that epoch's ask, which shows them as owed.
-//!   Where no atom of the item changed, their operations run for the
-//!   atoms of the item the run covers. An item the plan gives no handlers
-//!   to fire is dropped, and the run says so
-//!   ([`AppUpdate::HandlersDropped`]). One of which the run covers no
-//!   atom is carried on, with nothing said. A run held to a change set
-//!   fires none of them and drops none: each is carried on, and settled
-//!   where one of the run's own approved changes fires it.
+//! - **What is carried in.** A run on a machine that is booted is handed
+//!   ([`Run::start`]) the items of its plan file whose handlers the apply
+//!   before left owed, each by its path. The core matches each to the
+//!   plan as it is now. An item the plan gives handlers, of which the run
+//!   covers an atom, has them due in the on-change phase of its last
+//!   epoch the run covers, as a change would have them: once, with what
+//!   this run's own changes fire, behind that epoch's approval. Where no
+//!   atom of the item changed, their operations run for the atoms of the
+//!   item the run covers. An item the plan gives no handlers to fire is
+//!   dropped, and an apply says so ([`AppUpdate::HandlersDropped`]). One
+//!   of which the run covers no atom is carried on, with nothing said.
+//!   - An apply with no change set shows them as owed in that epoch's
+//!     ask.
+//!   - A preview fires nothing and drops nothing: its change set holds
+//!     each as owed ([`FiredHandler::owed`]), and each counts as a change
+//!     for the atoms of the epochs after it.
+//!   - An apply held to a change set fires those the change set holds as
+//!     owed, and that mark approves the item's handlers whole, whichever
+//!     atoms fire them. One the change set does not hold so is carried
+//!     on: the run goes on, and the item is settled only where one of the
+//!     run's own approved changes fires it.
 //! - **A failure.** The first probe or operation that fails ends the run.
 //!   The text of an operation's failure goes into its events through the
 //!   run's redactor ([`message_for_stream`]).
@@ -157,12 +164,7 @@ pub(crate) enum Writes {
     /// An apply with no change set: the changes of each epoch are asked
     /// about, and made before the next epoch is probed. A yes to an ask
     /// approves what that ask showed.
-    ///
-    /// `carried` are the items of the run's plan file whose handlers the
-    /// apply before left owed, which an apply on a machine that is booted
-    /// read as it began, and none on any other machine. The run matches
-    /// each to the plan as it starts, and holds none after.
-    Asked { carried: Vec<Carried> },
+    Asked,
 
     /// An apply held to a change set, which approved its changes before
     /// it began: an epoch found as the change set holds it is applied with
@@ -382,6 +384,19 @@ impl RunsFor {
 /// An operation, or a subtree of them, with what it runs for.
 type Attributed<T> = (RunsFor, T);
 
+/// A plan as a run is given it: read, and its atoms ordered.
+pub(crate) struct Planned {
+    /// The tree of atoms, in which a key names one atom.
+    pub(crate) tree: PlanTree<Atom>,
+    /// The atoms in their resource epochs, each with its arena index in
+    /// `tree`.
+    pub(crate) epochs: Vec<Vec<(usize, Resource)>>,
+    /// For each atom that requires another, the atoms it requires
+    /// directly, each by its arena index: the edges `epochs` was ordered
+    /// by.
+    pub(crate) requires: HashMap<usize, BTreeSet<usize>>,
+}
+
 /// One run of a planned tree, and where it stands.
 pub(crate) struct Run {
     /// The tree of atoms, by arena index.
@@ -416,18 +431,17 @@ pub(crate) struct Run {
     owed: BTreeSet<usize>,
     /// The branches whose handlers the run carried in and has due, each
     /// with the run that left them owed: those of the plan's items that
-    /// have handlers and an atom the run covers. An apply that asks is
-    /// handed them, and every other run holds none.
+    /// have handlers and an atom the run covers, and in a run held to a
+    /// change set those of them the change set holds as owed.
     carried_in: BTreeMap<usize, RunName>,
-    /// Whether the run has asked for an operation of a handler it carried
-    /// in, or has one queued. It is read at the run's good end alone, by
-    /// when each has run.
-    fired_owed: bool,
     /// The atoms a handler the run carried in runs for though none of
     /// them changed: no change of theirs was applied, so none is said to
     /// have failed where the handler does.
     fired_unchanged: BTreeSet<usize>,
-    /// Whether an atom was found to change, in an epoch already diffed.
+    /// Whether the run found something to do, in an epoch already diffed:
+    /// an atom to change, or a handler it carried in that is due. An apply
+    /// that reaches its good end has done it, and to a preview an atom of
+    /// a later epoch follows it.
     found_changes: bool,
     /// The atoms whose change an ask approved in a run held to a change
     /// set: the preview could not probe them. A yes to that ask covers the
@@ -501,18 +515,17 @@ struct OperationQueue {
 }
 
 impl Run {
-    /// A run of `tree`, in which a key names one atom, and whose atoms
-    /// `epochs` orders, each atom with its arena index in `tree`.
-    /// `requires` holds, for each atom that requires another, the atoms it
-    /// requires directly, each by its arena index: the edges `epochs` was
-    /// ordered by. `cover` is the part of the plan the run covers, and
+    /// A run of `planned`. `cover` is the part of the plan the run covers, and
     /// `None` for the whole plan: an atom it leaves out is dropped from
     /// its epoch, which keeps its number. `writes` says whether it is an
     /// apply or a preview. `redactor` is the run's, which the text of an
     /// operation's failure goes through before it is in an event.
     /// `machine` is whether the machine is booted, as the worker was told.
-    /// An apply that asks matches what it carried in to the plan
-    /// ([`Writes::Asked`]).
+    /// `owed` are the items of the run's plan file whose handlers the
+    /// apply before left owed, which an apply or a preview on a machine
+    /// that is booted read as it began, and none on any other machine.
+    /// The run matches each to the plan as it starts
+    /// ([`Run::match_carried`]), and holds none after.
     /// Returns the run at its start and the effects that open it: what the
     /// run covers, where that is a part of the plan, the items it carried
     /// in and drops, then the first epoch's probes.
@@ -521,19 +534,22 @@ impl Run {
     /// applied there ends as it starts, with no other effect: an apply
     /// and a preview alike, before any probe.
     pub(crate) fn start<F>(
-        tree: PlanTree<Atom>,
-        mut epochs: Vec<Vec<(usize, Resource)>>,
-        requires: HashMap<usize, BTreeSet<usize>>,
+        planned: Planned,
         cover: Option<Selected>,
         writes: Writes,
+        owed: Vec<Carried>,
         redactor: Redactor,
         machine: Machine,
     ) -> (Self, Vec<Effect<F>>) {
         debug_assert!(
-            machine == Machine::Live
-                || !matches!(&writes, Writes::Asked { carried } if !carried.is_empty()),
-            "only an apply on a machine that is booted carries anything in",
+            machine == Machine::Live || owed.is_empty(),
+            "only a run on a machine that is booted is handed what is owed",
         );
+        let Planned {
+            tree,
+            mut epochs,
+            requires,
+        } = planned;
         let tree: PlanFlatTree<Atom> = tree.into();
         debug_assert!(
             epochs
@@ -570,7 +586,6 @@ impl Run {
             changed_atoms_by_branch: HashMap::new(),
             owed: BTreeSet::new(),
             carried_in: BTreeMap::new(),
-            fired_owed: false,
             fired_unchanged: BTreeSet::new(),
             found_changes: false,
             asked: BTreeSet::new(),
@@ -597,33 +612,41 @@ impl Run {
             let covered = run.covered(cover);
             effects.push(Effect::Emit(AppUpdate::RunCovers { covered }));
         }
-        if let Writes::Asked { carried } = &mut run.writes {
-            let carried = std::mem::take(carried);
-            run.match_carried(carried, &mut effects);
-        }
+        run.match_carried(owed, &mut effects);
         run.begin_epoch(0, &mut effects);
         run.debug_assert_end_is_said(false, &effects);
         (run, effects)
     }
 
-    /// Match what the run carried in to the plan as it is: each item by
-    /// its path. An item whose handlers the run can fire is owed in this
-    /// run from here, and due in its last epoch. One the plan gives no
-    /// handlers to fire is dropped, and the stream says so. One of which
-    /// the run covers no atom is carried on as it is.
+    /// Match what the run was handed as owed to the plan as it is: each
+    /// item by its path. An item whose handlers the run can fire is owed
+    /// in this run from here, and due in its last epoch. One the plan
+    /// gives no handlers to fire is dropped, and an apply's stream says
+    /// so. One of which the run covers no atom is carried on as it is.
+    ///
+    /// A run held to a change set has due those the change set holds as
+    /// owed alone: no approval covers any other, which is carried on. A
+    /// preview drops nothing, since it carries nothing: the apply after it
+    /// is handed the same, and says what it drops.
     fn match_carried<F>(&mut self, carried: Vec<Carried>, effects: &mut Vec<Effect<F>>) {
         let mut dropped = Vec::new();
         for Carried { item, run } in carried {
             match self.carried_to(&item) {
                 CarriedTo::Due { branch } => {
-                    self.owed.insert(branch);
-                    self.carried_in.insert(branch, run);
+                    let approved = match &self.writes {
+                        Writes::Asked | Writes::Off => true,
+                        Writes::Approved { approved } => approved.holds_as_owed(&item),
+                    };
+                    if approved {
+                        self.owed.insert(branch);
+                        self.carried_in.insert(branch, run);
+                    }
                 }
                 CarriedTo::Dropped(why) => dropped.push(Dropped { item, why }),
                 CarriedTo::NotCovered => {}
             }
         }
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !matches!(self.writes, Writes::Off) {
             effects.push(Effect::Emit(AppUpdate::HandlersDropped { items: dropped }));
         }
     }
@@ -663,12 +686,14 @@ impl Run {
     /// epoch, fire though no atom of their item changed: each runs for the
     /// atoms of its item that the run covers. A branch under which an atom
     /// did change fires for those atoms, as it would with nothing carried
-    /// in.
+    /// in. Either way the run has found something to do.
     fn fire_carried_in(&mut self, resource_epoch: usize) {
         for &branch in self.carried_in.keys() {
-            if self.latest_epoch_by_branch.get(&branch) != Some(&resource_epoch)
-                || self.changed_atoms_by_branch.contains_key(&branch)
-            {
+            if self.latest_epoch_by_branch.get(&branch) != Some(&resource_epoch) {
+                continue;
+            }
+            self.found_changes = true;
+            if self.changed_atoms_by_branch.contains_key(&branch) {
                 continue;
             }
             // Every atom of the branch that the run covers is in an epoch
@@ -1060,9 +1085,7 @@ impl Run {
     fn begin_epoch<F>(&mut self, resource_epoch: usize, effects: &mut Vec<Effect<F>>) {
         let Some(atoms) = self.epochs.get_mut(resource_epoch).map(std::mem::take) else {
             let had_changes = match self.writes {
-                Writes::Asked { .. } | Writes::Approved { .. } => {
-                    self.found_changes || self.fired_owed
-                }
+                Writes::Asked | Writes::Approved { .. } => self.found_changes,
                 Writes::Off => {
                     effects.push(Effect::Emit(AppUpdate::ChangeSet(self.take_change_set())));
                     false
@@ -1116,7 +1139,8 @@ impl Run {
     ) {
         let atoms_total = atoms.len();
         // Whether an apply would probe this epoch after a change it made:
-        // an atom of an earlier epoch changes.
+        // an atom of an earlier epoch changes, or a handler that is owed
+        // fires in one.
         let follows_a_change = self.found_changes;
         let mut epoch_changes = false;
         let mut changes: Vec<Attributed<PlanTree<Operation>>> = Vec::new();
@@ -1153,7 +1177,7 @@ impl Run {
             }));
 
             match &self.writes {
-                Writes::Asked { .. } => {}
+                Writes::Asked => {}
                 Writes::Approved { approved, .. } => {
                     if let Some(difference) = approved.difference(&key, change.as_ref()) {
                         if let Difference::WasUnknown {} = difference {
@@ -1331,7 +1355,7 @@ impl Run {
                 return;
             }
 
-            Writes::Asked { .. } => {}
+            Writes::Asked => {}
         }
         let handlers: Vec<FiredHandler> = self
             .due_handlers(resource_epoch)
@@ -1643,7 +1667,6 @@ impl Run {
                 Ok(PlanFlatTreeNode::Branch { meta, .. }) => &meta.handlers,
                 _ => unreachable!("`latest_epoch_by_branch` holds branches with handlers alone"),
             };
-            let carried_in = self.carried_in.contains_key(branch);
             for handler in handlers {
                 if self.is_nothing_to_do(handler) {
                     if !left.iter().any(|held| written_alike(held, handler)) {
@@ -1651,7 +1674,6 @@ impl Run {
                     }
                     continue;
                 }
-                self.fired_owed |= carried_in;
                 due.push((
                     RunsFor {
                         atoms: trigger_atoms.clone(),
@@ -1669,8 +1691,9 @@ impl Run {
 
     /// The change set of a preview whose every epoch is diffed: the answer
     /// kept for each atom, and the handlers of every branch under which an
-    /// atom would change. An apply fires those handlers in each branch's
-    /// last epoch, and no others, where the machine is as it was probed.
+    /// atom would change or whose handlers are owed, those marked as owed.
+    /// An apply fires those handlers in each branch's last epoch, and no
+    /// others, where the machine is as it was probed.
     /// The change set of a run that covers a part of the plan holds the
     /// names of its selection.
     fn take_change_set(&mut self) -> ChangeSet {
@@ -1959,11 +1982,9 @@ mod tests {
     /// Why an operation failed, as a test's driver says it: a message alone.
     type Failure = &'static str;
 
-    /// An apply with no change set that carried nothing in.
+    /// An apply with no change set.
     fn asks() -> Writes {
-        Writes::Asked {
-            carried: Vec::new(),
-        }
+        Writes::Asked
     }
 
     /// [`Run::start`], for a run with no secret to redact.
@@ -1975,11 +1996,14 @@ mod tests {
         writes: Writes,
     ) -> (Run, Vec<Effect<Failure>>) {
         Run::start(
-            tree,
-            epochs,
-            requires,
+            Planned {
+                tree,
+                epochs,
+                requires,
+            },
             cover,
             writes,
+            Vec::new(),
             Redactor::empty(),
             Machine::Live,
         )
@@ -2069,11 +2093,14 @@ mod tests {
             vec![(6, file("/c"))],
         ];
         Run::start(
-            atoms(tree),
-            epochs,
-            requires(&[(6, 2)]),
+            Planned {
+                tree: atoms(tree),
+                epochs,
+                requires: requires(&[(6, 2)]),
+            },
             None,
             writes,
+            Vec::new(),
             redactor,
             Machine::Live,
         )
@@ -2290,8 +2317,14 @@ mod tests {
                 });
                 let fired = change_set.handlers().iter().map(|fired| {
                     let atoms: Vec<String> = fired.atoms.iter().map(AtomKey::to_string).collect();
+                    // Said only of handlers the change set holds as owed.
+                    let owed = if fired.owed.is_some() {
+                        ", as owed"
+                    } else {
+                        ""
+                    };
                     format!(
-                        "{} fires {} operations for {}",
+                        "{} fires {} operations for {}{owed}",
                         fired.item,
                         fired.operations.len(),
                         atoms.join(", ")
@@ -3127,13 +3160,14 @@ mod tests {
         let tree = plain_branch(vec![item("conf", vec![handler_op()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
         Run::start(
-            atoms(tree),
-            epochs,
-            requires(&[(3, 2)]),
-            None,
-            Writes::Asked {
-                carried: carried(&["conf"]),
+            Planned {
+                tree: atoms(tree),
+                epochs,
+                requires: requires(&[(3, 2)]),
             },
+            None,
+            Writes::Asked,
+            carried(&["conf"]),
             Redactor::empty(),
             Machine::Live,
         )
@@ -3299,13 +3333,14 @@ mod tests {
         ]);
         let epochs = vec![vec![(2, file("/a"))]];
         let (mut run, opening) = Run::start(
-            atoms(tree),
-            epochs,
-            requires(&[]),
-            None,
-            Writes::Asked {
-                carried: carried(&["gone", "plain", "empty"]),
+            Planned {
+                tree: atoms(tree),
+                epochs,
+                requires: requires(&[]),
             },
+            None,
+            Writes::Asked,
+            carried(&["gone", "plain", "empty"]),
             Redactor::empty(),
             Machine::Live,
         );
@@ -3342,13 +3377,14 @@ mod tests {
         let cover = select(&tree, &requires, &names).expect("the name names an atom");
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
         let run = Run::start(
-            tree,
-            epochs,
-            requires,
-            Some(cover),
-            Writes::Asked {
-                carried: carried(&["conf"]),
+            Planned {
+                tree,
+                epochs,
+                requires,
             },
+            Some(cover),
+            Writes::Asked,
+            carried(&["conf"]),
             Redactor::empty(),
             Machine::Live,
         );
@@ -3379,13 +3415,14 @@ mod tests {
             vec![(6, file("/c"))],
         ];
         let run = Run::start(
-            handlers_tree(),
-            epochs,
-            requires(&[(6, 2)]),
-            Some(part_of_two_epochs(&["b"])),
-            Writes::Asked {
-                carried: carried(&["a"]),
+            Planned {
+                tree: handlers_tree(),
+                epochs,
+                requires: requires(&[(6, 2)]),
             },
+            Some(part_of_two_epochs(&["b"])),
+            Writes::Asked,
+            carried(&["a"]),
             Redactor::empty(),
             Machine::Live,
         );
@@ -3403,6 +3440,187 @@ mod tests {
                 "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/b)",
                 "-> end: succeeded, with no change",
             ],
+        );
+    }
+
+    /// The item `conf`, with a handler and the file `/a`, and the item
+    /// `c`, whose file `/c` requires `/a` and so is in the epoch after.
+    /// In the arena `/a` is 2 and `/c` is 4.
+    fn conf_then_c_tree() -> PlanTree<Atom> {
+        atoms(plain_branch(vec![
+            item("conf", vec![handler_op()], &["/a"]),
+            item("c", vec![], &["/c"]),
+        ]))
+    }
+
+    /// A run of [`conf_then_c_tree`], handed `owed`.
+    fn conf_then_c(writes: Writes, owed: &[&str]) -> (Run, Vec<Effect<Failure>>) {
+        Run::start(
+            Planned {
+                tree: conf_then_c_tree(),
+                epochs: vec![vec![(2, file("/a"))], vec![(4, file("/c"))]],
+                requires: requires(&[(4, 2)]),
+            },
+            None,
+            writes,
+            carried(owed),
+            Redactor::empty(),
+            Machine::Live,
+        )
+    }
+
+    /// The change set of a preview of [`conf_then_c`] that finds each
+    /// file there, handed `owed`.
+    fn conf_then_c_previewed(owed: &[&str]) -> ChangeSet {
+        let preview = conf_then_c(Writes::Off, owed);
+        change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, present())))
+    }
+
+    /// [`conf_then_c`], as an apply held to `change_set`.
+    fn conf_then_c_held_to(change_set: &ChangeSet, owed: &[&str]) -> (Run, Vec<Effect<Failure>>) {
+        let approved = Approved::of(change_set, &conf_then_c_tree(), None)
+            .expect("the change set is of this plan");
+        conf_then_c(held_to(approved), owed)
+    }
+
+    /// What `effects` say of handlers, the operations they ask for and
+    /// how the run ended.
+    fn handlers_and_end(effects: &[Effect<Failure>]) -> Vec<String> {
+        let said = told(effects).into_iter();
+        said.filter(|line| {
+            ["Handlers", "-> run", "-> end"]
+                .iter()
+                .any(|start| line.starts_with(start))
+        })
+        .collect()
+    }
+
+    /// A preview handed a handler as owed holds it in its change set,
+    /// marked as owed, for the atoms of its item, though none would
+    /// change. It would fire in the item's last epoch, so an atom of a
+    /// later epoch is answered as a prediction. A preview carries nothing:
+    /// it drops no item the plan no longer holds, and says nothing of one.
+    #[test]
+    fn a_preview_holds_an_owed_handler_in_its_change_set_as_owed_and_what_follows_it_is_a_prediction()
+     {
+        let preview = conf_then_c(Writes::Off, &["conf", "gone"]);
+
+        let effects = stepped_to_its_end(preview, |atom| probed(atom, present()));
+
+        let said = told(&effects);
+        assert!(
+            !said.iter().any(|line| line.starts_with("Handlers")),
+            "{said:?}"
+        );
+        assert_eq!(
+            said[said.len() - 2..],
+            [
+                "ChangeSet: file:/a stands; file:/c stands, after an earlier change; \
+                 conf fires 1 operations for file:/a, as owed",
+                "-> end: succeeded, with no change",
+            ],
+        );
+        let change_set = change_set_of(&effects);
+        let owed = change_set.handlers()[0].owed.as_ref();
+        assert_eq!(owed.map(ToString::to_string).as_deref(), Some(LEFT_BY));
+        // With nothing owed the same machine gives another change set.
+        assert_ne!(
+            change_set.digest(),
+            conf_then_c_previewed(&[]).digest(),
+            "the digest covers the mark"
+        );
+    }
+
+    /// An apply held to a change set that holds a handler as owed fires
+    /// it where the run carried it in, with nothing asked and no atom
+    /// changed, says the item is settled and ends as one that had changes.
+    #[test]
+    fn an_apply_held_to_a_change_set_fires_the_handler_it_holds_as_owed() {
+        let held = conf_then_c_held_to(&conf_then_c_previewed(&["conf"]), &["conf"]);
+
+        let effects = stepped_to_its_end(held, |atom| probed(atom, present()));
+
+        assert_eq!(operated_for(&effects), [["file:/a"]]);
+        assert_eq!(
+            handlers_and_end(&effects),
+            [
+                "-> run 0.0",
+                "HandlersSettled conf",
+                "-> end: succeeded, with changes"
+            ],
+        );
+    }
+
+    /// Where the change set does not hold the handler as owed, no approval
+    /// covers it: the run fires nothing for it, says nothing of it, and
+    /// goes on to its end as approved. And a mark of a handler the run did
+    /// not carry in, as one a run in between settled, fires nothing.
+    #[test]
+    fn an_apply_held_to_a_change_set_fires_no_owed_handler_the_change_set_does_not_hold_so_and_none_it_did_not_carry_in()
+     {
+        let not_held = conf_then_c_held_to(&conf_then_c_previewed(&[]), &["conf"]);
+        let not_carried = conf_then_c_held_to(&conf_then_c_previewed(&["conf"]), &[]);
+
+        for run in [not_held, not_carried] {
+            let effects = stepped_to_its_end(run, |atom| probed(atom, present()));
+            assert_eq!(
+                handlers_and_end(&effects),
+                ["-> end: succeeded, with no change"]
+            );
+        }
+    }
+
+    /// The mark approves the item's handlers whole, whichever atoms fire
+    /// them. Here the preview held them for `/b`, whose change it
+    /// predicted. The apply finds `/b` as wanted, so no atom of the item
+    /// changes, and the handlers run for each atom of the item, `/a`
+    /// among them, with nothing asked.
+    #[test]
+    fn the_mark_of_an_owed_handler_approves_it_for_atoms_the_change_set_does_not_list() {
+        // In the arena `/x` is 2, `/a` is 4 and `/b` is 5, and `/b`
+        // requires `/x`.
+        let tree = || {
+            atoms(plain_branch(vec![
+                item("x", vec![], &["/x"]),
+                item("conf", vec![handler_op()], &["/a", "/b"]),
+            ]))
+        };
+        let start = |writes| {
+            Run::start(
+                Planned {
+                    tree: tree(),
+                    epochs: vec![
+                        vec![(2, file("/x")), (4, file("/a"))],
+                        vec![(5, file("/b"))],
+                    ],
+                    requires: requires(&[(5, 2)]),
+                },
+                None,
+                writes,
+                carried(&["conf"]),
+                Redactor::empty(),
+                Machine::Live,
+            )
+        };
+        let previewed = |atom| probed(atom, if atom == 4 { present() } else { absent() });
+        let change_set = change_set_of(&stepped_to_its_end(start(Writes::Off), previewed));
+        let held = &change_set.handlers()[0];
+        assert_eq!(
+            (held.atoms.len(), held.atoms[0].to_string().as_str()),
+            (1, "file:/b")
+        );
+
+        let approved = Approved::of(&change_set, &tree(), None).expect("of this plan");
+        let applied = |atom| probed(atom, if atom == 2 { absent() } else { present() });
+        let effects = stepped_to_its_end(start(held_to(approved)), applied);
+
+        assert_eq!(
+            operated_for(&effects),
+            [vec!["file:/x"], vec!["file:/a", "file:/b"]]
+        );
+        assert_eq!(
+            handlers_and_end(&effects).last().map(String::as_str),
+            Some("-> end: succeeded, with changes")
         );
     }
 
@@ -3974,11 +4192,14 @@ mod tests {
         ];
         let requires = requires(&[(4, 2), (5, 2), (7, 5)]);
         Run::start(
-            tree,
-            epochs,
-            requires,
+            Planned {
+                tree,
+                epochs,
+                requires,
+            },
             None,
             writes,
+            Vec::new(),
             Redactor::empty(),
             machine,
         )
@@ -5366,11 +5587,14 @@ mod tests {
             select(&tree, &requires, &names).expect("each name names an atom")
         });
         let (_, effects) = Run::start::<Failure>(
-            tree,
-            epochs,
-            requires,
+            Planned {
+                tree,
+                epochs,
+                requires,
+            },
             cover,
             writes,
+            Vec::new(),
             Redactor::empty(),
             machine,
         );
@@ -5472,11 +5696,14 @@ mod tests {
     ) -> (Run, Vec<Effect<Failure>>) {
         let epochs = vec![vec![(2, file("/a")), (4, wanted.clone())]];
         Run::start(
-            with_a_unit_tree(wanted),
-            epochs,
-            requires(&[]),
+            Planned {
+                tree: with_a_unit_tree(wanted),
+                epochs,
+                requires: requires(&[]),
+            },
             None,
             writes,
+            Vec::new(),
             Redactor::empty(),
             machine,
         )
@@ -5514,11 +5741,14 @@ mod tests {
             }],
         };
         let (run, _): (Run, Vec<Effect<Failure>>) = Run::start(
-            atoms(plain_branch(vec![only])),
-            vec![vec![(2, wanted)]],
-            requires(&[]),
+            Planned {
+                tree: atoms(plain_branch(vec![only])),
+                epochs: vec![vec![(2, wanted)]],
+                requires: requires(&[]),
+            },
             None,
             writes,
+            Vec::new(),
             Redactor::empty(),
             machine,
         );
@@ -5718,11 +5948,14 @@ mod tests {
         let tree = plain_branch(vec![item("conf", vec![restarts_nginx()], &["/a", "/b"])]);
         let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
         let (mut run, _) = Run::start::<Failure>(
-            atoms(tree),
-            epochs,
-            requires(&[(3, 2)]),
+            Planned {
+                tree: atoms(tree),
+                epochs,
+                requires: requires(&[(3, 2)]),
+            },
             None,
             asks(),
+            Vec::new(),
             Redactor::empty(),
             Machine::Offline,
         );
@@ -5750,11 +5983,14 @@ mod tests {
             let tree = plain_branch(vec![item("conf", handlers, &["/a", "/b"])]);
             let epochs = vec![vec![(2, file("/a"))], vec![(3, file("/b"))]];
             let (mut run, mut effects) = Run::start::<Failure>(
-                atoms(tree),
-                epochs,
-                requires(&[(3, 2)]),
+                Planned {
+                    tree: atoms(tree),
+                    epochs,
+                    requires: requires(&[(3, 2)]),
+                },
                 None,
                 asks(),
+                Vec::new(),
                 Redactor::empty(),
                 machine,
             );

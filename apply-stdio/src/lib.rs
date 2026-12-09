@@ -138,7 +138,7 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 42;
+pub const STREAM_VERSION: u32 = 43;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -394,8 +394,10 @@ pub enum AppUpdate {
     /// What an apply carries in: every handler the apply before it left
     /// owed on this machine, by this worker's user. Sent once, by an
     /// apply on a machine that is booted, ahead of anything it reads of
-    /// the plan, and by it alone: a preview, a parse and an apply told
-    /// its machine is not booted read no record and send none.
+    /// the plan, and by it alone. A preview on such a machine reads the
+    /// same and sends none: it carries nothing, and its change set holds
+    /// what an apply would fire of it ([`FiredHandler::owed`]). A parse
+    /// and a run told its machine is not booted read no record.
     ///
     /// `items` are those of the run's own plan file, and
     /// `of_other_plans` those another plan file's run left, which this

@@ -2684,10 +2684,12 @@ fn owed_text(owed: &[PlanPath], width: u16, most: usize) -> Text<'static> {
 /// leaves behind.
 ///
 /// Note(cc): the last line names what fires a handler that a stopped run
-/// left owed, and does not say that nothing else does. Trigger to add to
-/// its words, here and in `docs/reference/cli.md`, "A run on a terminal":
-/// an apply held to a change set that fires what is owed, which
-/// `lusid apply` with no flag and the MCP tool `change_set_apply` are.
+/// left owed, and does not say that nothing else does. An apply held to a
+/// change set fires what its change set holds as owed, so `lusid apply`
+/// with no flag does where its preview found another change. Trigger to
+/// add to its words, here and in `docs/reference/cli.md`, "A run on a
+/// terminal": `lusid apply` with no flag asks about a preview that found
+/// an owed handler alone, so that every apply fires what is owed.
 fn cancel_text() -> Text<'static> {
     Text::from(vec![
         Line::from(
@@ -2770,8 +2772,9 @@ fn ask_text(
     )
 }
 
-/// Whether an apply of `change_set` has nothing to do: no atom would
-/// change, and none is unknown, which may turn out to be a change.
+/// Whether `change_set` holds nothing to change: no atom would change,
+/// and none is unknown, which may turn out to be a change. It may still
+/// hold a handler that is owed, which an apply of it would fire.
 fn nothing_to_change(change_set: &ChangeSet) -> bool {
     change_set.count_changes() == 0 && change_set.count_unknown() == 0
 }

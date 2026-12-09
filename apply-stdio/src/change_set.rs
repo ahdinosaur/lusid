@@ -137,12 +137,13 @@ pub enum Answer {
 }
 
 /// A plan item's `on_change` handlers that would fire: an atom the item
-/// declares would change.
+/// declares would change, or an apply before left them owed.
 ///
-/// On the wire:
+/// On the wire, and below it handlers that are owed:
 ///
 /// ```json
 /// {"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Command":{...}},{"Systemd":{...}}],"left_offline":[{"Systemd":{...}}]}
+/// {"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Command":{...}}],"left_offline":[],"owed":"20261206-023643-123-apply"}
 /// ```
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FiredHandler {
@@ -150,7 +151,7 @@ pub struct FiredHandler {
     pub item: PlanPath,
 
     /// The keys of the atoms whose change would fire it, in the order of
-    /// the keys.
+    /// the keys. For handlers that are `owed`, the atoms they run for.
     pub atoms: Vec<AtomKey>,
 
     /// The item's `on_change` operations, as the plan declares them. An
@@ -165,11 +166,18 @@ pub struct FiredHandler {
     pub left_offline: Vec<Operation>,
 
     /// The run that left these handlers owed, where the run that shows
-    /// them carried them in: they fire whether or not an atom of the item
-    /// changes now, and `atoms` are then those the handlers run for, the
-    /// item's atoms that changed, or each the run covers where none did.
-    /// `None` for handlers that a change of this run fires alone, and a
-    /// line with no such field names none.
+    /// them was handed them as owed: an apply that carried them in, in
+    /// its ask, or a preview, in its change set. They fire whether or not
+    /// an atom of the item changes now, and `atoms` are then those the
+    /// handlers run for, the item's atoms that changed, or each the run
+    /// covers where none did. `None` for handlers that a change of this
+    /// run fires alone, and a line with no such field names none.
+    ///
+    /// In a change set it is the mark of handlers that are owed, and the
+    /// digest covers it. An apply held to the change set fires them where
+    /// they are owed still, whichever atoms changed, and fires nothing
+    /// for the mark where a run in between settled them. An apply held to
+    /// a change set with no such mark leaves what is owed as it is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owed: Option<RunName>,
 }

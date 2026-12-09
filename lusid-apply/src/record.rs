@@ -253,14 +253,16 @@ impl Record {
     ///   Where one cannot be dropped the run does not begin, and its own
     ///   file is taken away again: a run that reads nothing of the plan
     ///   leaves no empty record.
-    /// - `read` is handed the records of `kind` that were there before
-    ///   this run's own, oldest first, and what it returns comes back
-    ///   with the run's name and record. It is called under the lock the
-    ///   run begins under, once an apply has found no apply in flight and
-    ///   before any record is dropped. So for an apply every record it is
-    ///   handed is over, and none is written while it reads: what an
-    ///   apply carries in is read here
+    /// - `read` is handed the applies' records that were there before this
+    ///   run's own, oldest first, and what it returns comes back with the
+    ///   run's name and record. It is called under the lock the run begins
+    ///   under, once an apply has found no apply in flight and before any
+    ///   record is dropped. So for an apply every record it is handed is
+    ///   over, and none is written while it reads: what an apply carries
+    ///   in is read here
     ///   ([`left_by_the_apply_before`](crate::owed::left_by_the_apply_before)).
+    ///   A preview begins beside an apply in flight, whose record it is
+    ///   handed with the rest, as far as it is written.
     pub(crate) async fn begin<T>(
         dir: &Held,
         kind: RunKind,
@@ -288,7 +290,8 @@ impl Record {
             }
         }
 
-        let found = read(&of_kind);
+        let applies = kept.iter().filter(|kept| kept.kind() == RunKind::Apply);
+        let found = read(&applies.collect::<Vec<_>>());
 
         let no_name = |no_later: NoLaterName| RecordError::NoName {
             path: dir.record_path(&no_later.newest),

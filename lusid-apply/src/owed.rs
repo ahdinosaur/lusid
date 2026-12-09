@@ -13,6 +13,11 @@
 //! ([`Record::begin`](crate::record::Record::begin)): no apply begins
 //! beside another, so every apply's record is over by then.
 //!
+//! A preview makes the same read, to show what an apply of its change set
+//! would fire, and carries nothing: it writes no line of it. It begins
+//! beside an apply in flight, whose record it reads as far as it is
+//! written, so its change set may hold less than that apply leaves.
+//!
 //! No operation is read out of a record. What is carried in names an
 //! item, and the handlers that fire are the ones the plan gives that item
 //! now.
@@ -115,8 +120,9 @@ impl From<StreamError> for Unread {
 }
 
 /// What the apply before left owed: read from the newest record among
-/// `applies`, each an apply's in `dir` and none in flight, oldest first,
-/// that says what its run carried in.
+/// `applies`, each an apply's in `dir`, oldest first, that says what its
+/// run carried in. For an apply none of them is in flight. For a preview
+/// one may be, and is read as far as it is written.
 ///
 /// - A record that ends before that line is a run that changed nothing, or
 ///   one told its machine is not booted, and the read goes on to the
@@ -142,7 +148,7 @@ pub(crate) fn left_by_the_apply_before(dir: &Held, applies: &[&RunName]) -> Befo
                 };
             }
             Err(why) => {
-                warn!(run = %apply, %why, "the record of the apply before cannot be read for what it left owed: carrying nothing in");
+                warn!(run = %apply, %why, "the record of the apply before cannot be read for what it left owed: this run reads nothing as owed from it");
                 return Before {
                     owed: Vec::new(),
                     not_read: Some(RecordNotRead {

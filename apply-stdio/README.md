@@ -39,7 +39,7 @@ The examples below show the `event` alone.
 The first line of every stream is the version:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":42}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":43}}}
 ```
 
 `version` is [`STREAM_VERSION`](src/lib.rs), a whole number. It goes up by
@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -111,7 +111,7 @@ record's first line, the version, and then the line whose `seq` is the
 point and every line after it:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":42}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":43}}}
 {"seq":7,"at":"2026-12-06T02:36:43.151Z","event":{"ResourceStatesNodeStart":{"atom":"apt:curl"}}}
 {"seq":8,"at":"2026-12-06T02:36:43.160Z","event":{"ResourceStatesNodeComplete":{"atom":"apt:curl","state":"..."}}}
 ```
@@ -626,22 +626,29 @@ empty:
 - `left_offline` says what the atom wants that an apply would leave, where the preview was told its machine is not booted: `"Start"` for a unit wanted running, and `null` for every other atom and on a machine that is booted. It stands beside `answer`, which says nothing of that part: an atom with `NoChange` and something left is not as the plan wants it.
 
 `handlers` holds one entry for each plan item whose `on_change` would
-fire, in the order of the items' paths. An item none of whose atoms would
-change has no entry.
+fire, in the order of the items' paths: an atom of the item would change,
+or an apply before left its handlers owed. An item none of whose atoms
+would change, and whose handlers are not owed, has no entry.
 
 An atom that is unknown fires nothing here: whether its item's handlers fire is known once an apply has probed it.
 
 ```json
 {"item":"web/conf","atoms":["file:/etc/nginx/nginx.conf"],"operations":[{"Systemd":{"Reload":{"name":"nginx","user":false}}}],"left_offline":[]}
+{"item":"web/site","atoms":["file:/etc/nginx/site.conf"],"operations":[{"Systemd":{"Reload":{"name":"nginx","user":false}}}],"left_offline":[],"owed":"20261206-023643-123-apply"}
 ```
 
 - `item` is the path of the item.
 - `atoms` holds the keys of its atoms that would change, in the order of
-  the keys.
+  the keys. For handlers that are `owed` it holds the atoms they would run for: those of the item that would change, or each atom of the item the preview covers where none would.
 - `operations` holds its `on_change` operations, as the plan declares
   them. An apply may run fewer: equal operations of handlers that fire in
   one epoch run once, and it starts none of those in `left_offline`.
 - `left_offline` holds those of `operations` that are nothing to do, where the preview was told its machine is not booted: an apply starts none of them. It is empty on a machine that is booted. `FiredHandler::runs` gives the others. An apply held to the change set holds a handler to both lists.
+- `owed` is the mark of handlers that are owed: the name of the run that left them owed, which is the same from one preview to the next until they are settled. The field is left out of every other entry, so the digest of a change set with nothing owed is what it was.
+  - A preview on a machine that is booted reads what the newest apply left owed, as an apply does ([What an apply carries in](#what-an-apply-carries-in)), and holds each item of its own plan file that the plan gives handlers and of which it covers an atom. It carries nothing: it sends no `HandlersCarriedIn` and no `HandlersDropped`, and its record leaves nothing owed. A preview told its machine is not booted reads no record.
+  - Such handlers would fire in the on-change phase of the item's last epoch, so every atom of a later epoch has `follows_a_change` as `true`, as after any change.
+  - An apply held to the change set fires them where it carried them in, though no atom changed, and the mark approves them for whichever atoms fire them. Where a run in between settled them, the apply fires nothing for the mark.
+  - A preview beside an apply in flight reads that apply's record as far as it is written, so its change set may hold less than the apply leaves.
 
 `digest` names the change set, as `sha256:` and 64 hex digits. It is a
 function of `selection`, `answers` and `handlers` and of nothing else: two
@@ -709,7 +716,7 @@ An apply begins by reading what the apply before it left owed, and says so on it
 {"HandlersDropped":{"items":[{"item":"web/conf","why":"NoOnChange"}]}}
 ```
 
-- **`HandlersCarriedIn`** is sent once, by an apply on a machine that is booted. A preview, a parse and an apply told its machine is not booted read no record and send none.
+- **`HandlersCarriedIn`** is sent once, by an apply on a machine that is booted. A preview on such a machine reads the same record and sends none: it carries nothing, and its [change set](#the-change-set) holds what an apply would fire. A parse and a run told its machine is not booted read no record.
   - `items` are the items of the run's own plan file whose handlers are owed, each with the `run` that left it: the run whose change came to fire them, however many applies have carried the item since.
   - `of_other_plans` are those of every other plan file, each with its `plan`. The run carries them on as they are, and nothing of them is in `AppView::owed`.
   - What a run carried in is owed from this line on. So the record of an apply that stops anywhere after it holds everything owed on its machine, by its worker's user, and the next apply reads that one record.
@@ -719,7 +726,8 @@ An apply begins by reading what the apply before it left owed, and says so on it
   - Once they have ended well the item is named by a `HandlersSettled`, as any is. A run never sends `HandlersOwed` for an item it has due as carried in.
   - Where such an operation fails, the final event names its atoms, and no `ResourceApplyFailed` is sent for an atom that did not change.
   - A run whose selection covers no atom of the item carries it on, with nothing said: it stays owed.
-- **A run held to a change set fires none of them, and drops none.** Each is carried on. Where one of its own approved changes fires the item's handlers, they run as approved: the run sends `HandlersOwed` for the item, though it was owed already, and `HandlersSettled` once they have ended well.
+- **A run held to a change set fires those the change set holds as owed**, with nothing asked: the entry's `owed` is the approval. It drops an item the plan gives no handlers to fire, as any apply does.
+  - One the change set does not hold as owed stays owed, and the run goes on: it is no difference, and the run does not end as `NotAsApproved` over it. Where one of the run's own approved changes fires that item's handlers, they run as approved: the run sends `HandlersOwed` for the item, though it was owed already, and `HandlersSettled` once they have ended well.
 - **A run that fired a handler it carried in had changes**: its final event holds `had_changes: true`, though no atom changed.
 
 ## AppView
