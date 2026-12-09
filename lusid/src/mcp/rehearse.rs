@@ -1369,6 +1369,86 @@ setup: (params, system) =>
         assert!(line.contains(" --change-set "), "{line}");
     }
 
+    /// A cancel tool's refusal, where a read that follows the cancel
+    /// failed, says whether the run was told to stop. Where the cancel was
+    /// written, it never says that no run was told: neither where the
+    /// listing does not find the run, nor where what a run that has ended
+    /// leaves owed is not read. Where the run was found over, it says that
+    /// no run was told.
+    #[tokio::test]
+    async fn a_cancel_tool_s_refusal_after_a_read_that_failed_says_whether_the_run_was_told_to_stop()
+     {
+        let rehearsed = server(true, STAND_IN_BUDGET).await;
+        let server = &rehearsed.server;
+        // The session the fixture made is an apply's, and no call here
+        // takes one.
+        rehearsed.sessions.lock().unwrap().pop_front();
+        let cancel = async || {
+            let call = CancelArgs {
+                machine: "web".to_owned(),
+                run: RUN.to_owned(),
+            };
+            let result = answer(server.dev_run_cancel(Parameters(call))).await;
+            assert_eq!(result.is_error, Some(true), "{result:?}");
+            tool_text(&result)
+        };
+        let not_found = format!("machine \"web\" keeps no record of the run {RUN}");
+
+        // The worker writes the cancel, and the listing holds no run.
+        rehearsed.next_session("");
+        rehearsed.next_session(NO_RUNS);
+        let told = cancel().await;
+        // The worker finds the run over, and the listing holds no run.
+        let over = WorkerEnd::Channel(Some(crate::EXIT_RUN_OVER as u32));
+        rehearsed.next(StandIn::new("", over));
+        rehearsed.next_session(NO_RUNS);
+        let untold = cancel().await;
+        // The worker writes the cancel, the listing holds the run as
+        // ended, and the read of its record fails.
+        let ended = lusid_apply_stdio::Runs {
+            runs: vec![lusid_apply_stdio::ListedRun {
+                run: RUN.parse().expect("a run's name"),
+                began: None,
+                started: None,
+                ended: Some(lusid_apply_stdio::Ended {
+                    at: "2026-12-06T02:36:44Z".parse().expect("a time"),
+                    ending: lusid_apply_stdio::RunEnding::Aborted {
+                        resource_epoch: 0,
+                        at: lusid_apply_stdio::AbortedAt::Ask,
+                        by: lusid_apply_stdio::AbortedBy::Cancel,
+                    },
+                }),
+                in_flight: false,
+                unread: None,
+            }],
+        };
+        let listing = serde_json::to_string(&ended).expect("the listing encodes") + "\n";
+        rehearsed.next_session("");
+        rehearsed.next_session(&listing);
+        rehearsed.next(StandIn::new("", WorkerEnd::Channel(Some(1))));
+        let owed_unread = cancel().await;
+
+        assert_eq!(
+            told,
+            format!("the run {RUN} was told to stop, and how it stands was not read: {not_found}.")
+        );
+        assert_eq!(
+            untold,
+            format!(
+                "the run {RUN} is over, and how it ended was not read: {not_found}. \
+                 No run was told to stop."
+            )
+        );
+        let owed = format!(
+            "the run {RUN} was told to stop and has ended, and what it leaves owed was not read: "
+        );
+        assert!(owed_unread.starts_with(&owed), "{owed_unread}");
+        assert!(
+            !owed_unread.contains("No run was told to stop."),
+            "{owed_unread}"
+        );
+    }
+
     #[tokio::test]
     async fn a_rehearsal_its_client_canceled_while_its_vm_boots_starts_no_run_once_the_vm_is_up_and_the_boot_goes_on()
      {

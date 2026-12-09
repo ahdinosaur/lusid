@@ -1785,6 +1785,78 @@ mod tests {
         assert_eq!(untold["told_to_stop"], Value::Null, "{untold}");
     }
 
+    /// The entry of what a run of a selection covers counts the atoms its
+    /// names name apart from those they pulled in, and each entry that
+    /// names an epoch counts it from 1, where the stream counts from 0.
+    #[test]
+    fn the_entry_of_what_a_run_covers_counts_the_named_atoms_apart_from_those_pulled_in_and_each_entry_of_an_epoch_counts_it_from_1()
+     {
+        use lusid_apply_stdio::{AskToken, Covered, EpochSummary, STREAM_VERSION};
+        let covered = |name: &str, pulled_in| Covered {
+            atom: key(name),
+            pulled_in,
+        };
+        let summary = || EpochSummary {
+            ask: EpochAsk::Epoch,
+            atoms_total: 0,
+            atoms_changed: 0,
+            handlers: Vec::new(),
+            change_labels: Vec::new(),
+            truncated_count: 0,
+        };
+        let events = vec![
+            AppUpdate::StreamVersion {
+                version: STREAM_VERSION,
+            },
+            AppUpdate::RunCovers {
+                covered: vec![
+                    covered("/a", false),
+                    covered("/b", true),
+                    covered("/c", false),
+                    covered("/d", false),
+                ],
+            },
+            AppUpdate::EpochReady {
+                resource_epoch: 2,
+                token: AskToken::of([7; AskToken::BYTES]),
+                summary: summary(),
+            },
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 2,
+                phase: Phase::Change,
+                operations: Vec::new(),
+            },
+            AppUpdate::OperationsLeftOffline {
+                resource_epoch: 2,
+                operations: Vec::new(),
+            },
+            AppUpdate::UnknownsAppliedOffline {
+                resource_epoch: 2,
+                summary: summary(),
+            },
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true }),
+        ];
+
+        let read = read(&events, 0).expect("a result");
+
+        let entries = read["events"].as_array().expect("an array");
+        let covers = &entries[1];
+        assert_eq!(covers["event"], "RunCovers", "{read}");
+        assert_eq!(covers["atoms_selected"], 3, "{read}");
+        assert_eq!(covers["atoms_pulled_in"], 1, "{read}");
+        let of_an_epoch = [
+            "EpochReady",
+            "OperationsApplyEpochAdded",
+            "OperationsLeftOffline",
+            "UnknownsAppliedOffline",
+        ];
+        for (entry, event) in entries[2..6].iter().zip(of_an_epoch) {
+            assert_eq!(entry["event"], event, "{read}");
+            assert_eq!(entry["epoch"], 3, "{entry}");
+        }
+    }
+
     /// The events tool returns the word that a run's set names another
     /// plan file than the run's own as an entry, with the set and both
     /// files.
