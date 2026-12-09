@@ -1661,7 +1661,7 @@ What an `apply` or a `preview` writes, and where. [`runs <machine> <run>`](#runs
 
 | Mode | When | Stdout | Stderr |
 | --- | --- | --- | --- |
-| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. | The terminal UI. | lusid's log. |
+| TUI | Stdout is a terminal, with neither `--no-tui` nor `--json`. | The terminal UI. | lusid's log, held while a screen is up, as [lusid's own log](#lusids-own-log) says. |
 | Plain log | Stdout is not a terminal, or `--no-tui`. | Nothing. | A digest, one line per event. The worker's stderr. lusid's log. |
 | JSON | `--json`, whatever stdout is. | The worker's event stream, and nothing else. | The worker's stderr. lusid's log. |
 
@@ -1775,7 +1775,11 @@ The record of a run [into a root](#--root-dir) is kept on the machine that ran l
 - One apply of an entry at a time, on one machine as one user: a second is refused while the first is in flight, with exit `2`, and changes nothing in its root. To build one entry twice at once, give each job its own `XDG_STATE_HOME`.
 - Two projects that hold an entry of one id share its directory.
 
+### lusid's own log
+
 lusid's own log lines go to stderr in every mode, for every command, at the level `--log` gives. The worker logs at the same level on its own stderr, which the plain log and `--json` pass on. An error that ends lusid is a log line too, so it is on stderr.
+
+On a terminal, stderr is the terminal the TUI draws on. So while a screen is up, lusid holds its own log lines, and writes them once it gives the terminal back, in the order they were logged: as the screen is left, between the two screens of an `apply`, and as a signal ends lusid. A screen holds 1 MiB of lines. Past that the oldest line goes, one below `error` first, and a line before those it kept says how many went. The error that ends lusid is never held: it is logged once the terminal is given back. The worker's log is not held: it is on the screen's Stderr page.
 
 ### `--json`
 

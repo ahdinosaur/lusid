@@ -461,19 +461,24 @@ where
     WaitError: Into<TuiError>,
 {
     screen.app.subcommand = subcommand.to_string();
-    let terminal = TerminalSession::init();
-    show_on(terminal, read_events, screen, stdin, stdout, stderr, wait).await
+    let open = TerminalSession::init;
+    show_on(open, read_events, screen, stdin, stdout, stderr, wait).await
 }
 
 /// The loop of [`tui`], with nothing of the operator's terminal in it: the
-/// run is drawn on `terminal`, and its keys are those `screen` reads
-/// already, or else those `keys` starts reading.
+/// run is drawn on the terminal `open` takes, and its keys are those
+/// `screen` reads already, or else those `keys` starts reading.
 ///
-/// `terminal` is held while the screen is up and dropped as the screen is
+/// The terminal is held while the screen is up and dropped as the screen is
 /// left, which is where [`tui`] gives the operator's terminal back. A test
-/// hands it a terminal over `TestBackend` and a channel of keys.
-async fn show_on<Terminal, Backend, Keys, Stdin, Stdout, Stderr, Wait, WaitError>(
-    mut terminal: Terminal,
+/// hands it a closure that makes a terminal over `TestBackend`, and a
+/// channel of keys.
+///
+/// From before the terminal is taken until it is given back, `lusid`'s own
+/// log holds its lines, which would land over the screen on the terminal it
+/// draws on, and then writes them ([`crate::log`]).
+async fn show_on<Open, Terminal, Backend, Keys, Stdin, Stdout, Stderr, Wait, WaitError>(
+    open: Open,
     keys: Keys,
     screen: &mut Screen,
     mut stdin: Stdin,
@@ -482,6 +487,7 @@ async fn show_on<Terminal, Backend, Keys, Stdin, Stdout, Stderr, Wait, WaitError
     wait: Pin<Box<Wait>>,
 ) -> Result<(), TuiError>
 where
+    Open: FnOnce() -> Terminal,
     Terminal: DerefMut<Target = ratatui::Terminal<Backend>>,
     Backend: ratatui::backend::Backend,
     TuiError: From<Backend::Error>,
@@ -492,6 +498,11 @@ where
     Wait: Future<Output = Result<(), WaitError>>,
     WaitError: Into<TuiError>,
 {
+    // Held before the terminal is taken, and bound before it, so dropped
+    // after it on every way out: the held lines are written once the
+    // terminal is given back.
+    let log_held = crate::log::hold();
+    let mut terminal = open();
     let Screen {
         app,
         keys: read,
@@ -607,6 +618,7 @@ where
     }
 
     drop(terminal);
+    drop(log_held);
     if let Some(canceling) = canceling
         && let Err(error) = canceling.await
     {
@@ -11713,7 +11725,12 @@ mod tests {
             inner: TestBackend::new(160, 50),
             seen,
         };
-        let terminal = Box::new(ratatui::Terminal::new(backend).unwrap());
+        let open = move || {
+            // Stands for a line another thread logs as the terminal is
+            // taken, which is a line over the screen too.
+            tracing::info!("the terminal is taken");
+            Box::new(ratatui::Terminal::new(backend).unwrap())
+        };
         let wait = Box::pin(async {
             match ended.await {
                 Ok(end) => end,
@@ -11724,7 +11741,7 @@ mod tests {
         let show = async {
             let read = move || read;
             let left = show_on(
-                terminal,
+                open,
                 read,
                 screen,
                 &mut stdin,
@@ -11764,6 +11781,129 @@ mod tests {
             })
         });
         (cancel, calls, comes_back)
+    }
+
+    /// The writer of `lusid`'s log in a test: stderr, which on a terminal
+    /// is the terminal the screen draws on. It keeps each write, and
+    /// whether the screen was up as it was made.
+    #[derive(Clone, Default)]
+    struct TerminalStderr {
+        writes: Arc<std::sync::Mutex<Vec<Written>>>,
+
+        /// The terminal [`show_on`] draws on, once the script has said so.
+        screen: Arc<std::sync::Mutex<Option<watch::Receiver<Seen>>>>,
+    }
+
+    #[derive(Debug)]
+    struct Written {
+        text: String,
+        over_the_screen: bool,
+    }
+
+    impl TerminalStderr {
+        /// Tell the writer which terminal is the screen's.
+        fn draws_on(&self, hands: &Hands) {
+            *self.screen.lock().unwrap() = Some(hands.seen.clone());
+        }
+
+        fn written(&self) -> String {
+            let writes = self.writes.lock().unwrap();
+            writes.iter().map(|written| written.text.as_str()).collect()
+        }
+
+        /// What was written while the screen was up.
+        fn written_over_the_screen(&self) -> Vec<String> {
+            let writes = self.writes.lock().unwrap();
+            let over = writes.iter().filter(|written| written.over_the_screen);
+            over.map(|written| written.text.clone()).collect()
+        }
+    }
+
+    impl Write for TerminalStderr {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            let screen = self.screen.lock().unwrap();
+            let over_the_screen = screen
+                .as_ref()
+                .is_some_and(|seen| !seen.borrow().given_back);
+            self.writes.lock().unwrap().push(Written {
+                text: String::from_utf8_lossy(bytes).into_owned(),
+                over_the_screen,
+            });
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Make `lusid`'s log of this thread one at `info` that writes on
+    /// `stderr`, until the guard is dropped.
+    fn log_on(stderr: &TerminalStderr) -> tracing::subscriber::DefaultGuard {
+        let log = crate::log::Log::new(stderr.clone());
+        tracing::subscriber::set_default(crate::log::subscriber("info", log))
+    }
+
+    /// A line of `lusid`'s log goes to stderr, the terminal the screen is
+    /// drawn on, so one written while the screen is up lands over it.
+    #[tokio::test]
+    async fn no_line_lusid_logs_at_info_while_a_screen_is_up_reaches_the_terminal() {
+        let stderr = TerminalStderr::default();
+        let _log = log_on(&stderr);
+        let mut screen = Screen::new();
+        let (left, _) = shown(&mut screen, async |hands| {
+            stderr.draws_on(hands);
+            hands.turns_the_loop().await;
+            tracing::info!("a line logged while the screen is up");
+            hands.turns_the_loop().await;
+            assert_eq!(stderr.written(), "", "the screen is still up");
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        // No worker was seen to end, so the screen left a run in flight.
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(stderr.written_over_the_screen(), Vec::<String>::new());
+    }
+
+    #[tokio::test]
+    async fn a_line_lusid_logs_while_a_screen_is_up_is_written_once_the_terminal_is_given_back_in_the_order_logged()
+     {
+        let stderr = TerminalStderr::default();
+        let _log = log_on(&stderr);
+        tracing::info!("before the screen");
+        assert!(stderr.written().contains("before the screen"), "at once");
+
+        let mut screen = Screen::new();
+        let (left, _) = shown(&mut screen, async |hands| {
+            stderr.draws_on(hands);
+            hands.turns_the_loop().await;
+            tracing::info!("first on the screen");
+            tracing::error!("second on the screen");
+            tracing::debug!("below the log's level");
+            tracing::info!("third on the screen");
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        // No worker was seen to end, so the screen left a run in flight.
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        tracing::info!("after the screen");
+
+        assert_eq!(stderr.written_over_the_screen(), Vec::<String>::new());
+        let written = stderr.written();
+        let lines: Vec<&str> = written.lines().collect();
+        let said = [
+            "before the screen",
+            "the terminal is taken",
+            "first on the screen",
+            "second on the screen",
+            "third on the screen",
+            "after the screen",
+        ];
+        assert_eq!(lines.len(), said.len(), "{written}");
+        for (line, said) in lines.iter().zip(said) {
+            assert!(line.contains(said), "{said:?} in {line:?}:\n{written}");
+        }
+        assert!(lines[3].contains("ERROR"), "{written}");
     }
 
     #[tokio::test]
@@ -12702,7 +12842,7 @@ mod tests {
         let terminal = Box::new(ratatui::Terminal::new(backend).unwrap());
         let mut screen = Screen::new();
         let show = show_on(
-            terminal,
+            move || terminal,
             move || read,
             &mut screen,
             stdin,

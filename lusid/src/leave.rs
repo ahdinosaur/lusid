@@ -413,6 +413,8 @@ async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut termin
         // The terminal may be gone, as after a hangup.
         let _ = ratatui::try_restore();
     }
+    // What the log held while a screen was up, now that none is.
+    crate::log::give_back();
     give_back_what_was_read();
     let mut left_a_run = false;
     for run in watched {

@@ -17,7 +17,8 @@
 //!
 //! Stdout is the terminal UI's, or under `--json` the worker's stream and
 //! nothing else. Every other line of an apply, a parse or a preview goes to
-//! stderr: the plain digest, the worker's stderr, and this crate's own log.
+//! stderr: the plain digest, the worker's stderr, and this crate's own log,
+//! which holds its lines while a screen of the terminal UI is up ([`log`]).
 //!
 //! `lusid check` is the one command that reads a plan in this process
 //! ([`check`]). It is no run: it reaches no machine and starts no worker,
@@ -42,6 +43,7 @@ mod check;
 mod config;
 mod embedded;
 mod leave;
+pub mod log;
 mod mcp;
 mod reach;
 mod root;
