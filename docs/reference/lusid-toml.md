@@ -95,7 +95,8 @@ The name of the managed set a run of the entry keeps on its machine: what lusid 
 - Entries that write one name are one description, whatever plan file or `params` each gives, and whichever way reaches the machine: an entry with a `remote` and one with none for the same machine, or the entry an image is built from and the entry of a box made from it, share a set by writing one name. Entries that write two names keep two sets.
 - **A name is the machine's to keep unique**, as a package's name is. Two projects that reach one machine write two names. Lusid cannot tell two descriptions that were given one name apart, and refuses neither.
 - The name is one or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. A file with any other name does not load, naming the entry and the name.
-- Every way in hands it to the worker, as [`lusid-apply --set`](../../lusid-apply/README.md#cli). As yet the worker keeps nothing under it.
+- Every way in hands it to the worker, as [`lusid-apply --set`](../../lusid-apply/README.md#cli). An apply keeps the set as a file on the machine, `/var/lib/lusid/sets/<name>.json`, which says the name and the plan file that last wrote it. It is root's, and every user can read it.
+- **An apply as a user who is not root is refused for now.** An entry with no `remote` is applied by whoever runs lusid, and in its dev VM by the VM's login, and a worker that is not root cannot write the machine's sets yet: such an apply ends before anything is probed, by a message that names `/var/lib/lusid/sets`. A preview runs. Until that is mended, run the apply as root.
 
 ### `os`
 

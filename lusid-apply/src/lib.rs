@@ -96,7 +96,7 @@ use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
 use crate::run::{Effect, Ending, Input, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
-pub use crate::set::{SetName, SetNameError};
+pub use crate::set::{Kept, SET_VERSION, SETS_DIR, Set, SetError, SetName, SetNameError, Sets};
 pub use crate::staged::{Holder, Staged, StagedError, held_line, staged_for};
 
 mod answers;
@@ -178,6 +178,11 @@ pub struct ApplyOptions {
     /// entry in `lusid.toml` writes, which every way in hands the worker
     /// as `--set`.
     pub set: SetName,
+    /// The sets' directory a test handed the worker, as `--sets`, which
+    /// the worker reads and writes as itself. `None` for every run a way
+    /// in starts: the set is then the machine's own, in [`SETS_DIR`],
+    /// which is root's.
+    pub sets: Option<PathBuf>,
     /// Whether the run is the worker's own: stdout takes its stream only
     /// as far as the line that names the run, [`AppUpdate::RunStarted`],
     /// and the record alone holds every line after it. A stdout that fails
@@ -464,6 +469,14 @@ pub enum ApplyError {
     /// is read, and a line that cannot be written ends it there.
     #[error("the run's record cannot be kept: {0}")]
     Record(#[from] RecordError),
+
+    /// The run's managed set cannot be read, or an apply cannot keep it:
+    /// it is not a set this run can trust, another run writes it, or this
+    /// worker may not write the machine's sets. Raised once every refusal
+    /// of the plan has passed, before any probe. A set that cannot be
+    /// read is never read as no set.
+    #[error("the run's managed set cannot be read or kept: {0}")]
+    Set(#[from] SetError),
 
     #[error(transparent)]
     Plan(#[from] PlanError),
@@ -1099,6 +1112,7 @@ fn error_ending(
         | ApplyError::SudoNotStarted(_)
         | ApplyError::SudoNotGranted { .. }
         | ApplyError::Answers(_)
+        | ApplyError::Set(_)
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
@@ -1319,7 +1333,8 @@ async fn run(
         system,
         offline,
         mode,
-        set: _,
+        set,
+        sets,
         carry_on: _,
         answers,
         hold: _,
@@ -1382,6 +1397,8 @@ async fn run(
     *redactor = secrets.redactor();
     ctx.set_secrets(secrets);
 
+    // What a set says of the plan file that last wrote it.
+    let plan_name = plan_id.name();
     let PlanRead {
         atoms,
         requires,
@@ -1465,6 +1482,16 @@ async fn run(
         listener: &listener,
         signalled,
     };
+    // A run the core ended as it started was refused, and keeps no set.
+    let refused_as_it_started = opening
+        .iter()
+        .any(|effect| matches!(effect, Effect::End(Ending::RefusedOffline { .. })));
+    let sets = sets.map_or_else(Sets::of_the_machine, Sets::handed);
+    // Before anyone is asked for a password: an apply by a worker that
+    // may not write its machine's sets goes no further.
+    if !previews && !refused_as_it_started {
+        sets.may_be_kept()?;
+    }
     // Before the run's first effect, so before any probe, any change and
     // any ask about a change: a run that may start `sudo` authenticates
     // to it once, and a password it is given joins the redactor for the
@@ -1473,6 +1500,19 @@ async fn run(
         authenticate(&mut stops, epochs_count, redactor).await?;
         run.redact_with(redactor.clone());
     }
+    // The run's set, once every refusal that comes before a probe has
+    // passed, and before the first probe: a run that was refused leaves
+    // the machine, and a root, as it was. A preview reads the set and
+    // makes nothing. An apply is the one writer of the machine's sets from
+    // here to the end of the run.
+    let _kept = match (refused_as_it_started, previews) {
+        (true, _) => None,
+        (false, true) => {
+            sets.read(&set)?;
+            None
+        }
+        (false, false) => Some(sets.keep(&set, &plan_name)?),
+    };
     let ending = drive(run, opening, epochs_count, &mut ctx, redactor, stops).await?;
     // The road is removed before the final event is written.
     drop(listener);
@@ -2759,6 +2799,14 @@ mod tests {
                 RecordError::MakeDir {
                     dir: PathBuf::from("/var/lib/lusid/runs"),
                     source: io_error(),
+                }
+                .into(),
+                RunErrorKind::Environment,
+            ),
+            (
+                SetError::NotRoot {
+                    dir: PathBuf::from(SETS_DIR),
+                    uid: 1000,
                 }
                 .into(),
                 RunErrorKind::Environment,

@@ -37,7 +37,7 @@ lusid applies into a root you made. It makes none.
 
 ## What lusid takes out
 
-After a build the root holds what the plan's items made, and nothing lusid brought:
+After a build the root holds what the plan's items made and the entry's managed set, and nothing lusid brought:
 
 - The worker, the staged plan, lusid's `policy-rc.d` and resolver file, the mounts and every process of the run.
 - `/etc/machine-id`, `/var/lib/systemd/random-seed` and `/var/lib/systemd/credential.secret`, where a script of the run made one. Each has to differ on every machine. One the base root already held stays, whatever the run did to it, and is yours to deal with.
@@ -47,9 +47,25 @@ Two things are never in the root at all:
 - The run's record: see [Where the record is](#where-the-record-is).
 - The worker's cache. On a machine reached over SSH it is under root's home. In a build it is in memory.
 
+One thing of lusid's stays, and is meant to: the entry's [managed set](#the-set-stays-in-the-image).
+
 A preview leaves nothing of lusid's in the root.
 
 lusid takes out nothing else: but for those three files, it deletes nothing it did not bring. What a package or a command of the plan left stays, as it does on a live machine.
+
+## The set stays in the image
+
+An apply into a root leaves one file of lusid's there, with the two directories above it:
+
+```
+/var/lib/lusid/sets/my-project.json
+```
+
+- It is the managed set the entry names, by its [`set`](../reference/lusid-toml.md#set): which set this is, and the plan file that wrote it.
+- Leave it in the image. The first live `lusid apply` on a machine made from the image reads it, where that machine's entry writes the same `set`.
+- A machine made with a fresh `/var` holds no set, and its first live run starts one.
+- A build that is refused, or ends as a plan error, makes none of the three, and neither does a preview.
+- A build that is killed while it writes the set may leave `my-project.json.new` beside it. Nothing reads that file, and the entry's next apply into the root replaces it.
 
 ## What you seal
 

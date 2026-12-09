@@ -1953,3 +1953,69 @@ fn an_offline_run_stopped_before_a_handler_that_runs_a_command_leaves_it_owed_an
     assert!(run.events_named("HandlersOwed").is_empty(), "{run}");
     assert!(run.events_named("HandlersSettled").is_empty(), "{run}");
 }
+
+/// A set has one writer at a time. An apply is its set's writer from
+/// before its first probe to its end, and a second apply of the same set
+/// meanwhile, as another user's would be, is refused by name before any
+/// probe. Once the first has ended the set takes a writer again.
+#[test]
+fn a_set_has_one_writer_at_a_time_and_a_second_run_that_would_write_it_is_refused_by_name() {
+    let first = Scratch::new();
+    let sets = crate::harness::sets_dir(first.dir.path());
+    let gate = Gate::new(first.dir.path());
+    let plan = crate::set::probing_plan(&first.target());
+    let worker = start_worker(
+        first.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(crate::set::A_PROBE_STARTS)],
+    );
+    let held = gate.held(&worker);
+
+    // In a scratch directory of its own, so that the records' rule of one
+    // apply at a time for a user does not refuse it first.
+    let second = Scratch::new();
+    let second_plan = crate::set::probing_plan(&second.target());
+    let args = &["--yes"];
+    let refused = crate::harness::run_keeping_sets_in(
+        second.dir.path(),
+        &sets,
+        "plan.lusid",
+        &second_plan,
+        args,
+    );
+
+    let set = crate::set::set_file(&sets);
+    let named = [
+        set.to_str().expect("a scratch path is UTF-8"),
+        "is locked, as by another run that writes a set there",
+        "a machine's sets have one writer at a time",
+    ];
+    crate::set::assert_refused_before_any_probe(&refused, &second, &named);
+    // A preview writes nothing, and runs beside the writer.
+    let previewed = crate::harness::run_keeping_sets_in(
+        second.dir.path(),
+        &sets,
+        "plan.lusid",
+        &second_plan,
+        &["--preview"],
+    );
+    assert_eq!(previewed.code, Some(0), "{previewed}");
+
+    drop(held);
+    let (code, _, stderr) = wait_for(worker);
+    assert_eq!(code, Some(0), "{stderr}");
+    assert_eq!(
+        crate::set::names_in(&sets),
+        [format!("{}.json", crate::harness::SET)]
+    );
+
+    let run = crate::harness::run_keeping_sets_in(
+        second.dir.path(),
+        &sets,
+        "plan.lusid",
+        &second_plan,
+        args,
+    );
+    assert_eq!(run.code, Some(0), "{run}");
+}

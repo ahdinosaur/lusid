@@ -437,11 +437,37 @@ The worker keeps every run's stream on the machine it runs on: each line of the 
 
 A record is not synced to the disk as it is written.
 
+## The managed set
+
+An apply leaves a file on its machine that says which managed set this is: the set the machine's entry names, by `--set`. It is the worker's first kept state on a machine, and it holds no entry yet. `src/set.rs` holds it.
+
+- **Where.** `/var/lib/lusid/sets/<name>.json`, on the machine the set is about (`SETS_DIR`). The place is a constant of the worker: it is not read from `Paths::state_dir` or from the environment, whoever the worker runs as. So every worker of one description reads one file. And a worker in a root, whose state directory is the builder's, writes the set on the root's own disk, where it stays after the build: it is in the image, and the first live run on a box made from it reads it.
+- **What it holds.** One JSON object on one line, the version first (`Set`):
+
+  ```json
+  {"version":1,"name":"wormfarm","plan":"plans/web.lusid"}
+  ```
+
+  - `version` is the version of the file's shape, `SET_VERSION`.
+  - `name` is the name the set was made under.
+  - `plan` is the plan file that last wrote the set, by [its name](#a-plan-files-name). An apply writes its own plan file's name over the one an earlier plan file left. It is a fact a person reads, and tells no two sets apart.
+  - It names no machine. A key that is none of these is refused.
+- **Whose it is.** Root's. `/var/lib/lusid` and `sets` are made at mode `0755` and a set at `0644`, whatever the umask, so every user reads a set and root alone writes one. A set says what a removal may delete, so the worker holds `sets` to three things each time it opens it: it is a real directory and no link, it is root's, and nobody but root can write it. It holds a set's file to the same three. It opens the directory once, and reads and writes the set through what it opened.
+- **When it is read.** By an apply and by a preview, once the plan is read and every refusal that comes before a probe has passed, the password's ask among them, and before the first probe. Where there is no `sets`, or no file of the name, the run has no set and goes on. A run that only parses reads none.
+- **What is refused**, each by a message that names the directory or the file, and never read as no set: a `sets` or a set's file that fails one of the three things above, a set that does not read, a set of another version than this worker's, and a set that says another name than `--set` gave, which is a file that was copied or renamed by hand. Each ends the run as failed with the kind `Environment`, before any probe, and the worker exits 2.
+- **When it is written.** An apply makes the two directories where they are missing and writes the set at the same point, before its first probe. So a run that is refused or ends as a plan error leaves the machine, and a root, as it was. A preview makes no directory and writes no set, in a root too.
+- **Each write is whole.** The set is written into `<name>.json.new` beside it, synced, and renamed over it. A reader finds the set as it was or as it is, and a run that is killed leaves the set as its last whole write made it. One killed in the middle of a write leaves the `.new` file, which no run reads and the next write replaces.
+- **One writer at a time.** An apply is the one writer of its machine's sets from that first write to the end of the run (`Kept`). It holds a lock (`flock`) on the `sets` directory itself, as it opened it, so the lock is no file: a writer that is killed leaves none, in a root too. A second apply that would write a set there meanwhile, the same set or another, is refused by a message that names its set and the directory, before any probe, as failed with the kind `Environment`. A preview takes no lock, and runs beside a writer. [The record's lock](#the-record) does not serve here: it is in each user's own records directory, and two users' workers write one set.
+  - The lock is the directory's, so two applies of two sets on one machine do not run at once, whoever runs them.
+  - Any user who can open the directory can hold that lock, and an apply is then refused for as long as they do. A lock's file for root alone would close that, and would be left in an image by a build that is killed.
+- **A worker that is not root cannot keep its set yet.** An apply by one ends before any probe and before the password's ask, as failed with the kind `Environment`, by a message that names the directory. A preview there reads the set and runs. It stands until a worker that is not root writes its set as root.
+- **In a test.** `--sets <dir>` hands the worker another directory for its sets: see [CLI](#cli). The harness of the worker's tests hands every run one inside its scratch directory (`sets_dir` in `tests/main/harness.rs`). The harness of the `lusid` binary's tests does it through `lusid`'s own door, the variable `LUSID_LOCAL_SETS` ([`lusid`](../lusid/README.md#reaching-a-machine)). So no test reads or writes the machine's own `/var/lib/lusid/sets`.
+
 ## CLI
 
 ```
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
-             [--carry-on] [--stage-of <user> --staged <name>] [--offline] [--yes] [--answers] [--select <name>]...
+             [--sets <dir>] [--carry-on] [--stage-of <user> --staged <name>] [--offline] [--yes] [--answers] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
@@ -471,10 +497,12 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 - **The hostname is held against nothing.** An entry may stand for many machines made from one image. `lusid` holds it against its own machine for an entry with no `remote`, before any worker starts.
 - **The user is read, never acted as.** An operation runs as the user the worker runs as.
 
-`--set` is the name of the managed set the run keeps on this machine: the `set` of the machine's entry in `lusid.toml`, as `wormfarm`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#set)). Nothing is kept under it yet.
+`--set` is the name of the managed set the run keeps on this machine: the `set` of the machine's entry in `lusid.toml`, as `wormfarm`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#set)). [The managed set](#the-managed-set) says what the worker keeps under it.
 
 - **Every run takes it.** One with none is refused by name, with exit 2 and no stream: nothing stands in for the name. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 - **The name is one word.** One or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. Any other is refused with the name, with exit 2 and no stream.
+
+`--sets <dir>` is a test's door, which no way in passes, and each kind of run above takes it: the run keeps its set in `<dir>`, in place of the machine's own `/var/lib/lusid/sets`. The worker reads and writes `<dir>` as itself, makes it where it is missing, and holds it and each set in it to being its own user's, in place of root's. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 
 `--offline` tells the worker that its machine is not booted: it was started inside a root, a directory that holds a root file system, as root. The worker is told, and detects nothing. `lusid` passes it by its way into a root, `--root`, and by no other ([`lusid`](../lusid/README.md#reaching-a-machine)). Inside a root the worker reads the root's `/etc/os-release`, so the declared OS is held against the root.
 

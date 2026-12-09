@@ -22,6 +22,28 @@ use crate::harness::{
 /// Nothing is at that path on the test's machine.
 const MADE: &str = "/var/lib/made-by-the-plan";
 
+/// What an apply into a root leaves there of lusid's own, as
+/// [`ScratchRoot::changed_since`] says it: the managed set the scratch
+/// entry names, and the two directories above it.
+const THE_SET: [&str; 3] = [
+    "added: /var/lib/lusid",
+    "added: /var/lib/lusid/sets",
+    "added: /var/lib/lusid/sets/lusid-test.json",
+];
+
+/// What a root gained in an apply that made `made`, each as
+/// [`ScratchRoot::changed_since`] says it: those and [`THE_SET`], in a
+/// listing's order.
+fn with_the_set(made: &[&str]) -> Vec<String> {
+    let mut gained: Vec<String> = made
+        .iter()
+        .chain(&THE_SET)
+        .map(|&line| line.to_owned())
+        .collect();
+    gained.sort();
+    gained
+}
+
 /// A plan that holds the file at `path` present.
 fn file_plan(path: &str) -> String {
     format!(
@@ -167,15 +189,15 @@ fn after_a_run_the_root_holds_no_worker_no_staged_plan_and_no_mount_and_no_proce
         assert!(mounts.contains(mount), "{mount:?} was mounted: {mounts}");
     }
 
-    // After it, the root holds what the plan made and nothing else: no
-    // worker, no plan, no record of the run, and nothing under a mount
-    // point.
+    // After it, the root holds what the plan made, the entry's set and
+    // nothing else: no worker, no plan, no record of the run, and nothing
+    // under a mount point.
     let made: Vec<String> = root
         .changed_since(&before)
         .into_iter()
         .filter(|line| !line.starts_with(&format!("added: {OBSERVED}")))
         .collect();
-    assert_eq!(made, [] as [String; 0]);
+    assert_eq!(made, with_the_set(&[]));
     for place in ["run", "proc", "sys", "dev"] {
         let held = fs::read_dir(root.at(place)).unwrap().count();
         assert_eq!(held, 0, "/{place} of the root holds nothing");
@@ -276,7 +298,49 @@ fn an_apply_into_a_root_changes_nothing_in_the_root_but_what_its_plan_s_items_ma
     let run = apply_into(&project, &root);
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(root.changed_since(&before), [format!("added: {MADE}")]);
+    let made = format!("added: {MADE}");
+    assert_eq!(root.changed_since(&before), with_the_set(&[&made]));
+}
+
+/// Fails by name where the privilege to enter a root is missing
+/// ([`ScratchProject::lusid_as_root`]).
+#[test]
+fn after_a_build_the_root_holds_the_set_the_two_directories_above_it_and_nothing_else_of_lusid_s() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = ScratchRoot::new();
+    let project = ScratchProject::new();
+    project.write_plan(&file_plan(MADE));
+    let before = root.listing();
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let made = format!("added: {MADE}");
+    assert_eq!(root.changed_since(&before), with_the_set(&[&made]));
+    // The set is on the root's own disk, and says the entry's name and
+    // the plan file that wrote it.
+    let set = fs::read_to_string(root.at("var/lib/lusid/sets/lusid-test.json"));
+    assert_eq!(
+        set.expect("read the set").trim_end(),
+        format!(r#"{{"version":1,"name":"lusid-test","plan":"{PLAN_NAME}"}}"#)
+    );
+    for (place, mode) in [
+        ("var/lib/lusid", 0o755),
+        ("var/lib/lusid/sets", 0o755),
+        ("var/lib/lusid/sets/lusid-test.json", 0o644),
+    ] {
+        let found = fs::metadata(root.at(place)).expect("look at the place");
+        assert_eq!(found.permissions().mode() & 0o7777, mode, "{place}");
+    }
+    // The build's worker was handed no directory for its sets: none is
+    // on this machine, where a local run's would be.
+    assert!(!project.sets_dir().exists(), "{run}");
+
+    // A second build reads the set the first left, and leaves it so.
+    let again = apply_into(&project, &root);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert_eq!(root.changed_since(&before), with_the_set(&[&made]));
 }
 
 #[test]
@@ -343,15 +407,17 @@ fn a_build_s_record_is_kept_on_this_machine_under_its_entry_and_the_root_holds_n
         "a build is among this machine's runs"
     );
 
-    // Nothing of a record is in the root.
+    // Nothing of a record is in the root: of lusid's it holds the
+    // entry's set, which the apply left, and nothing else.
     let lusid_s: Vec<String> = root
         .listing()
         .into_keys()
         .filter(|place| {
             place.contains("lusid") || place.ends_with("/runs") || place.contains("begin.lock")
         })
+        .map(|place| format!("added: {place}"))
         .collect();
-    assert_eq!(lusid_s, [] as [String; 0]);
+    assert_eq!(lusid_s, with_the_set(&[]));
 }
 
 #[test]
@@ -458,11 +524,11 @@ setup: (params, system) =>
     // machine.
     assert_eq!(
         root.changed_since(&before),
-        [
+        with_the_set(&[
             "added: /etc/apt/keyrings",
             "added: /etc/apt/keyrings/example.asc",
             "added: /etc/apt/sources.list.d/example.sources",
-        ],
+        ]),
         "{run}"
     );
     assert!(!root.at(ScratchRoot::HOME).exists(), "{run}");
@@ -528,7 +594,7 @@ fn each_of_the_three_files_of_one_machine_is_as_lusid_found_it_one_the_run_made_
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
         held.changed_since(&before),
-        ["added: /var/lib/seen"],
+        with_the_set(&["added: /var/lib/seen"]),
         "{run}"
     );
 }
@@ -1017,7 +1083,10 @@ fn a_lusid_that_a_signal_ends_ends_its_run_in_a_root_and_takes_out_what_it_made_
             .into_iter()
             .filter(|line| !line.starts_with(&format!("added: {OBSERVED}")))
             .collect();
-        assert_eq!(left, [] as [String; 0], "{signal}");
+        // The apply had begun, so the entry's set is there. Its worker
+        // was ended with every process of the run, and left nothing
+        // beside the set: the writer's lock is on the directory.
+        assert_eq!(left, with_the_set(&[]), "{signal}");
     }
 }
 

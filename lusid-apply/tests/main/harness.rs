@@ -194,6 +194,8 @@ impl Scratch {
             .arg("--plan")
             .arg(&plan_path)
             .args(["--system", &declared(), "--set", SET])
+            .arg("--sets")
+            .arg(sets_dir(dir))
             .args(args);
         read_run(wait_on(command, &[]))
     }
@@ -306,8 +308,44 @@ fn worker_command(
         .arg("--plan")
         .arg(plan_path)
         .args(["--system", &declared(), "--set", SET])
+        .arg("--sets")
+        .arg(sets_dir(dir))
         .args(args);
     command
+}
+
+/// The directory every run in `dir` is handed for its sets, as `--sets`,
+/// unless its test hands it another: inside `dir`, so no run here reads
+/// or writes the machine's own `/var/lib/lusid/sets`. The worker makes it.
+pub(crate) fn sets_dir(dir: &Path) -> PathBuf {
+    dir.join("sets")
+}
+
+/// Run the built worker over the plan file `name` of the project in
+/// `dir`, which holds `plan`, as [`run_worker`] does, handed `sets` for
+/// its sets in place of [`sets_dir`].
+pub(crate) fn run_keeping_sets_in(
+    dir: &Path,
+    sets: &Path,
+    name: &str,
+    plan: &str,
+    args: &[&str],
+) -> Run {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join(name);
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let mut command = worker_in(dir, Stdio::piped());
+    command
+        .arg("--root")
+        .arg(&root)
+        .arg("--plan")
+        .arg(&plan_path)
+        .args(["--system", &declared(), "--set", SET])
+        .arg("--sets")
+        .arg(sets)
+        .args(args);
+    read_run(wait_on(command, &[]))
 }
 
 /// This machine's OS, as a `--system` writes one: what a run that probes
@@ -379,7 +417,10 @@ pub(crate) fn run_handed(
         command.arg("--system").arg(system.to_string());
     }
     if let Some(set) = set {
-        command.args(["--set", set]);
+        command
+            .args(["--set", set])
+            .arg("--sets")
+            .arg(sets_dir(dir));
     }
     command.args(args);
     let output = wait_on(command, &[]);
@@ -440,6 +481,8 @@ pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Optio
         &declared(),
         "--set",
         SET,
+        "--sets",
+        &sets_dir(dir).to_string_lossy(),
     ]
     .into_iter()
     .chain(args.iter().copied())
@@ -577,7 +620,9 @@ impl Machine {
             .arg(staged.join("project"))
             .arg("--plan")
             .arg(staged.join("project").join("plan.lusid"))
-            .args(["--system", &declared(), "--set", SET]);
+            .args(["--system", &declared(), "--set", SET])
+            .arg("--sets")
+            .arg(sets_dir(&self.dir));
         command
     }
 
@@ -1082,6 +1127,8 @@ pub(crate) fn start_worker_under(
         .arg("--plan")
         .arg(&plan_path)
         .args(["--system", &declared(), "--set", SET])
+        .arg("--sets")
+        .arg(sets_dir(dir))
         .args(args);
     let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));

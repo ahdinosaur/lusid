@@ -30,6 +30,8 @@ First set `hostname`, `os` and `user` in `lusid.toml` to your machine's own and 
 lusid --config examples/dotfiles/lusid.toml apply localhost
 ```
 
+For now an apply whose worker is not root is refused before anything is probed: see [`set`](../../docs/reference/lusid-toml.md#set). A preview runs.
+
 The plan reads `system.user.home`, the home of the `user` the entry declares, so the symlinks land under that home. Nothing reads `$HOME`.
 
 To ask whether the plan is sound without applying it:

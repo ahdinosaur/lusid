@@ -18,7 +18,7 @@ Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-
 
 ## Dev VM
 
-With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached.
+With `--dev`, boot a local QEMU VM matching the machine spec, copy the plan in, apply over SSH. This works for an entry of either kind, and the machine itself is not reached. For now an apply whose worker is not root is refused before anything is probed: see [`set`](../reference/lusid-toml.md#set). A preview runs. In a dev VM that is an entry with no `remote`, unless it declares the user root.
 
 ```sh
 lusid --config ./lusid.toml apply my-server --dev
@@ -156,7 +156,7 @@ lusid is handed the directory. Mounting the image there and unmounting it are yo
 - Nothing is started in a root. A unit is enabled and not started, a package cannot start its service, and a plan that holds a secret, a container or a flatpak is refused by name: leave those to the live machine, with `--select` for the rest.
 - A root is no sandbox: the plan's operations run as root there. Enter a root you trust.
 - A build ends with lusid: Ctrl-C ends it where it stands, and so does `q` in the TUI. No `lusid runs` follows it.
-- After a build the root holds what the plan made and nothing of lusid's. [Building an image](./building-an-image.md) says what you seal before you close the image, and where the build's record is kept.
+- After a build the root holds what the plan made and, after an apply, the entry's managed set, which stays in the image, and nothing else of lusid's. [Building an image](./building-an-image.md) says what you seal before you close the image, and where the build's record is kept.
 
 ## Which one when
 

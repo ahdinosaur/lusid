@@ -253,6 +253,13 @@ impl Command {
         self
     }
 
+    /// Start the command without the variable `key`, whatever this
+    /// process's environment holds for it.
+    pub fn env_remove<K: AsRef<OsStr>>(&mut self, key: K) -> &mut Self {
+        self.cmd.env_remove(key);
+        self
+    }
+
     pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Command {
         self.cmd.current_dir(dir);
         self

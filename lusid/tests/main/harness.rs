@@ -340,6 +340,15 @@ set = "lusid-test"
         self.records_dir().exists()
     }
 
+    /// The directory a local run's worker here is handed for its sets,
+    /// through `lusid`'s own door for a test (`LUSID_LOCAL_SETS`): inside
+    /// the temp dir, so no run on the local way reads or writes the
+    /// machine's own `/var/lib/lusid/sets`. A run into a root is handed
+    /// none, and keeps its set in the root.
+    pub fn sets_dir(&self) -> PathBuf {
+        self.dir.path().join("sets")
+    }
+
     fn records_dir(&self) -> PathBuf {
         self.dir.path().join("state").join("lusid").join("runs")
     }
@@ -348,7 +357,9 @@ set = "lusid-test"
     ///
     /// The environment is this one's `PATH` and `USER` alone, plus the five
     /// directories lusid and its worker write under, each inside the temp
-    /// dir. So a local run's worker keeps its record there too. Stdin is
+    /// dir, and the directory a local run's worker keeps its sets in
+    /// ([`sets_dir`](Self::sets_dir)). So a local run's worker keeps its
+    /// record and its set there too. Stdin is
     /// closed, so a run that asks for an answer stops. A run that has not
     /// ended within [`RUN_BUDGET`] is killed, and the test fails.
     ///
@@ -715,6 +726,7 @@ set = "lusid-test"
             .env("XDG_DATA_HOME", self.dir.path().join("data"))
             .env("XDG_RUNTIME_DIR", self.dir.path().join("runtime"))
             .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .env("LUSID_LOCAL_SETS", self.sets_dir())
             .kill_on_drop(true);
         for name in ["PATH", "USER"] {
             if let Some(value) = std::env::var_os(name) {

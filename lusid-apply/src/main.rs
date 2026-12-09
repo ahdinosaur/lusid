@@ -20,7 +20,11 @@
 //!   lies outside the project at `--root` is such a command line, and
 //!   writes no stream. So is a run with no `--system`: the worker reads
 //!   no fact off its machine in its place. So is a run with no `--set`, or
-//!   one whose `--set` is no set's name. A run whose
+//!   one whose `--set` is no set's name. A run whose managed set cannot
+//!   be read, or an apply that cannot keep it, exits `2` by its final
+//!   event, before any probe: a set that is not root's own, one of
+//!   another version or another name, one another run writes, and an
+//!   apply by a worker that is not root. A run whose
 //!   `--system` declares another OS than the machine's exits `2` too, by
 //!   its final event, before any probe. So does a run with a step under
 //!   `sudo` that `sudo` did not grant root as it began, as where the
@@ -117,11 +121,12 @@ use lusid_system::System;
 /// a read of the records takes none of. `stage_of` is not here, since what
 /// holds a run's directory takes it and none of these: it names what it
 /// conflicts with itself.
-const OF_A_RUN: [&str; 18] = [
+const OF_A_RUN: [&str; 19] = [
     "root_path",
     "plan_path",
     "system",
     "set",
+    "sets",
     "offline",
     "params_json",
     "identity_path",
@@ -180,6 +185,14 @@ struct Cli {
     /// A read of the records, a cancel and `--hold-staged` take none.
     #[arg(long = "set", value_name = "NAME")]
     set: Option<SetName>,
+
+    /// A test's door, which no way in passes: keep the run's set in DIR,
+    /// in place of the machine's own `/var/lib/lusid/sets`. The worker
+    /// reads and writes DIR as itself, makes it where it is missing, and
+    /// holds it and each set in it to being its own user's, in place of
+    /// root's. Every run takes it, and a run that only parses reads none.
+    #[arg(long = "sets", value_name = "DIR")]
+    sets: Option<PathBuf>,
 
     /// This machine is not booted: the worker was started inside a root,
     /// a directory that holds a root file system, as root. The worker is
@@ -738,6 +751,7 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>) -> i32 {
         system,
         offline: cli.offline,
         set,
+        sets: cli.sets,
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.preview {

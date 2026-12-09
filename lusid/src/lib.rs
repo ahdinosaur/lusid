@@ -2006,6 +2006,12 @@ impl LocalWay<'_> {
             change_set,
             None,
         )?;
+        // A test's door, for the worker of a run alone: a read of the
+        // records keeps no set.
+        let command = match env::var_os(reach::LOCAL_SETS) {
+            Some(sets) if !reads => command.keeping_sets_in(sets),
+            Some(_) | None => command,
+        };
         if reads {
             let worker = start_here(&command).await?;
             self.watched.started(worker.process);

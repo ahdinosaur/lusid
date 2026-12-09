@@ -62,6 +62,8 @@ lusid --config ./lusid.toml check
 
 ## 5. Apply
 
+For now an apply whose worker is not root is refused before anything is probed: see [`set`](./reference/lusid-toml.md#set). A preview runs. Until that is mended, run this step as root.
+
 ```sh
 lusid --config ./lusid.toml apply workstation
 ```

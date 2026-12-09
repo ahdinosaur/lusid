@@ -60,3 +60,59 @@ fn clean_apply_needs_no_user_uid_or_runtime_dir() {
     assert_eq!(run.code, Some(0), "{run}");
     assert!(project.target().is_dir(), "{run}");
 }
+
+/// A command item whose `install` writes what its environment holds for
+/// `LUSID_LOCAL_SETS` into `<target>/sets-variable`, and `unset` for none.
+fn plan_that_reads_the_sets_variable(target: &std::path::Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "dir"
+    params:
+      state: "present"
+      path: "{target}"
+  - module: "@resource/command"
+    id: "read"
+    params:
+      status: "install"
+      is_installed: "test -e {target}/sets-variable"
+      install: "printf %s \"${{LUSID_LOCAL_SETS-unset}}\" > {target}/sets-variable"
+    requires: ["dir"]
+"#
+    )
+}
+
+/// The harness hands `lusid` a directory inside the project's temp dir
+/// for the sets of a worker it starts on this machine itself, so no test
+/// reads or writes the machine's own `/var/lib/lusid/sets`. A preview
+/// makes nothing there, an apply keeps its set there, and no command of
+/// the plan finds the variable that asked for it.
+#[test]
+fn a_run_this_harness_starts_on_the_local_way_is_handed_a_scratch_directory_for_its_sets() {
+    let project = ScratchProject::new();
+    project.write_plan(&plan_that_reads_the_sets_variable(&project.target()));
+    let sets = project.sets_dir();
+    assert!(sets.starts_with(project.project_dir().parent().expect("the temp dir")));
+
+    let preview = project.lusid(&["--no-tui", "preview", MACHINE]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert!(!sets.exists(), "a preview made {sets:?}");
+
+    let apply = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let set = std::fs::read_to_string(sets.join("lusid-test.json")).expect("read the set");
+    assert_eq!(
+        set.trim_end(),
+        r#"{"version":1,"name":"lusid-test","plan":"plan.lusid"}"#
+    );
+    let read = std::fs::read_to_string(project.target().join("sets-variable"));
+    assert_eq!(read.expect("the command ran"), "unset");
+
+    // A read of the records keeps no set, and is handed no directory.
+    let runs = project.lusid(&["runs", MACHINE]);
+    assert_eq!(runs.code, Some(0), "{runs}");
+}

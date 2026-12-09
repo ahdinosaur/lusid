@@ -630,6 +630,17 @@ pub(crate) fn staged_secrets(identity: &str, dir: &str) -> Vec<String> {
     ]
 }
 
+/// A test's door, which nothing a person is told of opens: the variable
+/// of `lusid`'s own environment that names a directory for the sets of a
+/// worker `lusid` starts on this machine itself, in place of the machine's
+/// own `/var/lib/lusid/sets`. The local way hands its value to the worker
+/// of a run as `--sets`, and no worker here is started with the variable
+/// in its environment, so no command of a plan reads it.
+///
+/// The dev way, the remote way and the way into a root never read it: a
+/// set there lies on the machine, or in the root, it is about.
+pub(crate) const LOCAL_SETS: &str = "LUSID_LOCAL_SETS";
+
 /// The command that starts a worker, as its words: the program, then each
 /// argument. A machine that takes a line for its shell is given
 /// [`shell_line`](Self::shell_line), where each word is quoted.
@@ -666,6 +677,15 @@ impl WorkerCommand {
     /// of the records.
     pub fn carrying_on(mut self) -> Self {
         self.args.push("--carry-on".to_owned());
+        self
+    }
+
+    /// The same command, with the worker handed `dir` for its sets, in
+    /// place of the machine's own: `--sets`. The local way gives it where
+    /// a test asked for it ([`LOCAL_SETS`]), and no other way ever does.
+    pub fn keeping_sets_in(mut self, dir: OsString) -> Self {
+        self.args.push("--sets".to_owned());
+        self.args.push(dir.to_string_lossy().into_owned());
         self
     }
 
@@ -831,6 +851,7 @@ pub(crate) async fn start_reader_here(command: &WorkerCommand) -> Result<Worker,
 
 /// Start `child` on this machine, as a worker.
 async fn started_here(mut child: Command) -> Result<Worker, AppError> {
+    child.env_remove(LOCAL_SETS);
     let output = child.output().await?;
     let status = output.status;
     Ok(Worker {
