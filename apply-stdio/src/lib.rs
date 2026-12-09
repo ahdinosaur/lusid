@@ -136,9 +136,12 @@ pub use unapproved::{Difference, Unapproved};
 /// front end refuses a stream of another version at its first line, and so
 /// writes no line its run cannot read.
 ///
+/// A variant of a probed state that goes from a bare name to one with
+/// fields, or back, raises it too: a reader refuses the other form.
+///
 /// The version says what a record holds of a secret file's content too:
 /// from 35 on, its length and nothing worked out from its bytes.
-pub const STREAM_VERSION: u32 = 43;
+pub const STREAM_VERSION: u32 = 44;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

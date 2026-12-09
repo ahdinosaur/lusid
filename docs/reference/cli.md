@@ -1610,7 +1610,7 @@ An apply of a plan whose item has lost its `on_change` drops what it carried in 
 An apply that cannot read the record before it carries nothing in, and says so in the `[carried in]` line's place:
 
 ```
-[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 42, and this worker reads version 43. Nothing is carried in from it, and what it left owed is forgotten
+[not read] the record of the run 20261206-023643-123-apply, for what it left owed: it is of stream version 43, and this worker reads version 44. Nothing is carried in from it, and what it left owed is forgotten
 ```
 
 - `[carried in]` names each item whose handlers are owed, with the run that left it, and the plan file of one that another plan file's run left. An apply that carried nothing in has no such line.
@@ -1694,7 +1694,7 @@ Stdout is then the stream of the `lusid-apply` worker: one JSON object per line,
 Four lines of one run's sixteen:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":38}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":44}}}
 {"seq":1,"at":"2026-12-06T02:36:43.123Z","event":{"RunStarted":{"run":"20261206-023643-123-apply","kind":"Apply","plan":"plans/web.lusid","selection":[],"change_set":null}}}
 {"seq":3,"at":"2026-12-06T02:36:43.151Z","event":{"ResourcesStart":{}}}
 {"seq":15,"at":"2026-12-06T02:36:44.902Z","event":{"RunEnded":{"Succeeded":{"had_changes":true}}}}

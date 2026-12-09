@@ -339,7 +339,12 @@ pub enum DirectoryState {
     Sourced,
     NotSourced,
     Linked,
-    NotLinked,
+    /// The path is not the wanted link. `nothing_there` says whether the
+    /// path held nothing: a link at the path, to anywhere or to nowhere,
+    /// is something there.
+    NotLinked {
+        nothing_there: bool,
+    },
     Present,
     Absent,
     /// The directory holds no entry beyond the kept names.
@@ -363,7 +368,12 @@ impl Display for DirectoryState {
             Sourced => "Sourced",
             NotSourced => "NotSourced",
             Linked => "Linked",
-            NotLinked => "NotLinked",
+            NotLinked {
+                nothing_there: true,
+            } => "NotLinked(absent)",
+            NotLinked {
+                nothing_there: false,
+            } => "NotLinked",
             Present => "Present",
             Absent => "Absent",
             ModeCorrect => "ModeCorrect",
@@ -620,10 +630,17 @@ impl ResourceType for Directory {
 
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: nothing at the path, which is all `NotSourced`
-        // says. `NotLinked` does not say whether the path held anything, so
-        // a link reads as changed. The kept entries, a mode, a user and a
-        // group are aspects of a directory, and are never made.
-        let nothing_there = matches!(state, DirectoryState::NotSourced | DirectoryState::Absent);
+        // says, and which `NotLinked` says for a link. The kept entries, a
+        // mode, a user and a group are aspects of a directory, and are
+        // never made.
+        let nothing_there = matches!(
+            state,
+            DirectoryState::NotSourced
+                | DirectoryState::Absent
+                | DirectoryState::NotLinked {
+                    nothing_there: true
+                }
+        );
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
@@ -766,13 +783,14 @@ impl ResourceType for Directory {
 
             (DirectoryResource::Sourced { .. }, DirectoryState::Sourced) => None,
 
-            (DirectoryResource::Linked { source, path, sudo }, DirectoryState::NotLinked) => {
-                Some(DirectoryChange::CreateSymlink {
-                    source: source.clone(),
-                    path: path.clone(),
-                    sudo: *sudo,
-                })
-            }
+            (
+                DirectoryResource::Linked { source, path, sudo },
+                DirectoryState::NotLinked { .. },
+            ) => Some(DirectoryChange::CreateSymlink {
+                source: source.clone(),
+                path: path.clone(),
+                sudo: *sudo,
+            }),
 
             (DirectoryResource::Linked { .. }, DirectoryState::Linked) => None,
 
@@ -896,10 +914,15 @@ async fn probe_linked_state(
     path: &FilePath,
     sudo: bool,
 ) -> Result<DirectoryState, DirectoryStateError> {
-    match probe::probe_symlink(path.as_path(), sudo).await? {
-        SymlinkTarget::Symlink(target) if target == source => Ok(DirectoryState::Linked),
-        _ => Ok(DirectoryState::NotLinked),
-    }
+    Ok(match probe::probe_symlink(path.as_path(), sudo).await? {
+        SymlinkTarget::Symlink(target) if target == source => DirectoryState::Linked,
+        SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink => DirectoryState::NotLinked {
+            nothing_there: false,
+        },
+        SymlinkTarget::Missing => DirectoryState::NotLinked {
+            nothing_there: true,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -970,20 +993,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linked_real_directory_reports_not_linked() {
-        let dir = tempdir().unwrap();
-        let source = dir.path().join("src");
-        tokio::fs::create_dir(&source).await.unwrap();
-        let target = dir.path().join("dest");
-        tokio::fs::create_dir(&target).await.unwrap();
-
-        let state = probe_linked_state(&source, &file_path(&target), false)
-            .await
-            .unwrap();
-        assert!(matches!(state, DirectoryState::NotLinked));
-    }
-
-    #[tokio::test]
     async fn linked_wrong_symlink_target_reports_not_linked() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src");
@@ -996,20 +1005,63 @@ mod tests {
         let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
-        assert!(matches!(state, DirectoryState::NotLinked));
+        assert!(matches!(
+            state,
+            DirectoryState::NotLinked {
+                nothing_there: false
+            }
+        ));
     }
 
     #[tokio::test]
-    async fn linked_missing_path_reports_not_linked() {
+    async fn the_probe_of_a_linked_directory_tells_a_missing_path_from_one_that_holds_something() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src");
         tokio::fs::create_dir(&source).await.unwrap();
-        let target = dir.path().join("missing");
+        let nothing_there = |state: DirectoryState| match state {
+            DirectoryState::NotLinked { nothing_there } => nothing_there,
+            other => panic!("expected NotLinked, got {other:?}"),
+        };
 
-        let state = probe_linked_state(&source, &file_path(&target), false)
+        let missing = dir.path().join("missing");
+        let state = probe_linked_state(&source, &file_path(&missing), false)
             .await
             .unwrap();
-        assert!(matches!(state, DirectoryState::NotLinked));
+        assert!(nothing_there(state), "a missing path");
+
+        let directory = dir.path().join("dest");
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let state = probe_linked_state(&source, &file_path(&directory), false)
+            .await
+            .unwrap();
+        assert!(!nothing_there(state), "a directory");
+
+        let file = dir.path().join("regular.txt");
+        tokio::fs::write(&file, b"x").await.unwrap();
+        let state = probe_linked_state(&source, &file_path(&file), false)
+            .await
+            .unwrap();
+        assert!(!nothing_there(state), "a file");
+
+        // A link whose target is missing is a link at the path: the
+        // probe reads the link itself and follows none.
+        let leads_nowhere = dir.path().join("leads-nowhere");
+        tokio::fs::symlink(dir.path().join("gone"), &leads_nowhere)
+            .await
+            .unwrap();
+        let state = probe_linked_state(&source, &file_path(&leads_nowhere), false)
+            .await
+            .unwrap();
+        assert!(!nothing_there(state), "a link whose target is missing");
+
+        // The wanted link, though its own target is missing, is linked.
+        let gone_source = dir.path().join("gone-source");
+        let wanted = dir.path().join("wanted");
+        tokio::fs::symlink(&gone_source, &wanted).await.unwrap();
+        let state = probe_linked_state(&gone_source, &file_path(&wanted), false)
+            .await
+            .unwrap();
+        assert!(matches!(state, DirectoryState::Linked));
     }
 
     // --- Entries held to a list (`keep_only`) ----------------------------
@@ -1145,17 +1197,20 @@ mod tests {
             path: FilePath::new("/target/dest"),
             sudo: false,
         };
-        let change = Directory::change(&resource, &DirectoryState::NotLinked).expect("some change");
-        match change {
-            DirectoryChange::CreateSymlink {
-                source,
-                path,
-                sudo: _,
-            } => {
-                assert_eq!(source, SourceName::Outside("/host/src".into()));
-                assert_eq!(path.as_path(), std::path::Path::new("/target/dest"));
+        // The link is made the same way over either.
+        for nothing_there in [true, false] {
+            let state = DirectoryState::NotLinked { nothing_there };
+            match Directory::change(&resource, &state).expect("some change") {
+                DirectoryChange::CreateSymlink {
+                    source,
+                    path,
+                    sudo: _,
+                } => {
+                    assert_eq!(source, SourceName::Outside("/host/src".into()));
+                    assert_eq!(path.as_path(), std::path::Path::new("/target/dest"));
+                }
+                other => panic!("expected CreateSymlink, got {other:?}"),
             }
-            other => panic!("expected CreateSymlink, got {other:?}"),
         }
     }
 }
@@ -1560,17 +1615,33 @@ mod first_tests {
         );
     }
 
-    /// `NotLinked` is a path with nothing at it, a directory, or a link to
-    /// somewhere else, and does not say which.
+    /// Made where the path held nothing, changed where it held a file, a
+    /// directory or a link to somewhere else, which the probe folds into
+    /// one state, and found where it was the wanted link.
     #[test]
-    fn a_linked_directory_that_is_not_as_wanted_reads_as_changed_whatever_the_path_held() {
+    fn a_linked_directory_at_a_path_that_held_nothing_reads_as_made_and_over_something_as_changed()
+    {
         let linked = DirectoryResource::Linked {
             source: source(),
             path: path(),
             sudo: false,
         };
         assert_eq!(
-            Directory::first(&linked, &DirectoryState::NotLinked),
+            Directory::first(
+                &linked,
+                &DirectoryState::NotLinked {
+                    nothing_there: true
+                }
+            ),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            Directory::first(
+                &linked,
+                &DirectoryState::NotLinked {
+                    nothing_there: false
+                }
+            ),
             First::Thing(Did::Changed)
         );
         assert_eq!(

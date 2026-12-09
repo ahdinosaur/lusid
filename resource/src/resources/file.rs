@@ -511,7 +511,13 @@ pub enum FileState {
     },
 
     Linked,
-    NotLinked,
+
+    /// The path is not the wanted link. `nothing_there` says whether the
+    /// path held nothing: a link at the path, to anywhere or to nowhere,
+    /// is something there.
+    NotLinked {
+        nothing_there: bool,
+    },
     Present,
     Absent,
     ModeCorrect,
@@ -532,7 +538,12 @@ impl Display for FileState {
                 None => write!(f, "NotSourced(absent, desired = {desired})"),
             },
             Linked => write!(f, "Linked"),
-            NotLinked => write!(f, "NotLinked"),
+            NotLinked {
+                nothing_there: true,
+            } => write!(f, "NotLinked(absent)"),
+            NotLinked {
+                nothing_there: false,
+            } => write!(f, "NotLinked"),
             Present => write!(f, "Present"),
             Absent => write!(f, "Absent"),
             ModeCorrect => write!(f, "ModeCorrect"),
@@ -803,13 +814,16 @@ impl ResourceType for File {
     }
 
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
-        // Nothing there: nothing at the path. `NotLinked` does not say
-        // whether the path held anything, so a link reads as changed. A
-        // mode, a user and a group are aspects of a file, and are never
-        // made.
+        // Nothing there: nothing at the path, which `NotLinked` says for
+        // a link. A mode, a user and a group are aspects of a file, and
+        // are never made.
         let nothing_there = matches!(
             state,
-            FileState::NotSourced { current: None, .. } | FileState::Absent
+            FileState::NotSourced { current: None, .. }
+                | FileState::Absent
+                | FileState::NotLinked {
+                    nothing_there: true
+                }
         );
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
@@ -996,7 +1010,7 @@ impl ResourceType for File {
 
             (FileResource::Sourced { .. }, FileState::Sourced { .. }) => None,
 
-            (FileResource::Linked { source, path, sudo }, FileState::NotLinked) => {
+            (FileResource::Linked { source, path, sudo }, FileState::NotLinked { .. }) => {
                 Some(FileChange::CreateSymlink {
                     source: source.clone(),
                     path: path.clone(),
@@ -1148,17 +1162,25 @@ impl ResourceType for File {
 /// same inode - should re-create. Otherwise the operator can never see drift
 /// between a plan declaring `./foo` and an existing link with a different
 /// declaration.
+///
+/// The link itself is read and never followed, so a link whose target is
+/// missing is a link at the path, and not nothing there.
 async fn probe_linked_state(
     source: &Path,
     path: &FilePath,
     sudo: bool,
 ) -> Result<FileState, FileStateError> {
-    match probe::probe_symlink(path.as_path(), sudo).await? {
-        SymlinkTarget::Symlink(target) if target == source => Ok(FileState::Linked),
-        // Wrong-target symlink, regular file, or missing path - all mean
-        // "(re)create the symlink".
-        _ => Ok(FileState::NotLinked),
-    }
+    Ok(match probe::probe_symlink(path.as_path(), sudo).await? {
+        SymlinkTarget::Symlink(target) if target == source => FileState::Linked,
+        // A link to somewhere else, or something that is no link: the
+        // link is made over it.
+        SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink => FileState::NotLinked {
+            nothing_there: false,
+        },
+        SymlinkTarget::Missing => FileState::NotLinked {
+            nothing_there: true,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -1299,20 +1321,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn linked_regular_file_reports_not_linked() {
-        let dir = tempdir().unwrap();
-        let source = dir.path().join("src.txt");
-        tokio::fs::write(&source, b"shared").await.unwrap();
-        let target = dir.path().join("regular.txt");
-        tokio::fs::write(&target, b"shared").await.unwrap();
-
-        let state = probe_linked_state(&source, &file_path(&target), false)
-            .await
-            .unwrap();
-        assert!(matches!(state, FileState::NotLinked));
-    }
-
-    #[tokio::test]
     async fn linked_wrong_symlink_target_reports_not_linked() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src.txt");
@@ -1325,20 +1333,63 @@ mod tests {
         let state = probe_linked_state(&source, &file_path(&target), false)
             .await
             .unwrap();
-        assert!(matches!(state, FileState::NotLinked));
+        assert!(matches!(
+            state,
+            FileState::NotLinked {
+                nothing_there: false
+            }
+        ));
     }
 
     #[tokio::test]
-    async fn linked_missing_path_reports_not_linked() {
+    async fn the_probe_of_a_link_tells_a_missing_path_from_one_that_holds_something() {
         let dir = tempdir().unwrap();
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
-        let target = dir.path().join("link.txt");
+        let nothing_there = |state: FileState| match state {
+            FileState::NotLinked { nothing_there } => nothing_there,
+            other => panic!("expected NotLinked, got {other:?}"),
+        };
 
-        let state = probe_linked_state(&source, &file_path(&target), false)
+        let missing = dir.path().join("missing.txt");
+        let state = probe_linked_state(&source, &file_path(&missing), false)
             .await
             .unwrap();
-        assert!(matches!(state, FileState::NotLinked));
+        assert!(nothing_there(state), "a missing path");
+
+        let file = dir.path().join("regular.txt");
+        tokio::fs::write(&file, b"x").await.unwrap();
+        let state = probe_linked_state(&source, &file_path(&file), false)
+            .await
+            .unwrap();
+        assert!(!nothing_there(state), "a file");
+
+        let directory = dir.path().join("dir");
+        tokio::fs::create_dir(&directory).await.unwrap();
+        let state = probe_linked_state(&source, &file_path(&directory), false)
+            .await
+            .unwrap();
+        assert!(!nothing_there(state), "a directory");
+
+        // A link whose target is missing is a link at the path: the
+        // probe reads the link itself and follows none.
+        let leads_nowhere = dir.path().join("leads-nowhere.txt");
+        tokio::fs::symlink(dir.path().join("gone.txt"), &leads_nowhere)
+            .await
+            .unwrap();
+        let state = probe_linked_state(&source, &file_path(&leads_nowhere), false)
+            .await
+            .unwrap();
+        assert!(!nothing_there(state), "a link whose target is missing");
+
+        // The wanted link, though its own target is missing, is linked.
+        let gone_source = dir.path().join("gone-source.txt");
+        let wanted = dir.path().join("wanted.txt");
+        tokio::fs::symlink(&gone_source, &wanted).await.unwrap();
+        let state = probe_linked_state(&gone_source, &file_path(&wanted), false)
+            .await
+            .unwrap();
+        assert!(matches!(state, FileState::Linked));
     }
 
     // --- Change-emission table -----------------------------------------
@@ -1387,17 +1438,20 @@ mod tests {
             path: FilePath::new("/target/dest.txt"),
             sudo: false,
         };
-        let change = File::change(&resource, &FileState::NotLinked).expect("some change");
-        match change {
-            FileChange::CreateSymlink {
-                source,
-                path,
-                sudo: _,
-            } => {
-                assert_eq!(source, SourceName::Outside("/host/src.txt".into()));
-                assert_eq!(path.as_path(), std::path::Path::new("/target/dest.txt"));
+        // The link is made the same way over either.
+        for nothing_there in [true, false] {
+            let state = FileState::NotLinked { nothing_there };
+            match File::change(&resource, &state).expect("some change") {
+                FileChange::CreateSymlink {
+                    source,
+                    path,
+                    sudo: _,
+                } => {
+                    assert_eq!(source, SourceName::Outside("/host/src.txt".into()));
+                    assert_eq!(path.as_path(), std::path::Path::new("/target/dest.txt"));
+                }
+                other => panic!("expected CreateSymlink, got {other:?}"),
             }
-            other => panic!("expected CreateSymlink, got {other:?}"),
         }
     }
 }
@@ -2031,18 +2085,32 @@ mod first_tests {
         );
     }
 
-    /// `NotLinked` is a path with nothing at it, a file, or a link to
-    /// somewhere else, and does not say which. So the reading cannot say
-    /// that nothing was there.
+    /// Made where the path held nothing, changed where it held a file, a
+    /// directory or a link to somewhere else, which the probe folds into
+    /// one state, and found where it was the wanted link.
     #[test]
-    fn a_link_that_is_not_as_wanted_reads_as_changed_whatever_the_path_held() {
+    fn a_link_at_a_path_that_held_nothing_reads_as_made_and_over_something_as_changed() {
         let linked = FileResource::Linked {
             source: SourceName::Outside("/plan/motd".into()),
             path: path(),
             sudo: false,
         };
         assert_eq!(
-            File::first(&linked, &FileState::NotLinked),
+            File::first(
+                &linked,
+                &FileState::NotLinked {
+                    nothing_there: true
+                }
+            ),
+            First::Thing(Did::Made)
+        );
+        assert_eq!(
+            File::first(
+                &linked,
+                &FileState::NotLinked {
+                    nothing_there: false
+                }
+            ),
             First::Thing(Did::Changed)
         );
         assert_eq!(
