@@ -1498,23 +1498,13 @@ fn place(
 
 /// `span` in `source`, as lines and columns.
 ///
-/// Rimu marks the end of input with an empty span at the source's count of
-/// characters (rimu-parse e46bbe0, `src/lib.rs`, `parse_block`), where its
-/// other offsets count a line's start in bytes. After a multi-byte
-/// character that count falls short of the source's end, so such a span is
-/// read as the end of the source.
-// TODO(cc): drop this once rimu counts its end of input as it counts its
-// tokens. Until then an empty span that only happens to sit at the
-// character count is read as the end of the source too.
+/// A rimu span is a byte range of its source, and its end of input is the
+/// empty span at the source's byte length (rimu-parse 487bacc, `src/lib.rs`,
+/// `parse_block`, and `src/lexer/line.rs`, `spanned_chars`).
 fn source_span(source: &str, span: &Span) -> SourceSpan {
-    let (start, end) = if span.is_empty() && span.start() == source.chars().count() {
-        (source.len(), source.len())
-    } else {
-        (span.start(), span.end())
-    };
     SourceSpan {
-        start: source_position(source, start),
-        end: source_position(source, end),
+        start: source_position(source, span.start()),
+        end: source_position(source, span.end()),
     }
 }
 
@@ -1532,15 +1522,15 @@ fn read_plan_source(file: &str) -> Option<String> {
         .ok()
 }
 
-/// The line and column of `offset` in `source`, each counted from 1.
+/// The line and column of the byte `offset` in `source`, each counted from
+/// 1, the column in characters.
 ///
-/// A rimu token's offset is the byte offset of its line's start plus the
-/// count of characters into the line (rimu-parse e46bbe0,
-/// `src/lexer/lines.rs`, `LinesLexer::get_space`, and `src/lexer/line.rs`,
-/// `tokenize_spanned_line`), and the end of a line is its byte length. So
-/// the line is found by bytes and the column counted in characters, held to
-/// one past the line's last, which is where a multi-byte line's end would
-/// overshoot.
+/// The column is one more than the count of the line's characters that end
+/// at or before the offset. So an offset inside a character is that
+/// character's place, and one at or past the line's end, or past the
+/// source's, is one past the line's last character. Neither slices off a character's
+/// boundary: the worker places an error after its run has failed, and must
+/// not panic there.
 fn source_position(source: &str, offset: usize) -> SourcePosition {
     let mut line = 1;
     let mut line_start = 0;
@@ -1552,9 +1542,14 @@ fn source_position(source: &str, offset: usize) -> SourcePosition {
         line_start = index + 1;
     }
     let text = source[line_start..].lines().next().unwrap_or_default();
+    let into_line = offset - line_start;
+    let before = text
+        .char_indices()
+        .take_while(|(index, character)| index + character.len_utf8() <= into_line)
+        .count();
     SourcePosition {
         line,
-        column: (offset - line_start).min(text.chars().count()) + 1,
+        column: before + 1,
     }
 }
 
@@ -4095,13 +4090,38 @@ setup: (params, system) =>
     }
 
     /// A plan file that stops short, after a multi-byte character. Rimu
-    /// marks the end of input by a count of characters, 26 here, which
-    /// falls short of the file's 27 bytes. The place is the file's end:
-    /// line 3, past its 6 characters.
+    /// marks the end of input at the file's byte length, 27 here, where
+    /// it holds 26 characters. The place is the file's end: line 3, past
+    /// its 6 characters.
     #[tokio::test]
     async fn a_parse_error_at_the_end_of_input_is_placed_at_the_file_s_end() {
         let plan = "# é\nname: \"scratch\"\nsetup:";
         assert_placed(plan, (3, 7), (3, 7)).await;
+    }
+
+    /// An error after a multi-byte character, on its line and on a line
+    /// below it, is placed at its own line and column, which count the
+    /// character as one: `nope` on line 5 at columns 19 to 22, past
+    /// `"é"`, and on line 6 at columns 13 to 16, below `# é`.
+    #[tokio::test]
+    async fn an_error_after_a_multi_byte_character_maps_to_its_own_place() {
+        let on_its_line = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "é" + nope
+    id: "nope"
+"#;
+        assert_placed(on_its_line, (5, 19), (5, 23)).await;
+        let below_it = r#"# é
+name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: nope
+    id: "nope"
+"#;
+        assert_placed(below_it, (6, 13), (6, 17)).await;
     }
 
     /// A params schema whose list type gives its item a type that is no
@@ -4392,17 +4412,22 @@ setup: (params, system) =>
         }
     }
 
-    /// Rimu's offsets are a line's first byte plus characters into the
-    /// line. A position counts lines and characters from 1, a multi-byte
-    /// character as one, and an offset past the end of its line or of the
-    /// source lands just past the last character.
+    /// A rimu offset counts bytes. A position counts lines and characters
+    /// from 1, a multi-byte character as one. An offset inside a character
+    /// is that character's place, and one past the end of its line or of
+    /// the source lands just past the last character.
     #[test]
     fn a_position_counts_lines_and_characters_from_one() {
         let position = |line, column| SourcePosition { line, column };
-        // "é" is two bytes: line 2 starts at byte 4, line 3 at byte 10.
+        // "é" is bytes 1 and 2: line 2 starts at byte 4, line 3 at byte 10.
         let source = "aé\nb: c\r\nd";
         assert_eq!(source_position(source, 0), position(1, 1));
-        assert_eq!(source_position(source, 2), position(1, 3));
+        assert_eq!(source_position(source, 1), position(1, 2));
+        assert_eq!(
+            source_position(source, 2),
+            position(1, 2),
+            "inside a character"
+        );
         assert_eq!(source_position(source, 3), position(1, 3), "the line's end");
         assert_eq!(source_position(source, 4), position(2, 1));
         assert_eq!(source_position(source, 7), position(2, 4));
@@ -4416,11 +4441,11 @@ setup: (params, system) =>
         assert_eq!(source_position("", 0), position(1, 1));
     }
 
-    /// Only a span that is empty and sits at the source's count of
-    /// characters is read as rimu's end of input. An empty span elsewhere,
-    /// and a span that starts there and is not empty, are read as they are.
+    /// An empty span at the source's count of characters is placed where
+    /// it sits, and not at the source's end: only the source's byte length
+    /// is its end.
     #[test]
-    fn only_an_empty_span_at_the_count_of_characters_is_the_end_of_input() {
+    fn an_empty_span_at_the_count_of_characters_is_placed_where_it_sits() {
         // "é" is two bytes: 4 characters, 5 bytes, and "b" at byte 4.
         let source = "aé\nb";
         let placed = |start, end| {
@@ -4429,17 +4454,9 @@ setup: (params, system) =>
                 &Span::new(SourceId::empty(), start, end),
             ))
         };
-        assert_eq!(placed(4, 4), spanning((2, 2), (2, 2)), "the end of input");
-        assert_eq!(
-            placed(0, 0),
-            spanning((1, 1), (1, 1)),
-            "an empty span elsewhere"
-        );
-        assert_eq!(
-            placed(4, 5),
-            spanning((2, 1), (2, 2)),
-            "a span that starts at the count and is not empty"
-        );
+        assert_eq!(placed(4, 4), spanning((2, 1), (2, 1)), "at the \"b\"");
+        assert_eq!(placed(4, 5), spanning((2, 1), (2, 2)), "over the \"b\"");
+        assert_eq!(placed(5, 5), spanning((2, 2), (2, 2)), "the end of input");
     }
 
     /// A plan file that does not parse is said in rimu's words for it: its
