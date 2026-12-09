@@ -1088,9 +1088,9 @@ impl SudoBox {
         ]));
         let goes = if kept {
             "what you type is not shown. It goes to sudo, for this preview and once more for \
-             the apply you approve after it, and lusid then forgets it"
+             the apply you approve after it. Each run holds it until it ends"
         } else {
-            "what you type is not shown. It goes to sudo, and lusid then forgets it"
+            "what you type is not shown. It goes to sudo, and the run holds it until it ends"
         };
         lines.push(Line::styled(goes, Style::default().fg(Color::DarkGray)));
         Text::from(lines)

@@ -36,8 +36,8 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ExitStatus, Stdio};
 use std::str::FromStr;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, PoisonError, RwLock};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as BaseCommand};
 
@@ -74,9 +74,11 @@ static ASKPASS: OnceLock<PathBuf> = OnceLock::new();
 /// `sudo` hands it on to no command it runs, unless the machine's sudoers
 /// keeps the environment (`env_reset` off, or the name under `env_keep`).
 ///
-/// Its value says what the helper has to give: [`ASKPASS_NOTHING`] under
-/// [`Command::sudo`], and [`ASKPASS_ON_STDIN`] under
-/// [`Command::sudo_given_its_password`].
+/// Its value says what the helper has to give: [`ASKPASS_ON_STDIN`] under
+/// [`Command::sudo_given_its_password`], and under [`Command::sudo`]
+/// either [`ASKPASS_NOTHING`] or, while the process says that its run
+/// [answers the helper](sudo_s_helper_asks_the_run_at),
+/// [`ASKPASS_OF_THE_RUN`] and where.
 pub const ASKPASS_MARK: &str = "LUSID_ASKPASS";
 
 /// What [`ASKPASS_MARK`] holds where the helper has no password to give:
@@ -87,6 +89,42 @@ pub const ASKPASS_NOTHING: &str = "1";
 /// helper the password on its stdin, which is the stdin `sudo` was started
 /// with: `sudo` starts its helper with its own.
 pub const ASKPASS_ON_STDIN: &str = "stdin";
+
+/// What [`ASKPASS_MARK`] opens with where the helper asks the run that
+/// started `sudo`: the rest of the value is where that run answers, which
+/// the run names with [`sudo_s_helper_asks_the_run_at`].
+pub const ASKPASS_OF_THE_RUN: &str = "run:";
+
+/// Where the helper of a `sudo` started from here on asks the run, or
+/// `None` where the run answers no helper.
+static ASKS_THE_RUN_AT: RwLock<Option<String>> = RwLock::new(None);
+
+/// Say where the helper of every `sudo` this process starts from here on
+/// asks the run for the password: [`Command::sudo`] and
+/// [`Command::starts_sudo_itself`] then set [`ASKPASS_MARK`] to
+/// [`ASKPASS_OF_THE_RUN`] and `place`. With `None` the helper is told
+/// again that there is nothing to give.
+///
+/// A run calls it once it holds a password `sudo` took, and again with
+/// `None` as it ends.
+pub fn sudo_s_helper_asks_the_run_at(place: Option<String>) {
+    *ASKS_THE_RUN_AT
+        .write()
+        .unwrap_or_else(PoisonError::into_inner) = place;
+}
+
+/// What [`ASKPASS_MARK`] tells the helper of a `sudo` that is no
+/// authentication of a run: where the run answers, or that nothing does.
+fn helper_s_mark() -> String {
+    match ASKS_THE_RUN_AT
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_deref()
+    {
+        Some(place) => format!("{ASKPASS_OF_THE_RUN}{place}"),
+        None => ASKPASS_NOTHING.to_owned(),
+    }
+}
 
 /// Name the program `sudo` runs where it wants a password: every command
 /// this process wraps with [`Command::sudo`] from here on names it to
@@ -299,8 +337,50 @@ impl Command {
         self.wrapped_in_sudo(
             is_told_offline(),
             ASKPASS.get().map(PathBuf::as_path),
-            ASKPASS_NOTHING,
+            &helper_s_mark(),
         )
+    }
+
+    /// For a program that starts `sudo` itself, as an AUR helper does to
+    /// install what it built: name the helper to that `sudo` as
+    /// [`sudo`](Self::sudo) names it to its own, in the program's
+    /// environment, which a `sudo` it starts is started with.
+    ///
+    /// The program must start its `sudo` with `-A`: with no terminal and
+    /// no `-A`, `sudo` runs a helper only where `DISPLAY` is set too
+    /// (`src/tgetpass.c` of sudo 1.9.16p2 and 1.9.17p2), and else refuses
+    /// with `a terminal is required to read the password`.
+    ///
+    /// Everything the program starts is handed the two variables, so
+    /// anything in it can ask as its `sudo` does: use it for a program
+    /// that is trusted with root as that `sudo` is.
+    pub fn starts_sudo_itself(self) -> Self {
+        self.naming_the_helper(
+            is_told_offline(),
+            ASKPASS.get().map(PathBuf::as_path),
+            &helper_s_mark(),
+        )
+    }
+
+    /// [`starts_sudo_itself`](Self::starts_sudo_itself), with what it
+    /// reads of the process handed in: the helper and `mark` in this
+    /// command's environment, which is `sudo`'s own where the command is
+    /// `sudo`.
+    fn naming_the_helper(mut self, offline: bool, askpass: Option<&Path>, mark: &str) -> Self {
+        if offline {
+            return self;
+        }
+        match askpass {
+            Some(helper) => {
+                self.cmd.env("SUDO_ASKPASS", helper).env(ASKPASS_MARK, mark);
+            }
+            // Never a helper the environment names and this process did
+            // not, as one a desktop exports that opens a window and waits.
+            None => {
+                self.cmd.env_remove("SUDO_ASKPASS");
+            }
+        }
+        self
     }
 
     /// As [`sudo`](Self::sudo), for the one command a run authenticates
@@ -326,24 +406,11 @@ impl Command {
             return self;
         }
 
-        let mut privileged_cmd = Command::new("sudo");
+        let mut privileged_cmd = Command::new("sudo").naming_the_helper(false, askpass, mark);
 
         let cmd = self.cmd.as_std();
 
         privileged_cmd.arg("-A"); // a password is asked of the helper, never of a terminal
-        match askpass {
-            Some(helper) => {
-                privileged_cmd
-                    .cmd
-                    .env("SUDO_ASKPASS", helper)
-                    .env(ASKPASS_MARK, mark);
-            }
-            // Never a helper the environment names and this process did
-            // not, as one a desktop exports that opens a window and waits.
-            None => {
-                privileged_cmd.cmd.env_remove("SUDO_ASKPASS");
-            }
-        }
 
         for env in cmd.get_envs() {
             if let (key, Some(value)) = env {
@@ -796,6 +863,49 @@ mod tests {
             let left = asked_to_run().wrapped_in_sudo(true, askpass, ASKPASS_NOTHING);
             assert_eq!(started(&left), started(&asked_to_run()));
         }
+    }
+
+    #[test]
+    fn a_program_that_starts_sudo_itself_is_handed_the_helper_and_the_mark_in_its_own_environment_and_is_not_wrapped()
+     {
+        let helper = Path::new("/proc/4242/exe");
+        let named = asked_to_run().naming_the_helper(false, Some(helper), "run:somewhere");
+        assert_eq!(named.to_string(), "install -m 0644");
+        let (program, _, envs) = started(&named);
+        assert_eq!(program, "install");
+        assert_eq!(
+            envs,
+            [
+                ("LC_ALL".to_owned(), Some("C".to_owned())),
+                (ASKPASS_MARK.to_owned(), Some("run:somewhere".to_owned())),
+                ("SUDO_ASKPASS".to_owned(), Some("/proc/4242/exe".to_owned())),
+            ]
+        );
+
+        // A process that named no helper hands the program's `sudo` none.
+        let unnamed = asked_to_run().naming_the_helper(false, None, "run:somewhere");
+        assert_eq!(
+            started(&unnamed).2,
+            [
+                ("LC_ALL".to_owned(), Some("C".to_owned())),
+                ("SUDO_ASKPASS".to_owned(), None)
+            ]
+        );
+
+        // Offline nothing starts `sudo`, and the program is as it was.
+        let left = asked_to_run().naming_the_helper(true, Some(helper), "run:somewhere");
+        assert_eq!(started(&left), started(&asked_to_run()));
+    }
+
+    /// The one test that writes where the run answers, which every test
+    /// of this process would read.
+    #[test]
+    fn the_helper_s_mark_says_where_the_run_answers_from_when_a_run_says_so_until_it_says_none() {
+        assert_eq!(helper_s_mark(), "1");
+        sudo_s_helper_asks_the_run_at(Some("somewhere".to_owned()));
+        assert_eq!(helper_s_mark(), "run:somewhere");
+        sudo_s_helper_asks_the_run_at(None);
+        assert_eq!(helper_s_mark(), "1");
     }
 
     #[test]

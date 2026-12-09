@@ -65,7 +65,7 @@ pub use lusid_resource::HostSource;
 use lusid_resource::{
     AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError,
 };
-use lusid_secrets::{LoadError, Redactor, Secrets};
+use lusid_secrets::{LoadError, Redactor, Secret, Secrets};
 use lusid_store::Store;
 use lusid_system::{GetOsError, Os, System};
 use lusid_tree::{FlatTree, FlatTreeNode, Tree};
@@ -84,7 +84,7 @@ use crate::answers::{
 };
 use crate::approval::Approved;
 pub use crate::approval::OtherPlan;
-use crate::askpass::{Authenticating, Step};
+use crate::askpass::{Authenticating, HeldPassword, Step, no_core_dump};
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 pub use crate::gone::{Gone, reader_gone};
 use crate::message::message_for_stream;
@@ -578,6 +578,14 @@ pub enum ApplyError {
     /// wrote, which says which. Nothing was probed and nothing changed.
     #[error("{}", format_sudo_not_granted(*passwords, said))]
     SudoNotGranted { passwords: usize, said: String },
+
+    /// `sudo` asked the run for a password, and the worker cannot hold
+    /// one for the run's later `sudo`s, or keep it out of a core dump.
+    /// Nothing was probed and nothing changed.
+    #[error(
+        "sudo asks for a password, and the run cannot hold one, before anything was probed or changed: {0}"
+    )]
+    SudoPasswordNotHeld(#[from] askpass::HoldError),
 
     /// The worker cannot take the signals that stop a run, so the run did
     /// not go on: a signal would end it with no final event. The system
@@ -1202,6 +1210,7 @@ fn error_ending(
         | ApplyError::Signals(_)
         | ApplyError::SudoNotStarted(_)
         | ApplyError::SudoNotGranted { .. }
+        | ApplyError::SudoPasswordNotHeld(_)
         | ApplyError::Answers(_)
         | ApplyError::Set(_)
         | ApplyError::Record(_) => RunErrorKind::Environment,
@@ -1619,8 +1628,11 @@ async fn run(
     // to it once, and a password it is given joins the redactor for the
     // rest of the run.
     let for_the_set_alone = as_root && !run.has_privileged_step();
+    // The password the run holds for its later `sudo`s, where it was
+    // asked for one, from here to the end of its effects.
+    let mut held = None;
     if run.has_privileged_step() || as_root {
-        match authenticate(&mut stops, epochs_count, again, redactor).await {
+        let took = match authenticate(&mut stops, epochs_count, again, redactor).await {
             // An apply whose set cannot be kept does not go on. Where the
             // set is all the run wanted root for, the refusal says so, by
             // the directory: nothing of the plan says why `sudo` was
@@ -1631,8 +1643,14 @@ async fn run(
                 return Err(sets.not_kept_as_root(&set, error.to_string()).into());
             }
             authenticated => authenticated?,
-        }
+        };
         run.redact_with(redactor.clone());
+        // What `sudo` granted runs out, and a `sudo` that a program of the
+        // run starts itself was granted nothing: the run answers each of
+        // those from the password `sudo` took, and asks nobody again.
+        held = took
+            .map(|password| HeldPassword::hold(password.expose_secret()))
+            .transpose()?;
     }
     // The run's set, once every refusal that comes before a probe has
     // passed, and before the first probe: a run that was refused leaves
@@ -1660,6 +1678,8 @@ async fn run(
     if let Some(kept) = kept_as_root {
         kept.let_go().await;
     }
+    // Nothing of the run starts `sudo` from here on.
+    drop(held);
     let ending = ending?;
     // The road is removed before the final event is written.
     drop(listener);
@@ -2133,7 +2153,10 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 ///   a front end that answers gives the password by a line that holds the
 ///   token. `--yes` is no answer to it. The password joins `redactor`
 ///   before it is handed over, so nothing that prints it later reaches
-///   the stream, and the run's own hold of it ends as it is handed over.
+///   the stream.
+/// - The password `sudo` then grants on is returned, for the run to hold
+///   until it ends ([`HeldPassword`]): `None` where `sudo` asked nothing.
+///   A password `sudo` did not take is never returned.
 /// - A refusal ends the run as aborted, as at an ask about a change. A
 ///   cancel and a signal are heard while the ask stands.
 /// - Where nobody is there, the run waits for a person to attach with a
@@ -2160,7 +2183,7 @@ async fn authenticate(
     total: usize,
     again: Again,
     redactor: &mut Redactor,
-) -> Result<(), ApplyError> {
+) -> Result<Option<Secret>, ApplyError> {
     let aborted = |by| ApplyError::Aborted {
         resource_epoch: 0,
         total,
@@ -2179,12 +2202,15 @@ async fn authenticate(
     // How many passwords `sudo` was given: each ask after the first
     // follows one that `sudo` did not take.
     let mut passwords = 0;
+    // The password `sudo` was given last: the one it took, where it then
+    // grants, since it asked again after every other.
+    let mut last = None;
     loop {
         match sudo.next().await.map_err(ApplyError::SudoNotStarted)? {
             Step::Ended { granted, said } => {
                 return match (unanswered, granted) {
                     (Some(ended), _) => Err(ended),
-                    (None, true) => Ok(()),
+                    (None, true) => Ok(last),
                     (None, false) => Err(ApplyError::SudoNotGranted { passwords, said }),
                 };
             }
@@ -2201,6 +2227,8 @@ async fn authenticate(
                 } else {
                     info!("sudo wants a password: asking whoever is there to answer");
                 }
+                // Before a password can be in the worker's memory.
+                no_core_dump()?;
                 let token = ask_token()?;
                 stops.listener.stand().await;
                 emit(AppUpdate::SudoAsks {
@@ -2219,6 +2247,7 @@ async fn authenticate(
                         redactor.hold(password.clone());
                         sudo.give(password.expose_secret()).await;
                         passwords += 1;
+                        last = Some(password);
                         continue;
                     }
                     asked => asked,

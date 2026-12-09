@@ -229,7 +229,7 @@ A run belongs to its worker, on this machine, in a dev VM and over SSH, and lusi
 
 #### A command that asks on the terminal
 
-A run has no terminal. A command in it that opens one fails at once, by its own error, as `cat: /dev/tty: No such device or address`, and the run ends as failed, with a final event. So does a `sudo` that a command of the plan starts itself, where it wants a password, with its own words for it: only lusid's own steps are covered by what the run was granted as it started, as [A step that needs root](#a-step-that-needs-root) says. So give every command what it needs with no prompt, as `sudo -n` and `--noconfirm` do.
+A run has no terminal. A command in it that opens one fails at once, by its own error, as `cat: /dev/tty: No such device or address`, and the run ends as failed, with a final event. So does a `sudo` that a command of the plan starts itself, where it wants a password: `sudo: a terminal is required to read the password`. Only lusid's own steps, and an AUR build, are given the password the run holds, as [A step that needs root](#a-step-that-needs-root) says: a command of the plan is handed no helper of lusid's, and `sudo` hands none on to a command it runs. So give every command what it needs with no prompt, as `sudo -n` and `--noconfirm` do.
 
 #### A step that needs root
 
@@ -248,7 +248,7 @@ A preview keeps no set, and runs.
 
 - **Where `sudo` wants no password**, as on a server and in a dev VM, nothing is asked, and nothing of it is in the run's stream. An agent works alone there.
 - **Where `sudo` wants one**, the run asks for it: its stream holds the event `SudoAsks`, with `sudo`'s own prompt, and the plain log the line `[sudo asks] for a password: [sudo] password for me:`, with a line after it that says how to give one. The password is given by a front end that answers, on the run's road or on the stdin of a worker it started with `--answers`, as one line of JSON that holds the ask's token. [`lusid-apply`](../../lusid-apply/README.md#the-passwords-ask) has the line.
-- **`sudo` is then asked no more by that run**: it keeps what it granted for the run's worker, for as long as the machine's `timestamp_timeout` says, fifteen minutes unless the machine says otherwise. A step of the run that comes after `sudo` has let the grant go fails by `sudo`'s own words, `sudo: a password is required`: the run asks at its start alone, and never part way through.
+- **You are asked no more by that run.** `sudo` keeps what it granted for the run's worker for as long as the machine's `timestamp_timeout` says, fifteen minutes as Debian builds `sudo` and five as Arch does, counted from the last `sudo` the worker started. A step that comes after `sudo` has let the grant go, as the one after a command that ran longer than that, finds `sudo` asking again, and the run answers it from memory: the worker holds the password `sudo` took until the run ends, and gives it to each later `sudo` of the run that asks. So a run asks a person at its start alone, and never part way through, however long it runs.
 - **`--yes` is no password.** It answers every ask about a change, and not this one.
 - **A run that nobody can type into waits for a person.** The plain log, `--json` and the MCP tools show no ask a person could answer, so a run under one of them that `sudo` asks for a password has nobody there. It waits at the ask, with nothing probed and nothing changed, for a person to attach on a terminal:
 
@@ -296,15 +296,20 @@ A preview keeps no set, and runs.
 - **The password is in no event, no record and no log.** The worker hands it to `sudo` and to nothing else, and from then on replaces it with `<redacted>` wherever a command of the run prints it: see [Where plaintext lives](../guides/secrets.md#where-plaintext-lives).
 - **What `sudo` must grant** for this: `true`, as the user the worker runs as. An apply by a worker that is not root needs one command more granted, the worker's own binary, which it names as `/proc/<the worker's pid>/exe`: that start keeps the set. The run authenticates with that command and not with `sudo -v`, which asks wherever one rule of the user asks, though another grants everything with no password.
 
-The helper answers a `sudo` only at that start. At every later step it answers nothing, so a step whose `sudo` asks again fails with what the helper and `sudo` wrote, and nothing waits:
+The helper asks a person only at that start. At a later step whose `sudo` asks again, it gives the password the run holds, once for each `sudo`. An AUR build's own `sudo` is answered the same way: `paru` starts it, so it finds nothing of what the run's worker was granted, and lusid starts `paru` with the helper named and has it start `sudo` with `-A`.
+
+A `sudo` that does not take the password the run holds asks its helper a second time, and is given nothing: the run hands one `sudo` no password twice, and asks nobody. That step fails with what the helper and `sudo` wrote, and nothing waits:
 
 ```text
-lusid-apply: sudo asked for a password, and a run of lusid has none to give (sudo's prompt: `[sudo] password for me:`)
+Sorry, try again.
+lusid-apply: sudo asked for a password, and the run of lusid that started it gave none: it wrote no password. A run gives the password it holds once to each sudo, and none once it has ended (sudo's prompt: `[sudo] password for me:`)
 sudo: no password was provided
-sudo: a password is required
+sudo: 1 incorrect password attempt
 ```
 
-A probe that fails so ends the run as failed in that atom's probe, and a change at its operation, whose error names the command and whose output holds those lines. An AUR build's own `sudo` is such a step: `paru` starts it, so it finds nothing of what the run was granted.
+A run whose `sudo` asked nothing as it started holds no password. Where a later `sudo` of such a run asks, as on a machine that grants `true` with no password and asks for another command, the helper says `a run of lusid has none to give`, and `sudo` says `sudo: a password is required`.
+
+A probe that fails so ends the run as failed in that atom's probe, and a change at its operation, whose error names the command and whose output holds those lines.
 
 #### What a run in a dev VM or over SSH is staged
 
@@ -766,7 +771,7 @@ With no flag that approves it, an apply on a terminal is two runs, one after the
 - Each run reaches the machine anew. Between two of them the TUI gives the terminal back for a moment.
 - [A change the preview could not know](#a-change-the-preview-could-not-know) is asked about on the apply's screen.
 - **Where `sudo` wants a password, you type it once** for the two runs, in [the TUI's box](#a-step-that-needs-root).
-  - A preview that needs root for a probe asks as it starts, so before you approve anything: a probe under `sudo` cannot run until `sudo` is answered. lusid keeps what you typed, answers the apply's ask with it, and then forgets it.
+  - A preview that needs root for a probe asks as it starts, so before you approve anything: a probe under `sudo` cannot run until `sudo` is answered. lusid keeps what you typed, answers the apply's ask with it, and then forgets it. Each run's worker holds it until that run ends, as [A step that needs root](#a-step-that-needs-root) says.
   - A preview that needs root for nothing asks nothing. The box then comes up as the apply starts, after your yes and before the apply's first probe.
   - Where the password that served the preview is wrong for the apply, the box comes up and says so.
   - A fresh preview [after a stop](#after-a-stop) is a new run, and asks again.

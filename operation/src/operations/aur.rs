@@ -84,28 +84,34 @@ impl OperationType for Aur {
         match operation {
             AurOperation::Install { packages } => {
                 info!("[aur] install: {}", packages.join(", "));
-                // Deliberately not wrapped in `.sudo()`: AUR helpers run
-                // makepkg, which refuses to build packages as root (paru
-                // itself enforces this and exits with "can't install AUR
-                // package as root" when euid is 0). lusid-apply is
-                // therefore expected to run as the operator user; paru
-                // sudo's internally for the `pacman -U` install handoff
-                // when the build artefact is ready.
+                // Not wrapped in `.sudo()`: an AUR helper runs makepkg,
+                // which refuses to build as root, so paru runs as the
+                // worker's user and starts `sudo` itself, for the install
+                // of what it built.
                 //
-                // Preconditions for non-interactive operation:
-                //   - the operator has a primed sudo timestamp (the rest
-                //     of lusid relies on a `sudo` that asks nothing already,
-                //     so this is consistent), or NOPASSWD sudoers for pacman;
-                //   - `--sudoloop` (below) keeps that timestamp warm for
-                //     the duration of long AUR builds, otherwise paru's
-                //     end-of-build sudo handoff would block on a closed
-                //     stdin and stall.
-                let mut cmd = Command::new(AUR_HELPER);
+                // That `sudo` has no terminal and is no child of the
+                // worker, so whatever `sudo` granted the run, it asks
+                // where the machine's `sudo` asks. With no `-A` it then
+                // refuses: `a terminal is required to read the password`.
+                // So paru is handed the helper the worker's own `sudo`
+                // is, in its environment, and starts every `sudo` with
+                // `-A` (`--sudoflags`, paru(8)): where `sudo` asks, the
+                // helper gives the password the run holds, and where it
+                // asks nothing no helper runs.
+                //
+                // `--sudoloop` has paru call `sudo` through a long build
+                // (paru(8)). Run with paru 2.2.1, it calls `sudo` as it
+                // starts too, so a `sudo` that grants nothing ends the
+                // install before the build, where without the flag the
+                // first `sudo` is the install's, after it.
+                let mut cmd = Command::new(AUR_HELPER).starts_sudo_itself();
                 cmd.arg("-S")
                     .arg("--noconfirm")
                     .arg("--needed")
                     .arg("--skipreview")
                     .arg("--sudoloop")
+                    .arg("--sudoflags")
+                    .arg("-A")
                     .arg("--color=never")
                     .arg("--")
                     .args(packages);
