@@ -156,9 +156,13 @@ pub enum GitStateError {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum GitChange {
+    /// A clone, and where the item names a `version`, a checkout of it
+    /// in the same change: what requires the item reads that version
+    /// from the first apply.
     Clone {
         repo: String,
         path: FilePath,
+        version: Option<String>,
     },
     Checkout {
         path: FilePath,
@@ -174,9 +178,15 @@ pub enum GitChange {
 impl Display for GitChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            GitChange::Clone { repo, path } => {
-                write!(f, "Git::Clone(repo = {}, path = {})", repo, path)
-            }
+            GitChange::Clone {
+                repo,
+                path,
+                version,
+            } => write!(
+                f,
+                "Git::Clone(repo = {}, path = {}, version = {:?})",
+                repo, path, version
+            ),
             GitChange::Checkout {
                 path,
                 version,
@@ -333,6 +343,7 @@ impl ResourceType for Git {
             GitState::Absent => Some(GitChange::Clone {
                 repo: resource.repo.clone(),
                 path: resource.path.clone(),
+                version: resource.version.clone(),
             }),
             GitState::Present { head, branch, .. } => {
                 change_for_present(resource, head.as_deref(), branch.as_deref())
@@ -342,10 +353,38 @@ impl ResourceType for Git {
 
     fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>> {
         match change {
-            GitChange::Clone { repo, path } => vec![CausalityTree::leaf(
+            GitChange::Clone {
+                repo,
+                path,
+                version: None,
+            } => vec![CausalityTree::leaf(
                 CausalityMeta::default(),
                 Operation::Git(GitOperation::Clone { repo, path }),
             )],
+            // A checkout after the clone, and not `git clone --branch`,
+            // since a `version` may be a commit, which `--branch` refuses.
+            // The clone fetched everything, so the checkout fetches nothing.
+            GitChange::Clone {
+                repo,
+                path,
+                version: Some(version),
+            } => vec![
+                CausalityTree::leaf(
+                    CausalityMeta::id("clone".into()),
+                    Operation::Git(GitOperation::Clone {
+                        repo,
+                        path: path.clone(),
+                    }),
+                ),
+                CausalityTree::leaf(
+                    CausalityMeta::requires(vec!["clone".into()]),
+                    Operation::Git(GitOperation::Checkout {
+                        path,
+                        version,
+                        force: false,
+                    }),
+                ),
+            ],
             GitChange::Checkout {
                 path,
                 version,
@@ -542,6 +581,69 @@ mod tests {
             }
             other => panic!("expected Checkout, got {other:?}"),
         }
+    }
+
+    // --- change(): nothing at the path ----------------------------------
+
+    /// Each operation of `change`, with its id and what it requires.
+    fn operations_of(change: GitChange) -> Vec<(Option<String>, Vec<String>, GitOperation)> {
+        Git::operations(change)
+            .into_iter()
+            .map(|tree| match tree {
+                CausalityTree::Leaf {
+                    meta,
+                    node: Operation::Git(operation),
+                } => (meta.id, meta.requires, operation),
+                other => panic!("a git change's operations are git leaves: {other:?}"),
+            })
+            .collect()
+    }
+
+    /// The first apply of an item with a `version` leaves the clone on
+    /// that version, a branch, a tag or a commit, so what requires the
+    /// item reads it in that apply.
+    #[test]
+    fn a_checkout_that_is_not_there_is_cloned_then_put_on_its_version_in_one_change() {
+        let r = dummy(Some("live"), true, false);
+        let change = Git::change(&r, &GitState::Absent).expect("a clone");
+
+        let operations = operations_of(change);
+
+        let [
+            (clone_id, clone_requires, clone),
+            (_, checkout_requires, checkout),
+        ] = operations.as_slice()
+        else {
+            panic!("a clone and a checkout: {operations:?}");
+        };
+        assert!(matches!(clone, GitOperation::Clone { repo, .. } if repo == "repo"));
+        assert!(clone_requires.is_empty());
+        assert!(matches!(
+            checkout,
+            GitOperation::Checkout { version, force: false, .. } if version == "live"
+        ));
+        let clone_id = clone_id.clone().expect("the clone has an id");
+        assert_eq!(
+            checkout_requires,
+            &[clone_id],
+            "the checkout follows the clone"
+        );
+    }
+
+    #[test]
+    fn a_checkout_that_is_not_there_with_no_version_is_cloned_alone() {
+        let r = dummy(None, true, false);
+        let change = Git::change(&r, &GitState::Absent).expect("a clone");
+
+        let operations = operations_of(change);
+
+        assert!(
+            matches!(
+                operations.as_slice(),
+                [(_, requires, GitOperation::Clone { .. })] if requires.is_empty()
+            ),
+            "{operations:?}"
+        );
     }
 
     // --- state(): dirty refusal is conditional on intent ----------------

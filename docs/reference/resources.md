@@ -578,8 +578,8 @@ Clone or update a git working tree.
 | --- | --- | --- | --- |
 | `repo` | string | yes | Git URL. |
 | `path` | target-path | yes | Where to clone. |
-| `version` | string | optional | Branch / tag / SHA to check out. |
-| `update` | boolean | optional | Default `true`. Pulls a checkout that is on a branch on every apply, fast-forward only, and fetches before a checkout of `version`. |
+| `version` | string | optional | Branch / tag / SHA to check out. The apply that clones the checkout checks it out at once, so an item that requires this one reads `version` from the first apply. |
+| `update` | boolean | optional | Default `true`. Pulls a checkout that is on a branch on every apply, fast-forward only, and fetches before a later apply's checkout of `version`. |
 | `force` | boolean | optional | Default `false`. `true` goes on where the working tree has local changes, and a checkout of `version` then discards them. A pull stays fast-forward only. |
 
 A checkout has no undo. Where the description stops naming one that lusid cloned, the working tree is left behind as it is, the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo).

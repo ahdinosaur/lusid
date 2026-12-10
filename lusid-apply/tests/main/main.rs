@@ -8,6 +8,7 @@ mod entries;
 mod every_made;
 mod final_event;
 mod flatpak;
+mod git;
 mod harness;
 mod held;
 mod offline;

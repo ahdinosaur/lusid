@@ -163,7 +163,10 @@ pub use unapproved::{Difference, Unapproved};
 /// is watching, and no front end writes a line to keep it: the beat of
 /// the versions before, `{"token":"…","action":"here"}`, is no line of the
 /// wire, and a worker reads it as a no.
-pub const STREAM_VERSION: u32 = 53;
+///
+/// From 54 on a git clone's change holds the item's `version`, which the
+/// clone is checked out at in the same change.
+pub const STREAM_VERSION: u32 = 54;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -4200,7 +4203,7 @@ mod tests {
     #[test]
     fn a_view_fed_a_removal_holds_what_an_apply_removes_and_what_came_of_each_beside_the_tree_and_the_stream_s_version_rose()
      {
-        assert_eq!(STREAM_VERSION, 53);
+        assert_eq!(STREAM_VERSION, 54);
         let motd = UnnamedKey {
             key: key("/etc/motd"),
             paths: vec!["web/motd".parse().unwrap()],
