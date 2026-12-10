@@ -95,7 +95,7 @@ An instance's directory is under the data directory, which may be one another us
 - **The private key.** Its file is its owner's alone from its first byte (`SshKeypair::save` in `lusid-ssh`).
 - **The VM's SSH port.** A session into a VM is held to no host key, so whoever listens on `127.0.0.1:<ssh_port>` is taken for the VM, and is handed what a run stages. QEMU listens there from before it detaches until it ends, and nobody else can listen there meanwhile. Where another process holds the port first, QEMU ends before it detaches, with `Could not set up host forwarding rule`, and the start fails with those words before anything connects. Seen with Debian's `qemu-system-x86` 1:10.0.13+ds-0+deb13u1 on Linux 6.12, for a holder on `127.0.0.1` and on every address.
 - **The share.** Whoever connects to the daemon's socket first reads the share. The socket, the daemon's pid file and its log lie in `<instance_dir>/share/`, which lusid makes its owner's alone, mode `0700`, before the daemon is started.
-- **What is not held.** A QEMU that ends by itself between its start and the connect leaves the port to whoever takes it next. Another user cannot signal it; a machine that runs out of memory may end it.
+- **What is not held.** A QEMU that ends by itself between its start and the connect leaves the port to whoever takes it next. Another user cannot signal it; a machine that runs out of memory may end it. The window is open to every session into the VM, the one that mounts the share among them (`mount` in [`share.rs`](src/share.rs)): it is held to no host key either, and writes the login's password to the server where the VM's login has one.
 
 ## What a start reads of an instance
 

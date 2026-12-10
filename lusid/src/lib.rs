@@ -5230,8 +5230,9 @@ mod tests {
         }
     }
 
-    /// A VM's host key is new at each boot, so no secret is encrypted for
-    /// it: the dev way keeps its own key, whoever the worker is.
+    /// A VM's host key is not the key `lusid-secrets.toml` names for the
+    /// machine, and lusid holds no copy of it, so no secret is encrypted for
+    /// it: the dev way uses the VM's login key, whoever the worker is.
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_a_remote_whose_plan_has_a_secret_stages_the_secrets_with_the_vm_s_own_key_and_names_that_key_to_the_worker()
      {
