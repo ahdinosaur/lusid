@@ -97,6 +97,12 @@ pub struct Made<'a> {
 
     /// What lusid last wrote of the thing, where the entry holds it.
     pub wrote: Option<&'a Wrote>,
+
+    /// The packages an install of lusid's added, where the thing is a
+    /// package and the entry holds them: the package and those pulled in
+    /// with it. Empty for any other thing, and for an entry that holds
+    /// none.
+    pub added: &'a [String],
 }
 
 /// A type's answer of what undoes a thing of it that lusid made.

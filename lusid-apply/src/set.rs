@@ -112,8 +112,11 @@ pub const SETS_DIR: &str = "/var/lib/lusid/sets";
 /// version 1 held no entries, an entry of version 2 held nothing of
 /// what lusid wrote ([`Entry::wrote`]), and neither did the entry of a
 /// file of a secret's content of version 3. Each reads as an entry of
-/// this version that holds none.
-pub const SET_VERSION: u32 = 4;
+/// this version that holds none. An entry of a package before version 5
+/// held none of the packages its install added ([`Entry::added`]), and
+/// reads as one of that package alone: never as one that holds no
+/// package.
+pub const SET_VERSION: u32 = 5;
 
 /// The first version of a set.
 const FIRST_VERSION: u32 = 1;
@@ -247,6 +250,18 @@ pub struct Entry {
     /// A file whose entry holds none is never deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<Wrote>,
+
+    /// For a package: the packages an install of lusid's added, the
+    /// package itself and those pulled in with it, as the probe before
+    /// that install read them from a simulation of it. A removal of the
+    /// package takes those of them that nothing left needs. An apply
+    /// that finds the package installed adds none, and takes none away:
+    /// the entry keeps each an earlier apply recorded. Empty for a thing
+    /// of another type, for a package no install of lusid's added, for one whose
+    /// simulation said nothing, and for an entry written before version
+    /// 5: a removal of such an entry's package takes that package alone.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub added: Vec<String>,
 }
 
 impl Set {
@@ -254,8 +269,9 @@ impl Set {
     /// this run read it. An atom the set holds keeps its first reading
     /// ([`First::kept_beside`]) and its place, and takes the rest from
     /// this run: its paths, what it requires, its `sudo` and what lusid
-    /// wrote. An atom the set does not hold is added after every entry
-    /// it holds, in the order given.
+    /// wrote. The packages its installs added are those the set holds,
+    /// then each more that this run adds. An atom the set does not hold
+    /// is added after every entry it holds, in the order given.
     pub fn record(&mut self, entries: Vec<Entry>) {
         let mut held: HashMap<AtomKey, usize> = HashMap::new();
         for (place, entry) in self.entries.iter().enumerate() {
@@ -265,7 +281,17 @@ impl Set {
             match held.get(&entry.key) {
                 Some(&place) => {
                     let first = self.entries[place].first.kept_beside(entry.first);
-                    self.entries[place] = Entry { first, ..entry };
+                    let mut added = std::mem::take(&mut self.entries[place].added);
+                    for package in entry.added {
+                        if !added.contains(&package) {
+                            added.push(package);
+                        }
+                    }
+                    self.entries[place] = Entry {
+                        first,
+                        added,
+                        ..entry
+                    };
                 }
                 None => {
                     held.insert(entry.key.clone(), self.entries.len());
@@ -330,7 +356,7 @@ impl Set {
 /// A guess at a secret can be checked against its digest, so this is
 /// held in a file beside the set that is the set's owner's and that
 /// nobody else reads, `<name>.secrets`, as
-/// `{"version":4,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
+/// `{"version":5,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
 /// It is never part of a set, an event, a change set or a record, and
 /// shows nothing of what it holds where it is printed.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1819,6 +1845,7 @@ mod tests {
             sudo: false,
             first,
             wrote: None,
+            added: Vec::new(),
         }
     }
 
@@ -1876,10 +1903,10 @@ mod tests {
         let before = read(r#"{"version":1,"name":"web","plan":"web.lusid"}"#).expect("a set");
         assert_eq!(before.entries, []);
 
-        let later = read(r#"{"version":5,"name":"web","plan":"web.lusid","entries":[]}"#);
+        let later = read(r#"{"version":6,"name":"web","plan":"web.lusid","entries":[]}"#);
         let refused = later.expect_err("refused");
         assert!(
-            matches!(refused, SetError::OtherVersion { found: 5, .. }),
+            matches!(refused, SetError::OtherVersion { found: 6, .. }),
             "{refused:?}"
         );
         assert!(read(r#"{"version":0,"name":"web","plan":"web.lusid"}"#).is_err());
@@ -1910,7 +1937,6 @@ mod tests {
             format!("{made}}}")
         );
 
-        assert_eq!(SET_VERSION, 4);
         let wrote = r#""wrote":{"bytes":{"sha256":"00","len":6}}"#;
         let now = read(&format!(
             r#"{{"version":4,"name":"web","plan":"web.lusid","entries":[{made},{wrote}}},{{"key":"file:/etc/link","paths":["link"],"requires":[],"sudo":false,"first":{{"thing":"made"}},"wrote":"link"}},{{"key":"file:/etc/token","paths":["token"],"requires":[],"sudo":false,"first":{{"thing":"made"}},"wrote":"secret"}}]}}"#
@@ -1919,6 +1945,45 @@ mod tests {
         assert_eq!(now.entries[0].wrote, Some(Wrote::Bytes { sha256, len: 6 }));
         assert_eq!(now.entries[1].wrote, Some(Wrote::Link));
         assert_eq!(now.entries[2].wrote, Some(Wrote::Secret));
+    }
+
+    /// An entry of a package holds the packages its install added, and
+    /// an entry recorded again keeps each it held and takes each more:
+    /// an apply that finds the package installed adds none, and takes
+    /// none away. An entry of a set written before version 5 held none,
+    /// and reads as one that holds none: its undo is of the package
+    /// alone, and never of no package.
+    #[test]
+    fn an_entry_of_a_package_keeps_the_packages_its_installs_added_and_one_of_a_set_of_the_version_before_reads_as_holding_none()
+     {
+        assert_eq!(SET_VERSION, 5);
+        let path = Path::new("/scratch/sets/web.json");
+        let read = |text: &str| read_set(text, &name("web"), path).expect("a set");
+        let made = r#"{"key":"apt:app","paths":["tools"],"requires":[],"sudo":false,"first":{"thing":"made"}"#;
+
+        let before = read(&format!(
+            r#"{{"version":4,"name":"web","plan":"web.lusid","entries":[{made}}}]}}"#
+        ));
+        assert!(before.entries[0].added.is_empty());
+        assert_eq!(
+            serde_json::to_string(&before.entries[0]).expect("write the entry"),
+            format!("{made}}}")
+        );
+
+        let mut now = read(&format!(
+            r#"{{"version":5,"name":"web","plan":"web.lusid","entries":[{made},"added":["lib-a","app"]}}]}}"#
+        ));
+        assert_eq!(now.entries[0].added, ["lib-a", "app"]);
+
+        let again = |added: &[&str]| Entry {
+            added: added.iter().map(|package| (*package).to_owned()).collect(),
+            ..entry("apt:app", "tools", First::Thing(Did::Found))
+        };
+        now.record(vec![again(&[])]);
+        assert_eq!(now.entries[0].added, ["lib-a", "app"]);
+        now.record(vec![again(&["app", "lib-b"])]);
+        assert_eq!(now.entries[0].added, ["lib-a", "app", "lib-b"]);
+        assert_eq!(now.entries[0].first, First::Thing(Did::Made));
     }
 
     /// The mode and the text of the file beside the set `web` in `sets`
@@ -1976,7 +2041,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                r#"{{"version":4,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
+                r#"{{"version":5,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
                 "\n"
             )
         );
@@ -2068,8 +2133,8 @@ mod tests {
 
         for (holds, why) in [
             (
-                text.replace(r#""version":4"#, r#""version":5"#),
-                "version 5",
+                text.replace(r#""version":5"#, r#""version":6"#),
+                "version 6",
             ),
             (
                 text.replace(r#""name":"web""#, r#""name":"nas""#),

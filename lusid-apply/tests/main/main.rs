@@ -2,6 +2,7 @@
 //! file here is a module of it.
 
 mod approved;
+mod apt;
 mod certificates;
 mod command;
 mod entries;

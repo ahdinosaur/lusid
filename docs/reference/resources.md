@@ -93,7 +93,8 @@ What the atoms of each type compare:
 
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
-| `apt`, `aur`, `pacman` | Nothing more than the package, so they always agree. |
+| `apt` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
+| `aur`, `pacman` | Nothing more than the package, so they always agree. |
 | `apt-repo` | `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `directory` | `directory:<path>`: `state`, and `source` where it has one. `directory.keep-only:<path>`: the list. `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`: the value. Each of them: `sudo`. |
@@ -134,7 +135,7 @@ What each type's probe does where what it rests on is not there:
 
 | Resource | Its probe | Its atom can be unknown where |
 | --- | --- | --- |
-| `apt` | Runs `dpkg-query`. A package that is not installed is an answer. | `dpkg-query` is not on the machine. |
+| `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `aur`, `pacman` | Runs `pacman`. A package that is not installed is an answer. | `pacman` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
@@ -182,7 +183,8 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
-| `apt`, `aur`, `pacman` | The package is not installed. | Never: a package is installed or it is not. |
+| `apt` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
+| `aur`, `pacman` | The package is not installed. | Never: a package is installed or it is not. |
 | `apt-repo` | The sources file is not there. The reading is of the sources file alone: the key file is not read where the sources file is missing, so made does not say that lusid made the key file. | The sources file is there and differs, or the key file does. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `directory` | Nothing is at the path, for `state: "present"`, `state: "sourced"` and `state: "linked"`. | The directory is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
@@ -206,7 +208,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type's undo removes it. An apply makes each removal before anything else it does, behind an ask that shows it or as the change set of a preview holds it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 
-A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, what lusid did first, and what lusid last wrote.
+A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, what lusid did first, what lusid last wrote, and for a package the packages its install added.
 
 - **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote. So does a directory's: it removes only a directory that is empty.
 - **The thing is left.** lusid never takes a thing of the type back, since it may hold what lusid did not write. The thing stays on the machine as it is, with no probe and no operation. The run says so, and an apply drops the thing from the set, so lusid tracks it no longer.
@@ -217,14 +219,15 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `file` | The file is deleted where it is still what lusid last wrote, under `sudo` where the item had `sudo: true`. Any other file there is left. |
 | `secret` | As a `file`: the file is deleted where it is still the secret lusid last wrote. Any other file there is left. |
 | `directory` | The directory is removed where it is empty, or holds nothing but what the same apply removes, under `sudo` where the item had `sudo: true`. One that holds anything else is left with all it holds, and so is anything at the path that is no directory. |
+| `apt` | The package is removed, with the packages its install added that nothing left needs. Their configuration files stay: it is a remove and no purge. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
-| `apt`, `apt-repo`, `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
+| `apt-repo`, `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
 
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none, and neither have a directory's, nor its `keep_only`.
 - **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
-- **A removal never deletes data lusid did not write.** The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
+- **A removal of a file or a directory never deletes data lusid did not write.** A package's removal is held another way, below: apt takes every package that needs it, and the ask shows each. The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
   - **A `sourced` file** is what lusid wrote where it is a regular file of the bytes lusid last wrote, which the set holds as their SHA-256 and their count. A file a person edited since is left, and so is one a person put by hand at a path the set names as made, where a run stopped before it wrote the file. The removal reads a file no further than one byte past what lusid wrote of it, so one that has grown since costs no more to check.
   - **A `linked` file** is what lusid wrote where a link is at the path, wherever it leads now. The link is removed, and never what it leads to: the removal reads the path itself and follows no link, so a link whose target is missing is removed too. A file put in the link's place is left.
   - **A `present` file** lusid made is empty, so it is deleted only while it is empty still.
@@ -242,6 +245,16 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
   - **The removal never deletes what a directory holds.** It is an `rmdir`: a directory that gained an entry after the removal read it fails the removal and stays, and the apply ends as failed.
   - The removal keeps no more of a directory's listing than one entry past those the apply takes from it, so a directory that holds a great many puts no more on the run's stream or in its memory.
   - The directory's `mode`, `user` and `group` do not count.
+- **A package lusid installed is removed by name, and never purged.**
+  - **The set holds every package the install added**: the package, and those apt pulled in with it. lusid reads them before the install, from a simulation of it (`apt-get -s install`), and an entry keeps each that any apply recorded.
+  - **A removal takes, of those, the ones nothing left needs.** lusid reads which from apt, by a simulation, and then names each in the command: `apt-get remove -y --no-auto-remove --no-purge <packages>`. It never asks apt to autoremove, which would take unused packages lusid did not add. A package the install added that something else still needs stays, and so does one the description has come to name or another set of the machine holds. Two packages dropped in one apply that share such a package leave it: each is read with the other still installed.
+  - **The removal is simulated first**, and the change holds every package apt would remove: the ones it names, and each package that needs one of them, which apt removes too. The ask and a preview's change set show them all.
+  - **A run is refused where one of them is kept**: a package an item of the description still wants installed, in any part of the plan, or one another set of the machine holds. A package another item wants gone too is not kept, unless another set holds it. The message names the package, the removal that would take it and what keeps it. Nothing is removed. The roads out: name the dropped package again, name its key in a [`forget`](./plan-syntax.md#keys-to-forget), or stop naming what needs it too.
+  - **The removal is read once more just before it runs**, and fails with nothing removed where apt would by then remove a package the ask did not show, or add one.
+  - **Configuration files stay.** dpkg then holds the package as removed with its configuration left (`config-files`). To take those off the machine too, purge the package yourself.
+  - **A package apt did not know as lusid probed it has an entry that holds no package beside it.** That is so where `apt-get update` had not yet run for the package's source, as on a fresh machine, or for a package from an `apt-repo` the same apply added. Its removal takes the package alone, and what came with it stays: `apt autoremove` is then yours to run. The same holds for a package an earlier lusid installed, before the set held what an install added.
+  - **A package a person installed by hand since stays** where apt holds it as manually installed: apt never counts such a package as one nothing needs.
+  - **A package lusid found is only forgotten.** To have it removed, keep its item with `state: "absent"`. That item removes the package it names and what needs it, and none of the packages that came with it: a plan reads no set.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -249,7 +262,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 
 ## `@resource/apt`
 
-Install Debian/Ubuntu packages.
+Install Debian/Ubuntu packages, or remove them.
 
 ```yaml
 - module: "@resource/apt"
@@ -261,16 +274,32 @@ Install Debian/Ubuntu packages.
   id: "packages"
   params:
     packages: ["nginx", "curl", "git"]
+# or, to have a package gone
+- module: "@resource/apt"
+  id: "no-telnet"
+  params:
+    package: "telnet"
+    state: "absent"
 ```
 
 | Field | Type | Required | What |
 | --- | --- | --- | --- |
 | `package` | string | one-of | A single package name. |
 | `packages` | list of string | one-of | Multiple packages - expands to one atom per package. |
+| `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
 
-Same-epoch atoms merge into a single `apt-get install ...` invocation.
+Same-epoch atoms merge into a single `apt-get install ...` invocation, and those that remove into a single `apt-get remove ...`, which runs first.
 
-Another program may hold apt's locks as the item applies, as PackageKit does on a desktop a few minutes old. Before each command it runs, the item waits for the locks that command takes to be let go: `apt-get update` takes `/var/lib/apt/lists/lock`, and `apt-get install` takes `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`. While it waits, the operation's output names the lock and the process that holds it. A command that fails, where a look after it finds one of its locks held, is run again once that lock is let go: another program took it as the command began. Each command waits 10 minutes in all (`BOUND` in `operation/src/operations/apt/lock.rs`), and then fails with a message that names the lock and who holds it. A plan cannot change the bound.
+With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
+
+- **It is a remove and no purge**: the package's configuration files stay. The command is `apt-get remove -y --no-auto-remove --no-purge <package>`, so the machine's own apt configuration cannot make it take more.
+- **apt removes every package that needs it too.** lusid reads which from a simulation as it probes, so a preview and the ask show each. Where one of them is a package the description still wants installed, or one another [managed set](./lusid-toml.md#set) of the machine holds, the run is refused by a message that names it.
+- **The packages that came with it stay**, as apt holds them: `apt autoremove` is yours to run. Dropping the item of a package lusid installed, while the package is installed, is what takes those too: see [A type's undo](#a-types-undo). An item first given the word and dropped later finds the package gone, and takes nothing more.
+- **The item removes its own package whichever set of the machine holds it**, as every `state: "absent"` does. Only what apt takes with it is held against the other sets.
+- **The removal is read once more just before it runs.** Where apt would by then remove a package the ask did not show, or add one, the operation fails and nothing is removed: the machine changed since the probe, or packages that go in one command do more together than each alone. Preview again.
+- **Two items of one package that differ in `state` are a key conflict.**
+
+Another program may hold apt's locks as the item applies, as PackageKit does on a desktop a few minutes old. Before each command it runs, the item waits for the locks that command takes to be let go: `apt-get update` takes `/var/lib/apt/lists/lock`, and `apt-get install` and `apt-get remove` each take `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`. While it waits, the operation's output names the lock and the process that holds it. A command that fails, where a look after it finds one of its locks held, is run again once that lock is let go: another program took it as the command began. Each command waits 10 minutes in all (`BOUND` in `operation/src/operations/apt/lock.rs`), and then fails with a message that names the lock and who holds it. A plan cannot change the bound.
 
 ---
 

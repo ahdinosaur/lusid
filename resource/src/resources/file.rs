@@ -2374,6 +2374,7 @@ mod first_tests {
                 sudo,
                 first,
                 wrote,
+                added: &[],
             })
         };
         for sudo in [false, true] {
@@ -2422,11 +2423,12 @@ mod first_tests {
                 sudo: false,
                 first,
                 wrote: None,
+                added: &[],
             })
         };
         assert!(matches!(made(&key), Undo::Remove(crate::Resource::File(_))));
         assert_eq!(
-            made(&AtomKey::new("apt", "curl")),
+            made(&AtomKey::new("pacman", "curl")),
             Undo::Wait,
             "no undo is built"
         );

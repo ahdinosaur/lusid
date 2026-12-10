@@ -48,7 +48,7 @@ mod tests {
 
     #[test]
     fn an_atom_goes_on_the_wire_as_its_key_its_paths_and_its_resource() {
-        let resource = Resource::Apt(AptResource {
+        let resource = Resource::Apt(AptResource::Present {
             package: "curl".into(),
         });
         let atom = Atom::of(resource, "web/tools".parse().expect("a path"));
@@ -60,7 +60,7 @@ mod tests {
             serde_json::json!({
                 "key": "apt:curl",
                 "paths": ["web/tools"],
-                "resource": { "Apt": { "package": "curl" } },
+                "resource": { "Apt": { "Present": { "package": "curl" } } },
             })
         );
         let read: Atom = serde_json::from_value(wire).expect("an atom decodes");

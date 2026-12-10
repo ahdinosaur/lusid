@@ -161,11 +161,13 @@ mod tests {
 
     #[test]
     fn a_resource_gives_the_reading_of_its_atom_s_type() {
-        let package = Resource::Apt(AptResource {
+        let package = Resource::Apt(AptResource::Present {
             package: "curl".into(),
         });
         assert_eq!(
-            package.first(&ResourceState::Apt(AptState::NotInstalled)),
+            package.first(&ResourceState::Apt(AptState::NotInstalled {
+                adds: Vec::new()
+            })),
             First::Thing(Did::Made)
         );
 

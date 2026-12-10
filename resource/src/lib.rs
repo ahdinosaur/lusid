@@ -858,6 +858,45 @@ impl Resource {
         }
     }
 
+    /// For the undo of a package: the same undo, taking with the
+    /// package none of the things `kept` says the run keeps
+    /// ([`AptResource::taking_none_of`]). Any other atom is returned as
+    /// it is.
+    pub fn taking_none_of(self, kept: impl Fn(&AtomKey) -> bool) -> Self {
+        match self {
+            Resource::Apt(resource) => Resource::Apt(
+                resource.taking_none_of(|package| kept(&AtomKey::new(Apt::ID, package))),
+            ),
+            other => other,
+        }
+    }
+
+    /// Whether the atom wants its thing off the machine, where its
+    /// type's removal can take other things with it: an apt atom that
+    /// wants its package gone. A removal that takes such a thing takes
+    /// nothing the plan keeps. `false` for every other atom.
+    pub fn wants_gone(&self) -> bool {
+        matches!(self, Resource::Apt(AptResource::Absent { .. }))
+    }
+
+    /// The packages an apply of this atom adds, read from `state`, the
+    /// atom's probe: what a managed set's entry holds of a package, for
+    /// its undo to take with it ([`AptState::NotInstalled`]). Empty for
+    /// an atom of any other type, and where the probe says none.
+    ///
+    /// Note(cc): an apt package alone says it, so this asks no other
+    /// type. A second type that does, as a pacman package, makes it a
+    /// method of [`ResourceType`].
+    pub fn added(&self, state: &ResourceState) -> Vec<String> {
+        match (self, state) {
+            (
+                Resource::Apt(AptResource::Present { .. }),
+                ResourceState::Apt(AptState::NotInstalled { adds }),
+            ) => adds.clone(),
+            _ => Vec::new(),
+        }
+    }
+
     /// What an apply of this atom leaves written of its thing where that
     /// is a secret's bytes: the thing's key and the digest of the bytes,
     /// made from the plaintext, which no state holds. `None` for every
@@ -1291,6 +1330,22 @@ async fn check_source_is_directory(
 }
 
 impl ResourceChange {
+    /// The key of every thing the change removes: for the removal of a
+    /// package, each package it names and each that apt takes with
+    /// them ([`AptChange::takes`]). None for any other change, which
+    /// removes its own thing alone or nothing.
+    ///
+    /// A run reads it to refuse a removal that takes a thing it keeps.
+    pub fn takes(&self) -> Vec<AtomKey> {
+        match self {
+            ResourceChange::Apt(change) => change
+                .takes()
+                .map(|package| AtomKey::new(Apt::ID, package))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
     /// Lower a change into the concrete operations that execute it, preserving any
     /// intra-change ordering (e.g. `apt update` before `apt install`).
     pub fn operations(self) -> Vec<CausalityTree<Operation>> {
@@ -1723,6 +1778,7 @@ mod tests {
             sudo,
             first,
             wrote: None,
+            added: &[],
         })
     }
 
@@ -1755,7 +1811,6 @@ mod tests {
             starting: Some(Did::Made),
         };
         for key in [
-            AtomKey::new("apt", "curl"),
             AtomKey::new("pacman", "curl"),
             AtomKey::new("aur", "paru"),
             AtomKey::new("apt-repo", "docker"),
@@ -1796,7 +1851,8 @@ mod dispatch_tests {
         };
         // Probed as the worker's user, and changed under `sudo`.
         for written in [
-            json!({ "Apt": { "package": "curl" } }),
+            json!({ "Apt": { "Present": { "package": "curl" } } }),
+            json!({ "Apt": { "Absent": { "package": "curl", "with": ["libcurl4t64"] } } }),
             json!({ "Pacman": { "package": "curl" } }),
             json!({ "Aur": { "package": "paru-bin" } }),
             json!({ "AptRepo": {

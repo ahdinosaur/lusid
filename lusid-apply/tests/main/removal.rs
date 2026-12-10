@@ -864,7 +864,7 @@ fn the_set_the_stream_a_change_set_and_a_run_s_record_hold_no_digest_of_a_secret
         serde_json::from_str::<Value>(&fs::read_to_string(&beside).expect("read the file"))
             .expect("the file is JSON"),
         json!({
-            "version": 4,
+            "version": 5,
             "name": SET,
             "wrote": { file(&scratch, "token", "").0: { "bytes": { "sha256": TOKEN_DIGEST, "len": 7 } } },
         })
@@ -911,7 +911,7 @@ fn an_entry_of_a_secret_s_file_written_before_a_set_held_what_lusid_wrote_of_one
             let mut set: Value =
                 serde_json::from_str(&fs::read_to_string(&path).expect("read the set"))
                     .expect("JSON");
-            assert_eq!(set["version"], 4);
+            assert_eq!(set["version"], 5);
             set["version"] = json!(3);
             let token = file(&scratch, "token", "").0;
             for entry in set["entries"].as_array_mut().expect("entries") {
@@ -931,7 +931,7 @@ fn an_entry_of_a_secret_s_file_written_before_a_set_held_what_lusid_wrote_of_one
         let holds = fs::read_to_string(scratch.target().join("token")).expect("read the file");
         assert_eq!(holds, TOKEN, "{apply}");
         let text = fs::read_to_string(set_file(&sets)).expect("read the set");
-        assert!(text.starts_with(r#"{"version":4,"#), "{text}");
+        assert!(text.starts_with(r#"{"version":5,"#), "{text}");
     }
 }
 
@@ -946,7 +946,7 @@ fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_
     let path = set_file(&sets_dir(scratch.dir.path()));
     let mut set: Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read the set")).expect("JSON");
-    assert_eq!(set["version"], 4);
+    assert_eq!(set["version"], 5);
     set["version"] = json!(2);
     for entry in set["entries"].as_array_mut().expect("entries") {
         let wrote = entry.as_object_mut().expect("an entry").remove("wrote");
@@ -959,7 +959,7 @@ fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_
     assert_left_and_dropped(&scratch, &apply, "made", "NothingRecorded");
     assert!(scratch.target().join("made").is_file(), "{apply}");
     let text = fs::read_to_string(&path).expect("read the set");
-    assert!(text.starts_with(r#"{"version":4,"#), "{text}");
+    assert!(text.starts_with(r#"{"version":5,"#), "{text}");
 }
 
 /// A plan of [`and_stays`] and one more item, `link`: a link lusid makes

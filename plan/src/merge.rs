@@ -378,7 +378,7 @@ mod tests {
     }
 
     fn apt(package: &str) -> PlanTree<Resource> {
-        let resource = Resource::Apt(AptResource {
+        let resource = Resource::Apt(AptResource::Present {
             package: package.into(),
         });
         leaf(PlanMeta::default(), resource)

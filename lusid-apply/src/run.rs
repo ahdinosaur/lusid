@@ -489,6 +489,19 @@ pub(crate) enum Ending<F> {
     /// changed.
     RemovalsNotAsApproved { differences: Vec<Unapproved> },
 
+    /// A removal the run was to make takes a thing the run keeps:
+    /// `taken`, never empty ([`TakenKept`]). A package's removal takes
+    /// every package that needs it, and one of those is one the plan
+    /// still wants there or one another set of the machine holds. Found
+    /// once the removal's probe is back, an apply and a preview alike.
+    ///
+    /// Of the removals the set gives, it ends the run before any of
+    /// them is made and before an entry of one is dropped. Of an item
+    /// that wants a package gone, it ends the run as that item's epoch
+    /// is diffed, before the epoch's ask and its record: what the run
+    /// did before that epoch is done.
+    TakesKept { taken: Vec<TakenKept> },
+
     /// What is at the thing of this key, which the run was to remove,
     /// could not be read. Nothing was removed.
     RemovalProbeFailed {
@@ -670,6 +683,11 @@ pub(crate) struct Run {
     /// The keys of the removals of a secret's file:
     /// [`Run::removals_of_secrets`].
     removed_secrets: Vec<AtomKey>,
+    /// The keys the machine's other sets hold, as the run was last
+    /// handed them: as it began, and again once an apply read the sets
+    /// under their lock. A removal never takes a thing one of them
+    /// holds.
+    others: Others,
     stage: Stage,
 }
 
@@ -863,6 +881,7 @@ impl Run {
             privileged: false,
             removed_under_sudo_alone: Vec::new(),
             removed_secrets: Vec::new(),
+            others: Others::default(),
             stage: Stage::Ended,
         };
         // Read before the first epoch's atoms are taken.
@@ -921,6 +940,7 @@ impl Run {
         );
         let mut effects = Vec::new();
         let mut removing = Vec::new();
+        self.others = others.clone();
         let unnamed = match held {
             None => Unnamed {
                 no_set: true,
@@ -1063,6 +1083,53 @@ impl Run {
             .collect()
     }
 
+    /// What keeps the thing of `key` on the machine, and `None` where
+    /// nothing the run knows does: an atom of the whole plan that wants
+    /// it there, whether or not the run covers that atom, or else
+    /// another set of the machine that holds it. A thing an atom of the
+    /// plan wants gone is not kept by the plan, and is kept still where
+    /// another set holds it.
+    fn keeps(&self, key: &AtomKey) -> Option<KeptBy> {
+        let named = self.tree.nodes_indexed().find_map(|(_, node)| match node {
+            PlanFlatTreeNode::Leaf { node, .. } if node.key == *key => Some(node),
+            _ => None,
+        });
+        match (named, self.others.holding(key)) {
+            (Some(atom), _) if !atom.resource.wants_gone() => Some(KeptBy::Plan {
+                paths: atom.paths.clone(),
+            }),
+            (_, []) => None,
+            (_, sets) => Some(KeptBy::Sets {
+                sets: sets.to_vec(),
+            }),
+        }
+    }
+
+    /// The things `change`, which removes the thing of `removed`, takes
+    /// beside it that the run keeps ([`ResourceChange::takes`]): each
+    /// that an atom of the whole plan wants there, whether or not the
+    /// run covers it, and each that another set of the machine holds.
+    /// The thing of `removed` itself is none of them, and neither is
+    /// one an atom of the plan wants gone too
+    /// ([`Resource::wants_gone`]): the plan keeps no such thing.
+    fn takes_kept(&self, removed: &AtomKey, change: &ResourceChange) -> Vec<TakenKept> {
+        let mut kept = Vec::new();
+        for taken in change.takes() {
+            if taken == *removed {
+                continue;
+            }
+            let Some(by) = self.keeps(&taken) else {
+                continue;
+            };
+            kept.push(TakenKept {
+                removed: removed.clone(),
+                taken,
+                by,
+            });
+        }
+        kept
+    }
+
     /// Count the removals the run is to make, or a preview to probe,
     /// among what may start `sudo`: a removal reaches its thing as the
     /// entry says the item did. Where the plan gave the run no other
@@ -1120,6 +1187,7 @@ impl Run {
         others: &Others,
         effects: &mut Vec<Effect<F>>,
     ) {
+        self.others = others.clone();
         let (theirs, ours): (Vec<Removing>, Vec<Removing>) = removing
             .into_iter()
             .partition(|removing| !others.holding(&removing.entry.key).is_empty());
@@ -1152,6 +1220,16 @@ impl Run {
     /// Ask for the probe of each of `removing`, never empty, in the
     /// order the removals are made in.
     fn probe_removals<F>(&mut self, removing: Vec<Removing>, effects: &mut Vec<Effect<F>>) {
+        // Of the things an undo would take with its own, as the packages
+        // an install added, none that the run keeps: such a thing is
+        // needed, so the removal names it never.
+        let removing: Vec<Removing> = removing
+            .into_iter()
+            .map(|Removing { entry, undo }| {
+                let undo = undo.taking_none_of(|key| self.keeps(key).is_some());
+                Removing { entry, undo }
+            })
+            .collect();
         effects.push(Effect::ProbeRemovals {
             probes: removing
                 .iter()
@@ -1205,6 +1283,7 @@ impl Run {
         // The keys of the removals that are made, in the order they are
         // made in: a directory comes after what the run takes from it.
         let mut taken: Vec<AtomKey> = Vec::new();
+        let mut takes_kept: Vec<TakenKept> = Vec::new();
         for (place, Removing { entry, undo }) in removing.into_iter().enumerate() {
             let state = states.remove(&place).expect("every removal was probed");
             let state = undo.counted_out(state, &taken);
@@ -1225,6 +1304,7 @@ impl Run {
                 continue;
             };
             taken.push(entry.key.clone());
+            takes_kept.extend(self.takes_kept(&entry.key, &change));
             if matches!(self.writes, Writes::Off) {
                 self.removals
                     .push(RemovedChange::new(entry.key, entry.paths, change));
@@ -1248,6 +1328,10 @@ impl Run {
             effects.push(Effect::End(Ending::RemovalsNotAsApproved {
                 differences: unapproved,
             }));
+            return;
+        }
+        if !takes_kept.is_empty() {
+            effects.push(Effect::End(Ending::TakesKept { taken: takes_kept }));
             return;
         }
         let preview = matches!(self.writes, Writes::Off);
@@ -1912,6 +1996,7 @@ impl Run {
             sudo: resource.under_sudo().probe,
             first: resource.first(state),
             wrote: resource.wrote(state),
+            added: resource.added(state),
         }
     }
 
@@ -2102,6 +2187,7 @@ impl Run {
         // and those of them that the preview could not probe.
         let mut unapproved: Vec<Unapproved> = Vec::new();
         let mut unknown: BTreeSet<usize> = BTreeSet::new();
+        let mut takes_kept: Vec<TakenKept> = Vec::new();
         for (atom, resource) in atoms {
             let found = states
                 .remove(&atom)
@@ -2181,6 +2267,7 @@ impl Run {
 
             if let Some(change) = &change {
                 epoch_changes = true;
+                takes_kept.extend(self.takes_kept(&key, change));
                 for &branch in self.handler_branches_of.get(&atom).into_iter().flatten() {
                     self.changed_atoms_by_branch
                         .entry(branch)
@@ -2227,6 +2314,14 @@ impl Run {
                         .map(|subtree| (RunsFor::change_of(atom), subtree)),
                 );
             }
+        }
+
+        // Before anything of the epoch is asked about or recorded: an
+        // item that wants a package gone would take a thing the run
+        // keeps. The removals and the epochs before this one are done.
+        if !takes_kept.is_empty() {
+            effects.push(Effect::End(Ending::TakesKept { taken: takes_kept }));
+            return;
         }
 
         self.found_changes |= epoch_changes;
@@ -2784,6 +2879,29 @@ pub(crate) struct Candidates {
     pub(crate) shared_and_named_to_forget: BTreeSet<AtomKey>,
 }
 
+/// A thing a removal would take that the run keeps, as the refusal of
+/// such a run names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TakenKept {
+    /// The thing the run was to remove: a package lusid installed that
+    /// the plan stopped naming, or one an item wants gone.
+    pub removed: AtomKey,
+    /// The thing its removal would take with it.
+    pub taken: AtomKey,
+    /// What keeps that thing.
+    pub by: KeptBy,
+}
+
+/// What keeps a thing that a removal would take.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeptBy {
+    /// The plan still names it, at these items.
+    Plan { paths: Vec<PlanPath> },
+    /// These other sets of the machine hold it, and no atom of the
+    /// plan wants it there.
+    Sets { sets: Vec<String> },
+}
+
 /// A key a managed set records as made that the plan stopped naming, as
 /// the refusal of a run that dropped every such key names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2909,6 +3027,7 @@ pub(crate) fn candidates(
             sudo: entry.sudo,
             first: entry.first,
             wrote: entry.wrote.as_ref(),
+            added: &entry.added,
         };
         let undo = Resource::undo(&made);
         candidates.made.push((entry, undo));
@@ -3542,6 +3661,20 @@ mod tests {
                         Unapproved::named(differences)
                     )
                 }
+                Effect::End(Ending::TakesKept { taken }) => {
+                    let taken: Vec<String> = taken
+                        .iter()
+                        .map(|TakenKept { removed, taken, by }| match by {
+                            KeptBy::Plan { paths: at } => {
+                                format!("{removed} takes {taken}, named at {}", paths(at))
+                            }
+                            KeptBy::Sets { sets } => {
+                                format!("{removed} takes {taken}, held by {}", sets.join(" and "))
+                            }
+                        })
+                        .collect();
+                    format!("-> end: a removal takes a kept thing: {}", taken.join("; "))
+                }
                 Effect::End(Ending::RemovalProbeFailed { key, .. }) => {
                     format!("-> end: the probe of the removal of {key} failed")
                 }
@@ -3785,6 +3918,7 @@ mod tests {
             sudo: false,
             first,
             wrote: None,
+            added: Vec::new(),
         }
     }
 
@@ -4087,7 +4221,7 @@ mod tests {
             // The plan names one thing lusid made still, so the run is
             // not refused.
             held("file:/a", "a", MADE),
-            held("apt:curl", "tools/curl", MADE),
+            held("pacman:curl", "tools/curl", MADE),
             held("systemd:web.service", "web/unit", started),
             held("systemd:old.service", "web/old", stood),
             held("file.mode:/made", "web/made", MADE),
@@ -4101,7 +4235,7 @@ mod tests {
             [
                 "-> forget: systemd:old.service",
                 "SetHoldsUnnamed: forgotten [systemd:old.service (web/old)], waiting \
-                 [apt:curl (tools/curl), systemd:web.service (web/unit), \
+                 [pacman:curl (tools/curl), systemd:web.service (web/unit), \
                  file.mode:/made (web/made)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                  4 (ResourceStatesNodeStart file:/b)",
@@ -4244,7 +4378,6 @@ mod tests {
             starting: Some(Did::Made),
         };
         let waits = [
-            "apt:curl",
             "pacman:curl",
             "aur:paru",
             "apt-repo:docker",
@@ -5277,6 +5410,7 @@ mod tests {
                 sudo: false,
                 first: MADE,
                 wrote: None,
+                added: &[],
             })
             .map(|undo| undo.removed_with(beside))
         };
@@ -5453,10 +5587,10 @@ mod tests {
         let set = vec![
             held("file:/c-gone", "c/gone", FOUND),
             held("file:/b-gone", "b/gone", FOUND),
-            held("apt:b-made", "b/made", MADE),
+            held("pacman:b-made", "b/made", MADE),
             // `c` requires `a`, so a selection of `c` pulls `a` in.
             held("file:/a-gone", "a/gone", CHANGED),
-            held("apt:c-made", "c/made", MADE),
+            held("pacman:c-made", "c/made", MADE),
         ];
         let mut run = two_epochs_started(asks(), &["c"]);
 
@@ -5466,7 +5600,7 @@ mod tests {
             told(&begun),
             [
                 "-> forget: file:/c-gone",
-                "SetHoldsUnnamed: forgotten [file:/c-gone (c/gone)], waiting [apt:c-made (c/made)]",
+                "SetHoldsUnnamed: forgotten [file:/c-gone (c/gone)], waiting [pacman:c-made (c/made)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
             ],
         );
@@ -5490,7 +5624,7 @@ mod tests {
         let set = vec![
             held("file:/a", "a", MADE),
             held("file:/gone", "a/gone", FOUND),
-            held("apt:curl", "tools", MADE),
+            held("pacman:curl", "tools", MADE),
         ];
         let mut run = two_epochs_started(Writes::Off, &[]);
 
@@ -5499,11 +5633,284 @@ mod tests {
         assert_eq!(
             told(&begun),
             [
-                "SetHoldsUnnamed: forgotten [file:/gone (a/gone)], waiting [apt:curl (tools)]",
+                "SetHoldsUnnamed: forgotten [file:/gone (a/gone)], waiting [pacman:curl (tools)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                  4 (ResourceStatesNodeStart file:/b)",
             ],
         );
+    }
+
+    /// A plan of two apt items, started and not begun. `tools` wants
+    /// `plugin` installed, and is the atom at 2. `gone` wants `legacy`
+    /// gone, by the item's word, and is the atom at 4. Both are in the
+    /// one epoch.
+    fn two_packages_started(writes: Writes) -> Run {
+        use lusid_resource::apt::AptResource;
+
+        let wanted = Resource::Apt(AptResource::Present {
+            package: "plugin".into(),
+        });
+        let unwanted = Resource::Apt(AptResource::Absent {
+            package: "legacy".into(),
+            with: Vec::new(),
+        });
+        let leaf = |node: &Resource| PlanTree::Leaf {
+            meta: PlanMeta::default(),
+            node: node.clone(),
+        };
+        let item = |id: &str, node: &Resource| PlanTree::Branch {
+            meta: PlanMeta {
+                id: Some(PlanNodeId::PlanItem {
+                    path: id.parse().expect("the test's path is one"),
+                    plan_id: PlanId::Path(PathBuf::from("test.lusid")),
+                }),
+                ..PlanMeta::default()
+            },
+            children: vec![leaf(node)],
+        };
+        let tree = atoms(plain_branch(vec![
+            item("tools", &wanted),
+            item("gone", &unwanted),
+        ]));
+        let (run, _) = Run::start::<Failure>(
+            Planned {
+                tree,
+                epochs: vec![vec![(2, wanted), (4, unwanted)]],
+                requires: HashMap::new(),
+                forget: BTreeSet::new(),
+            },
+            None,
+            writes,
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        run
+    }
+
+    fn not_installed(adds: &[&str]) -> ResourceState {
+        ResourceState::Apt(lusid_resource::apt::AptState::NotInstalled {
+            adds: adds.iter().map(|package| (*package).to_owned()).collect(),
+        })
+    }
+
+    /// The state of a package that is installed and wanted gone: a
+    /// removal names `packages`, and apt takes `takes`.
+    fn removable(packages: &[&str], takes: &[&str]) -> ResourceState {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        ResourceState::Apt(lusid_resource::apt::AptState::Removable {
+            packages: owned(packages),
+            takes: owned(takes),
+        })
+    }
+
+    /// The set's entry for a package lusid installs lists the packages
+    /// its install adds, as the probe before that install read them: the
+    /// package and those apt pulls in with it. An atom that wants a
+    /// package gone adds none.
+    #[test]
+    fn the_set_s_entry_for_an_installed_package_lists_the_packages_its_install_added() {
+        let mut run = two_packages_started(asks());
+        let _: Vec<Effect<Failure>> = run.begin(Some(Vec::new()), &Others::default());
+        run.step(probed(2, not_installed(&["lib-a", "lib-shared", "plugin"])));
+        run.step(probed(4, not_installed(&[])));
+        let approved = run.step(Input::Approved);
+        let Some(Effect::Record { entries, .. }) = approved.first() else {
+            panic!(
+                "the yes records the epoch's atoms first: {:?}",
+                told_with_records(&approved)
+            );
+        };
+        let added: Vec<(String, &[String])> = entries
+            .iter()
+            .map(|entry| (entry.key.to_string(), entry.added.as_slice()))
+            .collect();
+        let pulled_in = ["lib-a", "lib-shared", "plugin"].map(str::to_owned);
+        assert_eq!(
+            added,
+            [
+                ("apt:plugin".to_owned(), &pulled_in[..]),
+                ("apt:legacy".to_owned(), &[][..]),
+            ]
+        );
+        assert_eq!(entries[0].first, MADE);
+    }
+
+    /// A set whose plan still names `plugin`, which lusid installed, and
+    /// stopped naming `app`, which lusid installed with two more
+    /// packages.
+    fn plugin_kept_and_app_dropped() -> Vec<Entry> {
+        let app = Entry {
+            added: ["lib-a", "app", "lib-shared"].map(str::to_owned).to_vec(),
+            ..held("apt:app", "old", MADE)
+        };
+        vec![held("apt:plugin", "tools", MADE), app]
+    }
+
+    /// A removal names none of the packages its entry holds that the
+    /// run keeps: one the plan has come to name, and one another set of
+    /// the machine holds. Each is needed, so it is never taken with
+    /// the package, and the run is not refused over it.
+    #[test]
+    fn a_removal_names_no_package_of_its_entry_s_that_the_plan_names_or_another_set_holds() {
+        let mut set = plugin_kept_and_app_dropped();
+        set[1].added = ["plugin", "other", "lib-a", "app"]
+            .map(str::to_owned)
+            .to_vec();
+        let infra = Others::of([other_set("infra", &["apt:other"])]);
+        for writes in [asks(), Writes::Off] {
+            let mut run = two_packages_started(writes);
+            let preview = matches!(run.writes, Writes::Off);
+            let mut effects: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &infra);
+            if !preview {
+                effects = run.step(Input::Reread {
+                    others: infra.clone(),
+                });
+            }
+            let Some(Effect::ProbeRemovals { probes }) = effects.last() else {
+                panic!("the run probes its removal: {:?}", told(&effects));
+            };
+            let probes: Vec<String> = probes
+                .iter()
+                .map(|probe| probe.resource.to_string())
+                .collect();
+            assert_eq!(probes, ["Apt::Absent(app, with = [lib-a])"]);
+        }
+    }
+
+    /// The removal of a dropped package, in a run whose set is
+    /// [`plugin_kept_and_app_dropped`] and whose machine's other sets
+    /// are `others`, once its probe found `found`.
+    fn app_s_removal_found(writes: Writes, others: &Others, found: ResourceState) -> Vec<String> {
+        let mut run = two_packages_started(writes);
+        let preview = matches!(run.writes, Writes::Off);
+        let set = plugin_kept_and_app_dropped();
+        let mut effects: Vec<Effect<Failure>> = run.begin(Some(set), others);
+        if !preview {
+            effects = run.step(Input::Reread {
+                others: others.clone(),
+            });
+        }
+        let Some(Effect::ProbeRemovals { probes }) = effects.last() else {
+            panic!("the run probes its removal: {:?}", told(&effects));
+        };
+        let probes: Vec<String> = probes
+            .iter()
+            .map(|probe| probe.resource.to_string())
+            .collect();
+        // The undo holds what the entry says the install added beside
+        // the package.
+        assert_eq!(probes, ["Apt::Absent(app, with = [lib-a, lib-shared])"]);
+        step(&mut run, probed(0, found))
+    }
+
+    /// A removal is simulated by its probe, and where apt would take a
+    /// package the plan still names, or one another set of the machine
+    /// holds, the run is refused, and the refusal names the package: an
+    /// apply before its ask and before any entry is dropped, and a
+    /// preview alike. A removal that takes only what the entry holds is
+    /// asked about, with every package in what the ask shows.
+    #[test]
+    fn a_removal_whose_simulation_takes_a_package_still_named_in_the_tree_or_one_another_set_holds_is_refused_by_the_package_s_name()
+     {
+        let none = Others::default();
+        let infra = Others::of([other_set("infra", &["apt:other"])]);
+
+        // `plugin` needs `app`, and the plan names `plugin`.
+        let takes_named = || removable(&["app", "lib-a"], &["plugin", "app", "lib-a"]);
+        for writes in [asks(), Writes::Off] {
+            assert_eq!(
+                app_s_removal_found(writes, &none, takes_named()),
+                ["-> end: a removal takes a kept thing: apt:app takes apt:plugin, named at tools"],
+            );
+        }
+
+        // `other` needs `lib-shared`, which the entry holds, and the set
+        // `infra` holds `other`.
+        let takes_held = || removable(&["app", "lib-shared"], &["app", "other", "lib-shared"]);
+        for writes in [asks(), Writes::Off] {
+            assert_eq!(
+                app_s_removal_found(writes, &infra, takes_held()),
+                ["-> end: a removal takes a kept thing: apt:app takes apt:other, held by infra"],
+            );
+        }
+
+        // A package an item of the plan wants gone too is not kept:
+        // `legacy` goes with `app`, and the removal is asked about.
+        let asked = app_s_removal_found(asks(), &none, removable(&["app"], &["legacy", "app"]));
+        assert_eq!(
+            asked.last().map(String::as_str),
+            Some("-> ask, of the removals")
+        );
+
+        // Nothing kept is taken: the removal is asked about, and what the
+        // ask shows names each package.
+        let asked = app_s_removal_found(
+            asks(),
+            &infra,
+            removable(&["app", "lib-a"], &["app", "lib-a"]),
+        );
+        assert_eq!(
+            asked,
+            [
+                "EpochReady, of the removals: 1 of 1 remove: apt:app Removed",
+                "-> ask, of the removals",
+            ],
+        );
+    }
+
+    /// An item that wants a package gone is held to the same in its
+    /// epoch: where apt would take a package the plan still names, the
+    /// run is refused before the epoch's ask, and nothing of the epoch is
+    /// recorded.
+    #[test]
+    fn an_item_that_wants_a_package_gone_is_refused_where_its_removal_takes_a_package_the_plan_names()
+     {
+        for writes in [asks(), Writes::Off] {
+            let mut run = two_packages_started(writes);
+            let _: Vec<Effect<Failure>> = run.begin(Some(Vec::new()), &Others::default());
+            run.step(probed(
+                2,
+                ResourceState::Apt(lusid_resource::apt::AptState::Installed),
+            ));
+            let found = run.step(probed(4, removable(&["legacy"], &["plugin", "legacy"])));
+            assert_eq!(
+                told_with_records(&found).last().map(String::as_str),
+                Some(
+                    "-> end: a removal takes a kept thing: apt:legacy takes apt:plugin, named at tools"
+                ),
+            );
+            assert!(
+                !found.iter().any(|effect| matches!(
+                    effect,
+                    Effect::AskApproval { .. }
+                        | Effect::Record { .. }
+                        | Effect::RunOperation { .. }
+                )),
+                "{:?}",
+                told_with_records(&found)
+            );
+        }
+
+        // One that takes its own package alone is asked about as any
+        // change is, and its operation is the removal.
+        let mut run = two_packages_started(asks());
+        let _: Vec<Effect<Failure>> = run.begin(Some(Vec::new()), &Others::default());
+        run.step(probed(
+            2,
+            ResourceState::Apt(lusid_resource::apt::AptState::Installed),
+        ));
+        let found = step(&mut run, probed(4, removable(&["legacy"], &["legacy"])));
+        assert_eq!(found.last().map(String::as_str), Some("-> ask, of epoch 0"));
+        let approved: Vec<Effect<Failure>> = run.step(Input::Approved);
+        let operations: Vec<String> = approved
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::RunOperation { operation, .. } => Some(operation.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(operations, ["Apt::Remove(packages = [legacy])"]);
     }
 
     /// A set of the machine named `name` that holds each of `keys`, as a
@@ -5751,12 +6158,12 @@ mod tests {
     fn a_run_of_a_part_is_refused_only_where_its_candidates_are_every_made_key_of_the_set() {
         let under_b = [
             held("file:/b-made", "b/made", MADE),
-            held("apt:b-tool", "b/tool", MADE),
+            held("pacman:b-tool", "b/tool", MADE),
             held("file:/c-found", "c/found", FOUND),
         ];
         assert_eq!(
             begun_on(&under_b, &Others::default(), &["b"]),
-            ["-> end: every made key dropped: file:/b-made, apt:b-tool"],
+            ["-> end: every made key dropped: file:/b-made, pacman:b-tool"],
         );
 
         // A made key the plan dropped too, recorded outside the
@@ -5768,14 +6175,14 @@ mod tests {
         assert_eq!(
             begun_on(&and_outside, &Others::default(), &["b"]),
             [
-                "SetHoldsUnnamed: forgotten [], waiting [apt:b-tool (b/tool)], removing \
+                "SetHoldsUnnamed: forgotten [], waiting [pacman:b-tool (b/tool)], removing \
                  [file:/b-made (b/made)]",
                 "-> probe, of the removals: 0 (FileUnmade(/b-made))",
             ],
         );
         assert_eq!(
             begun_on(&and_outside, &Others::default(), &[]),
-            ["-> end: every made key dropped: file:/b-made, apt:b-tool, file:/c-made"],
+            ["-> end: every made key dropped: file:/b-made, pacman:b-tool, file:/c-made"],
         );
     }
 
@@ -5922,6 +6329,7 @@ mod tests {
                 first: First::Thing(Did::Made),
                 // The atom makes a file with nothing in it.
                 wrote: Some(lusid_resource::Wrote::bytes(b"")),
+                added: Vec::new(),
             }]
         );
 

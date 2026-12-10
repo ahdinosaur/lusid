@@ -55,9 +55,9 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - A type whose one atom manages two things, as a unit's atom manages its enabling and its starting, gives a reading for each, as a variant of `First`.
    - Give it its row in the table of the [resources reference](../docs/reference/resources.md#what-lusid-did-first).
 8. Say what undoes a thing of the type that lusid made, in `ResourceType::undo`, with a test beside it that holds the answer:
-   - It is a pure function of what a managed set's entry says of the thing, a `Made`: its key, whether its item reached it under `sudo`, what lusid did first, and what lusid last wrote, where the type says ([`Resource::wrote`]).
+   - It is a pure function of what a managed set's entry says of the thing, a `Made`: its key, whether its item reached it under `sudo`, what lusid did first, what lusid last wrote, where the type says ([`Resource::wrote`]), and the packages an install added, for a package ([`Resource::added`]).
    - It is one of three answers, an `Undo`.
-   - `Undo::Remove` holds the atom that wants the thing gone, built from the key alone: a removal probes that atom and makes its change, so it does what an item that wants the thing gone does. The test holds that the atom's key is the entry's, and that its change of a thing that is there is a remove.
+   - `Undo::Remove` holds the atom that wants the thing gone, built from the entry, its key and for a package what its install added: a removal probes that atom and makes its change, so it does what an item that wants the thing gone does. The test holds that the atom's key is the entry's, and that its change of a thing that is there is a remove.
    - `Undo::Leave` where lusid is never to take a thing of the type back, since it may hold what lusid did not write, as a user's home does: the thing stays with no probe and no operation, the run says so, and an apply drops its entry.
    - `Undo::Wait` where the type's undo is not built, and for a key that is never made, as an aspect of a thing: the thing stays, and its entry waits.
    - An undo deletes on a reading of made, so its atom's probe reads the thing itself, and never through a link to something else.

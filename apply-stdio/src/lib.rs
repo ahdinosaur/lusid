@@ -181,7 +181,14 @@ pub use unapproved::{Difference, Unapproved};
 /// that holds something, or as `NotADirectory`, where what is at its
 /// path is none. A removal's change may be a directory's `RemoveEmpty`,
 /// and so may a directory operation.
-pub const STREAM_VERSION: u32 = 57;
+///
+/// From 58 on an apt atom says whether it wants its package installed
+/// or gone, as `Present` or `Absent`, and one that wants it gone holds
+/// the packages to take with it. An apt state that is not installed
+/// holds the packages an install would add, and one that is installed
+/// and wanted gone the packages a removal names and those apt takes. A
+/// change and an operation of apt may each be a `Remove`.
+pub const STREAM_VERSION: u32 = 58;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -4006,7 +4013,7 @@ mod tests {
         let v = v
             .update(AppUpdate::ResourceStatesNodeComplete {
                 atom: key("/a"),
-                state: ResourceState::Apt(AptState::NotInstalled),
+                state: ResourceState::Apt(AptState::NotInstalled { adds: Vec::new() }),
             })
             .unwrap();
         assert_eq!(v.progress(), PipelineProgress::Probing);
@@ -5418,6 +5425,33 @@ mod tests {
             serde_json::json!({
                 "User": { "Delete": { "name": "ada", "remove_home": false, "ends_processes": true } }
             }),
+        );
+    }
+
+    /// The version rose with the change, which a reader of the version
+    /// before would refuse, and with the shape of an apt atom and state.
+    #[test]
+    fn the_change_that_removes_a_package_holds_every_package_apt_takes_and_the_version_rose() {
+        const { assert!(STREAM_VERSION >= 58) };
+        let change = ResourceChange::Apt(AptChange::Remove {
+            packages: vec!["app".to_owned(), "lib-a".to_owned()],
+            takes: vec!["plugin".to_owned(), "app".to_owned(), "lib-a".to_owned()],
+        });
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({
+                "Apt": { "Remove": {
+                    "packages": ["app", "lib-a"],
+                    "takes": ["plugin", "app", "lib-a"],
+                } }
+            }),
+        );
+        let state = ResourceState::Apt(AptState::NotInstalled {
+            adds: vec!["lib-a".to_owned(), "app".to_owned()],
+        });
+        assert_eq!(
+            serde_json::to_value(&state).unwrap(),
+            serde_json::json!({ "Apt": { "NotInstalled": { "adds": ["lib-a", "app"] } } }),
         );
     }
 

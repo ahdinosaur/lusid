@@ -398,11 +398,11 @@ fn the_preview_tool_names_a_file_an_apply_would_leave_since_it_is_not_as_lusid_w
 /// keys. The directory stands.
 ///
 /// The package's entry is written into the set here, as an apply of an
-/// `@resource/apt` item would leave it: a key that waits is never
-/// probed, so no `apt` is started.
+/// `@resource/pacman` item would leave it: a key that waits is never
+/// probed, so no `pacman` is started.
 #[test]
 fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_one() {
-    const WAITS: &str = "apt:lusid-test-waits";
+    const WAITS: &str = "pacman:lusid-test-waits";
     let project = ScratchProject::new();
     let target = project.target();
     fs::create_dir_all(target.join("found")).expect("make the directory lusid finds");

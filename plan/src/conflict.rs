@@ -151,7 +151,7 @@ mod tests {
     }
 
     fn apt(package: &str) -> Resource {
-        Resource::Apt(AptResource {
+        Resource::Apt(AptResource::Present {
             package: package.into(),
         })
     }

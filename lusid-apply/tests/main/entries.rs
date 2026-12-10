@@ -90,7 +90,7 @@ fn after_an_apply_the_set_holds_an_entry_for_each_atom_a_file_that_was_not_there
     // SHA-256 and their count.
     let set: Value = serde_json::from_str(&fs::read_to_string(set_file(&sets)).expect("read"))
         .expect("the set is JSON");
-    assert_eq!(set["version"], 4);
+    assert_eq!(set["version"], 5);
     assert_eq!(
         set["entries"][0],
         json!({

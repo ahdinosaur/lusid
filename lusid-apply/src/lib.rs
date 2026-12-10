@@ -96,7 +96,7 @@ use crate::owed::{Before, left_by_the_apply_before};
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
-pub use crate::run::DroppedMade;
+pub use crate::run::{DroppedMade, KeptBy, TakenKept};
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::set::{
@@ -597,6 +597,15 @@ pub enum ApplyError {
     /// probed or forgotten, and the set is as it was.
     #[error("{}", format_removals_not_as_approved(differences))]
     RemovalsNotAsApproved { differences: Vec<Unapproved> },
+
+    /// A removal the run was to make would take a thing the run keeps:
+    /// `taken`, never empty. The removal of a package takes every
+    /// package that needs it, and one of those is one the plan still
+    /// wants there, or one another set of the machine holds. Raised
+    /// once the removal's probe is back, an apply and a preview alike:
+    /// that removal is not made, and the run does nothing after it.
+    #[error("{}", format_takes_kept(taken))]
+    TakesKept { taken: Vec<TakenKept> },
 
     /// What is at a thing the run was to remove could not be read: the
     /// thing of `key`, which lusid made and the plan stopped naming.
@@ -1338,6 +1347,12 @@ fn error_ending(
             file: plan_id.name(),
             span: None,
         },
+        // The plan's as well, with no span: the plan stopped naming a
+        // package, or wants one gone, that a thing it keeps needs.
+        ApplyError::TakesKept { .. } => RunErrorKind::Plan {
+            file: plan_id.name(),
+            span: None,
+        },
         // The plan's, at the entry of `forget`.
         ApplyError::ForgetNamesAnAtom(error) => {
             match place(&error.forget.span, root, &read_source) {
@@ -1466,6 +1481,40 @@ fn format_every_made_dropped(dropped: &[DroppedMade]) -> String {
         dropped
             .first()
             .map_or_else(String::new, |dropped| dropped.key.to_string()),
+    )
+}
+
+/// The message of a run refused because a removal would take a thing it
+/// keeps, `taken`: each such thing with the removal that takes it and
+/// what keeps it, what the refusal left undone, and the roads out.
+fn format_takes_kept(taken: &[TakenKept]) -> String {
+    debug_assert!(!taken.is_empty(), "a run is refused for a thing it keeps");
+    let named: Vec<String> = taken
+        .iter()
+        .map(|TakenKept { removed, taken, by }| {
+            let kept = match by {
+                KeptBy::Plan { paths } => {
+                    let paths: Vec<String> = paths.iter().map(PlanPath::to_string).collect();
+                    format!("which the plan still names ({})", paths.join(", "))
+                }
+                KeptBy::Sets { sets } => match sets.as_slice() {
+                    [set] => format!("which the set {set} holds"),
+                    sets => format!("which the sets {} hold", sets.join(" and ")),
+                },
+            };
+            format!("the removal of {removed} would take {taken}, {kept}")
+        })
+        .collect();
+    format!(
+        "a removal would take {} thing(s) that this machine keeps: {}. A package is removed \
+         with every package that needs it, and with those its install added that nothing left \
+         needs, so the run stops here: no such removal was made, and the run did nothing after \
+         it found this. To have the package removed, have the plan stop wanting what needs it, \
+         or want that gone as well. To keep a package the plan stopped naming, name it again, \
+         or name its key in the plan file's `forget` to have lusid leave it and forget it. To \
+         keep one an item wants gone, drop that item's `state: \"absent\"`.",
+        taken.len(),
+        named.join("; "),
     )
 }
 
@@ -2033,6 +2082,13 @@ async fn run(
                 "stopped: the run's removals are not as its change set approved"
             );
             Err(ApplyError::RemovalsNotAsApproved { differences })
+        }
+        Ending::TakesKept { taken } => {
+            info!(
+                taken = taken.len(),
+                "refused: a removal would take a thing the run keeps"
+            );
+            Err(ApplyError::TakesKept { taken })
         }
         Ending::RemovalProbeFailed { key, error } => Err(ApplyError::RemovalState { key, error }),
         Ending::RemovalFailed { key, failure } => Err(match failure {
