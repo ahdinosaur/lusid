@@ -1161,3 +1161,299 @@ fn a_worker_that_is_not_root_keeps_what_lusid_wrote_of_a_secret_s_file_as_root_s
         }
     }
 }
+
+/// `plan`, as [`and_stays`] gives it, with one more item, `name`: a
+/// directory with nothing at its path, which lusid makes, at `name`
+/// under the target of `scratch`.
+fn and_directory(scratch: &Scratch, plan: &str, name: &str) -> String {
+    format!(
+        r#"{plan}  - module: "@resource/directory"
+    id: "{name}"
+    params:
+      state: "present"
+      path: "{}/{name}"
+"#,
+        scratch.target().display()
+    )
+}
+
+/// The key of the directory `name` under the target of `scratch`.
+fn directory_key(scratch: &Scratch, name: &str) -> String {
+    format!("directory:{}/{name}", scratch.target().display())
+}
+
+/// What `run` says came of the removal of the thing the item `name`
+/// declared.
+fn came_of<'run>(run: &'run Run, name: &str) -> &'run Value {
+    let said = run.events_named(REMOVAL);
+    let of_name = said.iter().find(|said| said["paths"] == json!([name]));
+    &of_name.unwrap_or_else(|| panic!("no removal of {name}: {run}"))["came"]
+}
+
+/// What a person put in the directory `held`.
+const THEIRS: &str = "a person's own\n";
+
+/// A machine after the apply of a plan that makes three directories,
+/// and the plan with their three items dropped. `empty` is as lusid made
+/// it. `held` has gained a file a person put there. `swapped` was taken
+/// away, and a link stands at its path, to an empty directory outside
+/// the target, which is returned.
+fn three_directories_dropped() -> (Scratch, String, PathBuf) {
+    let scratch = Scratch::new();
+    let kept = and_stays(&scratch, &three_files(&scratch));
+    let names = ["held", "empty", "swapped"];
+    let plan = names.iter().fold(kept.clone(), |plan, name| {
+        and_directory(&scratch, &plan, name)
+    });
+    scratch.apply(&plan);
+    let target = scratch.target();
+    for name in names {
+        assert!(target.join(name).is_dir(), "lusid made {name}");
+    }
+    fs::write(target.join("held/theirs"), THEIRS).expect("put a file in the directory");
+    let led_to = scratch.dir.path().join("led-to");
+    fs::create_dir(&led_to).expect("make the directory the link leads to");
+    fs::remove_dir(target.join("swapped")).expect("take the directory away");
+    symlink(&led_to, target.join("swapped")).expect("put a link at its path");
+    (scratch, kept, led_to)
+}
+
+/// Assert that the machine of [`three_directories_dropped`] holds what a
+/// removal never takes: the directory that holds a file, with its file,
+/// and the link, with the directory it leads to.
+fn assert_what_is_not_empty_stays(scratch: &Scratch, led_to: &Path, run: &Run) {
+    let target = scratch.target();
+    let theirs = fs::read_to_string(target.join("held/theirs")).expect("read the file");
+    assert_eq!(theirs, THEIRS, "{run}");
+    let link = fs::symlink_metadata(target.join("swapped")).expect("the link is there");
+    assert!(link.is_symlink(), "{run}");
+    assert!(led_to.is_dir(), "what the link leads to stays: {run}");
+}
+
+/// A directory lusid made is removed only where it is empty. A dropped
+/// one that holds a file is left with its file: no operation, its entry
+/// dropped, and the run says so by the key. So is a link at a dropped
+/// directory's path, which the removal's probe does not follow: what it
+/// leads to is empty, and stays. An empty one lusid made is removed and
+/// its entry dropped, behind the removals' ask or as a change set holds
+/// it. The next run has nothing more to say of any.
+#[test]
+fn a_dropped_directory_lusid_made_that_holds_a_file_is_left_with_its_file_reported_and_dropped_from_the_set_and_an_empty_one_is_removed_and_its_entry_dropped()
+ {
+    for held_to_a_change_set in [false, true] {
+        let (scratch, kept, led_to) = three_directories_dropped();
+
+        let apply = match held_to_a_change_set {
+            false => scratch.run(&kept, &["--yes"]),
+            true => {
+                let approved = written_change_set(&scratch, &scratch.preview(&kept));
+                scratch.run(&kept, &["--change-set", &approved])
+            }
+        };
+
+        assert_eq!(apply.code, Some(0), "{apply}");
+        assert_eq!(*came_of(&apply, "empty"), json!({ "Removed": {} }));
+        let left = |why: &str| json!({ "Left": { "why": why, "dropped": true } });
+        assert_eq!(*came_of(&apply, "held"), left("NotEmpty"), "{apply}");
+        assert_eq!(
+            *came_of(&apply, "swapped"),
+            left("NotADirectory"),
+            "{apply}"
+        );
+        assert_eq!(apply.events_named(REMOVAL).len(), 3, "{apply}");
+        // One operation, of the empty directory, and it removes that
+        // directory alone.
+        let operations = apply.events_named("OperationsApplyEpochAdded");
+        assert_eq!(operations.len(), 1, "{apply}");
+        assert_eq!(operations[0]["phase"], "Removal", "{apply}");
+        let empty = scratch.target().join("empty");
+        assert_eq!(
+            operations[0]["operations"],
+            json!([{ "Directory": { "RemoveEmpty": { "path": empty } } }]),
+            "{apply}"
+        );
+        assert_eq!(
+            scratch.target_holds(),
+            ["changed", "found", "held", "made", "stays", "swapped"],
+            "{apply}"
+        );
+        assert_what_is_not_empty_stays(&scratch, &led_to, &apply);
+        let held = readings(&sets_dir(scratch.dir.path()));
+        let of_a_directory = |(key, _): &&(String, Value)| key.starts_with("directory:");
+        assert_eq!(held.iter().filter(of_a_directory).count(), 0, "{apply}");
+        assert!(held.contains(&file(&scratch, "stays", "made")), "{apply}");
+
+        let again = scratch.run(&kept, &["--yes"]);
+        assert_eq!(again.code, Some(0), "{again}");
+        assert!(again.events_named(UNNAMED).is_empty(), "{again}");
+        assert_what_is_not_empty_stays(&scratch, &led_to, &again);
+    }
+}
+
+/// A preview probes a dropped directory's undo and removes nothing. Its
+/// change set holds a `removed` change for an empty directory lusid
+/// made, and none for one that holds a file, nor for a link at a
+/// directory's path: the preview names each as one an apply would
+/// leave, and says why. It writes nothing: the set is as it was.
+#[test]
+fn a_preview_s_change_set_holds_a_removed_change_for_an_empty_directory_lusid_made_and_none_for_one_that_holds_a_file_which_the_preview_names()
+ {
+    let (scratch, kept, led_to) = three_directories_dropped();
+    let sets = sets_dir(scratch.dir.path());
+    let before = files_in(&sets);
+
+    let preview = scratch.preview(&kept);
+
+    let path = scratch.target().join("empty");
+    assert_eq!(
+        change_set(&preview)["removals"],
+        json!([{
+            "key": directory_key(&scratch, "empty"),
+            "paths": ["empty"],
+            "resource_type": "directory",
+            "kind": "Removed",
+            "change": { "Directory": { "RemoveEmpty": { "path": path } } },
+        }]),
+        "{preview}"
+    );
+    let would_leave = |why: &str| json!({ "Left": { "why": why, "dropped": false } });
+    assert_eq!(*came_of(&preview, "held"), would_leave("NotEmpty"));
+    assert_eq!(*came_of(&preview, "swapped"), would_leave("NotADirectory"));
+    assert_eq!(preview.events_named(REMOVAL).len(), 2, "{preview}");
+    assert!(path.is_dir(), "a preview removes nothing: {preview}");
+    assert_what_is_not_empty_stays(&scratch, &led_to, &preview);
+    assert_eq!(files_in(&sets), before, "a preview writes nothing");
+}
+
+/// A directory dropped together with a file lusid made in it is removed
+/// with the file. Every removal is probed before any is made, so the
+/// directory's probe finds the file in it: the run counts out what it
+/// takes, removes the file first, and then the directory, which is
+/// empty by then. The file's entry requires nothing, since the
+/// directory was there when its item came, and it is the later of the
+/// two, so place alone removes it first here: the order a directory's
+/// path gives against place is held at the core's seam. Neither key is
+/// left in the set. A preview's change set holds both
+/// removals, and the apply held to it makes both.
+#[test]
+fn a_directory_dropped_together_with_a_file_lusid_made_in_it_is_removed_with_the_file_and_neither_is_left_in_the_set()
+ {
+    for held_to_a_change_set in [false, true] {
+        let scratch = Scratch::new();
+        let sets = sets_dir(scratch.dir.path());
+        let kept = and_stays(&scratch, &three_files(&scratch));
+        let with_dir = and_directory(&scratch, &kept, "dir");
+        scratch.apply(&with_dir);
+        let with_both = format!(
+            r#"{with_dir}  - module: "@resource/file"
+    id: "inner"
+    params:
+      state: "sourced"
+      source: "./files/motd"
+      path: "{}/dir/inner"
+"#,
+            scratch.target().display()
+        );
+        scratch.apply(&with_both);
+        let inner = scratch.target().join("dir/inner");
+        assert!(inner.is_file(), "lusid made the file in the directory");
+        let inner_key = format!("file:{}", inner.display());
+        let dir_key = directory_key(&scratch, "dir");
+        let set: Value = serde_json::from_str(&fs::read_to_string(set_file(&sets)).expect("read"))
+            .expect("the set is JSON");
+        let entries = set["entries"].as_array().expect("entries");
+        let of_inner = entries
+            .iter()
+            .find(|entry| entry["key"] == inner_key.as_str());
+        assert_eq!(of_inner.expect("the file's entry")["requires"], json!([]));
+
+        let apply = match held_to_a_change_set {
+            false => scratch.run(&kept, &["--yes"]),
+            true => {
+                let preview = scratch.preview(&kept);
+                let removals = change_set(&preview)["removals"]
+                    .as_array()
+                    .expect("removals");
+                let keys: Vec<&Value> = removals.iter().map(|removal| &removal["key"]).collect();
+                assert_eq!(keys, [dir_key.as_str(), inner_key.as_str()], "{preview}");
+                assert!(preview.events_named(REMOVAL).is_empty(), "{preview}");
+                let approved = written_change_set(&scratch, &preview);
+                scratch.run(&kept, &["--change-set", &approved])
+            }
+        };
+
+        assert_eq!(apply.code, Some(0), "{apply}");
+        let removed: Vec<&Value> = apply.events_named(REMOVAL);
+        let keys: Vec<&Value> = removed.iter().map(|removal| &removal["key"]).collect();
+        assert_eq!(keys, [inner_key.as_str(), dir_key.as_str()], "{apply}");
+        for removal in removed {
+            assert_eq!(removal["came"], json!({ "Removed": {} }), "{apply}");
+        }
+        assert_eq!(
+            scratch.target_holds(),
+            ["changed", "found", "made", "stays"],
+            "{apply}"
+        );
+        let held = readings(&sets);
+        let gone = |(key, _): &(String, Value)| *key != inner_key && *key != dir_key;
+        assert!(held.iter().all(gone), "{apply}");
+    }
+}
+
+/// The undo of a directory whose item had `sudo: true` reaches it under
+/// `sudo`: the probe of what is at the path, the listing of what it
+/// holds, and the `rmdir`, which removes the directory itself and
+/// nothing under it. One that holds a file is left under `sudo` too,
+/// with no `rmdir` started.
+#[test]
+fn a_dropped_directory_under_sudo_is_probed_and_removed_under_sudo_and_left_where_it_holds_a_file()
+{
+    for holds_a_file in [false, true] {
+        let scratch = Scratch::where_a_program_runs();
+        let dir = scratch.dir.path();
+        let target = scratch.target();
+        let calls = dir.join("sudo-calls");
+        let sudo = grants_and_writes_each_call_to(&calls);
+        let kept = kept_and_dropped_under_sudo(&target, false);
+        let made = target.join("made-under-sudo");
+        let first = format!(
+            r#"{kept}  - module: "@resource/directory"
+    id: "dropped"
+    params:
+      state: "present"
+      path: "{}"
+      sudo: true
+"#,
+            made.display()
+        );
+        let run = run_worker_with_programs(dir, &first, &["--yes"], &[("sudo", &sudo)]);
+        assert_eq!(run.code, Some(0), "{run}");
+        assert!(made.is_dir(), "{run}");
+        if holds_a_file {
+            fs::write(made.join("theirs"), THEIRS).expect("put a file in the directory");
+        }
+
+        fs::write(&calls, "").expect("start the list of calls again");
+        let run = run_worker_with_programs(dir, &kept, &["--yes"], &[("sudo", &sudo)]);
+
+        assert_eq!(run.code, Some(0), "{run}");
+        let called = fs::read_to_string(&calls).expect("read the calls");
+        let called: Vec<&str> = called.lines().collect();
+        assert_eq!(called[0], "true", "{called:?}");
+        let lists = |call: &&&str| call.contains("find") && call.contains("head -c");
+        assert_eq!(called.iter().filter(lists).count(), 1, "{called:?}");
+        let removes = format!("rmdir -- {}", made.display());
+        let removed = called.iter().any(|call| *call == removes);
+        assert_eq!(removed, !holds_a_file, "{called:?}");
+        assert_eq!(made.is_dir(), holds_a_file, "{run}");
+        let came = match holds_a_file {
+            true => json!({ "Left": { "why": "NotEmpty", "dropped": true } }),
+            false => json!({ "Removed": {} }),
+        };
+        assert_eq!(*came_of(&run, "dropped"), came, "{run}");
+        if holds_a_file {
+            let theirs = fs::read_to_string(made.join("theirs")).expect("read the file");
+            assert_eq!(theirs, THEIRS, "{run}");
+        }
+    }
+}

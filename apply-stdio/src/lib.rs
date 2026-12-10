@@ -175,7 +175,13 @@ pub use unapproved::{Difference, Unapproved};
 /// From 56 on the change that removes a user holds `ends_processes`: the
 /// account runs a process, and its processes are ended before it is
 /// removed, by the user operation `EndProcesses`.
-pub const STREAM_VERSION: u32 = 56;
+///
+/// From 57 on a removal may leave a directory lusid made: a
+/// `Removal` that came as `Left` says why as `NotEmpty`, of a directory
+/// that holds something, or as `NotADirectory`, where what is at its
+/// path is none. A removal's change may be a directory's `RemoveEmpty`,
+/// and so may a directory operation.
+pub const STREAM_VERSION: u32 = 57;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -1421,9 +1427,10 @@ pub enum RemovalCame {
     /// name. The thing is that description's, and was left.
     HeldByOthers { sets: Vec<String> },
 
-    /// The thing is there, and is not what lusid wrote, `why`: a removal
-    /// never deletes data lusid did not write. It was left as it is, with
-    /// no operation and nobody asked. `dropped` says whether the run
+    /// The thing is there, and is not lusid's to remove, `why`: it is not
+    /// what lusid wrote, or it is a directory that holds something. A
+    /// removal never deletes data lusid did not write. It was left as it
+    /// is, with no operation and nobody asked. `dropped` says whether the run
     /// dropped the key from its set: an apply did, and a preview, which
     /// writes nothing, says what an apply would leave.
     Left { why: WhyLeft, dropped: bool },
@@ -1448,10 +1455,23 @@ impl Removal {
                 held_by(sets)
             ),
             RemovalCame::Left { why, dropped } => {
-                // Such a file may be of a secret's content, the one a
-                // person most wants gone, so its line says so and the
-                // two ways to take it off the machine.
+                // A file with nothing recorded may be of a secret's
+                // content, the one a person most wants gone, so its line
+                // says so and the two ways to take it off the machine. A
+                // directory's line says the same two ways.
                 let (why, how) = match why {
+                    WhyLeft::NotEmpty => (
+                        "it is a directory that holds something, and a removal takes a \
+                         directory only where it is empty",
+                        ". It stays on the machine with all it holds: to take it off, remove \
+                         it by hand, or name its path in a `@resource/directory` item with \
+                         `state: \"absent\"` for one run",
+                    ),
+                    WhyLeft::NotADirectory => (
+                        "what is at its path is no directory, as a link is not, so nothing \
+                         says that lusid wrote it",
+                        "",
+                    ),
                     WhyLeft::NotAsWritten => ("it is not as lusid last wrote it", ""),
                     WhyLeft::NothingRecorded => (
                         "the set holds nothing of what lusid wrote there, so nothing says that \
@@ -4300,6 +4320,34 @@ mod tests {
             why: WhyLeft::NothingRecorded,
             dropped: false,
         });
+        // A directory that is left says why in its own two words, which
+        // a reader of the version before does not know.
+        const { assert!(STREAM_VERSION >= 57) };
+        for (why, word, says) in [
+            (
+                WhyLeft::NotEmpty,
+                "NotEmpty",
+                "it is a directory that holds something",
+            ),
+            (
+                WhyLeft::NotADirectory,
+                "NotADirectory",
+                "what is at its path is no directory",
+            ),
+        ] {
+            let left = came(RemovalCame::Left { why, dropped: true });
+            let line = serde_json::to_string(&AppUpdate::Removal(left.clone())).unwrap();
+            assert!(line.ends_with(&format!(
+                r#"{{"Left":{{"why":"{word}","dropped":true}}}}}}}}"#
+            )));
+            let words = left.words();
+            assert!(
+                words.starts_with("left file:/etc/motd (web/motd)"),
+                "{words}"
+            );
+            assert!(words.contains(says), "{words}");
+            assert!(words.contains("dropped from this run's set"), "{words}");
+        }
         let left_line = r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"Left":{"why":"NotAsWritten","dropped":true}}}}"#;
         assert_eq!(
             serde_json::to_string(&AppUpdate::Removal(left.clone())).unwrap(),
@@ -5359,7 +5407,7 @@ mod tests {
     /// before would skip, and so refuse the change set by its digest.
     #[test]
     fn the_change_that_removes_a_user_holds_whether_its_processes_are_ended_and_the_version_rose() {
-        assert_eq!(STREAM_VERSION, 56);
+        const { assert!(STREAM_VERSION >= 56) };
         let change = ResourceChange::User(lusid_resource::user::UserChange::Delete {
             name: "ada".to_owned(),
             remove_home: false,

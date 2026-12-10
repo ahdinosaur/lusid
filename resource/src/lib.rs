@@ -37,7 +37,7 @@ use crate::resources::command::{
     Command, CommandChange, CommandParams, CommandResource, CommandState,
 };
 use crate::resources::directory::{
-    Directory, DirectoryChange, DirectoryParams, DirectoryResource, DirectoryState,
+    Directory, DirectoryChange, DirectoryParams, DirectoryResource, DirectoryState, Under,
 };
 use crate::resources::file::{File, FileAspect, FileChange, FileParams, FileResource, FileState};
 use crate::resources::flatpak::{
@@ -247,7 +247,9 @@ impl Display for ResourceParams {
 /// `sudo`. Two atoms of one [key](AtomKey) that are not equal are a plan
 /// mistake, since one thing cannot be held to two wants. A field that is
 /// neither what an item asks nor how it is reached does not belong in an
-/// atom.
+/// atom of a plan. The undo of a directory, which no plan makes, holds
+/// one more: the bound of its probe, which the run that removes it sets
+/// ([`Resource::removed_with`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resource {
     Apt(AptResource),
@@ -907,17 +909,59 @@ impl Resource {
     /// thing is left, where it is still there and is not lusid's to
     /// remove. `None` where nothing is there.
     ///
-    /// Note(cc): a file's undo alone leaves a thing, so this asks no
-    /// other type. A second type whose undo does makes it a method of
-    /// [`ResourceType`].
+    /// Note(cc): the undo of a file and of a directory alone leave a
+    /// thing on their probe, so this asks no other type. A third type
+    /// whose undo does makes it a method of [`ResourceType`].
     ///
     /// Panics if the state variant does not match the resource variant, as
     /// [`Self::change`] does.
     pub fn left(&self, state: &ResourceState) -> Option<WhyLeft> {
         match (self, state) {
             (Resource::File(resource), ResourceState::File(state)) => resource.left(state),
-            (Resource::File(_), _) => panic!("Unmatched resource and state"),
+            (Resource::Directory(resource), ResourceState::Directory(state)) => {
+                resource.left(state)
+            }
+            (Resource::File(_) | Resource::Directory(_), _) => {
+                panic!("Unmatched resource and state")
+            }
             _ => None,
+        }
+    }
+
+    /// For the undo of a directory: where the thing of `key` lies under
+    /// it ([`DirectoryResource::holds`](directory::DirectoryResource::holds)).
+    /// `None` for every other atom: a directory is the one thing that
+    /// holds others, and that a removal takes only once they are gone.
+    pub fn holds<'key>(&self, key: &'key AtomKey) -> Option<Under<'key>> {
+        match self {
+            Resource::Directory(resource) => resource.holds(key),
+            _ => None,
+        }
+    }
+
+    /// For the undo of a directory: the same undo, told that the run
+    /// removes `beside` things that are entries of it, which bounds its
+    /// probe
+    /// ([`DirectoryResource::removed_with`](directory::DirectoryResource::removed_with)).
+    /// Any other atom is returned as it is.
+    pub fn removed_with(self, beside: usize) -> Self {
+        match self {
+            Resource::Directory(resource) => Resource::Directory(resource.removed_with(beside)),
+            other => other,
+        }
+    }
+
+    /// For the undo of a directory, whose probe was `state`: the state
+    /// with each entry counted out that the same run takes, the things
+    /// of `taken`
+    /// ([`DirectoryResource::counted_out`](directory::DirectoryResource::counted_out)).
+    /// Any other atom's state is returned as it is.
+    pub fn counted_out(&self, state: ResourceState, taken: &[AtomKey]) -> ResourceState {
+        match (self, state) {
+            (Resource::Directory(resource), ResourceState::Directory(state)) => {
+                ResourceState::Directory(resource.counted_out(state, taken))
+            }
+            (_, state) => state,
         }
     }
 
@@ -1718,7 +1762,6 @@ mod tests {
             AtomKey::new("flatpak", "org.gnome.Maps"),
             AtomKey::new("flatpak-remote", "flathub"),
             AtomKey::new("podman", "web"),
-            AtomKey::new("directory", "/srv/site"),
             AtomKey::new("no-such-type", "thing"),
         ] {
             assert_eq!(undo_of(&key, false, made), Undo::Wait, "{key}");

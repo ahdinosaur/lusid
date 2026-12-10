@@ -300,6 +300,8 @@ pub(super) fn why_left_word(why: WhyLeft) -> &'static str {
     match why {
         WhyLeft::NotAsWritten => "not-as-written",
         WhyLeft::NothingRecorded => "nothing-recorded",
+        WhyLeft::NotEmpty => "not-empty",
+        WhyLeft::NotADirectory => "not-a-directory",
     }
 }
 
@@ -518,8 +520,10 @@ enum EventEntry {
     /// stopped naming: `removed`, `nothing-there`, `held-by-others`, with
     /// the `sets` that hold the key, `left` or, from a preview,
     /// `would-be-left`. The last two are of a thing still there that is
-    /// not what lusid wrote, and `why` says which: `not-as-written`, or
-    /// `nothing-recorded` where the set holds nothing to tell by.
+    /// not lusid's to remove, and `why` says which: `not-as-written`,
+    /// `nothing-recorded` where the set holds nothing to tell by,
+    /// `not-empty` of a directory that holds something, or
+    /// `not-a-directory` where what is at a directory's path is none.
     Removal {
         key: AtomKey,
         paths: Vec<PlanPath>,

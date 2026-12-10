@@ -208,7 +208,7 @@ A description that stops naming a thing lusid [made](#what-lusid-did-first) has 
 
 A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, what lusid did first, and what lusid last wrote.
 
-- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote.
+- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote. So does a directory's: it removes only a directory that is empty.
 - **The thing is left.** lusid never takes a thing of the type back, since it may hold what lusid did not write. The thing stays on the machine as it is, with no probe and no operation. The run says so, and an apply drops the thing from the set, so lusid tracks it no longer.
 - **The thing waits.** The type's undo is not built yet. The thing stays on the machine and in the set, and each run says that it waits.
 
@@ -216,12 +216,13 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | --- | --- |
 | `file` | The file is deleted where it is still what lusid last wrote, under `sudo` where the item had `sudo: true`. Any other file there is left. |
 | `secret` | As a `file`: the file is deleted where it is still the secret lusid last wrote. Any other file there is left. |
+| `directory` | The directory is removed where it is empty, or holds nothing but what the same apply removes, under `sudo` where the item had `sudo: true`. One that holds anything else is left with all it holds, and so is anything at the path that is no directory. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
-| `apt`, `apt-repo`, `aur`, `directory`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
+| `apt`, `apt-repo`, `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
 
-- **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none.
+- **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none, and neither have a directory's, nor its `keep_only`.
 - **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
 - **A removal never deletes data lusid did not write.** The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
   - **A `sourced` file** is what lusid wrote where it is a regular file of the bytes lusid last wrote, which the set holds as their SHA-256 and their count. A file a person edited since is left, and so is one a person put by hand at a path the set names as made, where a run stopped before it wrote the file. The removal reads a file no further than one byte past what lusid wrote of it, so one that has grown since costs no more to check.
@@ -233,6 +234,14 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
   - **The set holds the SHA-256 of every other file lusid wrote**, whatever the file's `mode`. So keep bytes that other users of the machine must not be able to check a guess against under the secrets directory, and not only behind a mode.
   - **A file lusid made before it kept what it wrote** is left, until an apply that still names it has recorded it again: any file an earlier lusid recorded with nothing of what it wrote, and a secret's file recorded before lusid kept a secret's digest. The run's line says that nothing is recorded of it, as it says of a secret's file whose digest is beside the set no longer, and says the two ways to take the file off the machine: delete it yourself, or give the description a `@resource/file` item with `state: "absent"` at its path for one run.
   - The file's `mode`, `user` and `group` do not count: a file whose bytes are as lusid wrote them is deleted whoever owns it now.
+- **A directory lusid made is removed only when empty.** What a directory holds may be what lusid did not write, so a removal takes the directory itself and nothing under it.
+  - **One that holds anything is left**, with all it holds, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer. Its line says the two ways to take it off the machine: remove it yourself, or give the description a `@resource/directory` item with `state: "absent"` at its path for one run.
+  - **One dropped together with what lusid made in it is removed with those things.** Where the same apply removes a file or a directory that is an entry of it, that entry does not count: the apply removes what is under a directory before the directory, whatever order the plan gave, and the directory is empty by then. An entry the apply does not remove keeps the directory, and each directory above it: a file a person put there, and a file that is left since it is not what lusid wrote.
+  - **The files of a `sourced` directory are not removed.** lusid copied them and keeps nothing of them in the set, so a `sourced` directory that still holds its copy is not empty, and is left with it.
+  - **The path itself is read, and no link is followed.** A link at the path is no directory, wherever it leads: it is left, and what it leads to is never removed. So is a file at the path. The set does not say whether a directory's item was `linked`, so the link of a `linked` directory is left too, and the run says that what is at the path is no directory.
+  - **The removal never deletes what a directory holds.** It is an `rmdir`: a directory that gained an entry after the removal read it fails the removal and stays, and the apply ends as failed.
+  - The removal keeps no more of a directory's listing than one entry past those the apply takes from it, so a directory that holds a great many puts no more on the run's stream or in its memory.
+  - The directory's `mode`, `user` and `group` do not count.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -448,6 +457,8 @@ read (e.g. `/root/`) is still observed.
 A `sourced` directory whose item names no `user` and no `group` is owned by the user the worker runs as, with all it holds, whoever owns the source: see [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
 
 With no `mode`, a file of the copy has the permission bits of its source as your machine holds it, less those the worker's umask takes away. On this machine a directory of the copy, `path` among them, has its source directory's bits the same way. In a run that is staged a copy of the project, over SSH and in the dev VM of an entry with a `remote`, and inside a root it does not: a directory's mode is not staged, so each directory of the copy has the mode the umask on that machine gives. A `mode` is the mode of `path` itself, and of nothing inside it.
+
+`state: "absent"` removes the directory and all it holds. A directory lusid made that the description stops naming is removed only where it is empty: see [A type's undo](#a-types-undo).
 
 `keep_only` holds a `present` directory to the entries it names. Every other
 entry is removed: a file, a symlink (never what it points at) or a whole

@@ -72,6 +72,12 @@
 //!     finds nothing there has its entry dropped, with nothing asked.
 //!     So has one that finds its thing there and not as lusid wrote it
 //!     ([`Resource::left`]): the thing is left, and the run says why.
+//!     A directory lusid made is removed only where it is empty, so one
+//!     that holds anything is left so. One dropped together with what
+//!     lusid made in it is removed after those things
+//!     ([`removal_order`]), and is read as holding what its probe found
+//!     less what the run takes from it ([`Resource::counted_out`]): the
+//!     probes are all made before the first removal.
 //!     The undo of a secret's file holds no digest here: the driver
 //!     probes it against the one beside the set
 //!     ([`Run::removals_of_secrets`]).
@@ -942,7 +948,7 @@ impl Run {
                         Undo::Wait => waiting.push(entry),
                     }
                 }
-                removing = removal_order(to_remove);
+                removing = removal_order(told_what_is_removed_beside(to_remove));
                 let key_of = |entry: &Entry| UnnamedKey {
                     key: entry.key.clone(),
                     paths: entry.paths.clone(),
@@ -1168,9 +1174,12 @@ impl Run {
     /// nothing to do: its entry is dropped, with nothing asked, and the
     /// run says so. So has one that found its thing there and not as
     /// lusid wrote it ([`Resource::left`]): the thing is left as it is,
-    /// and the run says why. With no change set the rest are asked about
-    /// in one ask, which shows each removal, and none is made before a
-    /// yes.
+    /// and the run says why. A directory is one that holds anything the
+    /// run does not take: every removal is probed before any is made, so
+    /// what a directory was found to hold is read less the entries that
+    /// the removals before it take ([`Resource::counted_out`]). With no
+    /// change set the rest are asked about in one ask, which shows each
+    /// removal, and none is made before a yes.
     ///
     /// A preview drops nothing and asks nothing: it keeps each removal
     /// that found its thing there, as lusid wrote it, for its change set,
@@ -1193,8 +1202,12 @@ impl Run {
         let mut removes: VecDeque<Removes> = VecDeque::new();
         let mut labels: Vec<ChangeLabel> = Vec::new();
         let mut unapproved: Vec<Unapproved> = Vec::new();
+        // The keys of the removals that are made, in the order they are
+        // made in: a directory comes after what the run takes from it.
+        let mut taken: Vec<AtomKey> = Vec::new();
         for (place, Removing { entry, undo }) in removing.into_iter().enumerate() {
             let state = states.remove(&place).expect("every removal was probed");
+            let state = undo.counted_out(state, &taken);
             let change = undo.change(&state);
             if let Writes::Approved { approved } = &self.writes
                 && let Some(difference) = approved.removal_difference(&entry.key, change.as_ref())
@@ -1211,6 +1224,7 @@ impl Run {
                 }
                 continue;
             };
+            taken.push(entry.key.clone());
             if matches!(self.writes, Writes::Off) {
                 self.removals
                     .push(RemovedChange::new(entry.key, entry.paths, change));
@@ -2910,9 +2924,26 @@ pub(crate) fn candidates(
 /// order is of first writing, which a run of a part and a plan that
 /// changes each leave stale.
 ///
+/// A directory is removed after every removal the set records under its
+/// path ([`Resource::holds`]), whether or not a `requires` says so: its
+/// removal takes it only where it holds nothing, so what the run takes
+/// from it goes first.
+///
 /// A set written by hand may hold a cycle. Its entries are taken by
 /// place, the latest first, as if the cycle's edges were not there.
 pub(crate) fn removal_order(removing: Vec<Removing>) -> Vec<Removing> {
+    // For each removal, the directories among the removals that hold
+    // its thing: each is removed after it, as what it required is.
+    let held_by: Vec<Vec<AtomKey>> = removing
+        .iter()
+        .map(|under| {
+            let holds = |directory: &&Removing| directory.undo.holds(&under.entry.key).is_some();
+            let directories = removing.iter().filter(holds);
+            directories
+                .map(|directory| directory.entry.key.clone())
+                .collect()
+        })
+        .collect();
     let mut left: Vec<Option<Removing>> = removing.into_iter().map(Some).collect();
     let mut ordered = Vec::with_capacity(left.len());
     while ordered.len() < left.len() {
@@ -2922,7 +2953,7 @@ pub(crate) fn removal_order(removing: Vec<Removing>) -> Vec<Removing> {
         };
         // What a removal still to make requires is not removed yet.
         let required: HashSet<&AtomKey> = waiting()
-            .flat_map(|(_, removing)| &removing.entry.requires)
+            .flat_map(|(place, removing)| removing.entry.requires.iter().chain(&held_by[place]))
             .collect();
         let free = waiting()
             .filter(|(_, removing)| !required.contains(&removing.entry.key))
@@ -2933,6 +2964,26 @@ pub(crate) fn removal_order(removing: Vec<Removing>) -> Vec<Removing> {
         ordered.extend(left[next].take());
     }
     ordered
+}
+
+/// Tell each undo of a directory how many of `removing` are entries of
+/// it ([`Resource::removed_with`]), which bounds what its probe lists: a
+/// directory that holds one entry more than the run takes from it will
+/// not be empty, however many more it holds.
+fn told_what_is_removed_beside(removing: Vec<Removing>) -> Vec<Removing> {
+    let keys: Vec<AtomKey> = removing
+        .iter()
+        .map(|removing| removing.entry.key.clone())
+        .collect();
+    removing
+        .into_iter()
+        .map(|Removing { entry, undo }| {
+            let is_entry = |key: &&AtomKey| undo.holds(key).is_some_and(|under| under.is_entry);
+            let beside = keys.iter().filter(is_entry).count();
+            let undo = undo.removed_with(beside);
+            Removing { entry, undo }
+        })
+        .collect()
 }
 
 /// The operations of `change`, the change that removes the thing of
@@ -4183,8 +4234,8 @@ mod tests {
     /// A dropped thing lusid made of a type whose undo is not built
     /// still stays in the set and is reported as waiting, beside a
     /// thing that is left: a package, an apt repository, a unit, a
-    /// flatpak with its remote, a container and a directory each wait,
-    /// and no forget names one.
+    /// flatpak with its remote and a container each wait, and no forget
+    /// names one.
     #[test]
     fn a_dropped_thing_lusid_made_of_a_type_whose_undo_is_not_built_still_stays_in_the_set_and_is_reported_as_waiting_beside_a_thing_that_is_left()
      {
@@ -4200,7 +4251,6 @@ mod tests {
             "flatpak:org.gnome.Maps",
             "flatpak-remote:flathub",
             "podman:web",
-            "directory:/srv/site",
         ];
         let mut set = vec![
             held("file:/a", "a", MADE),
@@ -5057,6 +5107,263 @@ mod tests {
         assert_eq!(
             step(&mut run, failed),
             ["-> end: the probe of the removal of file:/first failed"]
+        );
+    }
+
+    fn holds(entries: &[&str]) -> ResourceState {
+        use lusid_resource::directory::DirectoryState;
+        let entries: Vec<String> = entries.iter().map(|entry| (*entry).to_owned()).collect();
+        ResourceState::Directory(match entries.is_empty() {
+            true => DirectoryState::Empty,
+            false => DirectoryState::Holds(entries),
+        })
+    }
+
+    /// A run that asks, whose set is `set`, at the probes of its
+    /// removals: what it asked to have probed, in the order the removals
+    /// are made in.
+    fn at_its_removals_probes(writes: Writes, set: &[Entry]) -> (Run, Vec<String>) {
+        let mut run = two_epochs_started(writes, &[]);
+        let preview = matches!(run.writes, Writes::Off);
+        let mut effects: Vec<Effect<Failure>> = run.begin(Some(set.to_vec()), &Others::default());
+        if !preview {
+            effects = run.step(Input::Reread {
+                others: Others::default(),
+            });
+        }
+        let probes = effects.iter().find_map(|effect| match effect {
+            Effect::ProbeRemovals { probes } => Some(probes),
+            _ => None,
+        });
+        let probes = probes.expect("the run probes its removals").iter();
+        let probes = probes.map(|probe| probe.resource.to_string()).collect();
+        (run, probes)
+    }
+
+    /// A directory lusid made that the description stops naming is
+    /// removed only where it is empty. One whose probe finds that it
+    /// holds something gives no operation: it is left as it is, its
+    /// entry is dropped with the key of one that is gone, and the run
+    /// says so by the key, with why. An empty one is asked about and
+    /// removed as a file is. A preview drops nothing: it says what an
+    /// apply would leave, and its change set holds the empty one alone.
+    #[test]
+    fn a_dropped_directory_whose_probe_finds_it_not_empty_is_left_dropped_from_the_set_and_said_and_an_empty_one_is_removed()
+     {
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("directory:/held", "old", MADE),
+            held("directory:/link", "old", MADE),
+            held("directory:/empty", "old", MADE),
+        ];
+        let probes = [
+            "DirectoryUnmade(/empty)",
+            "DirectoryUnmade(/link)",
+            "DirectoryUnmade(/held)",
+        ];
+        let not_a_directory =
+            || ResourceState::Directory(lusid_resource::directory::DirectoryState::NotADirectory);
+
+        let (mut run, asked) = at_its_removals_probes(asks(), &set);
+        assert_eq!(asked, probes);
+        assert!(run.step(probed(0, holds(&[]))).is_empty());
+        assert!(run.step(probed(1, not_a_directory())).is_empty());
+        let found = run.step(probed(2, holds(&["theirs"])));
+        let Some(Effect::Forget { entries }) = found.first() else {
+            panic!("the keys of what is left are dropped first");
+        };
+        let dropped: Vec<String> = entries.iter().map(|entry| entry.key.to_string()).collect();
+        assert_eq!(dropped, ["directory:/link", "directory:/held"]);
+        assert_eq!(
+            told(&found)[1..],
+            [
+                "Removal directory:/link (old): left, NotADirectory, dropped: true",
+                "Removal directory:/held (old): left, NotEmpty, dropped: true",
+                "EpochReady, of the removals: 1 of 3 remove: directory:/empty Removed",
+                "-> ask, of the removals",
+            ],
+        );
+        let removing: Vec<Effect<Failure>> = run.step(Input::Approved);
+        let operations: Vec<String> = removing
+            .iter()
+            .filter_map(|effect| match effect {
+                Effect::RunOperation { operation, .. } => Some(operation.to_string()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(operations, ["Directory::RemoveEmpty(path = /empty)"]);
+
+        let (mut preview, _) = at_its_removals_probes(Writes::Off, &set);
+        assert!(preview.step(probed(0, holds(&[]))).is_empty());
+        assert!(preview.step(probed(1, not_a_directory())).is_empty());
+        let found = preview.step(probed(2, holds(&["theirs"])));
+        assert_eq!(
+            told(&found)[..2],
+            [
+                "Removal directory:/link (old): left, NotADirectory, dropped: false",
+                "Removal directory:/held (old): left, NotEmpty, dropped: false",
+            ],
+        );
+        let effects = stepped_to_its_end((preview, found), |atom| probed(atom, present()));
+        let held: Vec<String> = change_set_of(&effects)
+            .removals()
+            .iter()
+            .map(|removal| format!("{} {}", removal.key, removal.change))
+            .collect();
+        assert_eq!(
+            held,
+            ["directory:/empty Directory::RemoveEmpty(path = /empty)"]
+        );
+    }
+
+    /// A directory dropped together with what lusid made in it is
+    /// removed with it. Every removal is probed before any is made, so
+    /// the directory's probe finds those things in it: it is removed
+    /// after them, whatever its place in the set and with no `requires`
+    /// to say so, and is read as holding what its probe found less what
+    /// the run takes from it. Its probe is told how many entries the
+    /// run takes, which bounds what it lists. An entry the run does not
+    /// take keeps the directory, and every directory above it: one a
+    /// person put there, and a file that is left as not what lusid
+    /// wrote.
+    #[test]
+    fn a_directory_dropped_with_what_lusid_made_in_it_is_removed_after_those_things_and_left_where_it_holds_anything_more()
+     {
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("file:/d/f", "old", MADE),
+            held("file:/d/sub/g", "old", MADE),
+            held("directory:/d/sub", "old", MADE),
+            held("directory:/d", "old", MADE),
+        ];
+        // By place alone, the later entry first, each directory would go
+        // before what it holds.
+        let probes = [
+            "FileUnmade(/d/sub/g)",
+            "DirectoryUnmade(/d/sub)",
+            "FileUnmade(/d/f)",
+            "DirectoryUnmade(/d)",
+        ];
+        let removed = |keys: &[&str]| {
+            let labels: Vec<String> = keys.iter().map(|key| format!("{key} Removed")).collect();
+            let (changed, of) = (keys.len(), probes.len());
+            let labels = labels.join(", ");
+            format!("EpochReady, of the removals: {changed} of {of} remove: {labels}")
+        };
+        let found = |writes: Writes, g: ResourceState, d: &[&str]| {
+            let (mut run, asked) = at_its_removals_probes(writes, &set);
+            assert_eq!(asked, probes);
+            assert!(run.step(probed(0, g)).is_empty());
+            assert!(run.step(probed(1, holds(&["g"]))).is_empty());
+            assert!(run.step(probed(2, present())).is_empty());
+            let found = run.step(probed(3, holds(d)));
+            (run, found)
+        };
+
+        // The probe of `/d` lists no more than one entry past the two
+        // the run takes from it, and that of `/d/sub` one past its one.
+        let mut run = two_epochs_started(asks(), &[]);
+        let _: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
+        let Stage::Rereading { removing } = &run.stage else {
+            panic!("the run waits on the second read");
+        };
+        let beside: Vec<Resource> = removing
+            .iter()
+            .map(|removing| removing.undo.clone())
+            .collect();
+        let told_of = |path: &str, beside: usize| {
+            Resource::undo(&Made {
+                key: &format!("directory:{path}").parse().expect("a key"),
+                sudo: false,
+                first: MADE,
+                wrote: None,
+            })
+            .map(|undo| undo.removed_with(beside))
+        };
+        assert_eq!(Undo::Remove(beside[1].clone()), told_of("/d/sub", 1));
+        assert_eq!(Undo::Remove(beside[3].clone()), told_of("/d", 2));
+
+        // All four are removed: each directory holds only what the run
+        // takes.
+        let (_, all) = found(asks(), present(), &["f", "sub"]);
+        assert_eq!(
+            told(&all),
+            [
+                removed(&[
+                    "file:/d/sub/g",
+                    "directory:/d/sub",
+                    "file:/d/f",
+                    "directory:/d"
+                ]),
+                "-> ask, of the removals".to_owned(),
+            ],
+        );
+
+        // A person's file in `/d` keeps `/d`, and nothing under it.
+        let (_, theirs) = found(asks(), present(), &["f", "sub", "theirs"]);
+        assert_eq!(
+            told(&theirs)[1..],
+            [
+                "Removal directory:/d (old): left, NotEmpty, dropped: true".to_owned(),
+                removed(&["file:/d/sub/g", "directory:/d/sub", "file:/d/f"]),
+                "-> ask, of the removals".to_owned(),
+            ],
+        );
+
+        // A file that is left keeps the directory it is in, and that
+        // keeps the one above.
+        let (_, edited) = found(asks(), nothing_recorded(), &["f", "sub"]);
+        assert_eq!(
+            told(&edited)[1..],
+            [
+                "Removal file:/d/sub/g (old): left, NothingRecorded, dropped: true".to_owned(),
+                "Removal directory:/d/sub (old): left, NotEmpty, dropped: true".to_owned(),
+                "Removal directory:/d (old): left, NotEmpty, dropped: true".to_owned(),
+                removed(&["file:/d/f"]),
+                "-> ask, of the removals".to_owned(),
+            ],
+        );
+
+        // A preview's change set holds the directory beside what lusid
+        // made in it, as an apply would remove them, and an apply held
+        // to it makes the four with nothing asked. Where the directory
+        // has gained a file since, the apply's own reading has no
+        // removal of it, which is not as approved.
+        let (preview, found_all) = found(Writes::Off, present(), &["f", "sub"]);
+        let effects = stepped_to_its_end((preview, found_all), |atom| probed(atom, present()));
+        let approved = change_set_of(&effects);
+        let keys: Vec<String> = approved
+            .removals()
+            .iter()
+            .map(|removal| removal.key.to_string())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                "directory:/d",
+                "directory:/d/sub",
+                "file:/d/f",
+                "file:/d/sub/g"
+            ]
+        );
+        let held_to = |d: &[&str]| {
+            let mut run = two_epochs_started_held_to(&approved);
+            let _: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
+            let _ = reread(&mut run, Others::default());
+            assert!(run.step(probed(0, present())).is_empty());
+            assert!(run.step(probed(1, holds(&["g"]))).is_empty());
+            assert!(run.step(probed(2, present())).is_empty());
+            step(&mut run, probed(3, holds(d)))
+        };
+        let made = held_to(&["f", "sub"]);
+        assert!(made[0].starts_with("OperationsApplyEpochAdded"), "{made:?}");
+        assert!(!made.iter().any(|said| said.contains("ask")), "{made:?}");
+        assert_eq!(
+            held_to(&["f", "sub", "theirs"]),
+            [
+                "-> end: removals not as approved: directory:/d would not be removed, where its \
+              removal was approved"
+            ],
         );
     }
 

@@ -57,6 +57,17 @@ pub enum DirectoryOperation {
         sudo: bool,
     },
 
+    /// Remove the directory at `path` itself, where it holds nothing, and
+    /// nothing under it: `rmdir`. One that holds anything fails the
+    /// operation and stays with all it holds, and so does a symlink at
+    /// the path. Emitted by the undo of a directory lusid made, so that a
+    /// directory that gained an entry since its probe is never emptied.
+    RemoveEmpty {
+        path: FilePath,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+    },
+
     /// Remove the named entries of the directory at `path`, each a file, a
     /// symlink or a directory tree. Emitted by `@resource/directory
     /// state: "present"` with `keep_only`, which names every entry the probe
@@ -90,6 +101,7 @@ impl DirectoryOperation {
             | DirectoryOperation::CreateSymlink { sudo, .. }
             | DirectoryOperation::CopyTree { sudo, .. }
             | DirectoryOperation::Remove { sudo, .. }
+            | DirectoryOperation::RemoveEmpty { sudo, .. }
             | DirectoryOperation::RemoveEntries { sudo, .. }
             | DirectoryOperation::ChangeMode { sudo, .. }
             | DirectoryOperation::ChangeOwner { sudo, .. } => *sudo,
@@ -161,6 +173,9 @@ impl Display for DirectoryOperation {
             }
             DirectoryOperation::Remove { path, sudo } => {
                 write!(f, "{}Directory::Remove(path = {path})", prefix(*sudo))
+            }
+            DirectoryOperation::RemoveEmpty { path, sudo } => {
+                write!(f, "{}Directory::RemoveEmpty(path = {path})", prefix(*sudo))
             }
             DirectoryOperation::RemoveEntries {
                 path,
@@ -279,6 +294,21 @@ impl OperationType for Directory {
                     Ok((
                         Box::pin(async move {
                             fs::remove_dir(path.as_path()).await?;
+                            Ok(())
+                        }),
+                        empty_stdout(),
+                        empty_stderr(),
+                    ))
+                }
+            }
+            DirectoryOperation::RemoveEmpty { path, sudo } => {
+                info!(sudo, "[directory] remove where empty: {}", path);
+                if sudo {
+                    apply_remove_empty_sudo(path).await
+                } else {
+                    Ok((
+                        Box::pin(async move {
+                            fs::remove_empty_dir(path.as_path()).await?;
                             Ok(())
                         }),
                         empty_stdout(),
@@ -445,6 +475,25 @@ async fn apply_remove_sudo(
     run_sudo_apply(cmd.sudo(), None).await
 }
 
+/// `rmdir` removes the directory itself and fails on one that holds
+/// anything, and on a symlink, as [`fs::remove_empty_dir`] does on the
+/// user-mode path.
+async fn apply_remove_empty_sudo(
+    path: FilePath,
+) -> Result<
+    (
+        Pin<Box<dyn Future<Output = Result<(), DirectoryApplyError>> + Send + 'static>>,
+        Pin<Box<dyn AsyncRead + Send + 'static>>,
+        Pin<Box<dyn AsyncRead + Send + 'static>>,
+    ),
+    DirectoryApplyError,
+> {
+    check_path_under_sudo(&path)?;
+    let mut cmd = Command::new("rmdir");
+    cmd.arg("--").arg(path.as_path());
+    run_sudo_apply(cmd.sudo(), None).await
+}
+
 /// Join each entry name onto `path`, refusing the whole operation on the
 /// first name that is not a single path component, before anything is
 /// removed.
@@ -538,6 +587,49 @@ mod tests {
         for name in ["", ".", "..", "a/b", "/", "/etc", "a/", "a\0b"] {
             assert!(!is_valid_entry_name(name), "{name:?} should be refused");
         }
+    }
+
+    /// The undo of a directory removes the directory itself and nothing
+    /// under it. One that holds a file fails the operation and stays with
+    /// its file, and a link to a directory fails too: neither the link
+    /// nor what it leads to is removed.
+    #[tokio::test]
+    async fn remove_empty_removes_an_empty_directory_and_fails_and_leaves_one_that_holds_a_file() {
+        let dir = tempdir().unwrap();
+        let mut ctx = Context::create(dir.path()).unwrap();
+        let remove_empty = |path: &std::path::Path| DirectoryOperation::RemoveEmpty {
+            path: FilePath::new(path.to_string_lossy().into_owned()),
+            sudo: false,
+        };
+
+        let empty = dir.path().join("empty");
+        tokio::fs::create_dir(&empty).await.unwrap();
+        let (output, _, _) = Directory::apply(&mut ctx, &remove_empty(&empty))
+            .await
+            .unwrap();
+        output.await.expect("an empty directory is removed");
+        assert!(!empty.exists());
+
+        let held = dir.path().join("held");
+        tokio::fs::create_dir(&held).await.unwrap();
+        tokio::fs::write(held.join("kept"), b"x").await.unwrap();
+        let (output, _, _) = Directory::apply(&mut ctx, &remove_empty(&held))
+            .await
+            .unwrap();
+        let failed = output.await.expect_err("a directory that holds a file");
+        assert!(matches!(failed, DirectoryApplyError::Fs(_)), "{failed:?}");
+        assert_eq!(tokio::fs::read(held.join("kept")).await.unwrap(), b"x");
+
+        let led_to = dir.path().join("led-to");
+        tokio::fs::create_dir(&led_to).await.unwrap();
+        let link = dir.path().join("link");
+        tokio::fs::symlink(&led_to, &link).await.unwrap();
+        let (output, _, _) = Directory::apply(&mut ctx, &remove_empty(&link))
+            .await
+            .unwrap();
+        output.await.expect_err("a link is no directory");
+        assert!(tokio::fs::symlink_metadata(&link).await.is_ok());
+        assert!(led_to.is_dir());
     }
 
     /// One unsafe name refuses the whole operation: the entry beside the

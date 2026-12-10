@@ -317,6 +317,43 @@ pub async fn read_dir<P: AsRef<Path>>(path: P) -> Result<Vec<PathBuf>, FsError> 
     Ok(entries)
 }
 
+/// The paths of the first `most` entries of the directory at `path`, in
+/// the order the system gives them, or of all where it holds fewer: a
+/// read whose cost the caller bounds, however many the directory holds.
+pub async fn read_dir_start<P: AsRef<Path>>(path: P, most: usize) -> Result<Vec<PathBuf>, FsError> {
+    let p = path.as_ref();
+    let mut dir = fs::read_dir(p).await.map_err(|source| FsError::ReadDir {
+        path: p.to_path_buf(),
+        source,
+    })?;
+    let mut entries = Vec::new();
+    while entries.len() < most
+        && let Some(entry) = dir
+            .next_entry()
+            .await
+            .map_err(|source| FsError::ReadDirEntry {
+                path: p.to_path_buf(),
+                source,
+            })?
+    {
+        entries.push(entry.path());
+    }
+    Ok(entries)
+}
+
+/// Remove the directory at `path` itself, where it holds nothing:
+/// `rmdir(2)`. One that holds anything fails and stays with all it holds,
+/// and so does a symlink at the path, which is never followed.
+pub async fn remove_empty_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
+    let p = path.as_ref();
+    fs::remove_dir(p)
+        .await
+        .map_err(|source| FsError::RemoveDir {
+            path: p.to_path_buf(),
+            source,
+        })
+}
+
 pub async fn remove_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
     fs::remove_dir_all(p)

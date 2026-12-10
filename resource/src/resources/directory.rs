@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, WhyLeft,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DirectoryParams {
@@ -262,6 +264,22 @@ pub enum DirectoryResource {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+    /// The undo of a directory lusid made ([`Directory::undo`]): nothing
+    /// at the path, where what is there is a directory that holds
+    /// nothing. No item of a plan makes this atom.
+    ///
+    /// `beside` is how many things the same run removes that are entries
+    /// of the directory ([`DirectoryResource::removed_with`]). It bounds
+    /// the probe, which lists no more than one entry past that many: one
+    /// more than the run takes is enough to say that the directory will
+    /// not be empty.
+    Unmade {
+        path: FilePath,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+        #[serde(default)]
+        beside: usize,
+    },
     /// `path` holds no entry beyond `entries`. An entry the list names and
     /// the directory lacks is not this atom's to make.
     KeepOnly {
@@ -299,12 +317,96 @@ impl DirectoryResource {
             | DirectoryResource::Linked { sudo, .. }
             | DirectoryResource::Present { sudo, .. }
             | DirectoryResource::Absent { sudo, .. }
+            | DirectoryResource::Unmade { sudo, .. }
             | DirectoryResource::KeepOnly { sudo, .. }
             | DirectoryResource::Mode { sudo, .. }
             | DirectoryResource::User { sudo, .. }
             | DirectoryResource::Group { sudo, .. } => *sudo,
         }
     }
+
+    /// For the undo of a directory: where the thing of `key` lies under
+    /// the directory, read from the key alone. `None` for every other
+    /// atom, for a key of a thing that is not under it, and for a key
+    /// that names no path: a file and a directory are the things whose
+    /// key is their path.
+    pub fn holds<'key>(&self, key: &'key AtomKey) -> Option<Under<'key>> {
+        let DirectoryResource::Unmade { path, .. } = self else {
+            return None;
+        };
+        let names_a_path = [super::file::File::ID, Directory::ID].contains(&key.resource_type());
+        if !names_a_path || key.aspect().is_some() {
+            return None;
+        }
+        let directory = path.to_string();
+        let under = key.name().strip_prefix(directory.trim_end_matches('/'))?;
+        let under = under.strip_prefix('/')?;
+        let entry = under.split('/').next().filter(|entry| !entry.is_empty())?;
+        Some(Under {
+            entry,
+            is_entry: entry.len() == under.len(),
+        })
+    }
+
+    /// For the undo of a directory: the same undo, told that the run
+    /// removes `beside` things that are entries of the directory. Any
+    /// other atom is returned as it is.
+    pub fn removed_with(self, beside: usize) -> Self {
+        match self {
+            DirectoryResource::Unmade { path, sudo, .. } => {
+                DirectoryResource::Unmade { path, sudo, beside }
+            }
+            other => other,
+        }
+    }
+
+    /// For the undo of a directory, whose probe was `state`: the state
+    /// with each entry counted out that the same run takes, the things
+    /// of `taken`. A directory that holds nothing else reads as empty,
+    /// since it is by the time its own removal runs: a thing under a
+    /// directory is removed before it. Any other atom's state, and any
+    /// other state, is returned as it is.
+    pub fn counted_out(&self, state: DirectoryState, taken: &[AtomKey]) -> DirectoryState {
+        let mut entries = match (self, state) {
+            (DirectoryResource::Unmade { .. }, DirectoryState::Holds(entries)) => entries,
+            (_, state) => return state,
+        };
+        let is_taken = |entry: &String| {
+            let holds = |key| self.holds(key).filter(|under| under.is_entry);
+            taken
+                .iter()
+                .any(|key| holds(key).is_some_and(|under| under.entry == entry))
+        };
+        entries.retain(|entry| !is_taken(entry));
+        match entries.is_empty() {
+            true => DirectoryState::Empty,
+            false => DirectoryState::Holds(entries),
+        }
+    }
+
+    /// For the undo of a directory, whose probe was `state`: why the
+    /// directory is left, where something is at the path that a removal
+    /// does not take. `None` for every other atom and state.
+    pub fn left(&self, state: &DirectoryState) -> Option<WhyLeft> {
+        match (self, state) {
+            (DirectoryResource::Unmade { .. }, DirectoryState::Holds(_)) => Some(WhyLeft::NotEmpty),
+            (DirectoryResource::Unmade { .. }, DirectoryState::NotADirectory) => {
+                Some(WhyLeft::NotADirectory)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Where a thing lies under a directory lusid made
+/// ([`DirectoryResource::holds`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Under<'key> {
+    /// The name of the directory's own entry that the thing is, or lies
+    /// under.
+    pub entry: &'key str,
+    /// Whether the thing is that entry itself, and not deeper.
+    pub is_entry: bool,
 }
 
 impl Display for DirectoryResource {
@@ -318,6 +420,7 @@ impl Display for DirectoryResource {
             }
             DirectoryResource::Present { path, .. } => write!(f, "DirectoryPresent({path})"),
             DirectoryResource::Absent { path, .. } => write!(f, "DirectoryAbsent({path})"),
+            DirectoryResource::Unmade { path, .. } => write!(f, "DirectoryUnmade({path})"),
             DirectoryResource::KeepOnly { path, entries, .. } => {
                 write!(f, "DirectoryKeepOnly({path}, [{}])", entries.join(", "))
             }
@@ -347,6 +450,17 @@ pub enum DirectoryState {
     },
     Present,
     Absent,
+    /// For an undo: the path is a directory that holds nothing, or
+    /// nothing but what the same run takes
+    /// ([`DirectoryResource::counted_out`]).
+    Empty,
+    /// For an undo: the path is a directory that holds these entries,
+    /// sorted. The probe lists no more than its bound, so a directory
+    /// may hold more.
+    Holds(Vec<String>),
+    /// For an undo: something is at the path that is no directory, as a
+    /// link is, wherever it leads.
+    NotADirectory,
     /// The directory holds no entry beyond the kept names.
     OnlyKept,
     /// The directory holds these entries beyond the kept names, sorted.
@@ -364,6 +478,9 @@ impl Display for DirectoryState {
         use DirectoryState::*;
         let text = match self {
             Extra(entries) => return write!(f, "Extra([{}])", entries.join(", ")),
+            Holds(entries) => return write!(f, "Holds([{}])", entries.join(", ")),
+            Empty => "Empty",
+            NotADirectory => "NotADirectory",
             OnlyKept => "OnlyKept",
             Sourced => "Sourced",
             NotSourced => "NotSourced",
@@ -420,6 +537,14 @@ pub enum DirectoryChange {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+    /// Remove the directory at `path` itself, which holds nothing by the
+    /// time the change is made, and nothing under it - emitted for the
+    /// undo of a directory lusid made.
+    RemoveEmpty {
+        path: FilePath,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+    },
     /// Remove the entries of `path` that `keep_only` does not name. One
     /// change per directory, naming every entry it removes.
     RemoveEntries {
@@ -461,6 +586,9 @@ impl Display for DirectoryChange {
             DirectoryChange::Remove { path, .. } => {
                 write!(f, "Directory::Remove(path = {path})")
             }
+            DirectoryChange::RemoveEmpty { path, .. } => {
+                write!(f, "Directory::RemoveEmpty(path = {path})")
+            }
             DirectoryChange::RemoveEntries { path, entries, .. } => {
                 write!(
                     f,
@@ -489,9 +617,9 @@ impl ResourceChangeTrait for DirectoryChange {
             DirectoryChange::Create { .. }
             | DirectoryChange::CreateSymlink { .. }
             | DirectoryChange::CopyTree { .. } => ChangeKind::Added,
-            DirectoryChange::Remove { .. } | DirectoryChange::RemoveEntries { .. } => {
-                ChangeKind::Removed
-            }
+            DirectoryChange::Remove { .. }
+            | DirectoryChange::RemoveEmpty { .. }
+            | DirectoryChange::RemoveEntries { .. } => ChangeKind::Removed,
             DirectoryChange::ChangeMode { .. } | DirectoryChange::ChangeOwner { .. } => {
                 ChangeKind::Modified
             }
@@ -644,10 +772,28 @@ impl ResourceType for Directory {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
-        Undo::Wait
+    /// A directory lusid made is removed only where it is empty: its undo
+    /// is the atom that wants nothing at the path where what is there is
+    /// a directory that holds nothing, reached as the item reached it.
+    /// The kept entries, a mode, a user and a group are never made, and
+    /// have none.
+    ///
+    /// A removal never deletes data lusid did not write. So a directory
+    /// that holds anything the same run does not remove is left
+    /// ([`WhyLeft::NotEmpty`]), the files of a `sourced` directory among
+    /// what it holds, and so is anything at the path that is no
+    /// directory ([`WhyLeft::NotADirectory`]): the entry does not say
+    /// whether its item was `linked`, so a link there is not known to be
+    /// lusid's.
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        if made.key.aspect().is_some() || !made.first.made() {
+            return Undo::Wait;
+        }
+        Undo::Remove(DirectoryResource::Unmade {
+            path: FilePath::new(made.key.name()),
+            sudo: made.sudo,
+            beside: 0,
+        })
     }
 
     /// The directory itself, however it is asked to be, has no aspect.
@@ -659,7 +805,8 @@ impl ResourceType for Directory {
             Sourced { path, .. }
             | Linked { path, .. }
             | Present { path, .. }
-            | Absent { path, .. } => at(path),
+            | Absent { path, .. }
+            | Unmade { path, .. } => at(path),
             KeepOnly { path, .. } => at(path).with_aspect("keep-only"),
             Mode { path, .. } => at(path).with_aspect("mode"),
             User { path, .. } => at(path).with_aspect("user"),
@@ -704,6 +851,35 @@ impl ResourceType for Directory {
                     DirectoryState::Present
                 } else {
                     DirectoryState::Absent
+                }
+            }
+
+            // The path itself is read, and no link is followed: a link
+            // at the path is something there that is no directory,
+            // wherever it leads. Of a directory no more is listed than
+            // one entry past what the run takes from it.
+            DirectoryResource::Unmade { path, sudo, beside } => {
+                let at = path.as_path();
+                match probe::probe_symlink(at, *sudo).await? {
+                    SymlinkTarget::Missing => DirectoryState::Absent,
+                    SymlinkTarget::Symlink(_) => DirectoryState::NotADirectory,
+                    SymlinkTarget::NotASymlink => {
+                        // The file type bits of a raw `st_mode`, and
+                        // those of a directory: the same on Linux and
+                        // macOS.
+                        const TYPE: u32 = 0o170000;
+                        const DIRECTORY: u32 = 0o040000;
+                        if probe::get_mode(at, *sudo).await? & TYPE != DIRECTORY {
+                            DirectoryState::NotADirectory
+                        } else {
+                            let most = beside.saturating_add(1);
+                            let entries = probe::list_dir_start(at, most, *sudo).await?;
+                            match entries.is_empty() {
+                                true => DirectoryState::Empty,
+                                false => DirectoryState::Holds(entries),
+                            }
+                        }
+                    }
                 }
             }
 
@@ -818,6 +994,18 @@ impl ResourceType for Directory {
 
             (DirectoryResource::Absent { .. }, DirectoryState::Absent) => None,
 
+            (DirectoryResource::Unmade { path, sudo, .. }, DirectoryState::Empty) => {
+                Some(DirectoryChange::RemoveEmpty {
+                    path: path.clone(),
+                    sudo: *sudo,
+                })
+            }
+
+            (
+                DirectoryResource::Unmade { .. },
+                DirectoryState::Absent | DirectoryState::Holds(_) | DirectoryState::NotADirectory,
+            ) => None,
+
             (DirectoryResource::KeepOnly { path, sudo, .. }, DirectoryState::Extra(extra)) => {
                 Some(DirectoryChange::RemoveEntries {
                     path: path.clone(),
@@ -882,6 +1070,9 @@ impl ResourceType for Directory {
             }
             DirectoryChange::Remove { path, sudo } => {
                 Operation::Directory(DirectoryOperation::Remove { path, sudo })
+            }
+            DirectoryChange::RemoveEmpty { path, sudo } => {
+                Operation::Directory(DirectoryOperation::RemoveEmpty { path, sudo })
             }
             DirectoryChange::RemoveEntries {
                 path,
@@ -1708,5 +1899,226 @@ mod first_tests {
             );
             assert_eq!(Directory::first(&atom, &correct), First::Thing(Did::Found));
         }
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+    use crate::Did;
+    use tempfile::tempdir;
+
+    fn made(key: &AtomKey, sudo: bool, did: Did) -> Undo<DirectoryResource> {
+        Directory::undo(&Made {
+            key,
+            sudo,
+            first: First::Thing(did),
+            wrote: None,
+        })
+    }
+
+    fn unmade(path: &Path, beside: usize) -> DirectoryResource {
+        DirectoryResource::Unmade {
+            path: FilePath::new(path.to_string_lossy().into_owned()),
+            sudo: false,
+            beside,
+        }
+    }
+
+    async fn probed(dir: &Path, undo: &DirectoryResource) -> String {
+        let mut ctx = Context::create(dir).unwrap();
+        Directory::state(&mut ctx, undo).await.unwrap().to_string()
+    }
+
+    /// The undo of a directory lusid made is the atom that wants it gone
+    /// only where it is empty, reached as the item reached it, and never
+    /// `state: "absent"`, which removes all a directory holds. Its change
+    /// is the one that removes the directory itself. A directory lusid
+    /// found or changed has no undo, and neither has an aspect of one.
+    #[test]
+    fn the_undo_of_a_directory_lusid_made_wants_it_gone_only_where_it_is_empty() {
+        let key = AtomKey::new("directory", "/srv/site");
+        for sudo in [false, true] {
+            let Undo::Remove(undo) = made(&key, sudo, Did::Made) else {
+                panic!("a made directory has an undo");
+            };
+            let wanted = DirectoryResource::Unmade {
+                path: FilePath::new("/srv/site"),
+                sudo,
+                beside: 0,
+            };
+            assert_eq!(undo, wanted);
+            assert_eq!(Directory::key(&undo, &""), key);
+            assert_eq!(undo.sudo(), sudo);
+            let change = Directory::change(&undo, &DirectoryState::Empty).expect("a change");
+            assert!(matches!(
+                &change,
+                DirectoryChange::RemoveEmpty { path, sudo: under } if path.to_string() == "/srv/site" && *under == sudo
+            ));
+            assert_eq!(change.kind(), ChangeKind::Removed);
+            let operations = Directory::operations(change);
+            assert!(matches!(
+                operations.as_slice(),
+                [CausalityTree::Leaf {
+                    node: Operation::Directory(DirectoryOperation::RemoveEmpty { .. }),
+                    ..
+                }]
+            ));
+            for (state, why) in [
+                (DirectoryState::Absent, None),
+                (
+                    DirectoryState::Holds(vec!["kept".into()]),
+                    Some(WhyLeft::NotEmpty),
+                ),
+                (DirectoryState::NotADirectory, Some(WhyLeft::NotADirectory)),
+            ] {
+                assert!(Directory::change(&undo, &state).is_none(), "{state}");
+                assert_eq!(undo.left(&state), why, "{state}");
+            }
+            assert_eq!(undo.left(&DirectoryState::Empty), None);
+        }
+        assert_eq!(made(&key, false, Did::Changed), Undo::Wait);
+        assert_eq!(made(&key, false, Did::Found), Undo::Wait);
+        for aspect in ["keep-only", "mode", "user", "group"] {
+            let key = key.clone().with_aspect(aspect);
+            assert_eq!(made(&key, false, Did::Made), Undo::Wait, "{aspect}");
+        }
+    }
+
+    /// The undo's probe reads what is at the path: nothing, an empty
+    /// directory, one that holds entries, or something that is no
+    /// directory. It lists no more of a directory than one entry past
+    /// what the run takes from it.
+    #[tokio::test]
+    async fn the_undo_s_probe_reads_an_empty_directory_one_that_holds_entries_and_what_is_no_directory()
+     {
+        let dir = tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        tokio::fs::create_dir(at("empty")).await.unwrap();
+        tokio::fs::create_dir(at("held")).await.unwrap();
+        for name in ["a", "b", "c"] {
+            tokio::fs::write(at("held").join(name), b"x").await.unwrap();
+        }
+        tokio::fs::write(at("file"), b"x").await.unwrap();
+
+        assert_eq!(probed(dir.path(), &unmade(&at("gone"), 0)).await, "Absent");
+        assert_eq!(probed(dir.path(), &unmade(&at("empty"), 0)).await, "Empty");
+        assert_eq!(
+            probed(dir.path(), &unmade(&at("file"), 0)).await,
+            "NotADirectory"
+        );
+        assert_eq!(
+            probed(dir.path(), &unmade(&at("held"), 2)).await,
+            "Holds([a, b, c])"
+        );
+        let mut ctx = Context::create(dir.path()).unwrap();
+        for (beside, listed) in [(0, 1), (1, 2), (7, 3)] {
+            let state = Directory::state(&mut ctx, &unmade(&at("held"), beside)).await;
+            let DirectoryState::Holds(entries) = state.unwrap() else {
+                panic!("a directory that holds entries");
+            };
+            assert_eq!(entries.len(), listed, "beside {beside}: {entries:?}");
+        }
+    }
+
+    /// The undo's probe follows no link. A link at the path is something
+    /// there that is no directory, whether it leads to an empty
+    /// directory, to one that holds a file or to nothing, so the undo
+    /// has no change and what the link leads to is never removed.
+    #[tokio::test]
+    async fn the_undo_s_probe_follows_no_link_and_a_link_at_the_path_is_left_with_what_it_leads_to()
+    {
+        let dir = tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        tokio::fs::create_dir(at("empty")).await.unwrap();
+        tokio::fs::create_dir(at("held")).await.unwrap();
+        tokio::fs::write(at("held").join("kept"), b"x")
+            .await
+            .unwrap();
+        for leads_to in ["empty", "held", "nowhere"] {
+            let link = at(&format!("to-{leads_to}"));
+            tokio::fs::symlink(at(leads_to), &link).await.unwrap();
+            let undo = unmade(&link, 0);
+            let mut ctx = Context::create(dir.path()).unwrap();
+
+            let state = Directory::state(&mut ctx, &undo).await.unwrap();
+
+            assert!(
+                matches!(state, DirectoryState::NotADirectory),
+                "{leads_to}: {state}"
+            );
+            assert!(Directory::change(&undo, &state).is_none(), "{leads_to}");
+            assert_eq!(undo.left(&state), Some(WhyLeft::NotADirectory));
+        }
+    }
+
+    /// Where a thing lies under a directory is read from its key: a file
+    /// or a directory at a path under the directory's own, as the entry
+    /// it is or lies under. A path that only starts with the same
+    /// letters is not under it, and neither is an aspect, a thing of
+    /// another type or the directory itself.
+    #[test]
+    fn a_key_lies_under_a_directory_s_undo_by_its_path() {
+        let undo = unmade(Path::new("/srv/site"), 0);
+        let under = |key: AtomKey| {
+            undo.holds(&key)
+                .map(|under| (under.entry.to_owned(), under.is_entry))
+        };
+        let entry = |name: &str, is_entry| Some((name.to_owned(), is_entry));
+        assert_eq!(
+            under(AtomKey::new("file", "/srv/site/index.html")),
+            entry("index.html", true)
+        );
+        assert_eq!(
+            under(AtomKey::new("directory", "/srv/site/css")),
+            entry("css", true)
+        );
+        assert_eq!(
+            under(AtomKey::new("file", "/srv/site/css/a.css")),
+            entry("css", false)
+        );
+        for key in [
+            AtomKey::new("file", "/srv/site"),
+            AtomKey::new("file", "/srv/site-b/index.html"),
+            AtomKey::new("file", "/srv/other"),
+            AtomKey::new("git", "/srv/site/checkout"),
+            AtomKey::new("file", "/srv/site/index.html").with_aspect("mode"),
+        ] {
+            assert_eq!(under(key.clone()), None, "{key}");
+        }
+        let root = unmade(Path::new("/"), 0);
+        let etc = AtomKey::new("directory", "/etc");
+        assert_eq!(root.holds(&etc).map(|under| under.entry), Some("etc"));
+        let present = DirectoryResource::Present {
+            path: FilePath::new("/srv/site"),
+            sudo: false,
+        };
+        assert_eq!(present.holds(&AtomKey::new("file", "/srv/site/a")), None);
+    }
+
+    /// A directory that holds nothing but what the same run takes reads
+    /// as empty. An entry the run does not take stays counted, and so
+    /// does one that only holds, deeper, a thing the run takes.
+    #[test]
+    fn a_directory_s_entries_that_the_same_run_takes_are_counted_out() {
+        let undo = unmade(Path::new("/srv/site"), 2);
+        let holds = |entries: &[&str]| {
+            DirectoryState::Holds(entries.iter().map(|entry| (*entry).to_owned()).collect())
+        };
+        let taken = [
+            AtomKey::new("file", "/srv/site/index.html"),
+            AtomKey::new("directory", "/srv/site/css"),
+            AtomKey::new("file", "/srv/site/js/app.js"),
+        ];
+        let counted = |entries: &[&str]| undo.counted_out(holds(entries), &taken).to_string();
+        assert_eq!(counted(&["css", "index.html"]), "Empty");
+        assert_eq!(counted(&["css", "index.html", "theirs"]), "Holds([theirs])");
+        assert_eq!(counted(&["js"]), "Holds([js])");
+        assert_eq!(
+            undo.counted_out(holds(&["css"]), &[]).to_string(),
+            "Holds([css])"
+        );
+        let told = undo.clone().removed_with(5);
+        assert!(matches!(told, DirectoryResource::Unmade { beside: 5, .. }));
     }
 }

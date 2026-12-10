@@ -262,6 +262,89 @@ pub async fn list_dir(path: &Path, sudo: bool) -> Result<Vec<String>, ProbeError
     Ok(names)
 }
 
+/// The names of the first `most` entries of the directory at `path`, or
+/// of all where it holds fewer, sorted: a listing that gives a caller no
+/// more than it bounds, however many entries the directory holds. Which
+/// entries come first is the system's to say. A name that is not UTF-8
+/// is given with each such byte replaced by U+FFFD, so it is still an
+/// entry. It is not the entry's name, so a caller counts such a name as
+/// an entry and removes nothing by it. A `path` that is not a directory
+/// is an error.
+///
+/// Sudo path uses `sudo -A sh -c '{ find <path>/ ... -print0; printf
+/// S%d $?; } | head -c <bytes>'`, where `<bytes>` is room for `most`
+/// names of the longest a directory holds. `head` ends the listing
+/// there, which bounds what is handed back and held. It does not bound
+/// what `find` reads: GNU find was watched to read a directory of
+/// 300,000 entries whole before it printed one. The status after the
+/// last name says whether `find` failed, which the pipe would hide.
+pub async fn list_dir_start(
+    path: &Path,
+    most: usize,
+    sudo: bool,
+) -> Result<Vec<String>, ProbeError> {
+    let mut names: Vec<String> = if sudo {
+        let out = list_dir_start_command(path, most).sudo().run().await?;
+        parse_find_start(path, &out, most)?
+    } else {
+        let entries = fs::read_dir_start(path, most).await?;
+        let name = |entry: &PathBuf| {
+            let name = entry.file_name().unwrap_or_default();
+            String::from_utf8_lossy(name.as_encoded_bytes()).into_owned()
+        };
+        entries.iter().map(name).collect()
+    };
+    names.sort();
+    Ok(names)
+}
+
+/// The listing behind [`list_dir_start`]'s sudo path, before it is
+/// wrapped in `sudo -A`. Split out so a test can run it as the calling
+/// user.
+fn list_dir_start_command(path: &Path, most: usize) -> Command {
+    /// The most bytes of one entry's name, on Linux and macOS.
+    const NAME_MAX: usize = 255;
+    let dir = path.join("");
+    // One record is `<path>/<name>` and a NUL.
+    let record = dir.as_os_str().len() + NAME_MAX + 1;
+    let bytes = most.saturating_mul(record);
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg(
+            "{ find \"$0\" -mindepth 1 -maxdepth 1 -print0; printf 'S%d' \"$?\"; } \
+             | head -c \"$1\"",
+        )
+        .arg(dir)
+        .arg(bytes.to_string());
+    cmd
+}
+
+/// Split what [`list_dir_start_command`] printed into at most `most`
+/// entry names. What follows the last NUL is the listing's status, or
+/// what `head` cut: a cut comes only after `most` whole names, so
+/// nothing is missed, and a status other than 0 is an error.
+fn parse_find_start(path: &Path, out: &[u8], most: usize) -> Result<Vec<String>, ProbeError> {
+    let mut records: Vec<&[u8]> = out.split(|byte| *byte == 0).collect();
+    let tail = records.pop().unwrap_or_default();
+    if let Some(status) = tail.strip_prefix(b"S")
+        && !status.is_empty()
+        && status != b"0"
+    {
+        return Err(ProbeError::UnexpectedOutput {
+            path: path.to_path_buf(),
+            detail: format!(
+                "the directory's listing failed with status {}",
+                String::from_utf8_lossy(status)
+            ),
+        });
+    }
+    let name = |record: &[u8]| {
+        let name = record.rsplit(|byte| *byte == b'/').next().unwrap_or(record);
+        String::from_utf8_lossy(name).into_owned()
+    };
+    Ok(records.into_iter().take(most).map(name).collect())
+}
+
 /// The listing behind [`list_dir`]'s sudo path, before it is wrapped in
 /// `sudo -A`. Split out so a test can run it as the calling user.
 fn list_dir_command(path: &Path) -> Command {
@@ -644,6 +727,82 @@ mod tests {
         assert!(matches!(
             list_dir_by_command(&file).await,
             Err(ProbeError::Command(CommandError::Failure { .. }))
+        ));
+    }
+
+    /// The sudo path's own bounded listing, run here as the calling
+    /// user, as [`list_dir_by_command`] runs the whole one.
+    async fn list_dir_start_by_command(
+        path: &Path,
+        most: usize,
+    ) -> Result<Vec<String>, ProbeError> {
+        let out = list_dir_start_command(path, most).run().await?;
+        let mut names = parse_find_start(path, &out, most)?;
+        names.sort();
+        Ok(names)
+    }
+
+    /// A bounded listing gives no more names than it was asked for, each
+    /// an entry of the directory, every entry where the directory holds
+    /// fewer, and none of an empty one.
+    #[tokio::test]
+    async fn list_dir_start_names_no_more_entries_than_asked_on_both_paths() {
+        let dir = listed_fixture().await;
+        let empty = tempfile::tempdir().unwrap();
+        for most in [1, 2, 4, 5] {
+            let listings = [
+                list_dir_start(dir.path(), most, false).await.unwrap(),
+                list_dir_start_by_command(dir.path(), most).await.unwrap(),
+            ];
+            for names in listings {
+                assert_eq!(names.len(), most.min(LISTED.len()), "{most}: {names:?}");
+                assert!(names.iter().all(|name| LISTED.contains(&name.as_str())));
+                assert!(names.is_sorted(), "{names:?}");
+            }
+        }
+        assert!(
+            list_dir_start(empty.path(), 1, false)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        let by_command = list_dir_start_by_command(empty.path(), 1).await.unwrap();
+        assert!(by_command.is_empty());
+    }
+
+    /// A listing that failed is an error on both paths, never an empty
+    /// listing that would read as a directory with nothing in it: the
+    /// pipe to `head` hides the exit of `find`, so its status is read.
+    #[tokio::test]
+    async fn list_dir_start_refuses_a_path_that_is_not_a_directory_on_both_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        tokio::fs::write(&file, b"x").await.unwrap();
+
+        assert!(matches!(
+            list_dir_start(&file, 1, false).await,
+            Err(ProbeError::Fs(_))
+        ));
+        assert!(matches!(
+            list_dir_start_by_command(&file, 1).await,
+            Err(ProbeError::UnexpectedOutput { .. })
+        ));
+    }
+
+    /// What `head` cut is no name: only a record that ends in a NUL is
+    /// one, and a status that was cut short of its digits is no failure.
+    #[test]
+    fn parse_find_start_reads_whole_records_and_the_status_after_them() {
+        let names = |out: &[u8], most| parse_find_start(p(), out, most).unwrap();
+        assert_eq!(names(b"/d/a\0/d/b\0S0", 3), ["a", "b"]);
+        assert_eq!(names(b"/d/a\0/d/b\0S0", 1), ["a"]);
+        assert_eq!(names(b"/d/a\0/d/b", 3), ["a"]);
+        assert_eq!(names(b"/d/a\0S", 3), ["a"]);
+        assert!(names(b"S0", 3).is_empty());
+        assert_eq!(names(b"/d/caf\xe9\0S0", 3), ["caf\u{fffd}"]);
+        assert!(matches!(
+            parse_find_start(p(), b"/d/a\0S1", 3),
+            Err(ProbeError::UnexpectedOutput { .. })
         ));
     }
 

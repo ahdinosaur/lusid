@@ -58,7 +58,8 @@ impl Wrote {
 }
 
 /// Why a removal left a thing lusid made that is still on the machine:
-/// what the undo's probe found is not what lusid wrote.
+/// what the undo's probe found is not what lusid wrote, or holds what a
+/// removal does not take.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum WhyLeft {
     /// The thing is not as lusid last wrote it.
@@ -69,6 +70,14 @@ pub enum WhyLeft {
     /// secret's content before version 4, and a secret's file whose
     /// digest is not beside the set. The thing was not read.
     NothingRecorded,
+    /// The thing is a directory that holds something, which a removal
+    /// never deletes: it takes a directory lusid made only where it is
+    /// empty, or holds nothing but what the same run removes.
+    NotEmpty,
+    /// The thing was made as a directory, and what is at its path is no
+    /// directory: a link, wherever it leads, or anything else. Nothing
+    /// says lusid wrote it.
+    NotADirectory,
 }
 
 /// What a managed set's entry says of a thing lusid made, as far as an

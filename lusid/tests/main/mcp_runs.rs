@@ -389,27 +389,47 @@ fn the_preview_tool_names_a_file_an_apply_would_leave_since_it_is_not_as_lusid_w
     assert_eq!(holds, "a person's own\n");
 }
 
-/// A machine whose set holds a directory lusid found and one it made,
-/// under a plan that names neither any more. The preview tool's result
-/// lists the first as forgotten and the second as waiting, and writes
-/// nothing. An apply then forgets the first, says both in its plain log
-/// before its first probe, and the events tool gives its event as an
-/// entry with both keys. Both directories stand.
+/// A machine whose set holds a directory lusid found and a package it
+/// made, under a plan that names neither any more. The preview tool's
+/// result lists the first as forgotten and the second as waiting, since
+/// no undo is built for a package, and writes nothing. An apply then
+/// forgets the first, says both in its plain log before its first
+/// probe, and the events tool gives its event as an entry with both
+/// keys. The directory stands.
+///
+/// The package's entry is written into the set here, as an apply of an
+/// `@resource/apt` item would leave it: a key that waits is never
+/// probed, so no `apt` is started.
 #[test]
 fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_one() {
+    const WAITS: &str = "apt:lusid-test-waits";
     let project = ScratchProject::new();
     let target = project.target();
     fs::create_dir_all(target.join("found")).expect("make the directory lusid finds");
-    project.write_plan(&named_directories(&project, &["kept", "made", "found"]));
+    project.write_plan(&named_directories(&project, &["kept", "found"]));
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
+    let set_file = project.sets_dir().join("lusid-test.json");
+    let mut set: Value =
+        serde_json::from_str(&fs::read_to_string(&set_file).expect("read the set"))
+            .expect("the set is JSON");
+    let held = set["entries"].as_array_mut().expect("a set holds entries");
+    held.push(json!({
+        "key": WAITS,
+        "paths": ["made"],
+        "requires": [],
+        "sudo": false,
+        "first": { "thing": "made" },
+    }));
+    fs::write(&set_file, set.to_string()).expect("write the set");
     project.write_plan(&named_directories(&project, &["kept"]));
     let key = |name: &str| json!({ "key": format!("directory:{}/{name}", target.display()), "paths": [name] });
+    let waits = json!({ "key": WAITS, "paths": ["made"] });
     let unnamed = json!({
         "no_set": false,
         "forgotten": [key("found")],
         "forgotten_cut": null,
-        "waiting": [key("made")],
+        "waiting": [waits.clone()],
         "waiting_cut": null,
         "left": [],
         "left_cut": null,
@@ -443,8 +463,7 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
     );
     let waiting = format!(
         "[set] the description stopped naming 1 thing(s) lusid made, which stay on the \
-         machine and in the set, and wait on their type's undo: directory:{}/made (made)",
-        target.display()
+         machine and in the set, and wait on their type's undo: {WAITS} (made)"
     );
     let at = |said: &str| {
         log.find(said)
@@ -454,7 +473,7 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
         at(&forgotten) < at(&waiting) && at(&waiting) < at("[probe]"),
         "{applied}"
     );
-    assert!(target.join("found").is_dir() && target.join("made").is_dir());
+    assert!(target.join("found").is_dir());
 
     let (run, _) = project.records().pop().expect("the last record");
     assert!(run.ends_with("-apply"), "{run}");
@@ -483,7 +502,7 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
             "no_set": false,
             "forgotten": [],
             "forgotten_cut": null,
-            "waiting": [key("made")],
+            "waiting": [waits],
             "waiting_cut": null,
             "left": [],
             "left_cut": null,
