@@ -1429,7 +1429,7 @@ const THE_RUN_GAVE_NOTHING: &str = "[] 1 run\n";
 /// Run the worker over a plan of the one `item` under `--yes --answers`,
 /// at debug, on a machine whose `sudo` is `sudo` and that holds
 /// `programs` beside it, answered with `answers`: the run, what the stub
-/// `sudo` wrote of each time it asked, and every record.
+/// `sudo` wrote to the file it is handed, and every record.
 fn where_sudo_asks_later(
     sudo: impl Fn(&Path) -> String,
     item: &str,
@@ -1515,20 +1515,74 @@ fi
 
 /// A `paru` that starts `sudo` itself, as its own child, with the flags
 /// it was handed for `sudo`: once before it builds, where it was told to
-/// loop, and once to install what it built.
+/// loop, and once to install what it built. The loop's `sudo` is handed
+/// what `--sudoloop=` gives, and `-v` where the flag gives nothing, as
+/// paru 2.2.1 has it (`src/command_line.rs`).
 const PARU: &str = "#!/bin/sh
 flags=
 loop=
 while [ $# -gt 0 ]; do
   case $1 in
     --sudoflags) flags=$2; shift ;;
-    --sudoloop) loop=1 ;;
+    --sudoloop) loop=-v ;;
+    --sudoloop=*) loop=${1#--sudoloop=} ;;
   esac
   shift
 done
-[ -z \"$loop\" ] || sudo $flags -v || exit 1
+[ -z \"$loop\" ] || sudo $flags $loop || exit 1
 sudo $flags pacman -U built.pkg.tar.zst
 ";
+
+/// A `sudo` that grants every command with nothing asked and asks at
+/// `-v`, as `sudo` does for a user with a `NOPASSWD` rule beside one that
+/// asks (sudoers(5), `verifypw`). So the run's start asks nothing, the run
+/// holds no password, and `-v` is given none. It appends a line to
+/// `started` for each call: the program that started it, and its
+/// arguments after `-A`.
+fn grants_and_asks_at_v(started: &Path) -> String {
+    format!(
+        "#!/bin/sh
+[ \"$1\" = -A ] || {{ echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }}
+shift
+echo \"$(cat /proc/$PPID/comm): $*\" >> '{}'
+if [ \"$1\" = -v ]; then
+  echo 'sudo: no password was provided' >&2
+  echo 'sudo: a password is required' >&2
+  exit 1
+fi
+exec \"$@\"
+",
+        started.display()
+    )
+}
+
+#[test]
+fn a_paru_installs_where_sudo_grants_a_command_with_nothing_asked_and_asks_at_v() {
+    let scratch = Scratch::where_a_program_runs();
+    let installed = scratch.dir.path().join("installed");
+    let pacman = pacman_over(&installed);
+    let (run, started, _) = where_sudo_asks_later(
+        grants_and_asks_at_v,
+        AUR_PACKAGE,
+        &[("pacman", &pacman), ("paru", PARU)],
+        &[],
+    );
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(installed.exists(), "{run}");
+    assert!(run.events_named(ASKS).is_empty(), "{run}");
+    // paru's own `sudo` before the build is the loop's, and runs what the
+    // run's start does.
+    let paru_calls: Vec<&str> = started
+        .lines()
+        .filter(|line| line.starts_with("paru: "))
+        .collect();
+    assert_eq!(
+        paru_calls,
+        ["paru: true", "paru: pacman -U built.pkg.tar.zst"],
+        "{started}: {run}"
+    );
+}
 
 #[test]
 fn a_paru_whose_own_sudo_wants_a_password_is_given_the_one_the_run_holds_and_installs_with_one_ask_in_the_run_s_stream()

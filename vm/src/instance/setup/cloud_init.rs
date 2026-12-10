@@ -81,7 +81,11 @@ struct CloudInitUser {
 }
 
 /// The `sudo` rule of a login with no password: every command, as any user,
-/// with nothing asked. Each `sudo` of a run needs it.
+/// with nothing asked. Each `sudo` of a run needs it. cloud-init writes it
+/// to `/etc/sudoers.d/90-cloud-init-users`, and the last rule that matches
+/// decides (sudoers(5)): a rule that asks, which a plan lands in a file read
+/// before it, as `10-wheel`, leaves every command granted and `sudo -v`
+/// asking (`verifypw`), and no `sudo` of a run is `-v`.
 const SUDO_ASKS_NOTHING: &str = "ALL=(ALL) NOPASSWD:ALL";
 
 /// The `sudo` rule of a login with a password: every command, as any user,

@@ -104,12 +104,22 @@ impl OperationType for Aur {
                 // starts too, so a `sudo` that grants nothing ends the
                 // install before the build, where without the flag the
                 // first `sudo` is the install's, after it.
+                //
+                // The loop's command is `true`, the one the run's start
+                // tests (`lusid-apply/src/askpass.rs`), and not paru's
+                // default `-v`: `-v` asks wherever one rule of the user
+                // asks (sudoers(5), `verifypw`), so beside a `NOPASSWD`
+                // rule it would ask where the run holds no password to
+                // give. `true` renews what `sudo` granted as `-v` does
+                // (`lusid-apply/README.md`, "The grant slides"). paru
+                // 2.2.1 reads the command only after an `=`
+                // (`src/command_line.rs`).
                 let mut cmd = Command::new(AUR_HELPER).starts_sudo_itself();
                 cmd.arg("-S")
                     .arg("--noconfirm")
                     .arg("--needed")
                     .arg("--skipreview")
-                    .arg("--sudoloop")
+                    .arg("--sudoloop=true")
                     .arg("--sudoflags")
                     .arg("-A")
                     .arg("--color=never")

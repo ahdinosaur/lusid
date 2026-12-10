@@ -349,7 +349,7 @@ Install Arch User Repository packages (requires an AUR helper on the target).
 | `package` | string | one-of | A single AUR package name. |
 | `packages` | list of string | one-of | Multiple packages. |
 
-lusid runs `paru` as the run's user, never as root: `makepkg` refuses to build as root. `paru` starts `sudo` itself to install what it built, so the user needs a `sudo` that grants what `paru` asks of it, `pacman` among it. Where that `sudo` asks for a password, the run asks you once, as it starts, and `paru`'s `sudo` is given the password the run holds: lusid starts `paru` with `--sudoflags -A` and its own askpass helper named, and with `--sudoloop`, so a `sudo` that grants nothing ends the install before the build. Where `sudo` asks nothing, nobody is asked. See [A step that needs root](./cli.md#a-step-that-needs-root).
+lusid runs `paru` as the run's user, never as root: `makepkg` refuses to build as root. `paru` starts `sudo` itself to install what it built, so the user needs a `sudo` that grants what `paru` asks of it, `pacman` among it. Where that `sudo` asks for a password, the run asks you once, as it starts, and `paru`'s `sudo` is given the password the run holds: lusid starts `paru` with `--sudoflags -A` and its own askpass helper named, and with `--sudoloop=true`, so `paru`'s `sudo` before the build and through it runs the command the run authenticates with, and a `sudo` that grants nothing ends the install before the build. Where `sudo` asks nothing, nobody is asked. See [A step that needs root](./cli.md#a-step-that-needs-root).
 
 ---
 
