@@ -2906,15 +2906,19 @@ impl<V: DevVms> Server<V> {
             This preview removes nothing. It probes each such thing, and its change set holds \
             the removal of each that is there, as a `removed` entry: `change_set_apply` then deletes \
             those, on the yes to its ask, which lists them. One of `removing` that is in no entry \
-            is not deleted, and an apply only drops its key: it is gone already, or it is in `would_be_left`. \
+            is not deleted: it is gone already, and an apply only drops its key, or it is in `would_be_left`. \
             `would_be_left` lists each thing of `removing` that is there and is not lusid's to remove, \
             which an apply leaves as it is, with its `paths` and `why`: `not-as-written`, as a file a person edited, \
             `nothing-recorded`, where the set holds nothing to tell by, as of a file an older lusid recorded, \
             which stays on the machine until a person deletes it, \
             `not-empty`, of a directory that holds anything the same apply does not remove, which stays with all it holds, \
-            or `not-a-directory`, where what is at a directory's path is a link or anything else. \
+            `not-a-directory`, where what is at a directory's path is a link or anything else, \
+            or `shipped`, of a flatpak remote a package ships. \
             A dropped secret's file is held to the same rule: it is deleted where it is still the secret lusid wrote. \
-            Tell the operator each: lusid stops tracking it. It is cut as the lists above, with `would_be_left_cut`. \
+            Tell the operator each: lusid stops tracking it. \
+            One more `why`, `in-use`, is of a flatpak remote an application or a runtime is still installed from: \
+            an apply keeps it on the machine and in the set, and removes it once nothing comes from it. \
+            It is cut as the lists above, with `would_be_left_cut`. \
             Each list is cut at a whole key to 1 KiB, and `forgotten_cut`, `waiting_cut`, \
             `left_cut`, `named_to_forget_cut`, `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
@@ -3002,6 +3006,15 @@ impl<V: DevVms> Server<V> {
                     "key": key,
                     "paths": paths,
                     "why": runs::why_left_word(*why),
+                })),
+                AppUpdate::Removal(Removal {
+                    key,
+                    paths,
+                    came: RemovalCame::InUse {},
+                }) => Some(json!({
+                    "key": key,
+                    "paths": paths,
+                    "why": "in-use",
                 })),
                 _ => None,
             })
@@ -3556,8 +3569,11 @@ impl<V: DevVms> Server<V> {
             `held-by-others`, where another set came to hold the key, named in `sets`, and the thing was left, \
             or `left`, where the thing is there and is not lusid's to remove, so it stays as it is and only the key was dropped: \
             `why` is `not-as-written`, `nothing-recorded` where the set holds nothing to tell by, as of a file an older lusid recorded, \
-            `not-empty` of a directory that holds something, or `not-a-directory` where what is at a directory's path is none. \
+            `not-empty` of a directory that holds something, `not-a-directory` where what is at a directory's path is none, \
+            or `shipped` of a flatpak remote a package ships. \
             A preview says `would-be-left` of such a thing, and its change set holds no removal of it. \
+            `in-use` is of a thing something installed still comes from, as a runtime from a flatpak remote: \
+            it stays on the machine and in the set, and an apply removes it once nothing comes from it. \
             A run that ended as failed with the kind `removal` could not read or remove the thing its message names. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \
             stands for each chunk of output from its `seq` through its `through`, and holds how many \

@@ -305,11 +305,21 @@ impl OperationType for Flatpak {
                 info!(user, name = %name, "[flatpak] remove remote");
                 let mut cmd = Command::new("flatpak");
                 scope_arg(&mut cmd, *user);
-                cmd.arg("remote-delete").arg("--").arg(name);
+                cmd.args(remote_delete_args(name));
                 run(cmd, *user).await
             }
         }
     }
+}
+
+/// The arguments `flatpak` is handed, after its scope, to delete the
+/// remote `name`. There is no `--force`, which deletes a remote that
+/// installed refs still come from: without it flatpak refuses such a
+/// remote, as it answers its own prompt to uninstall them with a no
+/// where stdin is not a terminal, as a command's never is here
+/// (`flatpak_yes_no_prompt`, flatpak 1.18.6).
+fn remote_delete_args(name: &str) -> [&str; 3] {
+    ["remote-delete", "--", name]
 }
 
 /// Push `--user` or `--system` immediately after the program name. flatpak
@@ -459,6 +469,18 @@ mod tests {
             }
         }
         assert!(saw_merged && saw_purge);
+    }
+
+    /// A remote's delete is never forced, so it takes no remote that an
+    /// application or a runtime still comes from.
+    #[test]
+    fn a_remote_delete_is_never_forced() {
+        let args = remote_delete_args("custom");
+        assert_eq!(args, ["remote-delete", "--", "custom"]);
+        assert!(
+            !args.iter().any(|arg| arg.starts_with("--force")),
+            "{args:?}"
+        );
     }
 
     #[test]

@@ -1,4 +1,6 @@
 use std::fmt::Display;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
@@ -12,6 +14,7 @@ use thiserror::Error;
 
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
+    WhyLeft,
 };
 
 /// Plan-level parameters for the `@core/flatpak-remote` resource.
@@ -128,6 +131,26 @@ pub enum FlatpakRemoteResource {
         name: String,
         user: bool,
     },
+    /// The undo of a remote lusid added: the remote gone, where it is
+    /// lusid's to delete and nothing installed comes from it. A system
+    /// remote a file of a `remotes.d` names is left, as the package's
+    /// ([`FlatpakRemoteState::ShippedThere`]), and one that an
+    /// application or a runtime comes from waits
+    /// ([`FlatpakRemoteState::InUse`]).
+    Unmade {
+        name: String,
+        user: bool,
+    },
+}
+
+impl FlatpakRemoteResource {
+    fn name_and_user(&self) -> (&str, bool) {
+        match self {
+            FlatpakRemoteResource::Present { name, user, .. }
+            | FlatpakRemoteResource::Absent { name, user }
+            | FlatpakRemoteResource::Unmade { name, user } => (name, *user),
+        }
+    }
 }
 
 impl Display for FlatpakRemoteResource {
@@ -140,6 +163,9 @@ impl Display for FlatpakRemoteResource {
             FlatpakRemoteResource::Absent { name, user } => {
                 write!(f, "FlatpakRemote::Absent(name = {name}, user = {user})")
             }
+            FlatpakRemoteResource::Unmade { name, user } => {
+                write!(f, "FlatpakRemote::Unmade(name = {name}, user = {user})")
+            }
         }
     }
 }
@@ -147,15 +173,53 @@ impl Display for FlatpakRemoteResource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum FlatpakRemoteState {
     Absent,
-    Present { url: String },
+    /// No remote has the name, and a file of a `remotes.d` names it: a
+    /// system remote a package ships, which flatpak adds as it opens the
+    /// installation where it can set it up, unless it added it once
+    /// before. lusid does not read which, so it never reads the remote
+    /// as one it made.
+    Shipped,
+    Present {
+        url: String,
+    },
+    /// For an undo: the remote is there, and a file of a `remotes.d`
+    /// names it, so it may be the package's and not lusid's.
+    ShippedThere {
+        url: String,
+    },
+    /// For an undo: the remote is there, and flatpak lists `refs`
+    /// applications and runtimes, one or more, as installed from it.
+    InUse {
+        url: String,
+        refs: usize,
+    },
+}
+
+impl FlatpakRemoteState {
+    /// The URL of the remote of the name, where one is there.
+    fn url(&self) -> Option<&str> {
+        match self {
+            FlatpakRemoteState::Absent | FlatpakRemoteState::Shipped => None,
+            FlatpakRemoteState::Present { url }
+            | FlatpakRemoteState::ShippedThere { url }
+            | FlatpakRemoteState::InUse { url, .. } => Some(url),
+        }
+    }
 }
 
 impl Display for FlatpakRemoteState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             FlatpakRemoteState::Absent => write!(f, "FlatpakRemote::Absent"),
+            FlatpakRemoteState::Shipped => write!(f, "FlatpakRemote::Shipped"),
             FlatpakRemoteState::Present { url } => {
                 write!(f, "FlatpakRemote::Present(url = {url})")
+            }
+            FlatpakRemoteState::ShippedThere { url } => {
+                write!(f, "FlatpakRemote::ShippedThere(url = {url})")
+            }
+            FlatpakRemoteState::InUse { url, refs } => {
+                write!(f, "FlatpakRemote::InUse(url = {url}, refs = {refs})")
             }
         }
     }
@@ -165,6 +229,17 @@ impl Display for FlatpakRemoteState {
 pub enum FlatpakRemoteStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
+
+    /// A file of a `remotes.d` could not be read for a reason other than
+    /// that nothing is there, as a directory the worker may not read. The
+    /// probe fails, since reading no file would read a package's remote
+    /// as made: make the path readable to the worker's user.
+    #[error("unable to read {path}: {source}")]
+    RemotesD {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -243,37 +318,46 @@ impl ResourceType for FlatpakRemote {
     }
 
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
-        // Nothing there: no remote of the name.
+        // Nothing there: no remote of the name, and none a package ships
+        // that flatpak adds as it sets the installation up.
         let nothing_there = matches!(state, FlatpakRemoteState::Absent);
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a remote lusid added stays, and its
-    /// entry waits.
-    ///
-    /// Note(cc): the remove a remote's item already has is not its undo.
-    /// The probe cannot see a system remote a package ships before the
-    /// installation is set up, so such a remote reads as made, and its
-    /// delete would take the package's remote. And `remote-delete` with no
-    /// `--force` refuses a remote a runtime still comes from, which an
-    /// application's uninstall leaves, so the removal would fail every
-    /// apply. Trigger: a reading of made that sees a shipped remote, and a
-    /// removal that knows what still comes from the remote.
-    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
-        Undo::Wait
+    /// A remote lusid added is deleted by the type's own delete, with no
+    /// `--force`, where its probe finds it lusid's and finds nothing
+    /// installed from it ([`FlatpakRemoteResource::Unmade`]).
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        if !made.first.made() {
+            return Undo::Wait;
+        }
+        Undo::Remove(FlatpakRemoteResource::Unmade {
+            name: made.key.name().to_owned(),
+            user: made.key.scope() == Scope::User,
+        })
+    }
+
+    /// A system remote a file of a `remotes.d` names may be the
+    /// package's, so its undo leaves it.
+    fn left(resource: &Self::Resource, state: &Self::State) -> Option<WhyLeft> {
+        match (resource, state) {
+            (FlatpakRemoteResource::Unmade { .. }, FlatpakRemoteState::ShippedThere { .. }) => {
+                Some(WhyLeft::Shipped)
+            }
+            _ => None,
+        }
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
-        let (FlatpakRemoteResource::Present { name, user, .. }
-        | FlatpakRemoteResource::Absent { name, user }) = resource;
-        AtomKey::new(Self::ID, name).in_scope(Scope::of_user(*user))
+        let (name, user) = resource.name_and_user();
+        AtomKey::new(Self::ID, name).in_scope(Scope::of_user(user))
     }
 
     type State = FlatpakRemoteState;
     type StateError = FlatpakRemoteStateError;
 
     /// The probe starts `flatpak`. An installation that is not set up is no
-    /// such case: the probe answers `Absent` for it.
+    /// such case: the probe answers `Absent` or `Shipped` for it.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         matches!(error, FlatpakRemoteStateError::Command(error) if error.program_not_found())
     }
@@ -302,13 +386,31 @@ impl ResourceType for FlatpakRemote {
     /// modes - GPG trust problems, bad scope flags, broken sudo - carry
     /// information operators need.
     ///
-    /// Either way the probe cannot see a remote a package ships under
-    /// `remotes.d` (`/usr/share/flatpak/remotes.d/flathub.flatpakrepo` in
-    /// Arch's `flatpak`), which flatpak applies only as it sets the
-    /// installation up. So the add the probe leads to is `--if-not-exists`,
-    /// a shipped remote keeps the package's URL, which the next apply holds
-    /// to the item's as for any remote (never, where the item names a
-    /// `.flatpakrepo`), and its first reading is made.
+    /// Either way `flatpak remotes` does not list a remote a package ships
+    /// under `remotes.d` (`/usr/share/flatpak/remotes.d/flathub.flatpakrepo`
+    /// in Arch's `flatpak`) where the listing cannot set the installation
+    /// up, as for a user outside an active session, whom polkit refuses:
+    /// flatpak adds it as it sets the installation up or opens one that
+    /// is, unless it added it once before or a remote of the name is
+    /// there. So a system remote the listing lacks is looked
+    /// for there too ([`shipped`]), and one a file names reads as
+    /// [`FlatpakRemoteState::Shipped`]: an add of it is a change, never a
+    /// make. The add is `--if-not-exists`, so a shipped remote keeps the
+    /// package's URL, which the next apply holds to the item's as for any
+    /// remote (never, where the item names a `.flatpakrepo`).
+    ///
+    /// An undo's probe reads two things more of a remote that is there:
+    /// whether a file of a `remotes.d` names it, and what flatpak lists
+    /// as installed from it, by `flatpak list --all --columns=ref,origin`
+    /// ([`installed_from`]), which is what `remote-delete` refuses on.
+    ///
+    /// Note(cc): no test holds that `flatpak remotes` and `flatpak list`
+    /// leave what they read byte for byte as it was ("A probe writes
+    /// nothing a plan manages"): the suite's machine has no `flatpak`, so
+    /// their outputs are tested as strings. And they may not: flatpak
+    /// 1.18.6 sets an installation up as it opens it where it can, as
+    /// root or through its system helper, applying the `remotes.d` files.
+    /// Trigger: a test machine or a scratch root that holds `flatpak`.
     ///
     /// Note(cc): an alternative signal would be `tokio::fs::metadata` on
     /// the repo path. That's a more durable check than libostree's error
@@ -319,74 +421,73 @@ impl ResourceType for FlatpakRemote {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        let (name, user) = match resource {
-            FlatpakRemoteResource::Present { name, user, .. }
-            | FlatpakRemoteResource::Absent { name, user } => (name, *user),
+        let (name, user) = resource.name_and_user();
+        // A user's own installation takes no remote from a `remotes.d`.
+        let is_shipped = || async move {
+            if user {
+                return Ok(false);
+            }
+            shipped(name, &remotes_d_dirs()).await
         };
-
+        let Some(url) = remote_url(name, user).await? else {
+            return Ok(match is_shipped().await? {
+                true => FlatpakRemoteState::Shipped,
+                false => FlatpakRemoteState::Absent,
+            });
+        };
+        if !matches!(resource, FlatpakRemoteResource::Unmade { .. }) {
+            return Ok(FlatpakRemoteState::Present { url });
+        }
+        if is_shipped().await? {
+            return Ok(FlatpakRemoteState::ShippedThere { url });
+        }
         let mut cmd = Command::new("flatpak");
-        cmd.arg(if user { "--user" } else { "--system" })
-            .arg("remotes")
-            .arg("--columns=name,url");
-        let outcome = cmd.outcome().await?;
-
-        if !outcome.status.success() {
-            let stderr = String::from_utf8_lossy(&outcome.stderr);
-            if is_uninitialized_install_error(&stderr) {
-                return Ok(FlatpakRemoteState::Absent);
-            }
-            return Err(FlatpakRemoteStateError::Command(CommandError::Failure {
-                command: cmd.to_string(),
-                stderr: stderr.into_owned(),
-            }));
-        }
-
-        let stdout = String::from_utf8_lossy(&outcome.stdout);
-
-        // Defensive parsing: skip blank lines and lines without a tab. The
-        // current `flatpak remotes --columns=name,url` invocation in pipe
-        // mode emits no header, but older or future builds might - we'd
-        // rather treat an unexpected header line as "doesn't match my name"
-        // than crash the probe.
-        for line in stdout.lines() {
-            let trimmed = line.trim_end();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let Some((row_name, row_url)) = parse_remotes_line(trimmed) else {
-                continue;
-            };
-            if row_name == name {
-                return Ok(FlatpakRemoteState::Present {
-                    url: row_url.to_string(),
-                });
-            }
-        }
-        Ok(FlatpakRemoteState::Absent)
+        cmd.arg(if user { "--user" } else { "--system" }).args([
+            "list",
+            "--all",
+            "--columns=ref,origin",
+        ]);
+        let listing = cmd.run().await?;
+        let listing = String::from_utf8_lossy(&listing);
+        Ok(match installed_from(&listing, name).len() {
+            0 => FlatpakRemoteState::Present { url },
+            refs => FlatpakRemoteState::InUse { url, refs },
+        })
     }
 
     type Change = FlatpakRemoteChange;
 
     fn change(resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
-        match (resource, state) {
-            (FlatpakRemoteResource::Absent { .. }, FlatpakRemoteState::Absent) => None,
-            (FlatpakRemoteResource::Absent { name, user }, FlatpakRemoteState::Present { .. }) => {
+        // The undo deletes only a remote that is lusid's and that nothing
+        // installed comes from: `remote-delete` with no `--force` refuses
+        // one in use, so its delete would fail.
+        if let FlatpakRemoteResource::Unmade { name, user } = resource {
+            return match state {
+                FlatpakRemoteState::Present { .. } => Some(FlatpakRemoteChange::Remove {
+                    name: name.clone(),
+                    user: *user,
+                }),
+                _ => None,
+            };
+        }
+        match (resource, state.url()) {
+            (FlatpakRemoteResource::Absent { .. }, None) => None,
+            (FlatpakRemoteResource::Absent { name, user }, Some(_)) => {
                 Some(FlatpakRemoteChange::Remove {
                     name: name.clone(),
                     user: *user,
                 })
             }
-            (FlatpakRemoteResource::Present { name, url, user }, FlatpakRemoteState::Absent) => {
+            // Answered above.
+            (FlatpakRemoteResource::Unmade { .. }, _) => None,
+            (FlatpakRemoteResource::Present { name, url, user }, None) => {
                 Some(FlatpakRemoteChange::Add {
                     name: name.clone(),
                     url: url.clone(),
                     user: *user,
                 })
             }
-            (
-                FlatpakRemoteResource::Present { name, url, user },
-                FlatpakRemoteState::Present { url: current_url },
-            ) => {
+            (FlatpakRemoteResource::Present { name, url, user }, Some(current_url)) => {
                 if url == current_url {
                     return None;
                 }
@@ -427,6 +528,108 @@ impl ResourceType for FlatpakRemote {
 /// erroring, so a stray header or banner doesn't crash the probe.
 fn parse_remotes_line(line: &str) -> Option<(&str, &str)> {
     line.split_once('\t')
+}
+
+/// The URL of the remote `name` in the installation `user` picks, by
+/// `flatpak remotes`, or `None` where it lists none of the name.
+async fn remote_url(name: &str, user: bool) -> Result<Option<String>, FlatpakRemoteStateError> {
+    let mut cmd = Command::new("flatpak");
+    cmd.arg(if user { "--user" } else { "--system" })
+        .arg("remotes")
+        .arg("--columns=name,url");
+    let outcome = cmd.outcome().await?;
+
+    if !outcome.status.success() {
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        if is_uninitialized_install_error(&stderr) {
+            return Ok(None);
+        }
+        return Err(FlatpakRemoteStateError::Command(CommandError::Failure {
+            command: cmd.to_string(),
+            stderr: stderr.into_owned(),
+        }));
+    }
+
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+
+    // Defensive parsing: skip blank lines and lines without a tab. The
+    // current `flatpak remotes --columns=name,url` invocation in pipe
+    // mode emits no header, but older or future builds might - we'd
+    // rather treat an unexpected header line as "doesn't match my name"
+    // than crash the probe.
+    for line in stdout.lines() {
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((row_name, row_url)) = parse_remotes_line(trimmed) else {
+            continue;
+        };
+        if row_name == name {
+            return Ok(Some(row_url.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+/// The refs a `flatpak list --all --columns=ref,origin` listing names as
+/// installed from the remote `name`: each row is a ref and its origin,
+/// split by a tab. These are the refs `flatpak remote-delete` with no
+/// `--force` refuses on: applications and runtimes, a runtime's locale
+/// and debug extensions among them (`flatpak-builtins-remote-delete.c`,
+/// flatpak 1.18.6).
+fn installed_from<'a>(listing: &'a str, name: &str) -> Vec<&'a str> {
+    listing
+        .lines()
+        .filter_map(|line| line.trim_end().split_once('\t'))
+        .filter(|(_, origin)| *origin == name)
+        .map(|(installed, _)| installed)
+        .collect()
+}
+
+/// The directories whose `remotes.d` flatpak reads the remotes a package
+/// ships from, as flatpak picks them: `FLATPAK_CONFIG_DIR` and
+/// `FLATPAK_DATA_DIR` where set, and else `/etc/flatpak` and
+/// `/usr/share/flatpak`, as flatpak is built (`flatpak-dir.c`, flatpak
+/// 1.18.6, `_flatpak_dir_find_new_flatpakrepos`).
+///
+/// They are read from the environment, and not from the run's own
+/// directories, since they are flatpak's: the `flatpak` the probe starts
+/// reads the same variables.
+fn remotes_d_dirs() -> [PathBuf; 2] {
+    let dir = |var: &str, built: &str| {
+        std::env::var_os(var).map_or_else(|| PathBuf::from(built), PathBuf::from)
+    };
+    [
+        dir("FLATPAK_CONFIG_DIR", "/etc/flatpak"),
+        dir("FLATPAK_DATA_DIR", "/usr/share/flatpak"),
+    ]
+}
+
+/// Whether a file of the `remotes.d` of one of `dirs` names the remote
+/// `name`: a regular file, or a link to one, `<name>.flatpakrepo`, as
+/// flatpak reads it. A name that holds a `/` names no file there. A
+/// read that fails for any reason but that nothing is there fails the
+/// probe: reading it as no file would read a package's remote as made.
+async fn shipped(name: &str, dirs: &[PathBuf]) -> Result<bool, FlatpakRemoteStateError> {
+    if name.is_empty() || name.contains('/') {
+        return Ok(false);
+    }
+    for dir in dirs {
+        let path = remotes_d_file(dir, name);
+        match tokio::fs::metadata(&path).await {
+            Ok(meta) if meta.is_file() => return Ok(true),
+            Ok(_) => {}
+            Err(error)
+                if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {}
+            Err(source) => return Err(FlatpakRemoteStateError::RemotesD { path, source }),
+        }
+    }
+    Ok(false)
+}
+
+fn remotes_d_file(dir: &Path, name: &str) -> PathBuf {
+    dir.join("remotes.d").join(format!("{name}.flatpakrepo"))
 }
 
 /// Whether `url` points at a `.flatpakrepo` metadata file rather than at a
@@ -745,24 +948,239 @@ mod first_tests {
 #[cfg(test)]
 mod undo_tests {
     use super::*;
+    use crate::{Did, Resource, ResourceState};
+
+    fn made(key: &AtomKey) -> Made<'_> {
+        Made {
+            key,
+            sudo: false,
+            first: First::Thing(Did::Made),
+            wrote: None,
+            added: &[],
+        }
+    }
+
+    fn unmade(user: bool) -> FlatpakRemoteResource {
+        FlatpakRemoteResource::Unmade {
+            name: "custom".into(),
+            user,
+        }
+    }
+
+    const URL: &str = "https://example.org/repo/";
+
+    /// A remote lusid made is deleted by the type's own delete, the
+    /// operation an item's `state: "absent"` lowers to, in the
+    /// installation its key names. The delete is never forced: that is
+    /// `remote_delete_args` in `lusid-operation`.
+    #[test]
+    fn a_dropped_flatpak_remote_lusid_made_lowers_to_the_type_s_own_delete_with_no_force() {
+        for user in [false, true] {
+            let key = AtomKey::new("flatpak-remote", "custom").in_scope(Scope::of_user(user));
+            let Undo::Remove(undo) = FlatpakRemote::undo(&made(&key)) else {
+                panic!("a remote lusid made is removed: {key}");
+            };
+            assert_eq!(undo, unmade(user));
+            assert_eq!(FlatpakRemote::key(&undo, &""), key);
+
+            let there = FlatpakRemoteState::Present { url: URL.into() };
+            let change = FlatpakRemote::change(&undo, &there).expect("a change");
+            assert_eq!(change.kind(), ChangeKind::Removed);
+            let absent = FlatpakRemoteResource::Absent {
+                name: "custom".into(),
+                user,
+            };
+            let item_s = FlatpakRemote::change(&absent, &there).expect("a change");
+            let ops = |change| {
+                FlatpakRemote::operations(change)
+                    .into_iter()
+                    .map(|tree| format!("{tree:?}"))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(ops(change.clone()), ops(item_s));
+            let [lusid_tree::Tree::Leaf { node, .. }] = &FlatpakRemote::operations(change)[..]
+            else {
+                panic!("one operation");
+            };
+            assert!(
+                matches!(
+                    node,
+                    Operation::Flatpak(FlatpakOperation::RemoveRemote { name, user: scope })
+                        if name == "custom" && *scope == user
+                ),
+                "{node:?}"
+            );
+
+            // Nothing there is nothing to do, and nothing left.
+            for state in [FlatpakRemoteState::Absent, FlatpakRemoteState::Shipped] {
+                assert!(FlatpakRemote::change(&undo, &state).is_none(), "{state}");
+                assert_eq!(FlatpakRemote::left(&undo, &state), None, "{state}");
+            }
+        }
+
+        // A remote lusid found or changed has no undo.
+        let key = AtomKey::new("flatpak-remote", "custom");
+        let found = Made {
+            first: First::Thing(Did::Found),
+            ..made(&key)
+        };
+        assert_eq!(FlatpakRemote::undo(&found), Undo::Wait);
+    }
+
+    /// A remote an application or a runtime still comes from is not
+    /// deleted, since `remote-delete` would refuse it: its removal waits,
+    /// with no change and its entry kept, until nothing comes from it.
+    /// A system remote a package ships is left as the package's, and its
+    /// entry dropped.
+    #[test]
+    fn a_dropped_flatpak_remote_something_still_comes_from_waits_and_one_a_package_ships_is_left() {
+        let undo = unmade(false);
+        let in_use = FlatpakRemoteState::InUse {
+            url: URL.into(),
+            refs: 1,
+        };
+        assert!(FlatpakRemote::change(&undo, &in_use).is_none());
+        assert_eq!(FlatpakRemote::left(&undo, &in_use), None);
+        let atom = Resource::FlatpakRemote(undo.clone());
+        assert!(atom.waits(&ResourceState::FlatpakRemote(in_use.clone())));
+
+        let shipped = FlatpakRemoteState::ShippedThere { url: URL.into() };
+        assert!(FlatpakRemote::change(&undo, &shipped).is_none());
+        assert_eq!(FlatpakRemote::left(&undo, &shipped), Some(WhyLeft::Shipped));
+        assert!(!atom.waits(&ResourceState::FlatpakRemote(shipped)));
+
+        let there = FlatpakRemoteState::Present { url: URL.into() };
+        assert!(!atom.waits(&ResourceState::FlatpakRemote(there)));
+
+        // An item that wants the remote gone never waits: its delete
+        // fails where something comes from the remote, as it always has.
+        let absent = Resource::FlatpakRemote(FlatpakRemoteResource::Absent {
+            name: "custom".into(),
+            user: false,
+        });
+        assert!(!absent.waits(&ResourceState::FlatpakRemote(in_use)));
+    }
+
+    /// What comes from a remote is each row of flatpak's listing whose
+    /// origin is the remote's name, whole: an application, a runtime and
+    /// a runtime's extension, and no row of another remote whose name
+    /// the name begins.
+    #[test]
+    fn what_comes_from_a_remote_is_each_ref_flatpak_lists_with_it_as_origin() {
+        let listing = "org.example.App/x86_64/stable\tcustom\n\
+                       org.example.Platform/x86_64/1\tcustom\n\
+                       org.example.Platform.Locale/x86_64/1\tcustom\n\
+                       org.other.App/x86_64/stable\tflathub\n\
+                       org.beta.App/x86_64/beta\tcustom-beta\n\
+                       \n\
+                       a line with no tab\n";
+        assert_eq!(
+            installed_from(listing, "custom"),
+            [
+                "org.example.App/x86_64/stable",
+                "org.example.Platform/x86_64/1",
+                "org.example.Platform.Locale/x86_64/1",
+            ]
+        );
+        assert_eq!(
+            installed_from(listing, "flathub"),
+            ["org.other.App/x86_64/stable"]
+        );
+        assert!(installed_from(listing, "gone").is_empty());
+        assert!(installed_from("", "custom").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod shipped_tests {
+    use super::*;
     use crate::Did;
 
-    /// A remote lusid added waits: its delete could take a remote a
-    /// package shipped, and fails while a runtime comes from it.
+    /// A system remote a package ships, which `flatpak remotes` does not
+    /// list where it cannot set the installation up, reads as changed by the
+    /// add that meets it, never as made: lusid did not make it.
     #[test]
-    fn a_dropped_flatpak_remote_lusid_made_waits() {
-        for key in [
-            AtomKey::new("flatpak-remote", "flathub"),
-            AtomKey::new("flatpak-remote", "flathub").in_scope(Scope::User),
-        ] {
-            let undo = FlatpakRemote::undo(&Made {
-                key: &key,
-                sudo: false,
-                first: First::Thing(Did::Made),
-                wrote: None,
-                added: &[],
-            });
-            assert_eq!(undo, Undo::Wait, "{key}");
+    fn a_system_remote_a_package_ships_reads_as_changed_never_made() {
+        let present = FlatpakRemoteResource::Present {
+            name: "flathub".into(),
+            url: "https://dl.flathub.org/repo/flathub.flatpakrepo".into(),
+            user: false,
+        };
+        let shipped = FlatpakRemoteState::Shipped;
+        assert!(matches!(
+            FlatpakRemote::change(&present, &shipped),
+            Some(FlatpakRemoteChange::Add { .. })
+        ));
+        assert_eq!(
+            FlatpakRemote::first(&present, &shipped),
+            First::Thing(Did::Changed)
+        );
+        assert_eq!(
+            FlatpakRemote::first(&present, &FlatpakRemoteState::Absent),
+            First::Thing(Did::Made)
+        );
+
+        // An item that wants it gone finds nothing there to delete.
+        let absent = FlatpakRemoteResource::Absent {
+            name: "flathub".into(),
+            user: false,
+        };
+        assert!(FlatpakRemote::change(&absent, &shipped).is_none());
+        assert_eq!(
+            FlatpakRemote::first(&absent, &shipped),
+            First::Thing(Did::Found)
+        );
+    }
+
+    /// A remote is shipped where a regular file, or a link to one, of
+    /// either directory's `remotes.d` is named for it, as flatpak reads
+    /// them. A directory of the name, a link that leads nowhere, a file
+    /// of another name and a name with a `/` are none.
+    #[tokio::test]
+    async fn a_remote_is_shipped_where_a_file_of_a_remotes_d_names_it() {
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("etc");
+        let data = root.path().join("share");
+        let dirs = [config.clone(), data.clone()];
+        for dir in &dirs {
+            tokio::fs::create_dir_all(dir.join("remotes.d"))
+                .await
+                .unwrap();
         }
+        tokio::fs::write(remotes_d_file(&data, "flathub"), "[Flatpak Repo]\n")
+            .await
+            .unwrap();
+        std::os::unix::fs::symlink(
+            remotes_d_file(&data, "flathub"),
+            remotes_d_file(&config, "linked"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            root.path().join("nowhere"),
+            remotes_d_file(&config, "dangling"),
+        )
+        .unwrap();
+        tokio::fs::create_dir(remotes_d_file(&config, "dir"))
+            .await
+            .unwrap();
+
+        for (name, is) in [
+            ("flathub", true),
+            ("linked", true),
+            ("dangling", false),
+            ("dir", false),
+            ("gone", false),
+            ("", false),
+            ("../share/remotes.d/flathub", false),
+        ] {
+            assert_eq!(shipped(name, &dirs).await.unwrap(), is, "{name:?}");
+        }
+
+        // No `remotes.d`, or no directory at all, ships nothing.
+        let missing = [root.path().join("missing")];
+        assert!(!shipped("flathub", &missing).await.unwrap());
+        let file = root.path().join("file");
+        tokio::fs::write(&file, "").await.unwrap();
+        assert!(!shipped("flathub", &[file]).await.unwrap());
     }
 }

@@ -1289,6 +1289,7 @@ impl Run {
         let total = removing.len();
         let mut nothing_there: Vec<Entry> = Vec::new();
         let mut left: Vec<(Entry, WhyLeft)> = Vec::new();
+        let mut in_use: Vec<Entry> = Vec::new();
         let mut removes: VecDeque<Removes> = VecDeque::new();
         let mut labels: Vec<ChangeLabel> = Vec::new();
         let mut unapproved: Vec<Unapproved> = Vec::new();
@@ -1311,6 +1312,7 @@ impl Run {
             let Some(change) = change else {
                 match undo.left(&state) {
                     Some(why) => left.push((entry, why)),
+                    None if undo.waits(&state) => in_use.push(entry),
                     None => nothing_there.push(entry),
                 }
                 continue;
@@ -1348,9 +1350,9 @@ impl Run {
         }
         let preview = matches!(self.writes, Writes::Off);
         let mut left_entries: Vec<Entry> = Vec::new();
-        let mut said_left: Vec<Effect<F>> = Vec::new();
+        let mut said_kept_or_left: Vec<Effect<F>> = Vec::new();
         for (entry, why) in left {
-            said_left.push(Effect::Emit(AppUpdate::Removal(Removal {
+            said_kept_or_left.push(Effect::Emit(AppUpdate::Removal(Removal {
                 key: entry.key.clone(),
                 paths: entry.paths.clone(),
                 came: RemovalCame::Left {
@@ -1360,8 +1362,17 @@ impl Run {
             })));
             left_entries.push(entry);
         }
+        // A thing kept while something comes from it keeps its entry, so
+        // a later apply removes it: nothing is forgotten, in an apply too.
+        said_kept_or_left.extend(in_use.into_iter().map(|entry| {
+            Effect::Emit(AppUpdate::Removal(Removal {
+                key: entry.key,
+                paths: entry.paths,
+                came: RemovalCame::InUse {},
+            }))
+        }));
         if preview {
-            effects.extend(said_left);
+            effects.extend(said_kept_or_left);
             // An apply makes these before it probes the plan's first atom.
             self.found_changes = self.found_changes || !self.removals.is_empty();
             return self.begin_epoch(0, effects);
@@ -1379,8 +1390,8 @@ impl Run {
                     came: RemovalCame::NothingThere {},
                 }))
             }));
-            effects.extend(said_left);
         }
+        effects.extend(said_kept_or_left);
         if removes.is_empty() {
             return self.begin_epoch(0, effects);
         }
@@ -3916,6 +3927,7 @@ mod tests {
                     RemovalCame::Left { why, dropped } => {
                         format!("left, {why:?}, dropped: {dropped}")
                     }
+                    RemovalCame::InUse {} => "in use, kept".to_string(),
                 };
                 format!(
                     "Removal {} ({}): {came}",
@@ -4812,6 +4824,44 @@ mod tests {
             told(&effects).last().map(String::as_str),
             Some("-> end: succeeded, with no change")
         );
+    }
+
+    /// A flatpak remote that something installed still comes from is
+    /// neither removed nor forgotten: its removal would fail, so the run
+    /// keeps its entry, with no operation and nobody asked, and says so
+    /// by the key. An apply and a preview alike.
+    #[test]
+    fn a_removal_of_a_flatpak_remote_something_still_comes_from_keeps_its_entry_and_says_so() {
+        use lusid_resource::flatpak_remote::FlatpakRemoteState;
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("flatpak-remote:custom", "old", MADE),
+        ];
+        let in_use = || {
+            ResourceState::FlatpakRemote(FlatpakRemoteState::InUse {
+                url: "https://example.org/repo/".into(),
+                refs: 1,
+            })
+        };
+        let kept = [
+            "Removal flatpak-remote:custom (old): in use, kept",
+            "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+             4 (ResourceStatesNodeStart file:/b)",
+        ];
+        let mut run = two_epochs_started(asks(), &[]);
+        let _: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
+        assert_eq!(
+            told(&reread(&mut run, Others::default())),
+            ["-> probe, of the removals: 0 (FlatpakRemote::Unmade(name = custom, user = false))"]
+        );
+        assert_eq!(step(&mut run, probed(0, in_use())), kept);
+
+        let mut preview = two_epochs_started(Writes::Off, &[]);
+        let _: Vec<Effect<Failure>> = preview.begin(Some(set), &Others::default());
+        let found = preview.step(probed(0, in_use()));
+        assert_eq!(told(&found), kept);
+        let effects = stepped_to_its_end((preview, found), |atom| probed(atom, present()));
+        assert!(change_set_of(&effects).removals().is_empty());
     }
 
     /// The removals' ask names every removal, however many: an epoch's

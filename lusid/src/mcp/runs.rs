@@ -302,6 +302,7 @@ pub(super) fn why_left_word(why: WhyLeft) -> &'static str {
         WhyLeft::NothingRecorded => "nothing-recorded",
         WhyLeft::NotEmpty => "not-empty",
         WhyLeft::NotADirectory => "not-a-directory",
+        WhyLeft::Shipped => "shipped",
     }
 }
 
@@ -815,6 +816,7 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
                     let came = if dropped { "left" } else { "would-be-left" };
                     (came, Vec::new(), Some(why_left_word(why)))
                 }
+                RemovalCame::InUse {} => ("in-use", Vec::new(), None),
             };
             EventEntry::Removal {
                 key,

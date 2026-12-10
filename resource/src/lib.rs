@@ -1003,6 +1003,26 @@ impl Resource {
         }
     }
 
+    /// For an undo, whose probe was `state` and gives no change: whether
+    /// the thing is there and lusid's, and its removal waits on what
+    /// still comes from it, so its entry stays in the set for a later
+    /// run. A Flatpak remote that an application or a runtime is
+    /// installed from waits so: `flatpak remote-delete` refuses it.
+    /// `false` for every other atom.
+    ///
+    /// Note(cc): a Flatpak remote alone waits so, so this asks no other
+    /// type. A second type that does makes it a method of
+    /// [`ResourceType`].
+    pub fn waits(&self, state: &ResourceState) -> bool {
+        matches!(
+            (self, state),
+            (
+                Resource::FlatpakRemote(FlatpakRemoteResource::Unmade { .. }),
+                ResourceState::FlatpakRemote(FlatpakRemoteState::InUse { .. }),
+            )
+        )
+    }
+
     /// For the undo of a directory: where the thing of `key` lies under
     /// it ([`DirectoryResource::holds`](directory::DirectoryResource::holds)).
     /// `None` for every other atom: a directory is the one thing that
@@ -1073,7 +1093,8 @@ impl Resource {
             ) => change(!*user),
             Resource::FlatpakRemote(
                 FlatpakRemoteResource::Present { user, .. }
-                | FlatpakRemoteResource::Absent { user, .. },
+                | FlatpakRemoteResource::Absent { user, .. }
+                | FlatpakRemoteResource::Unmade { user, .. },
             ) => change(!*user),
             Resource::File(resource) => both(resource.sudo()),
             Resource::Directory(resource) => both(resource.sudo()),
@@ -1861,17 +1882,17 @@ mod tests {
         for key in [
             AtomKey::new("pacman", "curl"),
             AtomKey::new("aur", "paru"),
-            AtomKey::new("flatpak-remote", "flathub"),
             AtomKey::new("no-such-type", "thing"),
         ] {
             assert_eq!(undo_of(&key, false, made), Undo::Wait, "{key}");
         }
     }
 
-    /// A unit, a flatpak and a container that lusid made are each removed
-    /// by their type's own atom.
+    /// A unit, a flatpak, a flatpak remote and a container that lusid
+    /// made are each removed by their type's own atom.
     #[test]
-    fn the_undo_of_a_unit_a_flatpak_and_a_container_lusid_made_is_its_type_s_atom() {
+    fn the_undo_of_a_unit_a_flatpak_a_flatpak_remote_and_a_container_lusid_made_is_its_type_s_atom()
+    {
         let made = First::Thing(Did::Made);
         let unit = First::Unit {
             enabling: Did::Made,
@@ -1880,6 +1901,7 @@ mod tests {
         for (key, first) in [
             (AtomKey::new("systemd", "nginx.service"), unit),
             (AtomKey::new("flatpak", "org.gnome.Maps"), made),
+            (AtomKey::new("flatpak-remote", "flathub"), made),
             (AtomKey::new("podman", "web"), made),
         ] {
             let Undo::Remove(undo) = undo_of(&key, false, first) else {

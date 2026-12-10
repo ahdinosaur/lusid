@@ -78,6 +78,10 @@ pub enum WhyLeft {
     /// directory: a link, wherever it leads, or anything else. Nothing
     /// says lusid wrote it.
     NotADirectory,
+    /// A package ships the thing, so it may be the package's and not
+    /// lusid's: a system Flatpak remote that a file of a `remotes.d`
+    /// names.
+    Shipped,
 }
 
 /// What a managed set's entry says of a thing lusid made, as far as an

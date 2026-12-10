@@ -194,7 +194,13 @@ pub use unapproved::{Difference, Unapproved};
 /// `Unmade`. Its state may be `There`, `NotAsWritten` or
 /// `NothingRecorded`, and its change and its operation may each be a
 /// `Remove`. A unit's atom may want nothing of an aspect, as `null`.
-pub const STREAM_VERSION: u32 = 59;
+///
+/// From 60 on a flatpak-remote atom may be `Unmade`, the undo of a remote
+/// lusid made, and its state `Shipped`, `ShippedThere` or `InUse`. A
+/// removal may come as `InUse`, its thing kept in the set while something
+/// installed comes from it, and a `Removal` that came as `Left` may say
+/// why as `Shipped`.
+pub const STREAM_VERSION: u32 = 60;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -510,9 +516,10 @@ pub enum AppUpdate {
     /// stopped naming. An apply sends one for each key the
     /// [`AppUpdate::SetHoldsUnnamed`] before it lists as `removing`,
     /// before the run's first probe of the plan, and once the run's set
-    /// holds the key no longer. A preview sends one only of a thing an
-    /// apply would leave ([`RemovalCame::Left`], with `dropped` false),
-    /// and drops no key. The key is of no atom of the tree.
+    /// holds the key no longer, or keeps it for a later run
+    /// ([`RemovalCame::InUse`]). A preview sends one only of a thing an
+    /// apply would leave ([`RemovalCame::Left`], with `dropped` false) or
+    /// keep, and drops no key. The key is of no atom of the tree.
     ///
     /// A removal that deletes is asked about first: an
     /// [`AppUpdate::EpochReady`] whose `ask` is [`EpochAsk::Removals`].
@@ -1402,15 +1409,19 @@ pub struct Unnamed {
     /// nothing and removes each its change set holds. A preview lists
     /// them as it begins, read off the set alone, then probes each: its
     /// change set holds those whose thing is there, as lusid wrote it
-    /// ([`ChangeSet::removals`]), and one already gone, or one an apply
-    /// would leave ([`RemovalCame::Left`]), is here and not there.
+    /// ([`ChangeSet::removals`]), and one already gone, one an apply
+    /// would leave ([`RemovalCame::Left`]), or one it would keep while
+    /// something comes from it ([`RemovalCame::InUse`]), is here and not
+    /// there.
     pub removing: Vec<UnnamedKey>,
 }
 
 /// What came of the removal of one thing lusid made: what
 /// [`AppUpdate::Removal`] holds. By the time an apply sends it the run's
-/// set holds the key no longer. A preview sends it of a thing it would
-/// leave alone ([`RemovalCame::Left`]), and drops nothing.
+/// set holds the key no longer, but of a thing kept while something
+/// comes from it ([`RemovalCame::InUse`]). A preview sends it of a thing
+/// it would leave alone ([`RemovalCame::Left`]) or keep, and drops
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
     /// What the thing is on the machine.
@@ -1448,6 +1459,14 @@ pub enum RemovalCame {
     /// dropped the key from its set: an apply did, and a preview, which
     /// writes nothing, says what an apply would leave.
     Left { why: WhyLeft, dropped: bool },
+
+    /// The thing is there and is lusid's, and something installed still
+    /// comes from it, as an application or a runtime from a Flatpak
+    /// remote, so its removal would fail. It was left as it is, with no
+    /// operation and nobody asked, and the run's set keeps the key: a
+    /// later apply removes the thing once nothing comes from it. A
+    /// preview sends it too.
+    InUse {},
 }
 
 impl Removal {
@@ -1487,6 +1506,11 @@ impl Removal {
                         "",
                     ),
                     WhyLeft::NotAsWritten => ("it is not as lusid last wrote it", ""),
+                    WhyLeft::Shipped => (
+                        "a package ships it, as a file of flatpak's `remotes.d` names it, so it \
+                         may be the package's",
+                        "",
+                    ),
                     WhyLeft::NothingRecorded => (
                         "the set holds nothing of what lusid wrote there, so nothing says that \
                          it is as lusid wrote it. It may hold a secret: an older lusid recorded \
@@ -1508,6 +1532,13 @@ impl Removal {
                      it is, since {why}: {set}{how}"
                 )
             }
+            RemovalCame::InUse {} => format!(
+                "kept {thing}, which lusid made and the description stopped naming, since \
+                 something installed still comes from it: it stays in this run's set, and an \
+                 apply removes it once nothing does. `flatpak list --all --columns=ref,origin` shows \
+                 what comes from a remote, and `flatpak uninstall --unused` takes a runtime \
+                 that no application needs"
+            ),
         }
     }
 }
@@ -4335,9 +4366,10 @@ mod tests {
             why: WhyLeft::NothingRecorded,
             dropped: false,
         });
-        // A directory that is left says why in its own two words, which
-        // a reader of the version before does not know.
-        const { assert!(STREAM_VERSION >= 57) };
+        // A directory that is left says why in its own two words, and a
+        // flatpak remote a package ships in its own, which a reader of the
+        // version before each does not know.
+        const { assert!(STREAM_VERSION >= 60) };
         for (why, word, says) in [
             (
                 WhyLeft::NotEmpty,
@@ -4349,6 +4381,7 @@ mod tests {
                 "NotADirectory",
                 "what is at its path is no directory",
             ),
+            (WhyLeft::Shipped, "Shipped", "a package ships it"),
         ] {
             let left = came(RemovalCame::Left { why, dropped: true });
             let line = serde_json::to_string(&AppUpdate::Removal(left.clone())).unwrap();
@@ -4368,6 +4401,21 @@ mod tests {
             serde_json::to_string(&AppUpdate::Removal(left.clone())).unwrap(),
             left_line
         );
+        // A thing kept while something comes from it says that its set
+        // keeps it, which a reader of the version before does not know.
+        const { assert!(STREAM_VERSION >= 60) };
+        let in_use = came(RemovalCame::InUse {});
+        assert!(
+            serde_json::to_string(&AppUpdate::Removal(in_use.clone()))
+                .unwrap()
+                .ends_with(r#""came":{"InUse":{}}}}"#)
+        );
+        let words = in_use.words();
+        assert!(
+            words.starts_with("kept file:/etc/motd (web/motd)"),
+            "{words}"
+        );
+        assert!(words.contains("it stays in this run's set"), "{words}");
         let theirs_line = r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"HeldByOthers":{"sets":["infra"]}}}}"#;
         assert_eq!(
             serde_json::to_string(&AppUpdate::Removal(theirs.clone())).unwrap(),
