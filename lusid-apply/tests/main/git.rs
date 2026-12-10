@@ -1,6 +1,7 @@
 //! A `git` item with a `version` is on that version from the first apply
 //! that clones it, so what requires the item reads that version in the
-//! same apply.
+//! same apply. And once it is there, the next apply changes nothing,
+//! whether the version is a branch, a tag or a short commit.
 
 use std::path::Path;
 use std::process::Command;
@@ -92,6 +93,59 @@ fn the_first_apply_of_a_git_item_leaves_the_clone_on_its_version_and_the_second_
         "live\n",
         "{first}"
     );
+
+    let second = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(second.code, Some(0), "{second}");
+    let unchanged = json!({ "RunEnded": { "Succeeded": { "had_changes": false } } });
+    assert_eq!(second.events.last(), Some(&unchanged), "{second}");
+}
+
+/// A plan that clones `repo` twice, once at the tag `v1` and once at the
+/// commit `short` names, each with `update` left out.
+fn pinned_plan(repo: &Path, tagged: &Path, short: &str, at_commit: &Path) -> String {
+    let (repo, tagged, at_commit) = (repo.display(), tagged.display(), at_commit.display());
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/git"
+    id: "tagged"
+    params:
+      repo: "{repo}"
+      path: "{tagged}"
+      version: "v1"
+  - module: "@resource/git"
+    id: "at-commit"
+    params:
+      repo: "{repo}"
+      path: "{at_commit}"
+      version: "{short}"
+"#
+    )
+}
+
+/// A checkout of a tag or of a short commit leaves `HEAD` detached at the
+/// full commit, which is neither as written. The probe reads it as at
+/// its version all the same.
+#[test]
+fn a_second_apply_of_a_git_item_at_a_tag_or_at_a_short_commit_changes_nothing() {
+    let scratch = Scratch::new();
+    let repo = scratch.dir.path().join("repo");
+    repository(&repo);
+    git(&repo, &["tag", "--annotate", "-m", "v1", "v1", "live"]);
+    let live = git(&repo, &["rev-parse", "live"]);
+    let tagged = scratch.target().join("tagged");
+    let at_commit = scratch.target().join("at-commit");
+    let plan = pinned_plan(&repo, &tagged, &live[..7], &at_commit);
+
+    let first = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(first.code, Some(0), "{first}");
+    for checkout in [&tagged, &at_commit] {
+        assert_eq!(git(checkout, &["rev-parse", "HEAD"]), live, "{first}");
+    }
 
     let second = scratch.run(&plan, &["--yes"]);
 

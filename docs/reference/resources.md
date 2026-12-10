@@ -191,7 +191,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `file`, `secret` | Nothing is at the path, for a file with a `source`, a secret, `state: "present"` and `state: "linked"`. | The file differs from its source or its secret. The file is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `mode`, `user` and `group`, each an atom of its own, differ. |
 | `flatpak` | The application is not installed. | The item has `state: "absent"`, and the application is installed. |
 | `flatpak-remote` | No remote has the name. A system remote a package ships reads so before the installation is set up, so made does not say that lusid made it: see `@resource/flatpak-remote`. | The remote has another URL. |
-| `git` | Nothing is at the path. | The checkout is at another version. Or it is on a branch and the item has `update: true`, the default: the probe does not ask whether a pull would bring anything, so such a checkout always has a pull to make, and never reads as found. |
+| `git` | Nothing is at the path. | The checkout is at another version: not on the branch `version` names, and `HEAD` not the commit a tag or a commit, short or full, names. Or it is on a branch and the item has `update: true`, the default: the probe does not ask whether a pull would bring anything, so such a checkout always has a pull to make, and never reads as found. |
 | `group` | No group has the name. | The group has another gid, or lacks a member. |
 | `podman` | No container has the name. | The container has another configuration, or is not running as wanted. |
 | `systemd` | For its enabling, the unit is disabled. For its starting, the unit is stopped. | The unit is wanted disabled and was enabled, or wanted stopped and ran. |
@@ -653,7 +653,7 @@ Clone or update a git working tree.
 | --- | --- | --- | --- |
 | `repo` | string | yes | Git URL. |
 | `path` | target-path | yes | Where to clone. |
-| `version` | string | optional | Branch / tag / SHA to check out. The apply that clones the checkout checks it out at once, so an item that requires this one reads `version` from the first apply. |
+| `version` | string | optional | Branch / tag / SHA to check out. The apply that clones the checkout checks it out at once, so an item that requires this one reads `version` from the first apply. A branch is at its version where the checkout is on it. A tag or a commit, short or full, is where `HEAD` is the commit it names in the checkout, so a later apply finds nothing to do. A tag or a commit the checkout has not fetched names nothing yet, so it is checked out, after a fetch where `update` is `true`. Any other name, as a remote-tracking branch such as `origin/main`, is checked out again on every apply, after a fetch where `update` is `true`, so the checkout follows it. |
 | `update` | boolean | optional | Default `true`. Pulls a checkout that is on a branch on every apply, fast-forward only, and fetches before a later apply's checkout of `version`. |
 | `force` | boolean | optional | Default `false`. `true` goes on where the working tree has local changes, and a checkout of `version` then discards them. A pull stays fast-forward only. |
 

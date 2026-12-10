@@ -108,6 +108,11 @@ pub enum GitState {
         head: Option<String>,
         branch: Option<String>,
         is_dirty: bool,
+        /// The commit the item's `version` names in the checkout, where it
+        /// is no branch of it and resolves there. A checkout of a tag or
+        /// of a short commit leaves `HEAD` detached at this commit, which
+        /// is not `version` as written.
+        version_commit: Option<String>,
     },
 }
 
@@ -119,11 +124,12 @@ impl Display for GitState {
                 head,
                 branch,
                 is_dirty,
+                version_commit,
             } => {
                 write!(
                     f,
-                    "Git::Present(head = {:?}, branch = {:?}, is_dirty = {is_dirty})",
-                    head, branch
+                    "Git::Present(head = {:?}, branch = {:?}, is_dirty = {is_dirty}, version_commit = {:?})",
+                    head, branch, version_commit
                 )
             }
         }
@@ -310,6 +316,10 @@ impl ResourceType for Git {
             .await
             .ok()
             .map(|s| String::from_utf8_lossy(&s).trim().to_string());
+        let version_commit = match resource.version.as_deref() {
+            Some(version) => version_commit(resource, version).await,
+            None => None,
+        };
 
         // Refuse a dirty working tree only when the resource would otherwise
         // mutate it (pull/checkout). A clone whose tree is dirtied by some
@@ -320,7 +330,12 @@ impl ResourceType for Git {
         // merges, but `checkout -f` will discard local changes - that is
         // what `force` opts into.
         if is_dirty && !resource.force {
-            let intended = change_for_present(resource, head.as_deref(), branch.as_deref());
+            let intended = change_for_present(
+                resource,
+                head.as_deref(),
+                branch.as_deref(),
+                version_commit.as_deref(),
+            );
             if matches!(
                 intended,
                 Some(GitChange::Pull { .. } | GitChange::Checkout { .. })
@@ -333,6 +348,7 @@ impl ResourceType for Git {
             head,
             branch,
             is_dirty,
+            version_commit,
         })
     }
 
@@ -345,9 +361,17 @@ impl ResourceType for Git {
                 path: resource.path.clone(),
                 version: resource.version.clone(),
             }),
-            GitState::Present { head, branch, .. } => {
-                change_for_present(resource, head.as_deref(), branch.as_deref())
-            }
+            GitState::Present {
+                head,
+                branch,
+                version_commit,
+                ..
+            } => change_for_present(
+                resource,
+                head.as_deref(),
+                branch.as_deref(),
+                version_commit.as_deref(),
+            ),
         }
     }
 
@@ -425,13 +449,19 @@ impl ResourceType for Git {
     }
 }
 
+/// What a checkout that is there needs. It is at its `version` where it is
+/// on that branch, or where `HEAD` is the commit `version` names, as
+/// written or as `version_commit` resolves it.
 fn change_for_present(
     resource: &GitResource,
     head: Option<&str>,
     branch: Option<&str>,
+    version_commit: Option<&str>,
 ) -> Option<GitChange> {
     if let Some(version) = resource.version.as_deref() {
-        let matches = branch == Some(version) || head == Some(version);
+        let matches = branch == Some(version)
+            || head == Some(version)
+            || version_commit.is_some_and(|commit| head == Some(commit));
         if matches {
             if resource.update && branch == Some(version) {
                 return Some(GitChange::Pull {
@@ -467,9 +497,58 @@ fn resolve_git_dir(base: &std::path::Path, git_dir: &str) -> PathBuf {
     }
 }
 
-async fn git_run(
+/// The commit `version` names in the checkout, where it is a tag or a
+/// commit, short or full, and resolves there. A tag not fetched yet
+/// resolves to nothing. So does a branch, local or remote-tracking: a
+/// checkout of a local one puts `HEAD` on it, which a detached `HEAD` at
+/// its commit is not, and a checkout that fetches first follows a
+/// remote-tracking one upstream. Where a branch and a tag share a name,
+/// `git checkout` takes the branch.
+async fn version_commit(resource: &GitResource, version: &str) -> Option<String> {
+    if has_ref(resource, &format!("refs/heads/{version}")).await {
+        return None;
+    }
+    let tag = format!("refs/tags/{version}");
+    let named = if has_ref(resource, &tag).await {
+        tag
+    } else if names_a_commit(version) {
+        version.to_string()
+    } else {
+        return None;
+    };
+    // `^{commit}` peels an annotated tag, an object of its own, to the
+    // commit it points to.
+    let commit = format!("{named}^{{commit}}");
+    git_run(
+        resource,
+        [
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--end-of-options",
+            commit.as_str(),
+        ],
+    )
+    .await
+    .ok()
+    .map(|s| String::from_utf8_lossy(&s).trim().to_string())
+}
+
+async fn has_ref(resource: &GitResource, name: &str) -> bool {
+    git_run(resource, ["show-ref", "--verify", "--quiet", name])
+        .await
+        .is_ok()
+}
+
+/// Whether `version` has the form of a commit's name: from the 4 hex
+/// digits git shortens a name to at least, to the 64 of a SHA-256 one.
+fn names_a_commit(version: &str) -> bool {
+    (4..=64).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+async fn git_run<'a>(
     resource: &GitResource,
-    args: impl IntoIterator<Item = &'static str>,
+    args: impl IntoIterator<Item = &'a str>,
 ) -> Result<Vec<u8>, CommandError> {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(resource.path.as_path()).args(args);
@@ -509,13 +588,13 @@ mod tests {
     #[test]
     fn no_version_update_false_is_noop() {
         let r = dummy(None, false, false);
-        assert!(change_for_present(&r, Some("HEAD"), Some("main")).is_none());
+        assert!(change_for_present(&r, Some("HEAD"), Some("main"), None).is_none());
     }
 
     #[test]
     fn no_version_update_true_on_branch_pulls() {
         let r = dummy(None, true, false);
-        let change = change_for_present(&r, Some("HEAD"), Some("main"));
+        let change = change_for_present(&r, Some("HEAD"), Some("main"), None);
         assert!(matches!(change, Some(GitChange::Pull { .. })));
     }
 
@@ -523,7 +602,7 @@ mod tests {
     fn no_version_update_true_detached_head_is_noop() {
         // No branch to pull onto - nothing meaningful to do.
         let r = dummy(None, true, false);
-        assert!(change_for_present(&r, Some("HEAD"), None).is_none());
+        assert!(change_for_present(&r, Some("HEAD"), None, None).is_none());
     }
 
     // --- change_for_present: `version` matches --------------------------
@@ -531,14 +610,14 @@ mod tests {
     #[test]
     fn version_matches_branch_update_true_pulls() {
         let r = dummy(Some("main"), true, false);
-        let change = change_for_present(&r, Some("HEAD"), Some("main"));
+        let change = change_for_present(&r, Some("HEAD"), Some("main"), None);
         assert!(matches!(change, Some(GitChange::Pull { .. })));
     }
 
     #[test]
     fn version_matches_branch_update_false_is_noop() {
         let r = dummy(Some("main"), false, false);
-        assert!(change_for_present(&r, Some("HEAD"), Some("main")).is_none());
+        assert!(change_for_present(&r, Some("HEAD"), Some("main"), None).is_none());
     }
 
     #[test]
@@ -546,7 +625,7 @@ mod tests {
         // Pinned to a sha (or tag) that happens to be HEAD: no branch to pull,
         // no checkout needed.
         let r = dummy(Some("deadbeef"), true, false);
-        assert!(change_for_present(&r, Some("deadbeef"), Some("main")).is_none());
+        assert!(change_for_present(&r, Some("deadbeef"), Some("main"), None).is_none());
     }
 
     // --- change_for_present: `version` mismatches -----------------------
@@ -554,7 +633,7 @@ mod tests {
     #[test]
     fn version_mismatch_checks_out_with_resource_flags() {
         let r = dummy(Some("v1"), true, true);
-        let change = change_for_present(&r, Some("HEAD"), Some("main")).expect("checkout");
+        let change = change_for_present(&r, Some("HEAD"), Some("main"), None).expect("checkout");
         match change {
             GitChange::Checkout {
                 version,
@@ -573,7 +652,7 @@ mod tests {
     #[test]
     fn version_mismatch_no_update_no_force_checks_out_without_fetch() {
         let r = dummy(Some("v1"), false, false);
-        let change = change_for_present(&r, Some("HEAD"), Some("main")).expect("checkout");
+        let change = change_for_present(&r, Some("HEAD"), Some("main"), None).expect("checkout");
         match change {
             GitChange::Checkout { force, fetch, .. } => {
                 assert!(!force);
@@ -581,6 +660,46 @@ mod tests {
             }
             other => panic!("expected Checkout, got {other:?}"),
         }
+    }
+
+    // --- change_for_present: `version` as the probe resolved it ---------
+
+    const COMMIT: &str = "0123abcd0123abcd0123abcd0123abcd0123abcd";
+
+    /// A checkout of a tag or of a short commit leaves `HEAD` detached at
+    /// a full commit that is not `version` as written: it is at its
+    /// version where `version` resolves to that commit.
+    #[test]
+    fn a_checkout_at_the_commit_its_version_resolves_to_has_no_change() {
+        let r = dummy(Some("v1"), true, false);
+        assert!(change_for_present(&r, Some(COMMIT), None, Some(COMMIT)).is_none());
+    }
+
+    #[test]
+    fn a_checkout_at_another_commit_than_its_version_resolves_to_is_checked_out() {
+        let r = dummy(Some("v1"), true, false);
+        let change = change_for_present(&r, Some(COMMIT), None, Some("4567"));
+        assert!(matches!(change, Some(GitChange::Checkout { .. })));
+    }
+
+    /// A repository with no commit yet has no `HEAD`, which is not the
+    /// version that resolved to nothing.
+    #[test]
+    fn a_checkout_with_no_head_is_checked_out() {
+        let r = dummy(Some("v1"), true, false);
+        let change = change_for_present(&r, None, None, None);
+        assert!(matches!(change, Some(GitChange::Checkout { .. })));
+    }
+
+    #[test]
+    fn a_version_names_a_commit_where_it_is_4_to_64_hex_digits() {
+        assert!(names_a_commit("0123"));
+        assert!(names_a_commit(COMMIT));
+        assert!(names_a_commit(&"a".repeat(64)));
+        assert!(!names_a_commit("012"));
+        assert!(!names_a_commit(&"a".repeat(65)));
+        assert!(!names_a_commit("v1.0"));
+        assert!(!names_a_commit("origin/main"));
     }
 
     // --- change(): nothing at the path ----------------------------------
@@ -653,17 +772,19 @@ mod tests {
     // git config (e.g. `commit.gpgsign`, `core.hooksPath`) by pointing
     // `GIT_CONFIG_GLOBAL` and `GIT_CONFIG_SYSTEM` at `/dev/null`.
 
-    async fn run_git(dir: &Path, args: &[&str]) {
-        let status = tokio::process::Command::new("git")
+    /// Run `git` in `dir` and return what it printed, trimmed.
+    async fn run_git(dir: &Path, args: &[&str]) -> String {
+        let output = tokio::process::Command::new("git")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .arg("-C")
             .arg(dir)
             .args(args)
-            .status()
+            .output()
             .await
             .expect("spawn git");
-        assert!(status.success(), "git {args:?} failed in {dir:?}");
+        assert!(output.status.success(), "git {args:?} failed in {dir:?}");
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
     }
 
     /// Initialise a git repo at `path` with an initial commit on `main` and
@@ -779,7 +900,9 @@ mod tests {
         let index = dir.path().join(".git/index");
         let before = std::fs::read(&index).expect("read the index");
 
-        let r = resource(None, false, false, dir.path(), TEST_REPO_URL);
+        // A `version` with a commit's form, so the probe looks for it as a
+        // branch, then as a tag, then resolves it.
+        let r = resource(Some("0123"), false, false, dir.path(), TEST_REPO_URL);
         let mut ctx = lusid_ctx::Context::create(dir.path()).expect("ctx");
         let state = Git::state(&mut ctx, &r).await.expect("state probe");
 
@@ -801,6 +924,69 @@ mod tests {
             rewritten != before,
             "a plain `git status` left this index as it was, so this test holds nothing"
         );
+    }
+
+    // --- state(): `version` resolved to its commit ----------------------
+
+    async fn version_commit_of(dir: &Path, version: &str) -> Option<String> {
+        let r = resource(Some(version), false, false, dir, TEST_REPO_URL);
+        let mut ctx = lusid_ctx::Context::create(dir).expect("ctx");
+        match Git::state(&mut ctx, &r).await.expect("state probe") {
+            GitState::Present { version_commit, .. } => version_commit,
+            GitState::Absent => panic!("the checkout is there"),
+        }
+    }
+
+    /// An annotated tag is an object of its own: the probe reads the
+    /// commit it points to, which is what `HEAD` holds after a checkout
+    /// of it.
+    #[tokio::test]
+    async fn the_probe_resolves_an_annotated_tag_and_a_short_commit_to_their_commit() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path(), TEST_REPO_URL).await;
+        run_git(dir.path(), &["tag", "--annotate", "-m", "one", "v1"]).await;
+        let commit = run_git(dir.path(), &["rev-parse", "HEAD"]).await;
+        assert_ne!(
+            run_git(dir.path(), &["rev-parse", "v1"]).await,
+            commit,
+            "the tag is an object of its own, so this test holds something"
+        );
+
+        assert_eq!(
+            version_commit_of(dir.path(), "v1").await.as_deref(),
+            Some(commit.as_str())
+        );
+        assert_eq!(
+            version_commit_of(dir.path(), &commit[..7]).await.as_deref(),
+            Some(commit.as_str())
+        );
+        assert_eq!(version_commit_of(dir.path(), "v2").await, None);
+    }
+
+    /// A checkout of a branch puts `HEAD` on it, which a detached `HEAD`
+    /// at its commit is not: the probe resolves no branch. Nor a
+    /// remote-tracking branch, which a checkout that fetches first follows
+    /// upstream.
+    #[tokio::test]
+    async fn the_probe_resolves_no_branch() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path(), TEST_REPO_URL).await;
+        run_git(
+            dir.path(),
+            &["update-ref", "refs/remotes/origin/main", "HEAD"],
+        )
+        .await;
+        run_git(dir.path(), &["checkout", "--quiet", "--detach", "main"]).await;
+
+        assert_eq!(version_commit_of(dir.path(), "main").await, None);
+        assert_eq!(version_commit_of(dir.path(), "origin/main").await, None);
+        let r = resource(Some("main"), false, false, dir.path(), TEST_REPO_URL);
+        let mut ctx = lusid_ctx::Context::create(dir.path()).expect("ctx");
+        let state = Git::state(&mut ctx, &r).await.expect("state probe");
+        assert!(matches!(
+            Git::change(&r, &state),
+            Some(GitChange::Checkout { .. })
+        ));
     }
 }
 
@@ -909,6 +1095,7 @@ mod first_tests {
             head: Some("0123abc".into()),
             branch: Some(branch.into()),
             is_dirty: false,
+            version_commit: None,
         };
         assert_eq!(
             Git::first(&atom, &GitState::Absent),
@@ -924,5 +1111,33 @@ mod first_tests {
             ..atom
         };
         assert_eq!(Git::first(&updated, &at("v2")), First::Thing(Did::Changed));
+    }
+
+    /// A checkout of a tag or a short commit is detached at the commit it
+    /// names, and reads as found there, though `update` is set.
+    #[test]
+    fn a_checkout_detached_at_the_commit_its_version_names_reads_as_found() {
+        let commit = "0123abcd0123abcd0123abcd0123abcd0123abcd";
+        let atom = GitResource {
+            repo: "https://example.org/app.git".into(),
+            path: FilePath::new("/srv/app"),
+            version: Some("v2".into()),
+            update: true,
+            force: false,
+        };
+        let detached = |version_commit: &str| GitState::Present {
+            head: Some(commit.into()),
+            branch: None,
+            is_dirty: false,
+            version_commit: Some(version_commit.into()),
+        };
+        assert_eq!(
+            Git::first(&atom, &detached(commit)),
+            First::Thing(Did::Found)
+        );
+        assert_eq!(
+            Git::first(&atom, &detached("4567")),
+            First::Thing(Did::Changed)
+        );
     }
 }
