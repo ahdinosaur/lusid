@@ -248,8 +248,11 @@ pub struct Screen {
     /// step of `lusid` that reads the terminal itself.
     keys: Option<UnboundedReceiver<Event>>,
 
-    /// How the screen of a run `lusid` came back to tells that run to
-    /// stop. `None` on the screen of a run `lusid` started.
+    /// How the screen tells its run to stop. The screen of a run `lusid`
+    /// came back to sends it on a key, once it has asked. The screen of
+    /// a run a person's command started sends it on the first Ctrl-C
+    /// ([`Screen::whose_ctrl_c_stops_its_run`]), and any other screen of a
+    /// run `lusid` started holds `None`.
     cancel: Option<Canceler>,
 
     /// What the time an ask of its run has left is read off, while the
@@ -293,6 +296,16 @@ impl Screen {
         screen.app.came_back = true;
         screen.cancel = Some(cancel);
         screen
+    }
+
+    /// Have the first Ctrl-C on this screen tell its run to stop, by
+    /// `cancel`, where the screen holds no way to yet: Ctrl-C is a
+    /// person's stop, and no going away. The screen stays up to the run's
+    /// end, and a second Ctrl-C leaves the run, as `q` does. A screen of a
+    /// run `lusid` came back to keeps its own cancel and its key, and its
+    /// Ctrl-C leaves.
+    pub(crate) fn whose_ctrl_c_stops_its_run(&mut self, cancel: Canceler) {
+        self.cancel.get_or_insert(cancel);
     }
 
     /// Say that the run this screen shows next is `lusid`'s own, as a run
@@ -433,6 +446,10 @@ where
 /// operator's answer too ([`TuiApp::asked`]), and so is the screen of its
 /// apply that stopped ([`TuiApp::offered`]).
 ///
+/// Where a person's command started the run ([`crate::leave`]), the first
+/// Ctrl-C on its screen tells the run to stop, with no ask, and the screen
+/// stays up to the run's end. A second one leaves the run, as `q` does.
+///
 /// The screen of a run `lusid` came back to ([`Screen::of_a_record`])
 /// reads a worker that follows the run through its record, so `wait` is
 /// that worker's end and `stdin` takes an answer for the run's road. It
@@ -465,6 +482,9 @@ where
     WaitError: Into<TuiError>,
 {
     screen.app.subcommand = subcommand.to_string();
+    if crate::leave::a_person_s_ctrl_c_stops() {
+        screen.whose_ctrl_c_stops_its_run(Box::new(|| Box::pin(crate::leave::stop_watched())));
+    }
     let open = TerminalSession::init;
     show_on(open, read_events, screen, stdin, stdout, stderr, wait).await
 }
@@ -513,8 +533,9 @@ where
         cancel,
         clock,
     } = screen;
-    // The cancel a yes sent, until it is written or refused.
+    // The cancel a yes or a Ctrl-C sent, until it is written or refused.
     let mut canceling: Option<Canceling> = None;
+    app.can_stop = cancel.is_some();
 
     let mut stdout_lines = BufReader::new(stdout).lines();
     let mut stderr_lines = BufReader::new(stderr).lines();
@@ -964,8 +985,9 @@ enum EpochsCursor {
     },
 }
 
-/// Where the screen of a run `lusid` came back to stands with telling that
-/// run to stop.
+/// Where a screen stands with telling its run to stop: the screen of a
+/// run `lusid` came back to, on its key, and the screen of a run a
+/// person's command started, on Ctrl-C, which asks nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Cancel {
     /// Nothing was asked, or the operator said no.
@@ -975,7 +997,8 @@ enum Cancel {
     /// a cancel is not undone.
     Asking,
 
-    /// The operator said yes, and the main loop sends the cancel next.
+    /// The operator said yes, or pressed the Ctrl-C that stops a run, and
+    /// the main loop sends the cancel next.
     Wanted,
 
     /// The cancel is on its way to the run. A second one would change
@@ -1103,7 +1126,7 @@ const SUDO_BOX_TITLE: &str = "sudo asks for a password";
 const WRONG_PASSWORD: &str = "that password was wrong, and sudo asks again";
 
 /// The key that tells a run `lusid` came back to to stop. Not `c`: Ctrl-C
-/// leaves the run, and the two would then differ by one held key.
+/// leaves such a run, and the two would then differ by one held key.
 const CANCEL_KEY: char = 'x';
 
 /// What the screen says of a cancel that could not be sent, before why.
@@ -1168,6 +1191,10 @@ struct TuiApp {
     /// The run ends when `lusid` does ([`Screen::of_a_run_that_ends_with_lusid`]),
     /// so leaving the screen while it is in flight ends it.
     ends_with_lusid: bool,
+
+    /// The screen holds a way to tell its run to stop, which the loop
+    /// says as it starts.
+    can_stop: bool,
 
     /// Where this screen stands with telling its run to stop.
     cancel: Cancel,
@@ -1301,6 +1328,7 @@ impl TuiApp {
             stream_ended: false,
             came_back: false,
             ends_with_lusid: false,
+            can_stop: false,
             cancel: Cancel::Idle,
             ended_at: None,
             stderr_buffer: String::new(),
@@ -1414,6 +1442,18 @@ impl TuiApp {
         let in_flight = self.came_back && self.leaves_a_run_in_flight() && !self.stream_ended;
         let untold = self.app_view.told_to_stop.is_none();
         in_flight && untold && matches!(self.cancel, Cancel::Idle | Cancel::NotSent(_))
+    }
+
+    /// Whether Ctrl-C tells the run to stop: the run is one `lusid`
+    /// started, which goes on without it, it is in flight as far as this
+    /// screen has read, and this screen has no cancel on its way or
+    /// written. So the first Ctrl-C stops the run and the next leaves it,
+    /// and one whose cancel was not sent is tried again. Ctrl-C leaves a
+    /// run `lusid` came back to, always.
+    fn ctrl_c_stops(&self) -> bool {
+        let started = self.can_stop && !self.came_back && !self.ends_with_lusid;
+        let in_flight = self.leaves_a_run_in_flight() && !self.stream_ended;
+        started && in_flight && matches!(self.cancel, Cancel::Idle | Cancel::NotSent(_))
     }
 
     /// Whether the screen asks before it sends a cancel. The ask goes
@@ -1830,10 +1870,16 @@ impl TuiApp {
         else {
             return Ok(false);
         };
-        // Ctrl-C ends the UI wherever it stands, the filter's prompt and
-        // the help included. The terminal is in raw mode, so the key
-        // raises no signal and is read here.
+        // Ctrl-C is taken wherever the UI stands, the filter's prompt,
+        // the help and the password's box included. The terminal is in
+        // raw mode, so the key raises no signal and is read here. It
+        // stops a run a person's command started, with no ask: a person
+        // who presses it takes the run for stopped. Else it ends the UI.
         if code == KeyCode::Char('c') && modifiers == KeyModifiers::CONTROL {
+            if self.ctrl_c_stops() {
+                self.cancel = Cancel::Wanted;
+                return Ok(false);
+            }
             return Ok(true);
         }
         if modifiers != KeyModifiers::NONE && modifiers != KeyModifiers::SHIFT {
@@ -2535,7 +2581,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
     let half = usize::from(frame.area().height / 2);
     let total = view.resource_epochs_total();
     let not_sent = match &app.cancel {
-        Cancel::NotSent(why) if app.offers_cancel() => Some(why),
+        Cancel::NotSent(why) if app.offers_cancel() || app.ctrl_c_stops() => Some(why),
         _ => None,
     };
     let stop = Stop::of(view.ending.as_ref());
@@ -3595,7 +3641,11 @@ fn draw_footer(frame: &mut ratatui::Frame, area: Rect, app: &TuiApp) {
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "  Ctrl-C leave · a letter is typed",
+                if app.ctrl_c_stops() {
+                    "  Ctrl-C stop the run · a letter is typed"
+                } else {
+                    "  Ctrl-C leave · a letter is typed"
+                },
                 Style::default().fg(Color::DarkGray),
             ),
         ])
@@ -3685,7 +3735,12 @@ fn footer_hint(app: &TuiApp) -> String {
     if app.ends_with_lusid {
         return format!("q quit, which ends the run · ? help · {pages}");
     }
-    format!("q leave, the run goes on{cancel} · ? help · {pages}")
+    let stop = if app.ctrl_c_stops() {
+        "Ctrl-C stop the run · "
+    } else {
+        ""
+    };
+    format!("{stop}q leave, the run goes on{cancel} · ? help · {pages}")
 }
 
 /// Render the modal help overlay centred inside the body rect. Anchored to
@@ -3697,6 +3752,11 @@ fn draw_help_overlay(frame: &mut Frame, body: Rect, app: &TuiApp) {
     let cancel = format!("{CANCEL_KEY}            cancel the run (asks first)");
     let mut quit = if app.leaves_a_run_in_flight() && app.ends_with_lusid {
         vec!["q / Ctrl-C   quit lusid, which ends the run"]
+    } else if app.ctrl_c_stops() {
+        vec![
+            "Ctrl-C       stop the run: nothing more is started",
+            "q            leave: the run goes on",
+        ]
     } else if app.leaves_a_run_in_flight() {
         vec!["q / Ctrl-C   leave: the run goes on"]
     } else {
@@ -12620,6 +12680,161 @@ mod tests {
         .await;
         assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The screen of a run a person's command started, whose Ctrl-C tells
+    /// the run to stop by `cancel`.
+    fn started_by_a_person(cancel: Canceler) -> Screen {
+        let mut screen = Screen::new();
+        screen.whose_ctrl_c_stops_its_run(cancel);
+        screen
+    }
+
+    fn ctrl_c() -> Event {
+        Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+    }
+
+    /// Ctrl-C is a person's stop. The screen asks nothing before it sends,
+    /// and stays up. The second Ctrl-C leaves the run, which `lusid` exits
+    /// 6 for, and sends no second cancel.
+    #[tokio::test]
+    async fn the_first_ctrl_c_on_the_screen_of_a_run_a_person_started_sends_the_cancel_with_no_ask_and_a_second_leaves_the_run_with_exit_6()
+     {
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut screen = started_by_a_person(cancel);
+        let (left, _) = shown(&mut screen, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            let seen = hands.sees("Ctrl-C stop the run").await;
+            assert!(!seen.text.contains("x cancel"), "no key:\n{}", seen.text);
+
+            hands.send(ctrl_c());
+            let seen = hands.sees("sending the cancel").await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1, "Ctrl-C sends the cancel");
+            assert!(!seen.text.contains("Tell this run to stop?"), "no ask");
+            assert!(!seen.text.contains("Ctrl-C stop the run"), "{}", seen.text);
+
+            comes_back.send(Ok(())).unwrap();
+            hands.sees("told to stop").await;
+            hands.send(ctrl_c());
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the second sends nothing");
+
+        let watched = crate::leave::Watched::of("web");
+        watched.started(None);
+        let left = crate::left_or(left.map_err(AppError::Tui), &watched);
+        let error = left.expect_err("the run was left");
+        assert_eq!(error.exit_code(), 6);
+    }
+
+    /// A second Ctrl-C leaves while the cancel is still on its way too: a
+    /// cancel waits on what the run has out, which may be long.
+    #[tokio::test]
+    async fn a_second_ctrl_c_while_the_cancel_is_on_its_way_leaves_the_run() {
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut screen = started_by_a_person(cancel);
+        let (left, _) = shown(&mut screen, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.send(ctrl_c());
+            hands.sees("sending the cancel").await;
+            hands.send(ctrl_c());
+            hands.sees_the_terminal_given_back().await;
+            comes_back.send(Ok(())).unwrap();
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// `q` is a front end that goes away, on every screen: the run goes
+    /// on, and nothing is sent.
+    #[tokio::test]
+    async fn q_on_the_screen_of_a_run_a_person_started_leaves_the_run_and_sends_no_cancel() {
+        let (cancel, calls, _comes_back) = counted_cancel();
+        let mut screen = started_by_a_person(cancel);
+        let (left, _) = shown(&mut screen, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    /// Ctrl-C stops a run wherever the screen stands, as in the filter's
+    /// prompt, and only a run that goes on without `lusid` and is in
+    /// flight: it ends the screen of a run that ends with `lusid`, of a
+    /// run that has ended, and of a run `lusid` came back to.
+    #[test]
+    fn ctrl_c_stops_only_a_run_in_flight_that_a_person_started_and_that_goes_on_without_lusid() {
+        let lines = web_record();
+        let (in_flight, last) = lines.split_at(lines.len() - 1);
+        let started = || {
+            let mut screen = started_by_a_person(Box::new(|| Box::pin(async { Ok(()) })));
+            screen.app.can_stop = true;
+            read(&mut screen, "apply web", in_flight);
+            screen
+        };
+        let ctrl_c = |screen: &mut Screen| screen.app.handle_event(ctrl_c()).unwrap();
+
+        let mut screen = started();
+        assert!(!ctrl_c(&mut screen), "the screen stays up");
+        assert!(screen.app.take_cancel(), "a cancel is to be sent");
+
+        let mut in_the_filter = started();
+        in_the_filter.app.tree.filter_editing = true;
+        assert!(!ctrl_c(&mut in_the_filter));
+        assert!(in_the_filter.app.take_cancel(), "in the filter's prompt");
+
+        let mut ends_with_lusid = started();
+        ends_with_lusid.of_a_run_that_ends_with_lusid();
+        assert!(ctrl_c(&mut ends_with_lusid), "Ctrl-C ends that run's UI");
+        assert!(!ends_with_lusid.app.take_cancel());
+
+        let mut ended = started();
+        read(&mut ended, "apply web", last);
+        assert!(ctrl_c(&mut ended), "the run has ended");
+        assert!(!ended.app.take_cancel());
+
+        let mut back = came_back();
+        back.app.can_stop = true;
+        read(&mut back, "runs web", in_flight);
+        assert!(ctrl_c(&mut back), "Ctrl-C leaves a run lusid came back to");
+        assert!(!back.app.take_cancel());
+
+        // With no way to tell the run, as on a screen no person's command
+        // set up, Ctrl-C leaves.
+        let mut no_way = Screen::new();
+        read(&mut no_way, "apply web", in_flight);
+        assert!(ctrl_c(&mut no_way));
+    }
+
+    /// A cancel that was not sent says why, and the next Ctrl-C tries
+    /// again, where `q` leaves.
+    #[tokio::test]
+    async fn a_ctrl_c_whose_cancel_was_not_sent_shows_why_and_the_next_ctrl_c_sends_one_again() {
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut screen = started_by_a_person(cancel);
+        let (left, _) = shown(&mut screen, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.send(ctrl_c());
+            hands.sees("sending the cancel").await;
+            comes_back.send(Err(AppError::NotApproved)).unwrap();
+            let seen = hands.sees(CANCEL_NOT_SENT).await;
+            let why = AppError::NotApproved.to_string();
+            assert!(seen.text.contains(&why), "why:\n{}", seen.text);
+            assert!(seen.text.contains("Ctrl-C stop the run"), "{}", seen.text);
+
+            hands.send(ctrl_c());
+            hands.sees("sending the cancel").await;
+            comes_back.send(Ok(())).unwrap();
+            hands.sees("told to stop").await;
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]

@@ -287,8 +287,22 @@ impl Reached {
     {
         match self {
             Reached::By(way) => {
+                // A person gave this command, so their Ctrl-C stops the
+                // run it starts, by the one function that cancels.
+                let way = *way;
+                let (project, id, secrets) =
+                    (config.clone(), machine_id.clone(), secrets_dir.clone());
+                leave::a_person_stops_a_run_by(move |run| {
+                    Box::pin(cancel_run(
+                        way,
+                        project.clone(),
+                        id.clone(),
+                        secrets.clone(),
+                        run,
+                    ))
+                });
                 cmd_run(
-                    *way,
+                    way,
                     config,
                     machine_id,
                     secrets_dir,

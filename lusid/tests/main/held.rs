@@ -560,43 +560,225 @@ fn a_held_run_s_worker_leads_a_session_of_its_own_which_is_not_lusid_s_and_has_n
     assert_finished(&project);
 }
 
-/// A terminal sends Ctrl-C and a hangup to the process group in its
-/// foreground, which is the one `lusid` runs in. Neither reaches the run.
+/// A terminal that closes sends a hangup to the process group in its
+/// foreground, which is the one `lusid` runs in. It does not reach the
+/// run, and `lusid` leaves the run: a closed terminal is a front end that
+/// goes away, and no person's stop.
 #[test]
-fn sigint_and_sighup_sent_to_the_process_group_lusid_runs_in_leave_a_held_run_to_finish() {
-    for signal in [Signal::SIGINT, Signal::SIGHUP] {
-        let project = one_directory_project();
-        let gate = project.gate();
-        let mut lusid = project.start(
-            &["apply", MACHINE, "--yes", "--json"],
-            &[gate.hold_at(BEFORE_THE_CHANGE)],
-        );
-        let held = gate.held();
-        let (_stdout, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
+fn sighup_sent_to_the_process_group_lusid_runs_in_leaves_a_held_run_to_finish_with_exit_6() {
+    let signal = Signal::SIGHUP;
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let (_stdout, run) = read_to(&mut lusid, BEFORE_THE_CHANGE);
 
-        // `lusid` leads its group, as the harness started it.
-        let group = Pid::from_raw(lusid.id().try_into().expect("a process id"));
-        killpg(group, signal).expect("signal lusid's process group");
+    // `lusid` leads its group, as the harness started it.
+    signal_the_group_of(&lusid, signal);
 
-        // `lusid` ends, and says which run it leaves. The run stands
-        // where it was held.
-        let lusid = wait_for(lusid);
-        assert_eq!(lusid.code, Some(6), "{signal}: {lusid}");
-        assert!(
-            lusid
-                .stderr
-                .contains(&format!("left the run {run} of {MACHINE} in flight")),
-            "{signal}: {lusid}"
-        );
-        assert!(lusid.stderr.contains(signal.as_str()), "{signal}: {lusid}");
-        assert!(!project.target().exists(), "{signal}: nothing is made yet");
-        let record = project.only_record_file();
+    // `lusid` ends, and says which run it leaves. The run stands where
+    // it was held.
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(6), "{lusid}");
+    assert!(
+        lusid
+            .stderr
+            .contains(&format!("left the run {run} of {MACHINE} in flight")),
+        "{lusid}"
+    );
+    assert!(lusid.stderr.contains(signal.as_str()), "{lusid}");
+    assert!(!project.target().exists(), "nothing is made yet");
+    let record = project.only_record_file();
+
+    drop(held);
+    wait_until_over(&record);
+
+    assert_finished(&project);
+}
+
+/// What `lusid` says on stderr once a Ctrl-C has told its run to stop.
+const CTRL_C_TOLD: &str = "Ctrl-C told the run to stop";
+
+/// An apply of [`directory_with_a_handler_plan`] under `flags`, held as
+/// its change starts, whose `lusid` was sent Ctrl-C ([`sent_ctrl_c`]). The
+/// run stands at the hold, with its one change in flight and the handler
+/// that change fires still to start.
+struct StoppedByCtrlC {
+    project: ScratchProject,
+    lusid: Child,
+    log: BufReader<ChildStderr>,
+    /// What `lusid` wrote on stderr as far as the line that says so.
+    said: String,
+    /// The file the handler makes.
+    reloaded: std::path::PathBuf,
+    held: crate::harness::Held,
+    _gate: Gate,
+}
+
+/// Send `lusid` Ctrl-C as a terminal sends it, to the process group it
+/// runs in, and return once it has said that it told its run to stop:
+/// the rest of its stderr, and what it wrote there as far as that line.
+/// No clock says when a cancel is written.
+fn sent_ctrl_c(lusid: &mut Child) -> (BufReader<ChildStderr>, String) {
+    signal_the_group_of(lusid, Signal::SIGINT);
+    let log = BufReader::new(lusid.stderr.take().expect("lusid's stderr is a pipe"));
+    within_budget("lusid to tell the run to stop", move || {
+        let (mut log, mut said) = (log, String::new());
+        loop {
+            let mut line = String::new();
+            let read = log.read_line(&mut line).expect("read lusid's stderr");
+            assert_ne!(
+                read, 0,
+                "lusid ended before it told the run to stop: {said}"
+            );
+            said.push_str(&line);
+            if line.contains(CTRL_C_TOLD) {
+                return (log, said);
+            }
+        }
+    })
+}
+
+fn stopped_by_ctrl_c(flags: &[&str]) -> StoppedByCtrlC {
+    let project = ScratchProject::new();
+    let reloaded = project.target().join("reloaded");
+    project.write_plan(&directory_with_a_handler_plan(
+        &project.target(),
+        &format!("touch {}", reloaded.display()),
+    ));
+    let gate = project.gate();
+    let args: Vec<&str> = ["apply", MACHINE, "--yes"]
+        .into_iter()
+        .chain(flags.iter().copied())
+        .collect();
+    let mut lusid = project.start(&args, &[gate.hold_at(BEFORE_THE_CHANGE)]);
+    let held = gate.held();
+
+    let (log, said) = sent_ctrl_c(&mut lusid);
+    StoppedByCtrlC {
+        project,
+        lusid,
+        log,
+        said,
+        reloaded,
+        held,
+        _gate: gate,
+    }
+}
+
+/// The rest of what `lusid` wrote on `log`, and the code it exited with.
+fn ended(lusid: Child, log: BufReader<ChildStderr>) -> (String, Option<i32>) {
+    within_budget("lusid to end", move || {
+        let (mut lusid, mut log, mut said) = (lusid, log, String::new());
+        log.read_to_string(&mut said).expect("read lusid's stderr");
+        (said, lusid.wait().expect("wait on lusid").code())
+    })
+}
+
+/// The final event of the one record of `project`, as JSON.
+fn final_event_of(project: &ScratchProject) -> Value {
+    let last = lines_of(&project.only_record_file())
+        .pop()
+        .expect("the record holds a line");
+    serde_json::to_value(&last.event).expect("an event is JSON")
+}
+
+/// Ctrl-C is a person's stop: the first one tells the run to stop, and
+/// `lusid` stays on the run to its end and exits as the run ended. The
+/// change in flight ends, and the handler it fires, the next operation,
+/// never starts. So with the plain log, and under `--json`.
+#[test]
+fn sigint_to_an_apply_with_the_plain_log_or_under_json_ends_the_run_as_aborted_and_lusid_exits_130_and_no_operation_after_the_one_in_flight_ran()
+ {
+    for flags in [&[][..], &["--json"]] {
+        let StoppedByCtrlC {
+            project,
+            lusid,
+            log,
+            said,
+            reloaded,
+            held,
+            _gate,
+        } = stopped_by_ctrl_c(flags);
+        assert!(!said.contains("left the run"), "{flags:?}: {said}");
+        assert!(!project.target().exists(), "{flags:?}: nothing is made yet");
 
         drop(held);
-        wait_until_over(&record);
+        let (rest, code) = ended(lusid, log);
 
-        assert_finished(&project);
+        assert_eq!(code, Some(130), "{flags:?}: {said}{rest}");
+        assert!(!rest.contains("left the run"), "{flags:?}: {rest}");
+        wait_until_over(&project.only_record_file());
+        assert!(
+            project.target().is_dir(),
+            "{flags:?}: the change in flight ended"
+        );
+        assert!(!reloaded.exists(), "{flags:?}: the handler never ran");
+        let last = final_event_of(&project);
+        assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
+        if flags.is_empty() {
+            assert!(rest.contains("it was canceled"), "{rest}");
+            assert!(rest.contains(LEFT_OWED), "{rest}");
+        }
     }
+}
+
+/// A cancel waits on what the run has out, which may be long. A second
+/// Ctrl-C while it does leaves the run, as a front end that goes away:
+/// `lusid` exits 6 and names the run, which stops all the same.
+#[test]
+fn a_second_sigint_while_the_run_is_stopping_leaves_the_run_with_exit_6_and_the_run_still_ends_as_aborted()
+ {
+    let StoppedByCtrlC {
+        project,
+        lusid,
+        log,
+        said: _,
+        reloaded,
+        held,
+        _gate,
+    } = stopped_by_ctrl_c(&[]);
+
+    signal_the_group_of(&lusid, Signal::SIGINT);
+    let (rest, code) = ended(lusid, log);
+
+    assert_eq!(code, Some(6), "{rest}");
+    let left = format!("of {MACHINE} in flight (lusid was ended by SIGINT)");
+    assert!(rest.contains("left the run"), "{rest}");
+    assert!(rest.contains(&left), "{rest}");
+    assert!(
+        !project.target().exists(),
+        "the run stands where it was held"
+    );
+
+    drop(held);
+    wait_until_over(&project.only_record_file());
+    assert!(project.target().is_dir(), "the change in flight ended");
+    assert!(!reloaded.exists(), "the handler never ran");
+    let last = final_event_of(&project);
+    assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
+}
+
+/// A preview changes nothing, and Ctrl-C stops it all the same: one key
+/// does one thing on every run a person started.
+#[test]
+fn sigint_to_a_preview_with_the_plain_log_stops_it_and_lusid_exits_130() {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(&["preview", MACHINE], &[gate.hold_at(BEFORE_THE_PROBES)]);
+    let held = gate.held();
+
+    let (log, _) = sent_ctrl_c(&mut lusid);
+    drop(held);
+    let (rest, code) = ended(lusid, log);
+
+    assert_eq!(code, Some(130), "{rest}");
+    assert!(rest.contains("it was canceled"), "{rest}");
+    let last = final_event_of(&project);
+    assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
 }
 
 #[test]

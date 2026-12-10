@@ -14,7 +14,7 @@ You name the machine by its id. An entry with no `remote` is the machine lusid r
 
 Use this for the machine in front of you - laptop dotfiles, dev workstation, the box you're SSH'd into for a one-off change.
 
-Once a run here has started it goes to its end, whatever becomes of lusid: Ctrl-C leaves it running, and so does a terminal that closes. lusid says which run it left, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it.
+Once a run here has started it goes to its end, whatever becomes of lusid: a terminal that closes leaves it running, and so does `q` in the TUI. lusid says which run it left, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it. Ctrl-C stops the run: the step in flight ends, nothing more is started, and lusid stays to the run's end and exits `130` for a run stopped so. A second Ctrl-C leaves it.
 
 ## Dev VM
 
@@ -104,7 +104,7 @@ lusid --config ./lusid.toml preview my-server         # over SSH
 
 A preview probes everything the plan manages and shows a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation.
 
-- On a terminal it draws the terminal UI, which opens on the whole preview: every atom of the plan with what would become of it, the handlers that would fire, the counts and the digest. `n` steps to the next change, and `q` or Ctrl-C leaves.
+- On a terminal it draws the terminal UI, which opens on the whole preview: every atom of the plan with what would become of it, the handlers that would fire, the counts and the digest. `n` steps to the next change, and `q` leaves, as Ctrl-C does once the preview has ended.
 - With no terminal, or under `--no-tui`, it prints the same as a plain log on stderr.
 
 - It reaches the machine as the apply does, so a preview under `--dev` boots the VM, and a preview over SSH connects and stages lusid's own files on the target.
