@@ -48,7 +48,7 @@ More operation modules exist internally (the apt, file, git, etc. families) but 
 
 ## When an operation fails
 
-An operation whose command exits non-zero fails. Lusid reports the operation failed, with the command and its exit status, marks the resources that fired it as failed, and stops the apply there: no later operation runs, the ones that need it included. The same holds for the operations a resource runs to make its own changes, such as an `apt-get install`.
+An operation whose command exits non-zero fails. Lusid reports the operation failed, with the command and its exit status, marks the resources that fired it as failed, and stops the apply there: no later operation runs, the ones that need it included. The same holds for the operations a resource runs to make its own changes, such as an `apt-get install`. An apt command that fails while another program holds one of its locks is the one that runs again, once the lock is let go: see [`@resource/apt`](../reference/resources.md#resourceapt).
 
 A hook that fails leaves its resource already changed, and is left owed: the next apply fires it again. See the [hook limitations](./dependencies.md#current-limitations).
 

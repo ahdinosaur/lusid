@@ -260,6 +260,8 @@ Install Debian/Ubuntu packages.
 
 Same-epoch atoms merge into a single `apt-get install ...` invocation.
 
+Another program may hold apt's locks as the item applies, as PackageKit does on a desktop a few minutes old. Before each command it runs, the item waits for the locks that command takes to be let go: `apt-get update` takes `/var/lib/apt/lists/lock`, and `apt-get install` takes `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`. While it waits, the operation's output names the lock and the process that holds it. A command that fails, where a look after it finds one of its locks held, is run again once that lock is let go: another program took it as the command began. Each command waits 10 minutes in all (`BOUND` in `operation/src/operations/apt/lock.rs`), and then fails with a message that names the lock and who holds it. A plan cannot change the bound.
+
 ---
 
 ## `@resource/apt-repo`
