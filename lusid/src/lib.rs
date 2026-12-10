@@ -1489,13 +1489,13 @@ async fn cmd_runs(
                 let (secrets_dir, run) = (secrets_dir.clone(), run.clone());
                 move || -> Canceling {
                     let (config, id) = (config.clone(), id.clone());
-                    Box::pin(cancel_run(
+                    leave::on_its_way(Box::pin(cancel_run(
                         way,
                         config,
                         id,
                         secrets_dir.clone(),
                         run.clone(),
-                    ))
+                    )))
                 }
             };
             let mut screen = Screen::of_a_record(Box::new(cancel));
@@ -2050,7 +2050,11 @@ impl LocalWay<'_> {
             Some(_) | None => command,
         };
         if reads {
-            let worker = start_here(&command).await?;
+            let worker = if self.job.mode.cancels() {
+                start_reader_here(&command).await?
+            } else {
+                start_here(&command).await?
+            };
             self.watched.started(worker.process);
             let worker = seen_to_end(worker, self.watched.clone());
             return Ok(ended_on_a_task_of_its_own(worker));

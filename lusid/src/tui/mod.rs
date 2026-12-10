@@ -483,7 +483,7 @@ where
 {
     screen.app.subcommand = subcommand.to_string();
     if crate::leave::a_person_s_ctrl_c_stops() {
-        screen.whose_ctrl_c_stops_its_run(Box::new(|| Box::pin(crate::leave::stop_watched())));
+        screen.whose_ctrl_c_stops_its_run(Box::new(crate::leave::stop_watched));
     }
     let open = TerminalSession::init;
     show_on(open, read_events, screen, stdin, stdout, stderr, wait).await
@@ -12745,6 +12745,52 @@ mod tests {
         .await;
         assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// A Ctrl-C while a left screen waits on its cancel is a real `SIGINT`,
+    /// since the terminal is given back. It is a second Ctrl-C all the
+    /// same: it waits on that cancel, sends none of its own, and leaves the
+    /// run with exit 6.
+    #[tokio::test]
+    async fn a_sigint_while_a_left_screen_waits_on_its_cancel_leaves_the_run_with_exit_6_and_starts_no_second_cancel()
+     {
+        let watched = crate::leave::Watched::of("web");
+        watched.started(None);
+        watched.said_its_name("20261206-023643-123-apply".parse().unwrap());
+        let _watching = crate::leave::watch(watched);
+
+        // The person's stop, which tells every run by one counted cancel.
+        let (cancel, calls, comes_back) = counted_cancel();
+        let cancel = std::sync::Mutex::new(cancel);
+        let stop: crate::leave::Stop = Box::new(move |_run| (cancel.lock().unwrap())());
+        let stop: &'static crate::leave::Stop = Box::leak(Box::new(stop));
+        let (signals, sent) = unbounded_channel();
+        let leaving = tokio::spawn(crate::leave::left_on_signals_sent(sent, stop));
+
+        let mut screen = started_by_a_person(Box::new(move || crate::leave::stop_watched_by(stop)));
+        let (left, _) = shown(&mut screen, async |hands| {
+            hands.shows_a_run_in_flight().await;
+            hands.send(ctrl_c());
+            hands.sees("sending the cancel").await;
+            hands.send(ctrl_c());
+            hands.sees_the_terminal_given_back().await;
+
+            signals.send(crate::leave::sigint()).unwrap();
+            while !crate::leave::is_leaving() {
+                tokio::task::yield_now().await;
+            }
+            assert!(!leaving.is_finished(), "it waits on the cancel");
+            comes_back.send(Ok(())).unwrap();
+        })
+        .await;
+
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        let code = tokio::time::timeout(LOOP_BUDGET, leaving)
+            .await
+            .expect("lusid leaves once the cancel has come back")
+            .expect("the signal's task ends");
+        assert_eq!(code, 6);
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "no second cancel");
     }
 
     /// `q` is a front end that goes away, on every screen: the run goes

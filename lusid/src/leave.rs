@@ -11,7 +11,8 @@
 //! Ctrl-C is none of the four where a person gave the command that started
 //! the run, an `apply` or a `preview`: it is a person's stop. The first one
 //! tells the run to stop ([`stop_watched`]) and `lusid` stays on the run to
-//! its end. A second leaves the run, as any other signal does.
+//! its end. A second leaves the run, as any other signal does, once every
+//! cancel on its way is written ([`on_its_way`]).
 //!
 //! A `lusid` that follows a run through its record holds nothing of the
 //! run, and leaves it too where it stops watching before it has shown how
@@ -24,7 +25,7 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex, Once, OnceLock,
+        Arc, LazyLock, Mutex, Once, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -34,7 +35,7 @@ use serde::Deserialize;
 use tokio::{
     io::{AsyncRead, ReadBuf},
     signal::unix::{Signal, SignalKind, signal},
-    sync::Notify,
+    sync::{Notify, watch},
 };
 
 use lusid_apply_stdio::RunName;
@@ -351,7 +352,11 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
     // comes before the task is first polled is kept for it.
     TAKEN.call_once(|| {
         if let Some((interrupt, hangup, terminate)) = listeners() {
-            tokio::spawn(leave_on_a_signal(interrupt, hangup, terminate));
+            tokio::spawn(leave_on_a_signal(Signals::Taken {
+                interrupt,
+                hangup,
+                terminate,
+            }));
         }
     });
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -384,7 +389,7 @@ fn listeners() -> Option<(Signal, Signal, Signal)> {
 /// How this process tells a run it watches to stop, where a person's
 /// Ctrl-C stops a run: [`cancel_run`](crate::cancel_run), with the run's
 /// machine bound.
-type Stop = Box<dyn Fn(RunName) -> Canceling + Send + Sync>;
+pub(crate) type Stop = Box<dyn Fn(RunName) -> Canceling + Send + Sync>;
 
 /// Set by a command a person gives that starts a run, `apply` and
 /// `preview`, and by no other: `lusid mcp` has no person at its terminal,
@@ -410,17 +415,76 @@ fn watched_now() -> Vec<Arc<Watched>> {
     }
 }
 
+/// How many cancels this process has on their way to their runs: each
+/// counted from when it is sent until it is written or refused
+/// ([`on_its_way`]).
+static ON_THEIR_WAY: LazyLock<watch::Sender<usize>> = LazyLock::new(|| watch::Sender::new(0));
+
+/// `canceling`, counted as on its way from this call until it resolves or
+/// is dropped. A signal that ends `lusid` meanwhile waits on it, so that a
+/// cancel that was sent is written: a person's Ctrl-C ([`stop_watched`]),
+/// and a yes on the screen of a run `lusid` came back to. It is counted at
+/// the call, so a signal that comes before the cancel is first polled
+/// waits on it too. A screen that fails drops the cancel it holds, and a
+/// signal then waits on none.
+pub(crate) fn on_its_way(canceling: Canceling) -> Canceling {
+    let counted = OnItsWay::counted();
+    Box::pin(async move {
+        let _counted = counted;
+        canceling.await
+    })
+}
+
+/// One cancel counted in [`ON_THEIR_WAY`] until this is dropped.
+struct OnItsWay;
+
+impl OnItsWay {
+    fn counted() -> Self {
+        ON_THEIR_WAY.send_modify(|count| *count += 1);
+        Self
+    }
+}
+
+impl Drop for OnItsWay {
+    fn drop(&mut self) {
+        ON_THEIR_WAY.send_modify(|count| *count -= 1);
+    }
+}
+
+/// Whether a cancel is on its way.
+fn a_cancel_on_its_way() -> bool {
+    *ON_THEIR_WAY.borrow() > 0
+}
+
+/// Wait until no cancel is on its way.
+async fn each_cancel_come_back() {
+    let mut count = ON_THEIR_WAY.subscribe();
+    // The sender is a static, so it is never dropped.
+    let _ = count.wait_for(|count| *count == 0).await;
+}
+
 /// Tell each run this process watches that is in flight to stop, as a
-/// person's Ctrl-C does: the one cancel every front end sends. It returns
-/// once each cancel is written, and does not wait on a run's end. A run
-/// that has not said its name is waited on first
+/// person's Ctrl-C does: the one cancel every front end sends. It resolves
+/// once each cancel is written, and does not wait on a run's end, and is
+/// on its way until then ([`on_its_way`]). A process no person's command
+/// set up stops nothing.
+pub(crate) fn stop_watched() -> Canceling {
+    match PERSON_S_STOP.get() {
+        Some(stop) => stop_watched_by(stop),
+        None => Box::pin(async { Ok(()) }),
+    }
+}
+
+/// As [`stop_watched`], by `stop`.
+pub(crate) fn stop_watched_by(stop: &'static Stop) -> Canceling {
+    on_its_way(Box::pin(stop_each(stop)))
+}
+
+/// Tell each run this process watches that is in flight to stop, by
+/// `stop`. A run that has not said its name is waited on first
 /// ([`Watched::past_its_start`]), since a cancel names its run. One that
-/// ended meanwhile needs no stop, and a process no person's command set up
-/// stops nothing.
-pub(crate) async fn stop_watched() -> Result<(), AppError> {
-    let Some(stop) = PERSON_S_STOP.get() else {
-        return Ok(());
-    };
+/// ended meanwhile needs no stop.
+async fn stop_each(stop: &Stop) -> Result<(), AppError> {
     for run in watched_now() {
         run.past_its_start().await;
         let (true, Some(name)) = (run.in_flight(), run.named()) else {
@@ -434,93 +498,73 @@ pub(crate) async fn stop_watched() -> Result<(), AppError> {
     Ok(())
 }
 
+/// A signal that ends `lusid`, by its name and its number.
+pub(crate) type Ending = (&'static str, i32);
+
+pub(crate) fn sigint() -> Ending {
+    ("SIGINT", SignalKind::interrupt().as_raw_value())
+}
+
+/// The signals that end `lusid`, as they come.
+enum Signals {
+    /// The three [`listeners`] takes.
+    Taken {
+        interrupt: Signal,
+        hangup: Signal,
+        terminate: Signal,
+    },
+
+    /// Those a test sends.
+    #[cfg(test)]
+    Sent(tokio::sync::mpsc::UnboundedReceiver<Ending>),
+}
+
+impl Signals {
+    /// The next signal. A signal that comes while nothing waits on one is
+    /// kept for the next call, so a call may be dropped.
+    async fn next(&mut self) -> Ending {
+        match self {
+            Self::Taken {
+                interrupt,
+                hangup,
+                terminate,
+            } => {
+                // unbiased: whichever came first.
+                tokio::select! {
+                    _ = interrupt.recv() => sigint(),
+                    _ = hangup.recv() => ("SIGHUP", SignalKind::hangup().as_raw_value()),
+                    _ = terminate.recv() => ("SIGTERM", SignalKind::terminate().as_raw_value()),
+                }
+            }
+            #[cfg(test)]
+            Self::Sent(sent) => match sent.recv().await {
+                Some(ending) => ending,
+                None => std::future::pending().await,
+            },
+        }
+    }
+}
+
 /// Wait for a signal that ends `lusid`, and end it: say which runs it
 /// leaves in flight and exit with [`EXIT_LEFT_RUN`], or with none in
-/// flight exit as the signal's own ending would read.
-///
-/// A run that has not said its name is waited on first, until it has said
-/// it or its worker has ended ([`Watched::past_its_start`]): on this
-/// machine a terminal's signal in the instant before the worker has its
-/// session ends the worker too, and that run, which began nothing, is not
-/// one `lusid` leaves. The wait is on the worker's first two lines, which `lusid`
-/// reads as they come, and a second signal ends it: a run still unnamed
-/// then is said to be left before it said its name.
-///
-/// One signal does not end `lusid`: the first `SIGINT`, where a person's
-/// Ctrl-C stops a run ([`a_person_stops_a_run_by`]) and a watched run is
-/// in flight. `lusid` tells each such run to stop and goes on watching,
-/// so the command ends as the run does. The next signal of any kind then
-/// leaves the run, whether or not the cancel is written yet: a cancel waits
-/// on what the run has out, which may be long. One that comes before the
-/// cancel is written may leave the run untold: on this machine a
-/// terminal's signal reaches the cancel's worker too.
+/// flight exit as the signal's own ending would read. [`left_by`] says
+/// when.
 ///
 /// Note(cc): a `SIGINT` sent to `lusid` by hand while its screen is up
 /// starts the cancel's worker under the screen, and what that worker logs
 /// lands over it. A terminal's own Ctrl-C raises no signal there: the
 /// screen reads the key and sends the cancel itself. Trigger: the first
 /// report of a screen written over so.
-async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut terminate: Signal) {
-    let int = ("SIGINT", SignalKind::interrupt().as_raw_value());
-    let hup = ("SIGHUP", SignalKind::hangup().as_raw_value());
-    let term = ("SIGTERM", SignalKind::terminate().as_raw_value());
-    // unbiased: the first signal is the one acted on, whichever it is.
-    let mut by = tokio::select! {
-        _ = interrupt.recv() => int,
-        _ = hangup.recv() => hup,
-        _ = terminate.recv() => term,
-    };
+async fn leave_on_a_signal(signals: Signals) {
+    let code = left_on_a_signal(signals, PERSON_S_STOP.get()).await;
+    std::process::exit(code);
+}
 
-    let watched = watched_now();
-    let all_past_their_start = async {
-        for run in &watched {
-            run.past_its_start().await;
-        }
-    };
-    // unbiased: a second signal of any kind ends the wait.
-    let waited = tokio::select! {
-        () = all_past_their_start => true,
-        _ = interrupt.recv() => false,
-        _ = hangup.recv() => false,
-        _ = terminate.recv() => false,
-    };
-    let stops = waited
-        && by == int
-        && a_person_s_ctrl_c_stops()
-        && watched.iter().any(|run| run.in_flight());
-    if stops {
-        let stopping = async {
-            let told = stop_watched().await;
-            let screen_is_up = TERMINAL_TAKEN.load(Ordering::Relaxed);
-            match told {
-                // A screen that is up says so itself, from the run's stream.
-                Ok(()) if screen_is_up => {}
-                Ok(()) => {
-                    let _ = writeln!(std::io::stderr(), "{TOLD_TO_STOP}");
-                }
-                // No event says that a cancel was not sent, so the log
-                // does, which holds the line until the terminal is given
-                // back.
-                Err(error) if screen_is_up => {
-                    tracing::warn!(%error, "a SIGINT's cancel was not sent: the run goes on");
-                }
-                Err(error) => {
-                    let _ = writeln!(std::io::stderr(), "{STOP_NOT_SENT}: {error}");
-                }
-            }
-            std::future::pending::<()>().await
-        };
-        // unbiased: the next signal leaves the run, wherever the cancel
-        // stands. The process ends here by no other road: once the run has
-        // ended, the command's own return ends it.
-        by = tokio::select! {
-            () = stopping => unreachable!("it waits for good once the cancel has come back"),
-            _ = interrupt.recv() => int,
-            _ = hangup.recv() => hup,
-            _ = terminate.recv() => term,
-        };
-    }
-    let (name, number) = by;
+/// Wait for a signal that ends `lusid`, as [`leave_on_a_signal`] does, and
+/// return the code it exits with, with the line said of each run it
+/// leaves.
+async fn left_on_a_signal(signals: Signals, stop: Option<&'static Stop>) -> i32 {
+    let ((name, number), watched) = left_by(signals, stop).await;
     if TERMINAL_TAKEN.load(Ordering::Relaxed) {
         // The terminal may be gone, as after a hangup.
         let _ = ratatui::try_restore();
@@ -540,20 +584,159 @@ async fn leave_on_a_signal(mut interrupt: Signal, mut hangup: Signal, mut termin
         let left = run.left(format!("lusid was ended by {name}"));
         let _ = writeln!(std::io::stderr(), "{left}");
     }
-    std::process::exit(if left_a_run {
+    if left_a_run {
         EXIT_LEFT_RUN
     } else {
         128 + number
-    });
+    }
+}
+
+/// As [`left_on_a_signal`], on the signals a test sends on `sent`.
+#[cfg(test)]
+pub(crate) async fn left_on_signals_sent(
+    sent: tokio::sync::mpsc::UnboundedReceiver<Ending>,
+    stop: &'static Stop,
+) -> i32 {
+    left_on_a_signal(Signals::Sent(sent), Some(stop)).await
+}
+
+/// Whether `lusid` has begun to leave on a signal, and waits on the
+/// cancels on their way.
+#[cfg(test)]
+pub(crate) fn is_leaving() -> bool {
+    *LEAVING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Wait on `signals` until `lusid` is to leave, and return the signal it
+/// leaves by, with the runs it watched as the first came. `stop` is how a
+/// person's Ctrl-C stops a run, where one does.
+///
+/// A run that has not said its name is waited on first, until it has said
+/// it or its worker has ended ([`Watched::past_its_start`]): on this
+/// machine a terminal's signal in the instant before the worker has its
+/// session ends the worker too, and that run, which began nothing, is not
+/// one `lusid` leaves. The wait is on the worker's first two lines, which
+/// `lusid` reads as they come, and a second signal ends it: a run still
+/// unnamed then is said to be left before it said its name.
+///
+/// One signal does not end `lusid`: the first `SIGINT`, where a person's
+/// Ctrl-C stops a run, a watched run is in flight and no cancel is on its
+/// way. `lusid` tells each such run to stop and goes on watching, so the
+/// command ends as the run does. The next signal of any kind then leaves
+/// the run.
+///
+/// Every signal that leaves waits first on each cancel on its way, so that
+/// it is written: one the first `SIGINT` sent, and one a screen sent, as
+/// the first Ctrl-C on a screen does. A signal while a cancel is on its way
+/// is so a second one, and sends none. Its worker on this machine is in a
+/// group of its own ([`start_reader_here`](crate::reach::start_reader_here)),
+/// so a terminal's Ctrl-C does not end it.
+///
+/// A cancel waits on no step of the run, but on reaching its machine: on
+/// another, a session to open and the worker to stage, which a slow
+/// connection makes long. So one more signal while `lusid` waits leaves at
+/// once, and the cancel may then not be written.
+async fn left_by(mut signals: Signals, stop: Option<&'static Stop>) -> (Ending, Vec<Arc<Watched>>) {
+    let mut by = signals.next().await;
+
+    let watched = watched_now();
+    let all_past_their_start = async {
+        for run in &watched {
+            run.past_its_start().await;
+        }
+    };
+    // unbiased: a second signal of any kind ends the wait.
+    let waited = tokio::select! {
+        () = all_past_their_start => true,
+        _ = signals.next() => false,
+    };
+    let stops = waited
+        && by == sigint()
+        && !a_cancel_on_its_way()
+        && watched.iter().any(|run| run.in_flight());
+    if let (true, Some(stop)) = (stops, stop) {
+        // On a task of its own, so that it goes on while the next signal
+        // waits on it. It is on its way from here.
+        tokio::spawn(on_its_way(Box::pin(said_once_sent(stop))));
+        by = signals.next().await;
+    }
+
+    {
+        let mut leaving = LEAVING.lock().unwrap_or_else(PoisonError::into_inner);
+        *leaving = true;
+        if a_cancel_on_its_way() && !TERMINAL_TAKEN.load(Ordering::Relaxed) {
+            let _ = writeln!(std::io::stderr(), "{LEAVES_ONCE_SENT}");
+        }
+    }
+    // unbiased: one more signal leaves, wherever the cancel stands.
+    tokio::select! {
+        () = each_cancel_come_back() => {}
+        _ = signals.next() => {}
+    }
+    (by, watched)
+}
+
+/// Whether `lusid` leaves on a signal. Set as it starts to wait on the
+/// cancels on their way, and read as a Ctrl-C's cancel says how it went,
+/// under this one lock, so the lines of the two come in the order they
+/// happened.
+static LEAVING: Mutex<bool> = Mutex::new(false);
+
+/// Tell each watched run to stop by `stop`, as the first `SIGINT` does,
+/// and say on stderr that it was told, or why not, where no screen is up
+/// to say it.
+async fn said_once_sent(stop: &'static Stop) -> Result<(), AppError> {
+    let told = stop_each(stop).await;
+    // Held until the line is written, as `left_by` holds it.
+    let lock = LEAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let leaving = *lock;
+    let screen_is_up = TERMINAL_TAKEN.load(Ordering::Relaxed);
+    match told {
+        // A screen that is up says so itself, from the run's stream.
+        Ok(()) if screen_is_up => {}
+        Ok(()) if leaving => {
+            let _ = writeln!(std::io::stderr(), "{TOLD_TO_STOP}.");
+        }
+        Ok(()) => {
+            let _ = writeln!(std::io::stderr(), "{TOLD_TO_STOP}{STAYS}");
+        }
+        // No event says that a cancel was not sent, so the log does, which
+        // holds the line until the terminal is given back.
+        Err(error) if screen_is_up => {
+            tracing::warn!(%error, "a SIGINT's cancel was not sent: the run goes on");
+        }
+        Err(error) if leaving => {
+            let _ = writeln!(std::io::stderr(), "{STOP_NOT_SENT}. {NOT_SENT}: {error}");
+        }
+        Err(error) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "{STOP_NOT_SENT}{AGAIN}. {NOT_SENT}: {error}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// What `lusid` says on stderr once a person's Ctrl-C has told its run to
-/// stop, where no screen is up to say it.
-const TOLD_TO_STOP: &str = "Ctrl-C told the run to stop: it starts nothing more once what it has out has ended, and lusid stays to its end. Ctrl-C again leaves the run.";
+/// stop, where no screen is up to say it. [`STAYS`] follows it where
+/// `lusid` stays.
+const TOLD_TO_STOP: &str =
+    "Ctrl-C told the run to stop: it starts nothing more once what it has out has ended";
+
+const STAYS: &str = ", and lusid stays to its end. Ctrl-C again leaves the run.";
 
 /// What `lusid` says of a Ctrl-C whose cancel could not be sent, before
-/// why.
-const STOP_NOT_SENT: &str = "Ctrl-C did not stop the run, which goes on, and Ctrl-C again leaves it. The cancel was not sent";
+/// [`AGAIN`] where `lusid` stays, then [`NOT_SENT`] and why.
+const STOP_NOT_SENT: &str = "Ctrl-C did not stop the run, which goes on";
+
+const AGAIN: &str = ", and Ctrl-C again leaves it";
+
+const NOT_SENT: &str = "The cancel was not sent";
+
+/// What `lusid` says on stderr where a signal leaves the run while a
+/// cancel is on its way, and no screen is up.
+const LEAVES_ONCE_SENT: &str = "lusid leaves the run once the cancel on its way is written or refused. Ctrl-C again leaves at once, and the cancel may then not be written.";
 
 /// Remove the change set this process staged for each run it watches,
 /// where that run's worker no longer reads it

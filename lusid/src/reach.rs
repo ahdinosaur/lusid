@@ -322,6 +322,12 @@ impl Mode {
         matches!(self, Mode::Runs(_))
     }
 
+    /// Whether the worker writes a cancel onto a run's road, and reads
+    /// nothing.
+    pub fn cancels(&self) -> bool {
+        matches!(self, Mode::Runs(Read::Cancel { .. }))
+    }
+
     /// The run the worker follows through its record, to the run's end,
     /// for a read that follows one.
     pub fn follows(&self) -> Option<&RunName> {
@@ -889,20 +895,26 @@ where
 /// signal a terminal sends to `lusid`'s group reaches it only in the
 /// instant before that ([`leave`](crate::leave)). A read of the records
 /// stays in the group, so a terminal's Ctrl-C reaches it as it reaches
-/// `lusid`.
+/// `lusid`, but for a cancel ([`start_reader_here`]).
 pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args);
     started_here(child).await
 }
 
-/// Start `command`, the reading worker that follows a run this process
-/// started, as a child of this process in a process group of its own. A
-/// terminal's Ctrl-C then reaches `lusid` and not that worker, so its end
-/// by the signal is never taken for why `lusid` stopped watching: `lusid`
-/// says the signal's own name as it leaves. Left behind, it ends by its
-/// own watch on its stdout, once this process has gone and nobody reads
-/// it.
+/// Start `command`, a reading worker, as a child of this process in a
+/// process group of its own, so that a terminal's Ctrl-C reaches `lusid`
+/// and not that worker. Two are started so:
+///
+/// - The worker that follows a run this process started. Its end by the
+///   signal is never taken for why `lusid` stopped watching: `lusid` says
+///   the signal's own name as it leaves. Left behind, it ends by its own
+///   watch on its stdout, once this process has gone and nobody reads it.
+/// - The worker that writes a cancel. A Ctrl-C after the one that sent it
+///   would end it before it is written, where `lusid` waits on it
+///   ([`leave`](crate::leave)). A worker ended by a signal there writes
+///   nothing on the run's road: the cancel is one write of a line no
+///   longer than `PIPE_BUF`, so it is all there or none of it.
 pub(crate) async fn start_reader_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args).in_a_group_of_its_own();

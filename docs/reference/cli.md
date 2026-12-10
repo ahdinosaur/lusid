@@ -188,14 +188,19 @@ What either writes is under [Output](#output), and what it exits with under [Exi
 A run belongs to its worker, on this machine, in a dev VM and over SSH, and lusid watches it. This section is of those three ways in: a run [inside a root](#--root-dir) is lusid's own, and ends with it. Once the run has started, it goes to its end when lusid goes: lusid is killed, its terminal is closed, the program that reads `--json` or the plain log goes away, or the SSH session to the run's machine closes. [Its record](#the-record-of-a-run) holds the rest, and ends with the final event.
 
 - **Ctrl-C stops the run, on `apply` and on `preview`.** It is a person's stop, and no going away. The first Ctrl-C tells the run to stop, as [`runs <machine> <run> --cancel`](#canceling-a-run) does: the step the run has out ends, nothing more is started, and the run ends as aborted. lusid stays on the run until then, and exits `130`. A run that had nothing more to start ends as it would have, and lusid exits as it ended. A preview changes nothing, and is stopped the same way.
-  - **A second Ctrl-C leaves the run**, as `q` does, and lusid exits `6`. A cancel waits on the step that is out, which may be long. Once lusid has said that the run was told, the run stops when that step has ended, whether lusid stays or not. A second Ctrl-C that comes before that may cut the cancel short: the run then goes on, as the line lusid leaves on says, and `runs <machine> <run> --cancel` stops it.
+  - **A second Ctrl-C leaves the run**, as `q` does, and lusid exits `6`. The run is told all the same, and stops when the step it has out has ended, which may be long. A second Ctrl-C that comes before the cancel is written waits for it, and lusid then leaves. So does a terminal that closes, and `SIGTERM`. The cancel waits on no step of the run, but on reaching its machine: on another one lusid opens a session and puts its worker there first, which a slow connection makes long. A third Ctrl-C leaves at once, and the cancel may then not be written. With the plain log and under `--json` lusid says so on stderr:
+
+    ```
+    lusid leaves the run once the cancel on its way is written or refused. Ctrl-C again leaves at once, and the cancel may then not be written.
+    ```
+
   - **With the plain log and under `--json`** lusid says so on stderr, once the cancel is written:
 
     ```
     Ctrl-C told the run to stop: it starts nothing more once what it has out has ended, and lusid stays to its end. Ctrl-C again leaves the run.
     ```
 
-    A cancel that could not be sent is said there too, with why: the run then goes on, and Ctrl-C again leaves it.
+    A cancel that could not be sent is said there too, with why: the run then goes on, and Ctrl-C again leaves it. Where a second Ctrl-C waits on the cancel, neither line says that lusid stays or that Ctrl-C again leaves, since lusid leaves.
   - **In the TUI** the screen asks nothing before it sends. While the run is in flight the footer reads `Ctrl-C stop the run · q leave, the run goes on`, and after a Ctrl-C it says that the run was told to stop. The screen stays up to the run's end, and past it until it is left, as after any run. Ctrl-C stops the run at an ask and at the password's box too. A cancel that could not be sent is shown with why, and Ctrl-C sends one again.
   - **Every other road is a front end that goes away**, and leaves the run going: `q` in the TUI, a terminal that closes, `SIGTERM`, a lost connection, and a reader of `--json` or of the plain log that goes. The run has a session of its own, with no terminal, from its first instant, so nothing a terminal sends reaches it.
   - **Ctrl-C on [`runs <machine> <run>`](#runs-machine)** leaves a run lusid came back to, and cancels nothing. And a signal that ends [`lusid mcp`](#mcp) leaves its runs: no person is at its terminal.
@@ -555,7 +560,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
   - While the cancel is on its way the footer reads `sending the cancel`, and once it is written `told to stop, and stops once what it has out has ended`. The key is offered no more: [a second cancel would change nothing](#canceling-a-run). The screen follows the run to its final event.
   - Once the run has taken the cancel, the header reads `stopping: told to stop by a cancel`, until the run ends.
   - A cancel that could not be sent says why in that pane, as for a run that ended meanwhile, and the key is offered again.
-  - A yes is kept by a screen that is left before the cancel is written: lusid gives the terminal back and waits for it, unless a signal ends lusid first. Where it then fails, lusid says so on stderr.
+  - A yes is kept by a screen that is left before the cancel is written: lusid gives the terminal back and waits for it. A Ctrl-C meanwhile waits for it too, and then leaves. Where it then fails, lusid says so on stderr.
 - **A run that did not end** reads `run did not end: its record holds no final event` in the header, and lusid exits `1` as with the plain log.
 - **A run that leaves a handler owed** has a pane `left owed` below the one of a stop, once the run is over: it ended, or it did not end. The pane names each item whose `on_change` the run leaves owed, by its path, as the plain log's `[left owed]` line does, and a screen too short for them all counts the rest. The screen of a live run that ended so has it too.
 - **A run whose set names another plan file**, or holds what the description stopped naming, or whose machine has no set yet, has a pane `set` above the pages, from before its first probe on: the plain log's `[set]` lines, in their words.
@@ -565,7 +570,7 @@ On a terminal, with neither `--no-tui` nor `--json`, `runs <machine> <run>` draw
 
 ### Canceling a run
 
-`runs <machine> <run> --cancel` tells a run in flight to stop, and then follows it to its end, as the command does without the flag. It is the way a person stops a run from another terminal, or a run lusid has left. On the `apply` or the `preview` that started the run, [Ctrl-C does the same](#a-run-goes-on-without-lusid).
+`runs <machine> <run> --cancel` tells a run in flight to stop, and then follows it to its end, as the command does without the flag. It is the way a person stops a run from another terminal, or a run lusid has left. On the `apply` or the `preview` that started the run, [Ctrl-C does the same](#a-run-goes-on-without-lusid). On this machine a Ctrl-C while the cancel is on its way ends lusid and not the worker that writes it, so the run is told all the same.
 
 ```
 told the run 20261206-023643-123-apply to stop: it starts nothing more once what it has out has ended

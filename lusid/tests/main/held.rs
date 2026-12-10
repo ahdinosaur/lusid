@@ -486,16 +486,19 @@ fn only_child_of(parent: u32) -> u32 {
     children[0]
 }
 
+/// Whether the command line of the process `pid` holds the word `flag`.
+/// A process that is gone holds none.
+fn told(pid: u32, flag: &str) -> bool {
+    let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    line.split(|byte| *byte == 0)
+        .any(|word| word == flag.as_bytes())
+}
+
 /// The process id of the one child of the process `parent` whose command
 /// line holds the word `flag`.
 fn child_told(parent: u32, flag: &str) -> u32 {
-    let told = |pid: &u32| {
-        let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        line.split(|byte| *byte == 0)
-            .any(|word| word == flag.as_bytes())
-    };
     let children = children_of(parent);
-    let workers: Vec<&u32> = children.iter().filter(|pid| told(pid)).collect();
+    let workers: Vec<&u32> = children.iter().filter(|pid| told(**pid, flag)).collect();
     assert_eq!(workers.len(), 1, "one child told {flag}: {children:?}");
     *workers[0]
 }
@@ -625,17 +628,23 @@ struct StoppedByCtrlC {
 fn sent_ctrl_c(lusid: &mut Child) -> (BufReader<ChildStderr>, String) {
     signal_the_group_of(lusid, Signal::SIGINT);
     let log = BufReader::new(lusid.stderr.take().expect("lusid's stderr is a pipe"));
-    within_budget("lusid to tell the run to stop", move || {
+    read_until(log, CTRL_C_TOLD)
+}
+
+/// Read `log`, `lusid`'s stderr, as far as its first line that holds
+/// `words`, and return the rest of it and what was read.
+fn read_until(
+    log: BufReader<ChildStderr>,
+    words: &'static str,
+) -> (BufReader<ChildStderr>, String) {
+    within_budget(&format!("lusid to say {words:?}"), move || {
         let (mut log, mut said) = (log, String::new());
         loop {
             let mut line = String::new();
             let read = log.read_line(&mut line).expect("read lusid's stderr");
-            assert_ne!(
-                read, 0,
-                "lusid ended before it told the run to stop: {said}"
-            );
+            assert_ne!(read, 0, "lusid ended before it said {words:?}: {said}");
             said.push_str(&line);
-            if line.contains(CTRL_C_TOLD) {
+            if line.contains(words) {
                 return (log, said);
             }
         }
@@ -760,6 +769,94 @@ fn a_second_sigint_while_the_run_is_stopping_leaves_the_run_with_exit_6_and_the_
     assert!(!reloaded.exists(), "the handler never ran");
     let last = final_event_of(&project);
     assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
+}
+
+/// What `lusid` says on stderr where a second signal waits on the cancel
+/// the first one sent.
+const LEAVES_ONCE_SENT: &str = "lusid leaves the run once the cancel on its way is written";
+
+/// A Ctrl-C that comes while the first one's cancel is on its way waits for
+/// it to be written, and then leaves the run, which stops all the same. A
+/// terminal's Ctrl-C goes to `lusid`'s group, and the worker that writes
+/// the cancel is in a group of its own, so it does not end it.
+///
+/// The test holds the cancel on its way: it takes the lock no run begins
+/// under while a listing reads, which a cancel waits on to read whether its
+/// run is in flight (`lusid-apply/src/record.rs`).
+#[test]
+fn two_sigints_to_an_apply_with_the_plain_log_the_second_before_the_run_was_told_end_the_run_as_aborted_once_it_is_let_go()
+ {
+    let project = ScratchProject::new();
+    let reloaded = project.target().join("reloaded");
+    project.write_plan(&directory_with_a_handler_plan(
+        &project.target(),
+        &format!("touch {}", reloaded.display()),
+    ));
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held();
+    let record = project.only_record_file();
+    let begins = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(record.with_file_name("begin.lock"))
+        .expect("open the lock runs begin under");
+    begins.lock().expect("take the lock runs begin under");
+
+    signal_the_group_of(&lusid, Signal::SIGINT);
+    let canceling = cancel_worker_of(lusid.id());
+    let log = BufReader::new(lusid.stderr.take().expect("lusid's stderr is a pipe"));
+    signal_the_group_of(&lusid, Signal::SIGINT);
+    let (log, said) = read_until(log, LEAVES_ONCE_SENT);
+
+    assert!(!said.contains(CTRL_C_TOLD), "{said}");
+    assert!(!said.contains("left the run"), "{said}");
+    let stat = stat_of(canceling, "the cancel's worker").expect("it waits on the lock");
+    assert_eq!(stat.group, canceling, "it leads a group of its own");
+    begins
+        .unlock()
+        .expect("let go of the lock runs begin under");
+    let (rest, code) = ended(lusid, log);
+
+    assert_eq!(code, Some(6), "{said}{rest}");
+    let told = rest.find(CTRL_C_TOLD).expect("lusid says the run was told");
+    let left = rest
+        .find("left the run")
+        .expect("lusid says which run it left");
+    assert!(told < left, "{rest}");
+    assert!(!rest.contains("lusid stays"), "{rest}");
+    assert!(
+        !project.target().exists(),
+        "the run stands where it was held"
+    );
+
+    drop(held);
+    wait_until_over(&record);
+    assert!(project.target().is_dir(), "the change in flight ended");
+    assert!(!reloaded.exists(), "the handler never ran");
+    let last = final_event_of(&project);
+    assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
+}
+
+/// The process id of the worker the `lusid` at `parent` started to write a
+/// cancel, once it has started it. Nothing says when it starts, so the
+/// test looks again until it is there, with no wait on a clock.
+fn cancel_worker_of(parent: u32) -> u32 {
+    within_budget(
+        "lusid to start the worker that writes its cancel",
+        move || {
+            loop {
+                let children = children_of(parent);
+                if let Some(pid) = children.into_iter().find(|pid| told(*pid, "--cancel-run")) {
+                    return pid;
+                }
+                std::thread::yield_now();
+            }
+        },
+    )
 }
 
 /// A preview changes nothing, and Ctrl-C stops it all the same: one key
