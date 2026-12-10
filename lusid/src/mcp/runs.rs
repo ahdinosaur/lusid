@@ -1217,7 +1217,7 @@ impl Events {
         let waits = self.at_the_password_s_ask.then(|| Waits {
             waits_for: "sudo-password",
             attach: crate::tui::attach_command(machine, &self.run),
-            within: lusid_apply_stdio::quiet_limit_words(),
+            within: lusid_apply_stdio::ask_limit_words(),
         });
         Ok(json!({
             "events": events,

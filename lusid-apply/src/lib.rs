@@ -866,11 +866,11 @@ fn format_needs_approval(
             .to_owned(),
         EpochAsk::Sudo => format!(
             "the run has a step that needs root, sudo asked for a password, and nobody gave it. \
-             A run waits {} at that ask for a person to give one at a terminal, from the ask and \
-             from the last word of a front end that showed it. Nothing was probed and nothing \
-             was changed. Run again and give the password within that time, on a terminal, or \
-             run on a machine whose sudo asks this user for none.",
-            lusid_apply_stdio::quiet_limit_words(),
+             A run waits {} at that ask for a person to give one at a terminal, counted from \
+             the ask. Nothing was probed and nothing was changed. Run again and give the \
+             password within that time, on a terminal, or run on a machine whose sudo asks \
+             this user for none.",
+            lusid_apply_stdio::ask_limit_words(),
         ),
     }
 }
@@ -2455,8 +2455,8 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 /// - Where nobody is there, the run waits for a person to attach with a
 ///   front end that answers, by its road: a run that nobody can type
 ///   into, as one under the plain log, `--json` or an MCP tool, has
-///   nobody there as it asks. Once nothing has named the ask for
-///   [`lusid_apply_stdio::QUIET_LIMIT`], the run ends as one that needs
+///   nobody there as it asks. Once the ask has stood for
+///   [`lusid_apply_stdio::ASK_LIMIT`], the run ends as one that needs
 ///   approval ([`ended_with_no_password`]).
 /// - In each of these the helper is given nothing, and `sudo` ends by
 ///   itself, having run nothing.
@@ -2558,7 +2558,7 @@ async fn authenticate(
 ///
 /// The run waited at the ask for as long as the listener let it stand
 /// ([`Answers::attend`](crate::answers::Answers::attend)): for
-/// [`lusid_apply_stdio::QUIET_LIMIT`], but where no person could come,
+/// [`lusid_apply_stdio::ASK_LIMIT`], but where no person could come,
 /// as to a run with no road. An ask nobody answered ends the run as one
 /// that needs approval, before its first probe, and the message says how
 /// long a run waits, never that this one did.
@@ -2580,9 +2580,9 @@ fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> 
         Some(Asked::Answered(Answered::NotAnAnswer | Answered::Yes) | Asked::Password(_)) => {
             aborted(AbortedBy::NotAnAnswer)
         }
-        Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => {
+        Some(Asked::Answered(Answered::Nobody | Answered::TimedOut)) => {
             info!(
-                waits = ?lusid_apply_stdio::QUIET_LIMIT,
+                waits = ?lusid_apply_stdio::ASK_LIMIT,
                 "stopped: sudo wants a password, and nobody gave it. A run waits that long at the ask for a person to attach"
             );
             ApplyError::NeedsApproval {
@@ -2762,9 +2762,11 @@ async fn drive(
                             by: AbortedBy::NotAnAnswer,
                         }
                     }
-                    // An ask whose front ends went quiet ends as one
+                    // An ask whose time ran out ends as one
                     // nobody was there for: the listener's log says which.
-                    Some(Asked::Answered(Answered::Nobody | Answered::Quiet)) => Input::Unanswered,
+                    Some(Asked::Answered(Answered::Nobody | Answered::TimedOut)) => {
+                        Input::Unanswered
+                    }
                 };
                 effects.extend(run.step(input));
             }
@@ -3845,10 +3847,10 @@ mod tests {
         assert_eq!(
             unanswered,
             "the run has a step that needs root, sudo asked for a password, and nobody gave it. \
-             A run waits 10 minutes at that ask for a person to give one at a terminal, from \
-             the ask and from the last word of a front end that showed it. Nothing was probed \
-             and nothing was changed. Run again and give the password within that time, on a \
-             terminal, or run on a machine whose sudo asks this user for none."
+             A run waits 10 minutes at that ask for a person to give one at a terminal, \
+             counted from the ask. Nothing was probed and nothing was changed. Run again and \
+             give the password within that time, on a terminal, or run on a machine whose sudo \
+             asks this user for none."
         );
         let refused = format_aborted(0, 3, AbortedAt::SudoAsk, AbortedBy::No, Again::Apply);
         assert_eq!(
@@ -3860,13 +3862,13 @@ mod tests {
 
     /// The listener lets the password's ask stand for as long as the run
     /// waits for a person, so an ask it gives back as unanswered, with no
-    /// door open or with one that stayed quiet, ends the run as one that
+    /// door open or with one that never answered, ends the run as one that
     /// needs approval, exit 4, at no epoch. A no, a line that is no
     /// answer, a cancel and a signal each end it as aborted.
     #[test]
     fn a_password_s_ask_the_run_waited_on_and_nobody_answered_ends_the_run_as_needing_approval_and_each_other_end_of_it_as_aborted()
      {
-        for unanswered in [Answered::Quiet, Answered::Nobody] {
+        for unanswered in [Answered::TimedOut, Answered::Nobody] {
             let asked = Asked::Answered(unanswered);
             let ended = ended_with_no_password(Some(&asked), 3, Again::Apply);
             let ending = error_ending(

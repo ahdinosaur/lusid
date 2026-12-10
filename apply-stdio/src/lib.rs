@@ -138,8 +138,9 @@ pub use unapproved::{Difference, Unapproved};
 /// than the one it states, and refuses it.
 ///
 /// Raise it too with a line back to the worker that a worker of the version
-/// before would misread, as it reads a [`Beat`] as a no. The version is the
-/// one word the two ends exchange before a front end writes anything: a
+/// before would misread, and with one that a worker of this version
+/// misreads from a front end of the version before, as a worker from 53 on
+/// reads a beat as a no. The version is the one word the two ends exchange before a front end writes anything: a
 /// front end refuses a stream of another version at its first line, and so
 /// writes no line its run cannot read.
 ///
@@ -157,7 +158,12 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 52 on a removal may say that it left its thing
 /// ([`RemovalCame::Left`]), and a preview sends such a removal too.
-pub const STREAM_VERSION: u32 = 52;
+///
+/// From 53 on an ask gives up [`ASK_LIMIT`] after it is written, whoever
+/// is watching, and no front end writes a line to keep it: the beat of
+/// the versions before, `{"token":"…","action":"here"}`, is no line of the
+/// wire, and a worker reads it as a no.
+pub const STREAM_VERSION: u32 = 53;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -191,6 +197,24 @@ impl Sequenced {
             seq,
             at: started::to_the_millisecond(now),
             event,
+        }
+    }
+
+    /// When the ask this line holds gives up, where it holds one
+    /// ([`AppUpdate::EpochReady`] or [`AppUpdate::SudoAsks`]):
+    /// [`ASK_LIMIT`] after the line was written, by the clock of the
+    /// worker's machine. The worker counts the same time on a clock that
+    /// does not jump, so this is when the ask gives up as near as the two
+    /// machines' clocks agree. That clock does not count the time the
+    /// worker's machine is suspended, so after such a sleep the ask stands
+    /// for that much longer than this says. `None` too for a line whose time is so
+    /// late that no time is ten minutes after it.
+    pub fn gives_up_at(&self) -> Option<Timestamp> {
+        match self.event {
+            AppUpdate::EpochReady { .. } | AppUpdate::SudoAsks { .. } => {
+                self.at.checked_add(ASK_LIMIT).ok()
+            }
+            _ => None,
         }
     }
 }
@@ -597,8 +621,7 @@ pub enum AppUpdate {
     ///
     /// It is answered by one [`SudoPassword`] line that holds `token`, or
     /// refused by an [`AskAnswer`] that holds it and says `abort`, which
-    /// ends the run as [`RunEnding::Aborted`] at [`AbortedAt::SudoAsk`]. A
-    /// front end that shows it says so with a [`Beat`], as at any ask.
+    /// ends the run as [`RunEnding::Aborted`] at [`AbortedAt::SudoAsk`].
     /// `--yes` answers it not: under it too the run reads the line. Where
     /// nobody is there to answer, the run ends as
     /// [`RunEnding::NeedsApproval`], with [`EpochAsk::Sudo`], before
@@ -980,76 +1003,29 @@ pub struct AskAnswer {
     pub action: AckAction,
 }
 
-/// The line by which a front end that shows an ask says that it is still
-/// there: a beat. On the wire:
-/// `{"token":"9f86d081884c7d659a2feaa0c55ad015","action":"here"}`.
-///
-/// It travels the way an answer does, and names its ask by the ask's token
-/// as an answer does, so only what has read the ask writes one. It
-/// approves nothing and refuses nothing: the ask stands as it stood. A
-/// front end writes one as it shows the ask and then every
-/// [`BEAT_INTERVAL`], until it answers or the run's stream ends, and the
-/// run gives up an ask no beat has named for [`QUIET_LIMIT`]
-/// ([`RunEnding::NeedsApproval`]). The worker drops a beat that holds
-/// another token than that of the ask it stands at, and one read while no
-/// ask stands.
-///
-/// A line with a key more than `token` and `action` is no beat, as it is
-/// no answer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Beat {
-    /// The `token` of the `EpochReady` its writer shows.
-    pub token: AskToken,
-    /// That its writer is here.
-    pub action: BeatAction,
-}
-
-/// The one thing a [`Beat`] says.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BeatAction {
-    /// The front end shows the ask, and has said nothing to it.
-    Here,
-}
-
-impl Beat {
-    /// The beat of a front end that shows the ask that holds `token`.
-    pub fn of(token: AskToken) -> Self {
-        Self {
-            token,
-            action: BeatAction::Here,
-        }
-    }
-}
-
-/// How long a front end that shows an ask lets pass between two beats.
-/// It is the interval of `lusid-ssh`'s keepalive.
-pub const BEAT_INTERVAL: Duration = Duration::from_secs(15);
-
-/// How long a run stands at an ask that no line has named: from when the
-/// ask was written, and from each [`Beat`] read that holds its token. Past
-/// it the ask has nobody to answer it, though a door is still open.
+/// How long a run stands at an ask: from when the ask was written, and
+/// from nothing else. Past it the ask has nobody to answer it, whoever
+/// shows it and whatever door is open, and the run ends as
+/// [`RunEnding::NeedsApproval`]. No line a front end writes lengthens it.
 ///
 /// It is also how long a run waits at the password's ask,
 /// [`AppUpdate::SudoAsks`], for a person to attach where nobody is there:
 /// that ask stands with every door closed, and one time serves both.
 ///
-/// Ten minutes is a chosen number, and no sum sets it. It is far
-/// past the minute after which `lusid-ssh` gives a quiet session up, so a
-/// `lusid` that still holds its session and shows the ask is never one
-/// its run has given up, and a front end that stops for a moment, as a
-/// laptop with its lid closed for a walk to another room, keeps its ask.
-/// It is short beside the hours a server's own settings hold a connection
-/// that was cut.
-pub const QUIET_LIMIT: Duration = Duration::from_secs(600);
+/// Ten minutes is the operator's number, and no sum sets it. A run holds
+/// its machine's one apply while it stands at an ask, so the time bounds
+/// how long a screen left open at a question can refuse the next apply.
+/// No question of a run shows a whole change set, which a person reads
+/// before the run that applies it begins, so ten minutes is to read one
+/// epoch's changes or to type a password.
+pub const ASK_LIMIT: Duration = Duration::from_secs(600);
 
-/// [`QUIET_LIMIT`] as a person reads it: `10 minutes`. The one place its
+/// [`ASK_LIMIT`] as a person reads it: `10 minutes`. The one place its
 /// words are made, for an ending's message and for a front end that says
 /// how long a run waits.
-pub fn quiet_limit_words() -> String {
-    const { assert!(QUIET_LIMIT.as_secs().is_multiple_of(60)) };
-    format!("{} minutes", QUIET_LIMIT.as_secs() / 60)
+pub fn ask_limit_words() -> String {
+    const { assert!(ASK_LIMIT.as_secs().is_multiple_of(60)) };
+    format!("{} minutes", ASK_LIMIT.as_secs() / 60)
 }
 
 /// The line that asks a run to stop: a cancel. On the wire:
@@ -1078,7 +1054,7 @@ impl CancelRun {
 }
 
 /// The most bytes a line back to the worker holds, its newline among them:
-/// an answer, a beat, a cancel or a password's line. A write of no more
+/// an answer, a cancel or a password's line. A write of no more
 /// reaches the run's road whole (`PIPE_BUF`, pipe(7)), and the worker reads
 /// a longer line as no answer, by either door.
 pub const LINE_MAX: usize = 4096;
@@ -1741,7 +1717,7 @@ impl EpochAsk {
             EpochAsk::Sudo => format!(
                 "sudo asked for a password, and nobody gave it: a run waits {} at that ask for a \
                  person to attach",
-                quiet_limit_words()
+                ask_limit_words()
             ),
         }
     }
@@ -4224,7 +4200,7 @@ mod tests {
     #[test]
     fn a_view_fed_a_removal_holds_what_an_apply_removes_and_what_came_of_each_beside_the_tree_and_the_stream_s_version_rose()
      {
-        assert_eq!(STREAM_VERSION, 52);
+        assert_eq!(STREAM_VERSION, 53);
         let motd = UnnamedKey {
             key: key("/etc/motd"),
             paths: vec!["web/motd".parse().unwrap()],
@@ -5592,40 +5568,40 @@ mod tests {
         }
     }
 
-    /// A beat's line holds the token of the ask its writer shows and the
-    /// word `here`, each once, and no key more. It reads as no answer and
-    /// as no cancel, and neither reads as a beat: the worker tells the
-    /// three apart by their text.
+    /// The line a front end of a version before 53 wrote to keep an ask,
+    /// its beat, is no line of the wire: it reads as no answer, so a
+    /// worker takes it as a no, and as no cancel.
     #[test]
-    fn a_beat_s_line_holds_the_token_of_the_ask_it_names_and_is_no_answer_and_no_cancel() {
-        let token = AskToken::of([0x3c; AskToken::BYTES]);
-        let beat = Beat::of(token);
-        let line = serde_json::to_string(&beat).unwrap();
+    fn the_beat_of_an_older_front_end_is_no_answer_and_no_cancel() {
+        let beat = r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here"}"#;
+        assert!(serde_json::from_str::<AskAnswer>(beat).is_err());
+        assert!(serde_json::from_str::<CancelRun>(beat).is_err());
+        assert!(serde_json::from_str::<SudoPassword>(beat).is_err());
+    }
+
+    /// An ask's line says when the ask gives up, ten minutes after it was
+    /// written, and a line that holds no ask says nothing.
+    #[test]
+    fn an_ask_s_line_gives_up_ten_minutes_after_it_was_written_and_no_other_line_does() {
+        let written: Timestamp = "2026-12-06T02:36:43Z".parse().unwrap();
+        let asks = AppUpdate::SudoAsks {
+            token: AskToken::of([0x3c; AskToken::BYTES]),
+            prompt: "[sudo] password for me:".to_owned(),
+            after_wrong_password: false,
+        };
         assert_eq!(
-            line,
-            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here"}"#
+            Sequenced::at(3, written, asks).gives_up_at(),
+            Some("2026-12-06T02:46:43Z".parse().unwrap())
         );
-        assert_eq!(serde_json::from_str::<Beat>(&line).unwrap(), beat);
-        assert!(serde_json::from_str::<AskAnswer>(&line).is_err());
-        assert!(serde_json::from_str::<CancelRun>(&line).is_err());
-        for no_beat in [
-            r#"{"action":"here"}"#,
-            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c"}"#,
-            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"apply"}"#,
-            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"cancel"}"#,
-            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here","x":1}"#,
-            r#"{"token":"3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c","action":"here","action":"here"}"#,
-            CancelRun::LINE,
-        ] {
-            assert!(serde_json::from_str::<Beat>(no_beat).is_err(), "{no_beat}");
-        }
+        let no_ask = Sequenced::at(3, written, AppUpdate::ResourcesStart {});
+        assert_eq!(no_ask.gives_up_at(), None);
     }
 
     /// A password's line names its ask as an answer does, and is told from
     /// every other line back by its text. The password is in the line a
     /// front end writes and in nothing a `Debug` prints.
     #[test]
-    fn a_password_s_line_holds_the_token_of_its_ask_and_the_password_and_is_no_answer_no_beat_and_no_cancel()
+    fn a_password_s_line_holds_the_token_of_its_ask_and_the_password_and_is_no_answer_and_no_cancel()
      {
         use secrecy::ExposeSecret;
 
@@ -5640,7 +5616,6 @@ mod tests {
         assert_eq!(read.password.expose_secret(), "hunter2 \"quoted\"");
         assert!(!format!("{read:?}").contains("hunter2"), "{read:?}");
         assert!(serde_json::from_str::<AskAnswer>(&line).is_err());
-        assert!(serde_json::from_str::<Beat>(&line).is_err());
         assert!(serde_json::from_str::<CancelRun>(&line).is_err());
         for no_password in [
             r#"{"action":"password","password":"x"}"#,

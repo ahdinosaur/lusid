@@ -74,15 +74,14 @@ use std::io::{IsTerminal, Write};
 use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use lusid_apply_stdio::{
-    AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
-    AtomAnswer, BEAT_INTERVAL, Beat, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary,
-    FiredHandler, LINE_MAX, LeafState, OperationView, OutputStream, Phase, RemovedChange,
-    ResourcesNode, RunEnding, RunError, RunErrorKind, RunKind, StreamError, StreamReader,
-    SudoPassword, Unapproved,
+    ASK_LIMIT, AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
+    AtomAnswer, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LINE_MAX,
+    LeafState, OperationView, OutputStream, Phase, RemovedChange, ResourcesNode, RunEnding,
+    RunError, RunErrorKind, RunKind, StreamError, StreamReader, SudoPassword, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -103,7 +102,6 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     sync::mpsc::{UnboundedReceiver, unbounded_channel},
 };
-use tracing::debug;
 
 use crate::AppError;
 use crate::leave::TERMINAL_TAKEN;
@@ -253,9 +251,9 @@ pub struct Screen {
     /// stop. `None` on the screen of a run `lusid` started.
     cancel: Option<Canceler>,
 
-    /// What times the beats the screen writes while it shows an ask of
-    /// its run. A test puts one it drives in its place.
-    clock: BeatClock,
+    /// What the time an ask of its run has left is read off, while the
+    /// screen shows the ask. A test puts one it drives in its place.
+    clock: AskClock,
 }
 
 /// Tells one run to stop, each time it is called:
@@ -281,7 +279,7 @@ impl Screen {
             app: TuiApp::new(String::new()),
             keys: None,
             cancel: None,
-            clock: BeatClock::live(),
+            clock: AskClock::Live,
         }
     }
 
@@ -534,22 +532,19 @@ where
     tokio::pin!(wait);
 
     loop {
-        // The beats come from this loop and no task of their own, so a
-        // screen that hangs writes none. An ask's first is written ahead
-        // of the draw that shows the ask.
-        if let Some(beat) = app.beat_due(clock.now()) {
-            write_beat(&mut stdin, &beat).await;
-        }
-        let next_beat = app.next_beat();
+        // The screen writes its run nothing while it shows an ask: the
+        // ask gives up by the run's own clock, and the screen only says
+        // how long that is.
+        app.now = Some(clock.now());
         terminal.draw(|frame| draw_ui(frame, app, outcome.as_ref()))?;
 
         // unbiased: each arm folds what it read into the screen, or only
-        // turns the loop for a beat that is due, and the screen is drawn
-        // and the beat written before the next read, so no order among
+        // turns the loop so the time an ask has left is drawn again, and
+        // the screen is drawn before the next read, so no order among
         // them shows.
         tokio::select! {
-            // Turns the loop, which writes the beat that is due.
-            () = clock.until(next_beat.unwrap_or_default()), if next_beat.is_some() => {}
+            // Turns the loop, which draws the time the ask has left.
+            () = clock.tick(), if app.ask_left().is_some() => {}
 
             result = &mut wait, if outcome.is_none() => {
                 let result = result.map_err(Into::into);
@@ -683,40 +678,37 @@ where
     Ok(())
 }
 
-/// The clock a screen times its beats by: how long it has run, and a wait
-/// until it reads a time. It has two arms, chosen as it is made: the
-/// process's own, and one a test drives.
-enum BeatClock {
-    /// tokio's clock, counted from when the screen was made.
-    Live(tokio::time::Instant),
+/// The clock a screen reads the time an ask has left off: the time of
+/// day, which an ask's line in the stream holds too, and a wait until it
+/// reads another. It has two arms, chosen as it is made: the machine's
+/// own, and one a test drives.
+enum AskClock {
+    /// The machine's clock, read again each second.
+    Live,
 
     /// A clock that reads what its other end last set it to.
     #[cfg(test)]
-    Driven(tokio::sync::watch::Receiver<Duration>),
+    Driven(tokio::sync::watch::Receiver<SystemTime>),
 }
 
-impl BeatClock {
-    fn live() -> Self {
-        Self::Live(tokio::time::Instant::now())
-    }
-
-    /// How long the clock has run.
-    fn now(&self) -> Duration {
+impl AskClock {
+    /// What the clock reads.
+    fn now(&self) -> SystemTime {
         match self {
-            Self::Live(started) => started.elapsed(),
+            Self::Live => SystemTime::now(),
             #[cfg(test)]
             Self::Driven(reads) => *reads.borrow(),
         }
     }
 
-    /// Wait until the clock reads `at` or later.
-    async fn until(&mut self, at: Duration) {
+    /// Wait until the clock reads another time than it last read.
+    async fn tick(&mut self) {
         match self {
-            Self::Live(started) => tokio::time::sleep_until(*started + at).await,
+            Self::Live => tokio::time::sleep(Duration::from_secs(1)).await,
             #[cfg(test)]
             Self::Driven(reads) => {
                 // A clock whose other end has gone reads the same for good.
-                if reads.wait_for(|now| *now >= at).await.is_err() {
+                if reads.changed().await.is_err() {
                     std::future::pending::<()>().await;
                 }
             }
@@ -724,27 +716,16 @@ impl BeatClock {
     }
 }
 
-/// Write `beat` as one JSON line on `stdin`, where [`write_answer`]
-/// writes, and flush: how this screen says that it still shows an ask.
-///
-/// A beat that cannot be written ends nothing. A run's worker can close
-/// its stdin a moment before this screen reads the stream's end, and a
-/// run that is given no beat gives the ask up by itself. So the failure is
-/// logged where it draws nothing over the screen, and an answer that
-/// cannot be written is still the screen's error.
-async fn write_beat<W>(stdin: &mut W, beat: &Beat)
-where
-    W: AsyncWrite + Unpin,
-{
-    let written = async {
-        let mut bytes = serde_json::to_vec(beat)?;
-        bytes.push(b'\n');
-        stdin.write_all(&bytes).await?;
-        stdin.flush().await
-    };
-    if let Err(error) = written.await {
-        debug!(%error, "a beat could not be written on the worker's stdin, so the run is not told that this screen still shows its ask");
-    }
+/// The line a screen shows beside an ask that has `left` before its run
+/// gives it up, with the seconds rounded up: `10m 00s` as it is asked.
+fn gives_up_line(left: Duration) -> Line<'static> {
+    let secs = left.as_secs() + u64::from(left.subsec_nanos() > 0);
+    let words = format!(
+        "unanswered, this question gives up in {}m {:02}s",
+        secs / 60,
+        secs % 60
+    );
+    Line::styled(words, Style::default().fg(Color::DarkGray))
 }
 
 struct TerminalSession {
@@ -1243,9 +1224,13 @@ struct TuiApp {
     /// - `None` on every other screen.
     kept_password: Option<Hidden>,
 
-    /// The ask this screen last wrote a beat for, by its token, and what
-    /// its clock read then. `None` until it has written one.
-    last_beat: Option<(AskToken, Duration)>,
+    /// The ask this screen last read from the stream, by its token, and
+    /// when its run gives it up ([`Sequenced::gives_up_at`]).
+    ask_gives_up: Option<(AskToken, SystemTime)>,
+
+    /// What the screen's clock read as its loop last turned. `None` on a
+    /// screen no loop has drawn.
+    now: Option<SystemTime>,
 
     /// `?` toggles a modal help overlay listing every key binding. While on,
     /// the page's per-key handler is bypassed (except for the confirm-prompt
@@ -1328,7 +1313,8 @@ impl TuiApp {
             sudo_box: None,
             pending_password: None,
             kept_password: None,
-            last_beat: None,
+            ask_gives_up: None,
+            now: None,
             show_help: false,
             follow: false,
             pending_epoch: None,
@@ -1465,20 +1451,17 @@ impl TuiApp {
         };
     }
 
-    /// The beat this screen owes its run as its clock reads `now`, which
-    /// the caller writes: one as it shows an ask, and one at each
-    /// [`BEAT_INTERVAL`] after for as long as it shows it. The beat holds
-    /// the token of the ask on screen, which this screen read from the
-    /// stream. `None` while it shows no ask of a run, so nothing is said
-    /// between asks, to a run it has answered or once the stream has
-    /// ended.
-    fn beat_due(&mut self, now: Duration) -> Option<Beat> {
-        let token = self.shown_ask()?.clone();
-        if self.next_beat().is_some_and(|next| now < next) {
-            return None;
-        }
-        self.last_beat = Some((token.clone(), now));
-        Some(Beat::of(token))
+    /// How long the ask this screen shows has before its run gives it
+    /// up, as the screen's clock last read: [`ASK_LIMIT`] from when the
+    /// ask was written, whoever is watching. `None` while it shows no ask
+    /// of a run. The ask's line holds the time of the run's machine, so
+    /// this is right as near as the two machines' clocks agree, on a
+    /// screen that came back to the ask as on the one that started it.
+    fn ask_left(&self) -> Option<Duration> {
+        let (token, gives_up) = self.ask_gives_up.as_ref()?;
+        let shown = self.shown_ask()? == token;
+        let left = gives_up.duration_since(self.now?).unwrap_or_default();
+        shown.then(|| left.min(ASK_LIMIT))
     }
 
     /// The token of the ask of its run this screen shows: the password's,
@@ -1486,15 +1469,6 @@ impl TuiApp {
     fn shown_ask(&self) -> Option<&AskToken> {
         let password = self.sudo_box.as_ref().map(|sudo_box| &sudo_box.token);
         password.or(self.pending_epoch.as_ref().map(|(_, token, _)| token))
-    }
-
-    /// What the clock reads when this screen next owes a beat for the ask
-    /// it shows. `None` where it shows no ask, or has written no beat for
-    /// the one it shows, which [`TuiApp::beat_due`] then owes at once.
-    fn next_beat(&self) -> Option<Duration> {
-        let token = self.shown_ask()?;
-        let (of, at) = self.last_beat.as_ref()?;
-        (of == token).then(|| *at + BEAT_INTERVAL)
     }
 
     /// Whether the worker that reads a record for this screen failed, and
@@ -1511,6 +1485,13 @@ impl TuiApp {
         if let Some(sequenced) = self.reader.read(line.as_bytes())? {
             if let AppUpdate::RunEnded(_) = sequenced.event {
                 self.ended_at = Some(format!("{:.0}", sequenced.at));
+            }
+            if let AppUpdate::EpochReady { token, .. } | AppUpdate::SudoAsks { token, .. } =
+                &sequenced.event
+            {
+                let gives_up = sequenced.gives_up_at();
+                let gives_up = gives_up.and_then(|at| SystemTime::try_from(at).ok());
+                self.ask_gives_up = gives_up.map(|at| (token.clone(), at));
             }
             self.apply_update(sequenced.event)?;
         }
@@ -2557,18 +2538,28 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         _ => None,
     };
     let stop = Stop::of(view.ending.as_ref());
+    // An ask's pane opens with the time the ask has left, so that line
+    // is never the one a long ask is cut of.
+    let left = app.ask_left().map(gives_up_line);
+    let under_the_time_left = |mut text: Text<'static>| {
+        text.lines.splice(0..0, left.clone());
+        text
+    };
     let sudo_box = app.sudo_box.as_ref();
     let sudo_box = sudo_box.map(|sudo_box| sudo_box.text(app.asks_to_apply));
     let pane = match (stop, app.pending_epoch.as_ref(), not_sent) {
-        _ if sudo_box.is_some() => sudo_box.map(|text| (SUDO_BOX_TITLE, text, half)),
+        _ if sudo_box.is_some() => {
+            sudo_box.map(|text| (SUDO_BOX_TITLE, under_the_time_left(text), half))
+        }
         _ if app.asks_to_cancel() => Some(("tell this run to stop?", cancel_text(), half)),
         (Some(stop), _, _) => {
             let text = stop.text(total, inner_width, half.saturating_sub(2));
             Some((stop.title(), text, half))
         }
         (None, Some((epoch, _, summary)), _) => {
-            let text = ask_text(*epoch, summary, total, inner_width, half.saturating_sub(2));
-            Some((ask_title(summary), text, half))
+            let most = half.saturating_sub(2 + usize::from(left.is_some()));
+            let text = ask_text(*epoch, summary, total, inner_width, most);
+            Some((ask_title(summary), under_the_time_left(text), half))
         }
         (None, None, Some(why)) => Some((CANCEL_NOT_SENT, Text::from(why.clone()), half)),
         (None, None, None) => view.change_set.as_ref().map(|change_set| {
@@ -9373,8 +9364,16 @@ mod tests {
     // A preview
     // ------------------------------------------------------------------
 
+    /// When each line of [`stream_of`] was written.
+    const STREAM_WRITTEN: &str = "2026-12-06T02:36:43Z";
+
+    /// [`STREAM_WRITTEN`], as a screen's clock reads it.
+    fn stream_written() -> SystemTime {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_524_603)
+    }
+
     /// The lines of a worker's stream that holds `events` after its
-    /// version, each in its envelope.
+    /// version, each in its envelope, written at [`STREAM_WRITTEN`].
     fn stream_of(events: Vec<AppUpdate>) -> Vec<String> {
         let version = AppUpdate::StreamVersion {
             version: STREAM_VERSION,
@@ -9383,7 +9382,7 @@ mod tests {
             .chain(events)
             .enumerate()
             .map(|(seq, event)| {
-                let at = "2026-12-06T02:36:43Z".parse().unwrap();
+                let at = STREAM_WRITTEN.parse().unwrap();
                 serde_json::to_string(&Sequenced::at(seq as u64, at, event))
                     .expect("a line of the stream is JSON")
             })
@@ -12218,15 +12217,16 @@ mod tests {
         /// Whether [`show_on`] has returned.
         returned: Arc<AtomicBool>,
 
-        /// The clock the screen times its beats by, which reads nothing
-        /// until the test sets it.
-        clock: watch::Sender<Duration>,
+        /// The clock the screen reads the time an ask has left off,
+        /// which reads [`stream_written`] until the test sets it.
+        clock: watch::Sender<SystemTime>,
     }
 
     impl Hands {
-        /// Set the screen's clock to `at`, which is no earlier than it
-        /// reads.
+        /// Set the screen's clock to `at` past [`stream_written`], which
+        /// is no earlier than it reads.
         fn advance_to(&self, at: Duration) {
+            let at = stream_written() + at;
             assert!(at >= *self.clock.borrow(), "a clock only goes forward");
             self.clock.send_replace(at);
         }
@@ -12342,7 +12342,7 @@ mod tests {
     }
 
     /// As [`shown`], with the worker's stdin the test's own: `stdin` is
-    /// what the screen writes its answers and its beats on, and is dropped
+    /// what the screen writes its answers on, and is dropped
     /// as the screen is left.
     async fn shown_writing_on<Stdin, Script>(
         mut stdin: Stdin,
@@ -12358,8 +12358,8 @@ mod tests {
         let (ends, ended) = oneshot::channel();
         let (seen, sees) = watch::channel(Seen::default());
         let returned = Arc::new(AtomicBool::new(false));
-        let (clock, reads) = watch::channel(Duration::ZERO);
-        screen.clock = BeatClock::Driven(reads);
+        let (clock, reads) = watch::channel(stream_written());
+        screen.clock = AskClock::Driven(reads);
         let mut hands = Hands {
             keys,
             stdout: Some(stdout),
@@ -12723,8 +12723,7 @@ mod tests {
                 action,
             };
             let line = serde_json::to_string(&answer).unwrap();
-            // Ahead of it, the beat the screen wrote as it showed the ask.
-            assert_eq!(stdin, format!("{}{line}\n", beat_line(1)));
+            assert_eq!(stdin, format!("{line}\n"));
         }
     }
 
@@ -12795,11 +12794,7 @@ mod tests {
         })
         .await;
         assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
-        // The beat the screen wrote as it showed the ask, then one line.
-        assert_eq!(
-            stdin,
-            format!("{}{}", beat_line(7), password_line(7, TYPED))
-        );
+        assert_eq!(stdin, password_line(7, TYPED), "one line");
         assert!(screen.app.kept_password.is_none(), "this screen keeps none");
         for typed in TYPED.chars() {
             assert!(!screen.app.stderr_buffer.contains(typed), "the stderr page");
@@ -12861,7 +12856,7 @@ mod tests {
                 action: AckAction::Abort,
             };
             let line = serde_json::to_string(&refusal).unwrap();
-            assert_eq!(stdin, format!("{}{line}\n", beat_line(7)));
+            assert_eq!(stdin, format!("{line}\n"));
         }
     }
 
@@ -12897,13 +12892,7 @@ mod tests {
         assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
         assert_eq!(
             stdin,
-            [
-                beat_line(7),
-                password_line(7, "wrong"),
-                beat_line(8),
-                password_line(8, TYPED)
-            ]
-            .concat()
+            [password_line(7, "wrong"), password_line(8, TYPED)].concat()
         );
     }
 
@@ -13126,8 +13115,8 @@ mod tests {
 
     /// One typing serves a preview and its apply: the apply's screen
     /// answers the apply's ask itself, with what was typed in the
-    /// preview's box. A box writes a beat as it is shown, and the apply's
-    /// stdin holds none: no second box was up.
+    /// preview's box. The apply's stdin holds that one line, and no second
+    /// box was up.
     #[tokio::test]
     async fn apply_on_a_terminal_answers_the_apply_s_ask_for_the_password_with_what_was_typed_at_the_preview_s_and_shows_no_second_box()
      {
@@ -13144,13 +13133,7 @@ mod tests {
             }
         })
         .await;
-        assert_eq!(
-            written,
-            [
-                format!("{}{}", beat_line(7), password_line(7, TYPED)),
-                password_line(9, TYPED),
-            ]
-        );
+        assert_eq!(written, [password_line(7, TYPED), password_line(9, TYPED),]);
     }
 
     /// A preview with no privileged probe asks nothing, so nothing is
@@ -13171,13 +13154,7 @@ mod tests {
             }
         })
         .await;
-        assert_eq!(
-            written,
-            [
-                String::new(),
-                format!("{}{}", beat_line(9), password_line(9, TYPED)),
-            ]
-        );
+        assert_eq!(written, [String::new(), password_line(9, TYPED),]);
     }
 
     /// Where what was typed at the preview is wrong for the apply, the
@@ -13201,22 +13178,10 @@ mod tests {
         assert_eq!(
             written,
             [
-                format!("{}{}", beat_line(7), password_line(7, "stale")),
-                [
-                    password_line(9, "stale"),
-                    beat_line(10),
-                    password_line(10, TYPED)
-                ]
-                .concat(),
+                password_line(7, "stale"),
+                [password_line(9, "stale"), password_line(10, TYPED)].concat(),
             ]
         );
-    }
-
-    /// The beat of a screen that shows the ask [`token_of`] `byte`, as it
-    /// is written.
-    fn beat_line(byte: u8) -> String {
-        let beat = serde_json::to_string(&Beat::of(token_of(byte))).unwrap();
-        format!("{beat}\n")
     }
 
     /// The stream of a run of [`web_apply_begins`] as far as its ask
@@ -13232,120 +13197,119 @@ mod tests {
         stream_of(events)
     }
 
-    /// What a screen owes its run is worked out from the ask it shows and
-    /// the time alone: a beat as the ask is shown, one at each interval
-    /// after, and none once the ask is answered or has gone with the
-    /// stream. An ask that follows gets its own first beat at once.
-    #[test]
-    fn a_screen_owes_a_beat_as_it_shows_an_ask_and_at_each_interval_after_and_none_once_it_shows_none()
-     {
-        let short = BEAT_INTERVAL - Duration::from_millis(1);
-        let start = Duration::from_secs(7);
-        let mut app = TuiApp::new("test".into());
-        assert_eq!(app.beat_due(start), None, "no ask is shown");
-        assert_eq!(app.next_beat(), None);
-
-        app.pending_epoch = Some((1, token_of(1), summary_of(1)));
-        assert_eq!(app.next_beat(), None, "the first is owed at once");
-        assert_eq!(app.beat_due(start), Some(Beat::of(token_of(1))));
-        assert_eq!(app.next_beat(), Some(start + BEAT_INTERVAL));
-        assert_eq!(app.beat_due(start + short), None);
-        let second = start + BEAT_INTERVAL;
-        assert_eq!(app.beat_due(second), Some(Beat::of(token_of(1))));
-        assert_eq!(app.beat_due(second + short), None);
-
-        // Answered: the ask is taken off the screen with the key.
-        app.handle_event(key_event(KeyCode::Char('y'))).unwrap();
-        assert!(app.pending_answer.is_some());
-        assert_eq!(app.beat_due(second + BEAT_INTERVAL * 4), None);
-        assert_eq!(app.next_beat(), None);
-
-        // The next ask is another, and waits on no interval of the last.
-        app.pending_epoch = Some((2, token_of(2), summary_of(1)));
-        let third = second + BEAT_INTERVAL * 4;
-        assert_eq!(app.beat_due(third), Some(Beat::of(token_of(2))));
-
-        app.end_stream()
-            .expect_err("the stream ended with no final event");
-        assert_eq!(app.beat_due(third + BEAT_INTERVAL * 4), None);
-        assert_eq!(app.next_beat(), None);
-    }
-
-    /// The loop itself, on the screen of a run `lusid` started and on
-    /// that of one it came back to, with a clock the test drives. Each
-    /// beat after the first is written once the clock reads its interval,
-    /// with the loop made to turn a millisecond short of it first. That
-    /// none is written sooner is held by the test of `beat_due` above.
-    /// After the yes the clock is set four intervals on and the loop is
-    /// made to turn, and nothing more is written.
+    /// A screen that shows an ask writes its run nothing until the
+    /// operator answers, however long that is, on the screen of a run
+    /// `lusid` started and on that of one it came back to: the clock is
+    /// set minutes on and the loop made to turn, and the one line the
+    /// worker's stdin holds at the end is the yes.
     #[tokio::test]
-    async fn the_screen_writes_a_beat_as_it_shows_an_ask_and_at_each_interval_after_and_none_once_it_has_answered()
-     {
+    async fn a_front_end_sends_nothing_between_a_question_and_its_answer() {
         for mut screen in [Screen::new(), came_back()] {
-            let (stdin, written) = tokio::io::duplex(1 << 16);
-            let mut written = BufReader::new(written).lines();
-            let left = shown_writing_on(stdin, &mut screen, async |hands| {
+            let (left, stdin) = shown(&mut screen, async |hands| {
                 hands.writes(&web_asks()).await;
-                let mut lines = Vec::new();
-                lines.push(written.next_line().await.unwrap());
-                for nth in 1..3 {
-                    hands.advance_to(BEAT_INTERVAL * nth - Duration::from_millis(1));
-                    // Short of the interval the loop turns, and writes
-                    // nothing.
+                hands.sees("apply this epoch?").await;
+                for minute in 1..=9 {
+                    hands.advance_to(Duration::from_secs(60 * minute));
+                    hands
+                        .sees(&format!("gives up in {}m 00s", 10 - minute))
+                        .await;
                     hands.turns_the_loop().await;
-                    hands.advance_to(BEAT_INTERVAL * nth);
-                    lines.push(written.next_line().await.unwrap());
                 }
                 hands.press(KeyCode::Char('y'));
-                lines.push(written.next_line().await.unwrap());
-                let beat = Some(beat_line(1).trim_end().to_owned());
-                let yes = AskAnswer {
-                    token: token_of(1),
-                    action: AckAction::Apply,
-                };
-                let yes = Some(serde_json::to_string(&yes).unwrap());
-                assert_eq!(lines, [beat.clone(), beat.clone(), beat, yes]);
-
-                hands.advance_to(BEAT_INTERVAL * 6);
-                hands.stream_ends();
-                hands.sees(STREAM_ENDED).await;
+                hands.sees_no_more("apply this epoch?").await;
                 hands.press(KeyCode::Char('q'));
             })
             .await;
             assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
-            assert_eq!(written.next_line().await.unwrap(), None);
+            let yes = AskAnswer {
+                token: token_of(1),
+                action: AckAction::Apply,
+            };
+            let yes = serde_json::to_string(&yes).unwrap();
+            assert_eq!(stdin, format!("{yes}\n"));
         }
     }
 
-    /// The stream that showed the ask ends, as where the session to the
-    /// run's machine is given up: the screen no longer knows whether the
-    /// ask stands, and says no more that it shows it.
+    /// The screen shows the time an ask has left beside it, an epoch's
+    /// and the password's alike: ten minutes from when the ask's line was
+    /// written, counted down as the screen's clock goes, and nothing once
+    /// they have passed but that it gives up now. A screen that comes to
+    /// the ask four minutes after it was written shows the six that are
+    /// left. The line goes with the ask.
     #[tokio::test]
-    async fn the_screen_writes_no_beat_once_the_stream_has_ended() {
-        let mut screen = Screen::new();
-        let (left, stdin) = shown(&mut screen, async |hands| {
-            hands.writes(&web_asks()).await;
-            hands.sees("apply this epoch?").await;
-            hands.stream_ends();
-            hands.sees(STREAM_ENDED).await;
-            hands.advance_to(BEAT_INTERVAL * 4);
-            // The loop turns once more, past the intervals.
-            hands.worker_ends(Err(WorkerFailure::NoStatus.into()));
-            hands.sees(SESSION_CLOSED).await;
-            hands.press(KeyCode::Char('q'));
-        })
-        .await;
-        assert!(
-            matches!(left, Err(TuiError::Worker(WorkerFailure::NoStatus))),
-            "{left:?}"
-        );
-        assert_eq!(stdin, beat_line(1), "the one beat, as the ask was shown");
+    async fn the_screen_shows_the_time_a_question_has_left() {
+        let password_s = {
+            let mut events = run_begins(RunKind::Apply, web_selection(), web_tree(), WEB_EPOCHS);
+            events.push(sudo_asks(7, false));
+            stream_of(events)
+        };
+        for (lines, ask) in [
+            (web_asks(), "apply this epoch?"),
+            (password_s, SUDO_BOX_TITLE),
+        ] {
+            let mut screen = Screen::new();
+            let (left, _) = shown(&mut screen, async |hands| {
+                hands.writes(&lines).await;
+                let seen = hands.sees("gives up in 10m 00s").await;
+                assert!(seen.text.contains(ask), "{}", seen.text);
+                hands.advance_to(Duration::from_secs(1));
+                hands.sees("gives up in 9m 59s").await;
+                hands.advance_to(ASK_LIMIT - Duration::from_millis(1));
+                hands.sees("gives up in 0m 01s").await;
+                hands.advance_to(ASK_LIMIT * 2);
+                hands.sees("gives up in 0m 00s").await;
+                hands.stream_ends();
+                hands.sees_no_more("gives up in").await;
+                hands.press(KeyCode::Char('q'));
+            })
+            .await;
+            left.expect_err("the stream had no final event");
+
+            let mut back = came_back();
+            shown(&mut back, async |hands| {
+                hands.advance_to(Duration::from_secs(240));
+                hands.writes(&lines).await;
+                let seen = hands.sees("gives up in 6m 00s").await;
+                assert!(seen.text.contains(ask), "{}", seen.text);
+                // A `q` would be typed into the password's box.
+                hands.stream_ends();
+                hands.sees_no_more("gives up in").await;
+                hands.press(KeyCode::Char('q'));
+            })
+            .await
+            .0
+            .expect_err("the stream had no final event");
+        }
+    }
+
+    /// A screen that shows no ask shows no time: before any ask, once the
+    /// ask it read is answered, and for an ask folded with no line of the
+    /// stream, whose time is unknown.
+    #[test]
+    fn a_screen_that_shows_no_ask_of_the_stream_shows_no_time_left() {
+        let mut app = TuiApp::new("test".into());
+        app.now = Some(stream_written());
+        assert_eq!(app.ask_left(), None, "no ask is shown");
+
+        let mut folded = TuiApp::new("test".into());
+        folded.now = Some(stream_written());
+        folded.pending_epoch = Some((1, token_of(1), summary_of(1)));
+        assert_eq!(folded.ask_left(), None, "no line of the stream held it");
+
+        for line in web_asks() {
+            app.read_line(&line).unwrap();
+        }
+        assert_eq!(app.ask_left(), Some(ASK_LIMIT));
+
+        app.handle_event(key_event(KeyCode::Char('y'))).unwrap();
+        assert!(app.pending_answer.is_some());
+        assert_eq!(app.ask_left(), None, "answered");
     }
 
     /// A front end of one build answers no run of another: the screen
     /// refuses the stream at its first line, before it shows the ask the
-    /// stream goes on to hold, so it writes no beat a worker of that
-    /// version would misread, and no answer.
+    /// stream goes on to hold, so it writes no line a worker of that
+    /// version would misread.
     #[tokio::test]
     async fn a_screen_over_a_stream_of_another_version_writes_nothing_on_its_stdin() {
         for other in [STREAM_VERSION - 1, STREAM_VERSION + 1] {
@@ -13395,13 +13359,10 @@ mod tests {
         }
     }
 
-    /// The beat is written before the ask is drawn, so a screen that
-    /// shows the ask has outlived a beat it could not write. An answer
-    /// that cannot be written is the screen's error still: the operator
-    /// said yes, and the run was not told.
+    /// An answer that cannot be written is the screen's error: the
+    /// operator said yes, and the run was not told.
     #[tokio::test]
-    async fn a_beat_the_screen_cannot_write_ends_nothing_and_an_answer_it_cannot_write_is_its_error()
-     {
+    async fn an_answer_the_screen_cannot_write_is_its_error() {
         let mut screen = Screen::new();
         let left = shown_writing_on(Closed, &mut screen, async |hands| {
             hands.writes(&web_asks()).await;
@@ -13447,11 +13408,7 @@ mod tests {
             matches!(left, Err(TuiError::Worker(WorkerFailure::NoStatus))),
             "{left:?}"
         );
-        assert_eq!(
-            stdin,
-            beat_line(1),
-            "the beat as the ask was shown, and no answer"
-        );
+        assert_eq!(stdin, "", "no answer");
         let [ended, closed] = &drawn[..] else {
             panic!("two draws: {drawn:?}");
         };
@@ -13680,12 +13637,7 @@ mod tests {
             }
             shows("apply this epoch?").await;
             keys.send(key_event(KeyCode::Char('y'))).unwrap();
-            // The beat it wrote as it showed the ask went the same way,
-            // ahead of the answer.
             let mut answered = BufReader::new(answered);
-            let mut beat = String::new();
-            answered.read_line(&mut beat).await.unwrap();
-            assert_eq!(beat, beat_line(1));
             let mut answer = String::new();
             answered.read_line(&mut answer).await.unwrap();
 

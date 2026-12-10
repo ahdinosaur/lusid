@@ -1662,38 +1662,23 @@ fn a_cancel_and_a_signal_each_end_a_run_that_stands_at_an_ask_its_front_end_neve
     }
 }
 
-/// One beat as a front end writes it: the line that holds `token`, as an
-/// ask's `EpochReady` gave it, and says that its writer is still there.
-fn beat_line(token: &Value) -> String {
-    format!("{}\n", json!({ "token": token, "action": "here" }))
-}
-
-/// The worker reads a beat as one: it is no answer, so no no, and the ask
-/// stands for the yes that follows. By both doors: on the stdin of the
-/// run's own worker, as whoever started the run writes it, and on the
-/// stdin of a reading worker, which passes it on into the run's road as it
-/// passes any line.
+/// The line a front end of an older version wrote to keep its ask, its
+/// beat, keeps nothing: the worker reads it as no answer, so a no, and the
+/// run ends as aborted with nothing made.
 #[test]
-fn a_beat_on_the_worker_s_stdin_and_one_a_reading_worker_passed_on_leave_the_ask_standing_and_a_yes_after_them_counts()
- {
+fn the_beat_of_an_older_front_end_on_the_worker_s_stdin_is_a_no_and_the_run_ends_as_aborted() {
     let scratch = Scratch::new();
     let plan = one_directory_plan(&scratch.target());
     let mut starter = start_worker(scratch.dir.path(), &plan, &["--answers"], &[]);
     let (stream, _, token) = read_to_its_ask(&starter);
-    let (mut front_end, _followed, read) =
-        attached_at_the_ask(&scratch, &only_run(&scratch), &["--answers"]);
-    assert_eq!(read, token, "both read the one ask");
 
-    answer(&mut starter, &beat_line(&token));
-    answer(&mut front_end, &beat_line(&token));
-    answer(&mut front_end, &answer_line(&token, "apply"));
+    let beat = format!("{}\n", json!({ "token": token, "action": "here" }));
+    answer(&mut starter, &beat);
 
     let rest = the_rest(stream);
-    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
-    assert_eq!(events_of(&rest).pop(), Some(succeeded), "{rest}");
     let (code, _, stderr) = wait_for(starter);
-    assert_eq!(code, Some(0), "{stderr}");
-    assert_eq!(scratch.target_holds(), ["made"], "{stderr}");
+    assert_eq!(code, Some(130), "{rest}\n{stderr}");
+    assert!(scratch.target_holds().is_empty(), "nothing was made");
 }
 
 /// A preview takes a cancel too: it has a road, though it asks nothing.

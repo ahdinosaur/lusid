@@ -321,9 +321,10 @@ struct Cli {
     ///
     /// A run asks whoever is attached so when it asks. Where nobody is, or
     /// each who was has left with no answer, the run ends there as one
-    /// that needs approval, with exit code 4. At the ask for the password
-    /// `sudo` wants it first waits ten minutes for someone to attach. A
-    /// no ends it as aborted.
+    /// that needs approval, with exit code 4. So it does ten minutes after
+    /// it asked, whoever is attached and has not answered. At the ask for
+    /// the password `sudo` wants it waits those ten minutes for someone to
+    /// attach. A no ends it as aborted.
     ///
     /// SECURITY: no line read here is logged, at any level, and a password
     /// is in no event and no record.

@@ -8448,27 +8448,4 @@ setup: (params, system) =>
             clap::error::ErrorKind::MissingRequiredArgument
         );
     }
-
-    /// A run never gives up a front end whose `lusid` still holds its
-    /// session and shows the ask. The client gives a quiet session up
-    /// after its keepalive's interval times one more than the asks it
-    /// lets go unanswered, and the last beat the run read can be one
-    /// beat's interval older than the server's last word. So the time a
-    /// run stands at a quiet ask is no shorter than the two together, and
-    /// a change to either crate's lengths that breaks the sum is red here,
-    /// in the one crate that reads both.
-    #[test]
-    fn a_run_stands_at_a_quiet_ask_for_no_shorter_than_the_client_holds_a_quiet_session_and_one_beat_s_interval()
-     {
-        use lusid_apply_stdio::{BEAT_INTERVAL, QUIET_LIMIT};
-        use lusid_ssh::{KEEPALIVE_INTERVAL, KEEPALIVE_MAX};
-
-        let asks = u32::try_from(KEEPALIVE_MAX).expect("a small count");
-        let client_gives_up_after = KEEPALIVE_INTERVAL * (asks + 1);
-        assert!(
-            QUIET_LIMIT >= client_gives_up_after + BEAT_INTERVAL,
-            "a run gives its ask up after {QUIET_LIMIT:?}, and the client holds a quiet session \
-             for {client_gives_up_after:?} with beats {BEAT_INTERVAL:?} apart"
-        );
-    }
 }

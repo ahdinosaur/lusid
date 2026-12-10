@@ -1099,7 +1099,7 @@ fn machine_as_runs_takes_it(machine: &str, dev: bool) -> String {
 /// No tool carries a password, so the call says who does.
 fn waits_for_the_password(tool: &str, machine: &str, dev: bool, run: &RunName) -> CallToolResult {
     let attach = crate::tui::attach_command(&machine_as_runs_takes_it(machine, dev), run);
-    let within = lusid_apply_stdio::quiet_limit_words();
+    let within = lusid_apply_stdio::ask_limit_words();
     tool_error(
         tool,
         format!(

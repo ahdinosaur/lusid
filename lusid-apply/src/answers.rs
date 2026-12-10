@@ -1,7 +1,6 @@
-//! The road an answer travels, and a beat and a cancel: how a yes, a no,
-//! a word that a front end is still there or a cancel gets from a front
-//! end to the run. See the crate README, "Who answers an
-//! ask" and "Canceling a run".
+//! The road an answer travels, and a cancel: how a yes, a no or a cancel
+//! gets from a front end to the run. See the crate README, "Who answers
+//! an ask" and "Canceling a run".
 //!
 //! A run asks by writing [`AppUpdate::EpochReady`](lusid_apply_stdio::AppUpdate::EpochReady),
 //! and then looks who is there to answer. A front end is there while it
@@ -48,19 +47,16 @@
 //! of the run's user that writes the road by hand can write a part of a
 //! line, and that part joins what is written next.
 //!
-//! An open door says that a process holds it, and nothing of whether the
-//! front end behind it still lives: over SSH the holder is the server's
-//! session. So a front end that shows an ask says that it is there, with
-//! a [`Beat`] that names the ask, as it shows the ask and at each
-//! [`BEAT_INTERVAL`](lusid_apply_stdio::BEAT_INTERVAL) after. At an ask,
-//! someone is there while a door is open and the ask was written, or a
-//! beat that names it was read, within the last [`QUIET_LIMIT`]. A beat
-//! approves nothing. One that names another ask, or is read while no ask
-//! stands, is dropped.
+//! An open door says that a process holds it, and nothing of whether a
+//! person is behind it: over SSH the holder is the server's session, and a
+//! screen left open holds its door for as long as it is up. So an ask
+//! stands for [`ASK_LIMIT`] from when it was written and no longer,
+//! whoever is watching, and no line a front end writes lengthens it. A run
+//! holds its machine's one apply while it asks.
 //!
 //! Where nobody is there when the run looks, or everyone who was has left
-//! or gone quiet before an answer came, the ask is unanswered, and the run
-//! ends as one that needs approval.
+//! before an answer came, or the time has run out, the ask is unanswered,
+//! and the run ends as one that needs approval.
 //!
 //! Whoever can write on the road can approve a change to this machine, and
 //! can stop a run. The road is a FIFO of mode `0600` in the records'
@@ -104,7 +100,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
 
 use lusid_apply_stdio::{
-    AckAction, AskAnswer, AskToken, Beat, CancelRun, QUIET_LIMIT, RunName, SudoPassword,
+    ASK_LIMIT, AckAction, AskAnswer, AskToken, CancelRun, RunName, SudoPassword,
 };
 use lusid_secrets::Secret;
 
@@ -221,12 +217,12 @@ pub(crate) enum Answered {
     /// was has left with no answer.
     Nobody,
 
-    /// Nothing has named the ask for [`QUIET_LIMIT`]. At an ask about a
-    /// change a door is open, and whoever holds it is taken as gone. At
-    /// the password's ask a door may be open or none: the run waited that
-    /// long for a front end to come and give the password. The run ends
-    /// as where nobody was there.
-    Quiet,
+    /// The ask has stood for [`ASK_LIMIT`] with no answer. At an ask
+    /// about a change a door is open, and whoever holds it has not
+    /// answered. At the password's ask a door may be open or none: the run
+    /// waited that long for a front end to come and give the password.
+    /// The run ends as where nobody was there.
+    TimedOut,
 }
 
 /// What an ask wants of whoever answers it.
@@ -270,8 +266,8 @@ impl PartialEq for Password {
 
 impl Eq for Password {}
 
-/// A clock that only goes forward, which the time an ask has stood quiet
-/// is read off. The worker's is [`Monotonic`], and a test steps one of its
+/// A clock that only goes forward, which the time an ask has stood is
+/// read off. The worker's is [`Monotonic`], and a test steps one of its
 /// own.
 pub(crate) trait Clock: Send {
     /// How long the clock has run.
@@ -298,12 +294,12 @@ impl Clock for Monotonic {
     }
 }
 
-/// How much is left of the time an ask stands with nothing said, by a
-/// clock that reads `now`, where the ask was last named as it read
-/// `named`. `None` once the time has run out.
-fn left_of_the_quiet(named: Duration, now: Duration) -> Option<Duration> {
-    QUIET_LIMIT
-        .checked_sub(now.saturating_sub(named))
+/// How much is left of the time an ask stands, by a clock that reads
+/// `now`, where the ask was written as it read `written`. `None` once the
+/// time has run out.
+fn left_of_the_ask(written: Duration, now: Duration) -> Option<Duration> {
+    ASK_LIMIT
+        .checked_sub(now.saturating_sub(written))
         .filter(|left| !left.is_zero())
 }
 
@@ -337,7 +333,7 @@ pub(crate) struct Answers {
     /// The run's road, where it has one.
     road: Option<Road>,
 
-    /// What the time an ask has stood quiet is read off.
+    /// What the time an ask has stood is read off.
     clock: Box<dyn Clock>,
 }
 
@@ -360,7 +356,7 @@ impl Answers {
     /// whoever started the worker answers there, and on `road`. A run that
     /// asks nothing, as a preview, hears a cancel on its road.
     ///
-    /// `clock` is what the time an ask has stood quiet is read off, and
+    /// `clock` is what the time an ask has stood is read off, and
     /// whether that time has run out is worked out from its reading alone.
     pub(crate) fn of(stdin: Option<File>, road: Option<Road>, clock: impl Clock + 'static) -> Self {
         Self {
@@ -383,10 +379,9 @@ impl Answers {
     ///
     /// - A cancel ends it, with or without an ask.
     /// - With an ask: an answer that holds its token, a line that is no
-    ///   answer, or nobody there to answer: every door closed, or the ask
-    ///   named by nothing for [`QUIET_LIMIT`], counted from this call,
-    ///   which the run makes as it has written the ask, and from each
-    ///   beat read that holds the token.
+    ///   answer, or nobody there to answer: every door closed, or
+    ///   [`ASK_LIMIT`] passed since this call, which the run makes as it
+    ///   has written the ask. Nothing a front end writes moves that end.
     /// - The password's ask differs in one thing: where every door is
     ///   closed it still waits, for a front end to attach by the road and
     ///   give the password, and ends only by the time
@@ -408,21 +403,21 @@ impl Answers {
     }
 
     /// As [`Answers::attend`], for an ask that was written as the clock
-    /// read `named`.
+    /// read `written`.
     fn attend_since(
         &mut self,
         asked: Option<Standing<'_>>,
-        mut named: Duration,
+        written: Duration,
         wake: &PipeReader,
     ) -> Heard {
         loop {
-            if let Some(heard) = self.look(asked, &mut named) {
+            if let Some(heard) = self.look(asked, written) {
                 return heard;
             }
             // The clock may read past the time by now, though the look
             // found some left: the wait then ends at once, and the next
             // look ends the ask. An ask never waits with no limit.
-            let left = left_of_the_quiet(named, self.clock.now()).unwrap_or(Duration::ZERO);
+            let left = left_of_the_ask(written, self.clock.now()).unwrap_or(Duration::ZERO);
             let limit = asked.map(|_| left);
             match self.wait(wake.as_fd(), limit) {
                 Ok(true) => return Heard::Woken,
@@ -445,34 +440,29 @@ impl Answers {
 
     /// One look at the front ends, with no wait: what ends the wait at
     /// the ask whose token is `asked`, or with no ask standing, and `None`
-    /// where the wait goes on. `named` is what the clock read as the ask
-    /// was last named, which a beat read here moves to now.
+    /// where the wait goes on. `written` is what the clock read as the ask
+    /// was written.
     ///
-    /// What was written is read before the clock is, so an answer or a
-    /// beat that is in counts, however late the run comes to read it.
-    fn look(&mut self, asked: Option<Standing<'_>>, named: &mut Duration) -> Option<Heard> {
-        loop {
-            match self.hear(asked) {
-                Took::Answer(answer) => return Some(Heard::Answered(answer)),
-                Took::Password(password) => return Some(Heard::Password(password)),
-                Took::Cancel => return Some(Heard::Cancel),
-                // The line after it may say more, and so may the other
-                // door.
-                Took::Beat => *named = self.clock.now(),
-                Took::Closed if asked.is_some_and(|asked| !self.waits_for_a_door(asked)) => {
-                    return Some(Heard::Answered(Answered::Nobody));
-                }
-                Took::Open | Took::Closed
-                    if asked.is_some() && left_of_the_quiet(*named, self.clock.now()).is_none() =>
-                {
-                    info!(
-                        limit = ?QUIET_LIMIT,
-                        "the time ran out: no front end has said it is there at this ask for that long, so the ask has nobody to answer it"
-                    );
-                    return Some(Heard::Answered(Answered::Quiet));
-                }
-                Took::Open | Took::Closed => return None,
+    /// What was written is read before the clock is, so an answer that is
+    /// in counts, however late the run comes to read it.
+    fn look(&mut self, asked: Option<Standing<'_>>, written: Duration) -> Option<Heard> {
+        match self.hear(asked) {
+            Took::Answer(answer) => Some(Heard::Answered(answer)),
+            Took::Password(password) => Some(Heard::Password(password)),
+            Took::Cancel => Some(Heard::Cancel),
+            Took::Closed if asked.is_some_and(|asked| !self.waits_for_a_door(asked)) => {
+                Some(Heard::Answered(Answered::Nobody))
             }
+            Took::Open | Took::Closed
+                if asked.is_some() && left_of_the_ask(written, self.clock.now()).is_none() =>
+            {
+                info!(
+                    limit = ?ASK_LIMIT,
+                    "the time ran out: the ask has stood that long with no answer, so it has nobody to answer it"
+                );
+                Some(Heard::Answered(Answered::TimedOut))
+            }
+            Took::Open | Took::Closed => None,
         }
     }
 
@@ -566,10 +556,6 @@ enum Took {
 
     /// A cancel.
     Cancel,
-
-    /// A beat that holds the token of the ask that stands: its writer
-    /// shows that ask, and has said nothing to it.
-    Beat,
 
     /// Nothing said, and someone holds it open.
     Open,
@@ -675,8 +661,6 @@ impl Front {
 /// - An answer that holds another token than that of `asked` is dropped,
 ///   and so is every answer while no ask stands: none is kept for a later
 ///   ask.
-/// - A beat is told the same way: [`Took::Beat`] where it holds the token
-///   of `asked`, and dropped where it holds another or no ask stands.
 /// - A password's line is the answer to an ask that wants one
 ///   ([`Wants::Password`]) and holds its token, and is dropped everywhere
 ///   else. At such an ask an answer that says `abort` is a no, and one
@@ -757,17 +741,6 @@ fn said_by_the_lines_of(
             return Some(Took::Cancel);
         }
         let holds = asked.map(|asked| asked.token);
-        if let Ok(beat) = serde_json::from_slice::<Beat>(&line) {
-            if holds == Some(&beat.token) {
-                return Some(Took::Beat);
-            }
-            debug!(
-                holds = ?beat.token,
-                asked = ?holds,
-                "dropped a beat that does not hold the token of the ask the run stands at, or that came while none stands"
-            );
-            continue;
-        }
         if let Ok(given) = serde_json::from_slice::<SudoPassword>(&line) {
             match asked {
                 Some(Standing {
@@ -1169,8 +1142,8 @@ impl Listener {
 
     /// What becomes of the ask that holds `token` and wants `wants`, which
     /// is written. It waits for as long as someone is there and has not
-    /// answered: a door is open, and the ask was named within the last
-    /// [`QUIET_LIMIT`]. With no listener the ask has nobody to answer it,
+    /// answered: a door is open, and the ask was written within the last
+    /// [`ASK_LIMIT`]. With no listener the ask has nobody to answer it,
     /// and never a yes. [`Asked::Password`] is the answer to an ask that
     /// wants one, and to no other.
     pub(crate) async fn ask(&self, token: AskToken, wants: Wants) -> Asked {
@@ -1396,8 +1369,8 @@ mod tests {
             Self::over(Answers::of(stdin, road, Monotonic::start()))
         }
 
-        /// As [`Bounded::of`], with the time an ask has stood quiet read
-        /// off `clock`.
+        /// As [`Bounded::of`], with the time an ask has stood read off
+        /// `clock`.
         fn timed_by(stdin: Option<File>, road: Option<Road>, clock: Driven) -> Self {
             Self::over(Answers::of(stdin, road, clock))
         }
@@ -1481,23 +1454,23 @@ mod tests {
 
         /// One look at the ask `ask`, as the run makes each time its wait
         /// there ends: what ends the wait, and `None` where the ask still
-        /// stands. `named` is what the clock read as the ask was last
-        /// named.
-        fn stands_at(&mut self, ask: u8, named: &mut Duration) -> Option<Heard> {
+        /// stands. `written` is what the clock read as the ask was
+        /// written.
+        fn stands_at(&mut self, ask: u8, written: Duration) -> Option<Heard> {
             let answers = self
                 .answers
                 .as_mut()
                 .expect("the last ask handed the answers back");
-            answers.look(Some(Standing::of(&token(ask), Wants::Approval)), named)
+            answers.look(Some(Standing::of(&token(ask), Wants::Approval)), written)
         }
 
         /// As [`Bounded::stands_at`], for an ask for a password.
-        fn password_stands_at(&mut self, ask: u8, named: &mut Duration) -> Option<Heard> {
+        fn password_stands_at(&mut self, ask: u8, written: Duration) -> Option<Heard> {
             let answers = self
                 .answers
                 .as_mut()
                 .expect("the last ask handed the answers back");
-            answers.look(Some(Standing::of(&token(ask), Wants::Password)), named)
+            answers.look(Some(Standing::of(&token(ask), Wants::Password)), written)
         }
 
         /// Whether the run still reads its road.
@@ -1532,14 +1505,6 @@ mod tests {
         fn now(&self) -> Duration {
             *self.0.lock().unwrap()
         }
-    }
-
-    /// A beat of a front end that shows the ask `ask`.
-    fn beat(ask: u8) -> String {
-        format!(
-            "{}\n",
-            serde_json::to_string(&Beat::of(token(ask))).unwrap()
-        )
     }
 
     /// The least a clock goes forward by that a test can tell.
@@ -2410,55 +2375,39 @@ mod tests {
         (answers, starter, clock)
     }
 
-    /// The starter is there by its door all along, and says nothing: the
-    /// ask stands until the limit, and not past it. A beat that names the
-    /// ask starts the time again, from when the run reads it.
+    /// The starter is there by its door all along, and never answers: the
+    /// ask stands until ten minutes have passed on the clock, and not
+    /// past them, and the wait then ends as `Answered::TimedOut`. Nothing
+    /// the front end writes moves that end: an answer to another ask is
+    /// dropped, and the time runs on.
     #[test]
-    fn an_ask_whose_starter_holds_its_stdin_open_and_writes_nothing_has_nobody_there_once_the_time_has_run_out_and_a_beat_that_names_it_starts_the_time_again()
+    fn a_question_with_an_open_door_and_no_answer_gives_up_once_ten_minutes_have_passed_on_the_clock_and_not_before()
      {
+        assert_eq!(ASK_LIMIT, Duration::from_secs(600));
         let (mut answers, mut starter, clock) = timed();
-        let mut named = clock.now();
-        assert_eq!(answers.stands_at(1, &mut named), None);
-        let read_at = QUIET_LIMIT - TICK;
-        clock.advance_to(read_at);
-        assert_eq!(answers.stands_at(1, &mut named), None);
+        let written = clock.now();
+        assert_eq!(answers.stands_at(1, written), None);
+        clock.advance_to(ASK_LIMIT - TICK);
+        starter.write_all(yes(2).as_bytes()).unwrap();
+        assert_eq!(answers.stands_at(1, written), None);
 
-        starter.write_all(beat(1).as_bytes()).unwrap();
-        assert_eq!(answers.stands_at(1, &mut named), None);
-        // Past the limit from when the ask was written, and within it
-        // from the beat.
-        clock.advance_to(read_at + QUIET_LIMIT - TICK);
-        assert_eq!(answers.stands_at(1, &mut named), None);
-
-        clock.advance_to(read_at + QUIET_LIMIT);
+        clock.advance_to(ASK_LIMIT);
         assert_eq!(
-            answers.stands_at(1, &mut named),
-            Some(Heard::Answered(Answered::Quiet))
+            answers.stands_at(1, written),
+            Some(Heard::Answered(Answered::TimedOut))
         );
     }
 
     /// A line that is in counts, however late the run comes to read it: a
-    /// beat written before the limit and read past it keeps the ask, and
-    /// so a yes read past it is a yes.
+    /// yes written before the limit and read past it is a yes.
     #[test]
-    fn a_beat_approves_nothing_and_a_yes_after_beats_counts() {
+    fn a_yes_written_before_the_time_ran_out_counts_though_the_run_reads_it_after() {
         let (mut answers, mut starter, clock) = timed();
-        let mut named = clock.now();
-        let apart = QUIET_LIMIT - TICK;
-        for nth in 0..3 {
-            clock.advance_to(apart * nth);
-            starter.write_all(beat(1).as_bytes()).unwrap();
-            assert_eq!(
-                answers.stands_at(1, &mut named),
-                None,
-                "beats alone leave the ask unanswered"
-            );
-        }
-        starter.write_all(beat(1).as_bytes()).unwrap();
+        let written = clock.now();
         starter.write_all(yes(1).as_bytes()).unwrap();
-        clock.advance_to(apart * 2 + QUIET_LIMIT * 2);
+        clock.advance_to(ASK_LIMIT * 2);
         assert_eq!(
-            answers.stands_at(1, &mut named),
+            answers.stands_at(1, written),
             Some(Heard::Answered(Answered::Yes))
         );
     }
@@ -2473,93 +2422,17 @@ mod tests {
         let (stdin, starter) = starter();
         let clock = Driven::default();
         let mut answers = Bounded::timed_by(Some(stdin), None, clock.clone());
-        clock.advance_to(QUIET_LIMIT);
+        clock.advance_to(ASK_LIMIT);
         let written = Some(Duration::ZERO);
-        assert_eq!(answers.heard(1, written), Heard::Answered(Answered::Quiet));
+        assert_eq!(
+            answers.heard(1, written),
+            Heard::Answered(Answered::TimedOut)
+        );
         // The door is still open: the next ask finds it so.
-        let mut named = clock.now();
-        assert_eq!(answers.stands_at(2, &mut named), None);
+        assert_eq!(answers.stands_at(2, clock.now()), None);
 
         drop(starter);
         assert_eq!(answers.heard(3, written), Heard::Answered(Answered::Nobody));
-    }
-
-    /// A beat names one ask. One that names another, and one read between
-    /// asks, moves no time: the ask it did not name runs out as if nothing
-    /// had been written.
-    #[test]
-    fn a_beat_with_another_token_and_one_read_while_no_ask_stands_change_nothing() {
-        let (mut answers, mut starter, clock) = timed();
-        // Between asks: dropped, and kept for no later ask.
-        starter.write_all(beat(1).as_bytes()).unwrap();
-        assert!(!answers.canceled_between_asks());
-
-        // The ask is written now. Its first look comes a tick short of
-        // the limit, so a beat kept from before it would start the time
-        // again there.
-        let mut named = clock.now();
-        clock.advance_to(QUIET_LIMIT - TICK);
-        starter.write_all(beat(2).as_bytes()).unwrap();
-        assert_eq!(answers.stands_at(1, &mut named), None);
-        clock.advance_to(QUIET_LIMIT);
-        assert_eq!(
-            answers.stands_at(1, &mut named),
-            Some(Heard::Answered(Answered::Quiet))
-        );
-    }
-
-    /// Under `--yes` no ask waits and nothing is read for one, so a beat
-    /// that comes by the road is dropped: each ask is a yes, and the beat
-    /// is no cancel.
-    #[test]
-    fn a_beat_by_the_road_is_dropped_by_a_run_under_yes() {
-        let (dir, run, road) = a_road();
-        let mut answers = Bounded::over(Answers::yes(None, Some(road)));
-        let mut front_end = attach_at(dir.path(), &run)
-            .unwrap()
-            .expect("a road to attach to");
-        front_end.write_all(beat(1).as_bytes()).unwrap();
-        assert_eq!(answers.next(1), Answered::Yes);
-        front_end.write_all(beat(2).as_bytes()).unwrap();
-        assert!(!answers.canceled_between_asks());
-        assert_eq!(answers.next(2), Answered::Yes);
-    }
-
-    /// The starter has gone, and a front end that came later is there by
-    /// the road, through a reading worker. Its beat is passed on as any
-    /// line, and keeps the ask past the limit the ask alone had.
-    #[test]
-    fn a_beat_a_reading_worker_passed_on_keeps_an_ask_standing_whose_starter_has_gone() {
-        let (dir, run, road) = a_road();
-        let (stdin, starter) = starter();
-        let clock = Driven::default();
-        let mut answers = Bounded::timed_by(Some(stdin), Some(road), clock.clone());
-        drop(starter);
-        // The reading worker holds the road for as long as its front
-        // end's stdin is open.
-        let _reading_worker = attach_at(dir.path(), &run)
-            .unwrap()
-            .expect("a road to attach to");
-        let passes_on = |line: String| {
-            let road = attach_at(dir.path(), &run)
-                .unwrap()
-                .expect("a road to attach to");
-            pass_on(line.as_bytes(), road);
-        };
-
-        let mut named = clock.now();
-        assert_eq!(answers.stands_at(1, &mut named), None);
-        let read_at = QUIET_LIMIT - TICK;
-        clock.advance_to(read_at);
-        passes_on(beat(1));
-        assert_eq!(answers.stands_at(1, &mut named), None);
-        clock.advance_to(read_at + QUIET_LIMIT - TICK);
-        assert_eq!(answers.stands_at(1, &mut named), None);
-        clock.advance_to(read_at + QUIET_LIMIT);
-        assert_eq!(
-            answers.stands_at(1, &mut named),
-            Some(Heard::Answered(Answered::Quiet))
-        );
     }
 
     /// A password's line for the ask `ask`, as a front end writes one.
@@ -2668,34 +2541,42 @@ mod tests {
         (Bounded::over(answers), dir, run, clock)
     }
 
-    /// Nobody is there as the run asks for the password, and the run
-    /// waits for someone to come: the ask stands until the limit, and
-    /// ends there as one nobody answered. An ask about a change with the
-    /// same doors has nobody there at once, and so has the password's ask
-    /// of a run with no road, which nobody can come to.
+    /// A closed door ends an ask about a change at once: with no starter
+    /// and nobody on the road, and once a starter that was there has left.
+    /// The password's ask waits its ten minutes with every door closed,
+    /// for someone to come, under `--yes` too, and ends there as one
+    /// nobody answered. The password's ask of a run with no road, which
+    /// nobody can come to, has nobody there at once.
     #[test]
-    fn a_run_with_nobody_there_waits_at_the_password_s_ask_and_once_the_stepped_clock_passes_the_time_the_ask_has_nobody_to_answer_it()
+    fn a_closed_door_ends_a_question_s_wait_at_once_and_the_password_s_ask_waits_its_ten_minutes_with_every_door_closed()
      {
+        let (mut answers, _dir, _run, clock) = with_nobody_there(false);
+        assert_eq!(
+            answers.stands_at(1, clock.now()),
+            Some(Heard::Answered(Answered::Nobody))
+        );
+        let (mut answers, starter, clock) = timed();
+        assert_eq!(answers.stands_at(1, clock.now()), None);
+        drop(starter);
+        assert_eq!(
+            answers.stands_at(1, clock.now()),
+            Some(Heard::Answered(Answered::Nobody)),
+            "no time has passed on the clock"
+        );
+
         for yes in [false, true] {
             let (mut answers, _dir, _run, clock) = with_nobody_there(yes);
-            let mut named = clock.now();
-            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
-            clock.advance_to(QUIET_LIMIT - TICK);
-            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
-            clock.advance_to(QUIET_LIMIT);
+            let written = clock.now();
+            assert_eq!(answers.password_stands_at(1, written), None, "{yes}");
+            clock.advance_to(ASK_LIMIT - TICK);
+            assert_eq!(answers.password_stands_at(1, written), None, "{yes}");
+            clock.advance_to(ASK_LIMIT);
             assert_eq!(
-                answers.password_stands_at(1, &mut named),
-                Some(Heard::Answered(Answered::Quiet)),
+                answers.password_stands_at(1, written),
+                Some(Heard::Answered(Answered::TimedOut)),
                 "{yes}"
             );
         }
-
-        let (mut answers, _dir, _run, clock) = with_nobody_there(false);
-        let mut named = clock.now();
-        assert_eq!(
-            answers.stands_at(1, &mut named),
-            Some(Heard::Answered(Answered::Nobody))
-        );
         let mut no_road = Bounded::of(None, None);
         assert_eq!(
             no_road.heard_for_a_password(1),
@@ -2710,9 +2591,8 @@ mod tests {
     fn a_front_end_that_attaches_by_the_road_while_a_run_with_nobody_there_waits_gives_the_password_with_its_line()
      {
         let (mut answers, dir, run, clock) = with_nobody_there(true);
-        let mut named = clock.now();
-        assert_eq!(answers.password_stands_at(1, &mut named), None);
-        clock.advance_to(QUIET_LIMIT - TICK);
+        assert_eq!(answers.password_stands_at(1, clock.now()), None);
+        clock.advance_to(ASK_LIMIT - TICK);
 
         let road = attach_at(dir.path(), &run)
             .unwrap()
@@ -2724,35 +2604,30 @@ mod tests {
         );
     }
 
-    /// A front end that shows the box writes a beat for as long as it
-    /// shows it. Each keeps the ask, for a run under `--yes` too, which
-    /// reads a beat while the password's ask stands. Once that front end
-    /// has left, the run waits on from its last beat, for the next.
+    /// A front end that shows the box and gives no password keeps the ask
+    /// no longer than its ten minutes, and one that left before them
+    /// leaves the run to wait the rest out for the next, under `--yes`
+    /// too.
     #[test]
-    fn a_beat_while_the_box_is_shown_keeps_the_password_s_ask_past_the_time_for_a_run_under_yes_too_and_the_run_waits_on_once_that_front_end_has_left()
+    fn a_front_end_at_the_password_s_ask_that_gives_none_keeps_it_no_longer_and_the_run_waits_the_rest_out_once_it_has_left()
      {
-        for yes in [false, true] {
+        for (yes, leaves) in [(false, false), (true, false), (false, true), (true, true)] {
             let (mut answers, dir, run, clock) = with_nobody_there(yes);
-            let mut front_end = attach_at(dir.path(), &run)
+            let front_end = attach_at(dir.path(), &run)
                 .unwrap()
                 .expect("a road to attach to");
-            let mut named = clock.now();
-            let read_at = QUIET_LIMIT - TICK;
-            clock.advance_to(read_at);
-            front_end.write_all(beat(1).as_bytes()).unwrap();
-            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
-            // Past the limit from when the ask was written.
-            clock.advance_to(read_at + QUIET_LIMIT - TICK);
-            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
-
-            drop(front_end);
-            assert_eq!(answers.password_stands_at(1, &mut named), None, "{yes}");
-            clock.advance_to(read_at + QUIET_LIMIT);
+            let written = clock.now();
+            let front_end = (!leaves).then_some(front_end);
+            clock.advance_to(ASK_LIMIT - TICK);
+            let stands = answers.password_stands_at(1, written);
+            assert_eq!(stands, None, "{yes} {leaves}");
+            clock.advance_to(ASK_LIMIT);
             assert_eq!(
-                answers.password_stands_at(1, &mut named),
-                Some(Heard::Answered(Answered::Quiet)),
-                "{yes}"
+                answers.password_stands_at(1, written),
+                Some(Heard::Answered(Answered::TimedOut)),
+                "{yes} {leaves}"
             );
+            drop(front_end);
         }
     }
 
@@ -2761,8 +2636,7 @@ mod tests {
     #[test]
     fn a_cancel_ends_the_wait_at_the_password_s_ask_of_a_run_with_nobody_there() {
         let (mut answers, dir, run, _clock) = with_nobody_there(true);
-        let mut named = Duration::ZERO;
-        assert_eq!(answers.password_stands_at(1, &mut named), None);
+        assert_eq!(answers.password_stands_at(1, Duration::ZERO), None);
         assert!(cancel_at(dir.path(), &run).unwrap());
         assert_eq!(answers.heard_for_a_password(1), Heard::Cancel);
     }
@@ -2779,7 +2653,7 @@ mod tests {
     }
 
     #[test]
-    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_a_line_too_long_and_a_password_sudo_would_cut_are_no_answer_a_beat_keeps_it_and_a_password_for_another_ask_is_dropped()
+    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_a_line_too_long_and_a_password_sudo_would_cut_are_no_answer_and_a_password_for_another_ask_is_dropped()
      {
         assert_eq!(
             said_at_the_password_s_ask(&no(1)),
@@ -2789,7 +2663,6 @@ mod tests {
             said_at_the_password_s_ask(&yes(1)),
             Some(Took::Answer(Answered::NotAnAnswer))
         );
-        assert_eq!(said_at_the_password_s_ask(&beat(1)), Some(Took::Beat));
         assert_eq!(said_at_the_password_s_ask(&password_for(2, "x")), None);
         assert_eq!(said_at_the_password_s_ask(&yes(2)), None);
         // A password that makes its line longer than a line can be.
@@ -2881,21 +2754,21 @@ mod tests {
     /// no time, and ends at once for the next look to end the ask.
     #[test]
     fn what_is_left_of_the_time_is_read_off_the_clock_and_the_wait_is_never_shorter_than_it() {
-        let named = Duration::from_secs(7);
-        assert_eq!(left_of_the_quiet(named, named), Some(QUIET_LIMIT));
+        let written = Duration::from_secs(7);
+        assert_eq!(left_of_the_ask(written, written), Some(ASK_LIMIT));
         assert_eq!(
-            left_of_the_quiet(named, named + QUIET_LIMIT - TICK),
+            left_of_the_ask(written, written + ASK_LIMIT - TICK),
             Some(TICK)
         );
-        assert_eq!(left_of_the_quiet(named, named + QUIET_LIMIT), None);
-        assert_eq!(left_of_the_quiet(named, named + QUIET_LIMIT * 3), None);
+        assert_eq!(left_of_the_ask(written, written + ASK_LIMIT), None);
+        assert_eq!(left_of_the_ask(written, written + ASK_LIMIT * 3), None);
 
         assert_eq!(poll_timeout(None), PollTimeout::NONE);
         let waited = |limit: Duration| poll_timeout(Some(limit)).as_millis().map(u128::from);
         assert_eq!(waited(Duration::ZERO), Some(1));
         assert_eq!(waited(TICK), Some(2));
         assert_eq!(waited(Duration::from_micros(1)), Some(1));
-        assert_eq!(waited(QUIET_LIMIT), Some(QUIET_LIMIT.as_millis() + 1));
+        assert_eq!(waited(ASK_LIMIT), Some(ASK_LIMIT.as_millis() + 1));
     }
 
     /// What a test asks of a [`Listener`], bounded: a look or an ask that

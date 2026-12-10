@@ -185,6 +185,7 @@ where
                             }
                         })?;
                         if let Some(sequenced) = read {
+                            let gives_up = sequenced.gives_up_at();
                             let update = sequenced.event;
                             // The digest is computed against pre-fold state.
                             // Every event whose digest references a leaf
@@ -198,7 +199,7 @@ where
                             // run that is long over.
                             if stream_of == StreamOf::LiveRun
                                 && let Some(waits) =
-                                    waits_for_the_password_line(&update, label, &app)
+                                    waits_for_the_password_line(&update, gives_up, label, &app)
                             {
                                 say(waits)?;
                             }
@@ -506,8 +507,10 @@ pub(crate) fn attach_command(machine: &str, run: &RunName) -> String {
 }
 
 /// The plain log's second line for the password's ask `update`, and `None`
-/// for every other event: that the run waits for a person, for how long,
-/// and the command that attaches. It is said once in a run, at the first
+/// for every other event: that the run waits for a person, for how long
+/// and until when, and the command that attaches. `gives_up` is when the
+/// ask gives up, by the clock of the run's machine
+/// (`Sequenced::gives_up_at`). It is said once in a run, at the first
 /// ask: an ask that follows a wrong password is one a front end answered.
 ///
 /// `label` is the run's, as `Job::label` makes it: what the run does,
@@ -519,7 +522,12 @@ pub(crate) fn attach_command(machine: &str, run: &RunName) -> String {
 /// which `lusid runs` does not take. A worker in a root is root, so its
 /// `sudo` never asks. Trigger: a way in whose label is no machine as
 /// `lusid runs` takes it and whose worker can meet a `sudo` that asks.
-fn waits_for_the_password_line(update: &AppUpdate, label: &str, app: &AppView) -> Option<String> {
+fn waits_for_the_password_line(
+    update: &AppUpdate,
+    gives_up: Option<impl std::fmt::Display>,
+    label: &str,
+    app: &AppView,
+) -> Option<String> {
     let AppUpdate::SudoAsks {
         after_wrong_password: false,
         ..
@@ -529,10 +537,11 @@ fn waits_for_the_password_line(update: &AppUpdate, label: &str, app: &AppView) -
     };
     let run = &app.started.as_ref()?.run;
     let machine = label.split_once(' ').map_or(label, |(_, machine)| machine);
+    let until = gives_up.map_or_else(String::new, |at| format!(", until {at:.0},"));
     Some(format!(
-        "[sudo asks] this log gives no password: the run waits {} for a person to give it at a \
-         terminal, with `{}`, and then ends as one that needs approval",
-        lusid_apply_stdio::quiet_limit_words(),
+        "[sudo asks] this log gives no password: the run waits {}{until} for a person to give \
+         it at a terminal, with `{}`, and then ends as one that needs approval",
+        lusid_apply_stdio::ask_limit_words(),
         attach_command(machine, run),
     ))
 }
@@ -2382,10 +2391,11 @@ mod tests {
 
     /// A run that nobody can type into waits at the password's ask for a
     /// person, and the plain log is such a run's front end: it says once
-    /// what the run waits for, for how long, and the command that
-    /// attaches, for the machine and for its dev VM.
+    /// what the run waits for, for how long and until when, ten minutes
+    /// after the ask was written, and the command that attaches, for the
+    /// machine and for its dev VM.
     #[test]
-    fn the_plain_log_says_once_that_the_run_waits_for_the_sudo_password_and_the_command_that_attaches()
+    fn the_plain_log_says_once_that_the_run_waits_for_the_sudo_password_until_when_and_the_command_that_attaches()
      {
         let run: RunName = "20261206-023643-123-apply".parse().unwrap();
         let started = AppUpdate::RunStarted(RunStart {
@@ -2401,26 +2411,32 @@ mod tests {
             prompt: "[sudo] password for me:".into(),
             after_wrong_password,
         };
+        let written = "2026-12-06T02:36:43.123Z".parse().unwrap();
+        let gives_up = || lusid_apply_stdio::Sequenced::at(3, written, asks(false)).gives_up_at();
         assert_eq!(
-            waits_for_the_password_line(&asks(false), "apply web", &app).as_deref(),
+            waits_for_the_password_line(&asks(false), gives_up(), "apply web", &app).as_deref(),
             Some(
-                "[sudo asks] this log gives no password: the run waits 10 minutes for a person \
-                 to give it at a terminal, with `lusid runs web 20261206-023643-123-apply`, and \
-                 then ends as one that needs approval"
+                "[sudo asks] this log gives no password: the run waits 10 minutes, until \
+                 2026-12-06T02:46:43Z, for a person to give it at a terminal, with `lusid runs \
+                 web 20261206-023643-123-apply`, and then ends as one that needs approval"
             )
         );
-        let in_the_dev_vm = waits_for_the_password_line(&asks(false), "preview web --dev", &app);
+        let in_the_dev_vm =
+            waits_for_the_password_line(&asks(false), gives_up(), "preview web --dev", &app);
         assert!(in_the_dev_vm.is_some_and(|line| {
             line.contains("with `lusid runs web --dev 20261206-023643-123-apply`,")
         }),);
         // Once: an ask that follows a wrong password has no such line, and
         // neither has any other event.
         assert_eq!(
-            waits_for_the_password_line(&asks(true), "apply web", &app),
+            waits_for_the_password_line(&asks(true), gives_up(), "apply web", &app),
             None
         );
         let ready = AppUpdate::ResourcesStart {};
-        assert_eq!(waits_for_the_password_line(&ready, "apply web", &app), None);
+        assert_eq!(
+            waits_for_the_password_line(&ready, gives_up(), "apply web", &app),
+            None
+        );
     }
 
     #[test]
