@@ -186,9 +186,16 @@ mod tests {
     /// Where the shapes of `R` and its parser disagree, in words.
     fn disagreements<R: ResourceType>() -> Vec<String> {
         let shapes = R::Params::SHAPES;
+        // A key a shape holds, or one whose value picks a shape: a parser
+        // may look for either before it reads it.
         let named: BTreeSet<&str> = shapes
             .iter()
             .flat_map(|shape| shape.params().map(|param| param.name))
+            .chain(
+                shapes
+                    .iter()
+                    .filter_map(|shape| shape.when.map(|when| when.param)),
+            )
             .collect();
         let project = ParamsContext::new("/project");
         let mut found = Vec::new();

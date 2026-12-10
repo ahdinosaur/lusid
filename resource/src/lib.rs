@@ -176,6 +176,22 @@ pub trait ResourceType {
     /// thing stays, and its entry waits in the set.
     fn undo(made: &Made<'_>) -> Undo<Self::Resource>;
 
+    /// What an apply of `resource` leaves written of its thing, read from
+    /// `state`, the atom's probe: what a managed set's entry holds, for
+    /// the thing's undo to hold it against. `None` where the type says
+    /// nothing of it, as most types do.
+    fn wrote(_resource: &Self::Resource, _state: &Self::State) -> Option<Wrote> {
+        None
+    }
+
+    /// For an undo, whose probe was `state` and gives no change: why the
+    /// thing is left, where it is still there and is not lusid's to
+    /// remove ([`WhyLeft`]). `None` where nothing is there, and for a type
+    /// whose undo leaves nothing on its probe, as most types' do not.
+    fn left(_resource: &Self::Resource, _state: &Self::State) -> Option<WhyLeft> {
+        None
+    }
+
     /// What `resource` is on the machine: this type, what names the thing
     /// there and, where one item makes several atoms, which aspect of the
     /// thing this atom holds. Two atoms that manage one thing have one key,
@@ -840,21 +856,33 @@ impl Resource {
     }
 
     /// What an apply of this atom leaves written of its thing, read from
-    /// `state`, the atom's probe: what a managed set's entry holds, for a
-    /// removal to hold the thing against. `None` where the type says
-    /// nothing of it. A file of a secret's content is said as that, with
-    /// no digest ([`FileResource::wrote`](file::FileResource::wrote)).
+    /// `state`, the atom's probe: [`ResourceType::wrote`], asked of the
+    /// atom's type. A file of a secret's content is said as that, with no
+    /// digest ([`FileResource::wrote`](file::FileResource::wrote)).
     ///
     /// Panics if the state variant does not match the resource variant, as
     /// [`Self::change`] does.
-    ///
-    /// Note(cc): a file alone says it, so this asks no other type. A
-    /// second type that does makes it a method of [`ResourceType`].
     pub fn wrote(&self, state: &ResourceState) -> Option<Wrote> {
+        use Resource as R;
+        use ResourceState as S;
         match (self, state) {
-            (Resource::File(resource), ResourceState::File(state)) => resource.wrote(state),
-            (Resource::File(_), _) => panic!("Unmatched resource and state"),
-            _ => None,
+            (R::Apt(resource), S::Apt(state)) => Apt::wrote(resource, state),
+            (R::AptRepo(resource), S::AptRepo(state)) => AptRepo::wrote(resource, state),
+            (R::Aur(resource), S::Aur(state)) => Aur::wrote(resource, state),
+            (R::File(resource), S::File(state)) => File::wrote(resource, state),
+            (R::Directory(resource), S::Directory(state)) => Directory::wrote(resource, state),
+            (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::wrote(resource, state),
+            (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
+                FlatpakRemote::wrote(resource, state)
+            }
+            (R::Pacman(resource), S::Pacman(state)) => Pacman::wrote(resource, state),
+            (R::Podman(resource), S::Podman(state)) => Podman::wrote(resource, state),
+            (R::Command(resource), S::Command(state)) => Command::wrote(resource, state),
+            (R::Git(resource), S::Git(state)) => Git::wrote(resource, state),
+            (R::Systemd(resource), S::Systemd(state)) => Systemd::wrote(resource, state),
+            (R::User(resource), S::User(state)) => User::wrote(resource, state),
+            (R::Group(resource), S::Group(state)) => Group::wrote(resource, state),
+            _ => panic!("Unmatched resource and state"),
         }
     }
 
@@ -946,24 +974,32 @@ impl Resource {
 
     /// For an undo, whose probe was `state` and gives no change: why the
     /// thing is left, where it is still there and is not lusid's to
-    /// remove. `None` where nothing is there.
-    ///
-    /// Note(cc): the undo of a file and of a directory alone leave a
-    /// thing on their probe, so this asks no other type. A third type
-    /// whose undo does makes it a method of [`ResourceType`].
+    /// remove: [`ResourceType::left`], asked of the atom's type. `None`
+    /// where nothing is there.
     ///
     /// Panics if the state variant does not match the resource variant, as
     /// [`Self::change`] does.
     pub fn left(&self, state: &ResourceState) -> Option<WhyLeft> {
+        use Resource as R;
+        use ResourceState as S;
         match (self, state) {
-            (Resource::File(resource), ResourceState::File(state)) => resource.left(state),
-            (Resource::Directory(resource), ResourceState::Directory(state)) => {
-                resource.left(state)
+            (R::Apt(resource), S::Apt(state)) => Apt::left(resource, state),
+            (R::AptRepo(resource), S::AptRepo(state)) => AptRepo::left(resource, state),
+            (R::Aur(resource), S::Aur(state)) => Aur::left(resource, state),
+            (R::File(resource), S::File(state)) => File::left(resource, state),
+            (R::Directory(resource), S::Directory(state)) => Directory::left(resource, state),
+            (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::left(resource, state),
+            (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
+                FlatpakRemote::left(resource, state)
             }
-            (Resource::File(_) | Resource::Directory(_), _) => {
-                panic!("Unmatched resource and state")
-            }
-            _ => None,
+            (R::Pacman(resource), S::Pacman(state)) => Pacman::left(resource, state),
+            (R::Podman(resource), S::Podman(state)) => Podman::left(resource, state),
+            (R::Command(resource), S::Command(state)) => Command::left(resource, state),
+            (R::Git(resource), S::Git(state)) => Git::left(resource, state),
+            (R::Systemd(resource), S::Systemd(state)) => Systemd::left(resource, state),
+            (R::User(resource), S::User(state)) => User::left(resource, state),
+            (R::Group(resource), S::Group(state)) => Group::left(resource, state),
+            _ => panic!("Unmatched resource and state"),
         }
     }
 
@@ -1806,23 +1842,35 @@ mod tests {
     #[test]
     fn the_undo_of_a_type_whose_undo_is_not_built_answers_that_its_key_waits() {
         let made = First::Thing(Did::Made);
-        let unit = First::Unit {
-            enabling: Did::Made,
-            starting: Some(Did::Made),
-        };
         for key in [
             AtomKey::new("pacman", "curl"),
             AtomKey::new("aur", "paru"),
-            AtomKey::new("apt-repo", "docker"),
-            AtomKey::new("flatpak", "org.gnome.Maps"),
             AtomKey::new("flatpak-remote", "flathub"),
-            AtomKey::new("podman", "web"),
             AtomKey::new("no-such-type", "thing"),
         ] {
             assert_eq!(undo_of(&key, false, made), Undo::Wait, "{key}");
         }
-        let key = AtomKey::new("systemd", "nginx.service");
-        assert_eq!(undo_of(&key, false, unit), Undo::Wait);
+    }
+
+    /// A unit, a flatpak and a container that lusid made are each removed
+    /// by their type's own atom.
+    #[test]
+    fn the_undo_of_a_unit_a_flatpak_and_a_container_lusid_made_is_its_type_s_atom() {
+        let made = First::Thing(Did::Made);
+        let unit = First::Unit {
+            enabling: Did::Made,
+            starting: Some(Did::Made),
+        };
+        for (key, first) in [
+            (AtomKey::new("systemd", "nginx.service"), unit),
+            (AtomKey::new("flatpak", "org.gnome.Maps"), made),
+            (AtomKey::new("podman", "web"), made),
+        ] {
+            let Undo::Remove(undo) = undo_of(&key, false, first) else {
+                panic!("{key} has an undo");
+            };
+            assert_eq!(undo.key(&""), key);
+        }
     }
 }
 
@@ -1855,13 +1903,19 @@ mod dispatch_tests {
             json!({ "Apt": { "Absent": { "package": "curl", "with": ["libcurl4t64"] } } }),
             json!({ "Pacman": { "package": "curl" } }),
             json!({ "Aur": { "package": "paru-bin" } }),
-            json!({ "AptRepo": {
+            json!({ "AptRepo": { "Present": {
                 "name": "docker",
                 "sources_path": "/etc/apt/sources.list.d/docker.sources",
                 "sources_content": "Types: deb",
                 "key_url": "https://download.docker.com/linux/debian/gpg",
                 "key_path": "/etc/apt/keyrings/docker.asc",
-            } }),
+            } } }),
+            json!({ "AptRepo": { "Unmade": {
+                "name": "docker",
+                "sources_path": "/etc/apt/sources.list.d/docker.sources",
+                "key_path": "/etc/apt/keyrings/docker.asc",
+                "wrote": null,
+            } } }),
             json!({ "User": { "Absent": { "name": "deploy", "remove_home": false } } }),
             json!({ "Group": { "Absent": { "name": "deploy" } } }),
             json!({ "Systemd": { "name": "nginx.service", "enabled": true, "active": true, "user": false } }),

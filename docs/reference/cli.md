@@ -1803,7 +1803,7 @@ A preview or an apply also says what the machine's set holds that the descriptio
 
 ```
 [set] the description stopped naming 1 thing(s) lusid found or changed, which an apply forgets and leaves on the machine as lusid last left them: file:/etc/motd (web/motd)
-[set] the description stopped naming 1 thing(s) lusid made, which stay on the machine and in the set, and wait on their type's undo: pacman:curl (web/tools)
+[set] the description stopped naming 1 thing(s) lusid made, which stay on the machine and in the set, and wait on an undo their type has not built, or one a machine that is not booted cannot make: pacman:curl (web/tools)
 [set] the description stopped naming 1 thing(s) lusid made and leaves, which stay on the machine as they are, and which an apply drops from the set, so lusid tracks them no longer: user:deploy (web/deploy)
 [set] the plan names 1 thing(s) to forget that its set holds, which stay on the machine as they are, and which an apply drops from the set, so lusid tracks them no longer: file:/etc/kept.conf (web/kept)
 [set] the description stopped naming 1 thing(s) another set of the machine still holds, which an apply drops from this run's set and never removes: file:/etc/issue (web/issue), held by the set wormfarm-nas

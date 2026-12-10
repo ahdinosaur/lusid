@@ -96,7 +96,8 @@ use tracing::{debug, info};
 use lusid_apply_stdio::AnotherPlan;
 use lusid_cmd::{Command, CommandError, CommandOutput};
 use lusid_plan::{ItemId, ItemIdError, PlanPath};
-use lusid_resource::{AtomKey, First, Wrote};
+use lusid_resource::apt_repo::AptRepo;
+use lusid_resource::{AtomKey, Did, First, ResourceType, Wrote};
 
 /// Where a machine's sets lie, on the machine and in a root alike. A
 /// constant, and never read from the worker's state directory or from the
@@ -115,8 +116,16 @@ pub const SETS_DIR: &str = "/var/lib/lusid/sets";
 /// this version that holds none. An entry of a package before version 5
 /// held none of the packages its install added ([`Entry::added`]), and
 /// reads as one of that package alone: never as one that holds no
-/// package.
-pub const SET_VERSION: u32 = 5;
+/// package. An apt repository's reading of made before version 6 was of
+/// its sources file alone, and said nothing of its key file, so such an
+/// entry reads as changed ([`READ_ALONE_BEFORE`]): its undo would delete
+/// a key file lusid may not have made.
+pub const SET_VERSION: u32 = 6;
+
+/// The first version whose entries of an apt repository read as made
+/// only where lusid made both its files. An entry of an earlier set that
+/// says made reads as changed, so dropping its item leaves both files.
+const READ_ALONE_BEFORE: u32 = 6;
 
 /// The first version of a set.
 const FIRST_VERSION: u32 = 1;
@@ -356,7 +365,7 @@ impl Set {
 /// A guess at a secret can be checked against its digest, so this is
 /// held in a file beside the set that is the set's owner's and that
 /// nobody else reads, `<name>.secrets`, as
-/// `{"version":5,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
+/// `{"version":6,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
 /// It is never part of a set, an event, a change set or a record, and
 /// shows nothing of what it holds where it is printed.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1315,7 +1324,14 @@ fn read_set(text: &str, asked: &SetName, path: &Path) -> Result<Set, SetError> {
             found: version,
         });
     }
-    let set: Set = serde_json::from_str(text).map_err(not_a_set)?;
+    let mut set: Set = serde_json::from_str(text).map_err(not_a_set)?;
+    if version < u64::from(READ_ALONE_BEFORE) {
+        for entry in &mut set.entries {
+            if entry.key.resource_type() == AptRepo::ID && entry.first.made() {
+                entry.first = First::Thing(Did::Changed);
+            }
+        }
+    }
     if set.name != asked.as_str() {
         return Err(SetError::OtherName {
             path: path.to_owned(),
@@ -1780,8 +1796,6 @@ impl Keeper {
 
 #[cfg(test)]
 mod tests {
-    use lusid_resource::Did;
-
     use super::*;
 
     #[test]
@@ -1903,10 +1917,10 @@ mod tests {
         let before = read(r#"{"version":1,"name":"web","plan":"web.lusid"}"#).expect("a set");
         assert_eq!(before.entries, []);
 
-        let later = read(r#"{"version":6,"name":"web","plan":"web.lusid","entries":[]}"#);
+        let later = read(r#"{"version":7,"name":"web","plan":"web.lusid","entries":[]}"#);
         let refused = later.expect_err("refused");
         assert!(
-            matches!(refused, SetError::OtherVersion { found: 6, .. }),
+            matches!(refused, SetError::OtherVersion { found: 7, .. }),
             "{refused:?}"
         );
         assert!(read(r#"{"version":0,"name":"web","plan":"web.lusid"}"#).is_err());
@@ -1956,7 +1970,7 @@ mod tests {
     #[test]
     fn an_entry_of_a_package_keeps_the_packages_its_installs_added_and_one_of_a_set_of_the_version_before_reads_as_holding_none()
      {
-        assert_eq!(SET_VERSION, 5);
+        const { assert!(SET_VERSION >= 5) };
         let path = Path::new("/scratch/sets/web.json");
         let read = |text: &str| read_set(text, &name("web"), path).expect("a set");
         let made = r#"{"key":"apt:app","paths":["tools"],"requires":[],"sudo":false,"first":{"thing":"made"}"#;
@@ -1983,6 +1997,28 @@ mod tests {
         assert_eq!(now.entries[0].added, ["lib-a", "app"]);
         now.record(vec![again(&["app", "lib-b"])]);
         assert_eq!(now.entries[0].added, ["lib-a", "app", "lib-b"]);
+        assert_eq!(now.entries[0].first, First::Thing(Did::Made));
+    }
+
+    /// An apt repository a set before version 6 says lusid made was read
+    /// as made on its sources file alone, which says nothing of its key
+    /// file, so it reads as changed: dropping its item forgets it and
+    /// deletes neither file. One of this version is read as it says.
+    #[test]
+    fn an_apt_repo_a_set_before_version_6_says_lusid_made_reads_as_changed() {
+        let path = Path::new("/scratch/sets/web.json");
+        let read = |text: &str| read_set(text, &name("web"), path).expect("a set");
+        let entries = r#"[{"key":"apt-repo:docker","paths":["docker"],"requires":[],"sudo":false,"first":{"thing":"made"}},{"key":"apt:curl","paths":["curl"],"requires":[],"sudo":false,"first":{"thing":"made"}}]"#;
+
+        let before = read(&format!(
+            r#"{{"version":5,"name":"web","plan":"web.lusid","entries":{entries}}}"#
+        ));
+        assert_eq!(before.entries[0].first, First::Thing(Did::Changed));
+        assert_eq!(before.entries[1].first, First::Thing(Did::Made));
+
+        let now = read(&format!(
+            r#"{{"version":6,"name":"web","plan":"web.lusid","entries":{entries}}}"#
+        ));
         assert_eq!(now.entries[0].first, First::Thing(Did::Made));
     }
 
@@ -2041,7 +2077,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                r#"{{"version":5,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
+                r#"{{"version":6,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
                 "\n"
             )
         );
@@ -2133,8 +2169,8 @@ mod tests {
 
         for (holds, why) in [
             (
-                text.replace(r#""version":5"#, r#""version":6"#),
-                "version 6",
+                text.replace(r#""version":6"#, r#""version":7"#),
+                "version 7",
             ),
             (
                 text.replace(r#""name":"web""#, r#""name":"nas""#),

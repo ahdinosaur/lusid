@@ -173,8 +173,8 @@ mod tests {
 
         let unit = Resource::Systemd(SystemdResource {
             name: "nginx.service".into(),
-            enabled: true,
-            active: true,
+            enabled: Some(true),
+            active: Some(true),
             user: false,
         });
         let state = ResourceState::Systemd(SystemdState {

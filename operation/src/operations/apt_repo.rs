@@ -42,6 +42,11 @@ pub enum AptRepoOperation {
         path: FilePath,
         content: String,
     },
+
+    /// Delete each of `paths`, the repository's sources file, its key
+    /// file or both, under `sudo`. A link at a path is deleted, and
+    /// never what it leads to.
+    Remove { name: String, paths: Vec<FilePath> },
 }
 
 impl Display for AptRepoOperation {
@@ -74,6 +79,14 @@ impl Display for AptRepoOperation {
                 "AptRepo::WriteSources(name = {name}, path = {path}, {} bytes)",
                 content.len()
             ),
+            AptRepoOperation::Remove { name, paths } => {
+                let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "AptRepo::Remove(name = {name}, paths = [{}])",
+                    paths.join(", ")
+                )
+            }
         }
     }
 }
@@ -215,8 +228,23 @@ impl OperationType for AptRepo {
                     stderr,
                 ))
             }
+            AptRepoOperation::Remove { name, paths } => {
+                info!(name = %name, "[apt-repo] remove");
+                let mut cmd = Command::new("rm");
+                cmd.args(remove_args(paths));
+                spawn_checked(cmd.sudo()).await
+            }
         }
     }
+}
+
+/// The arguments `rm` is handed to delete `paths`: `-f`, so a file gone
+/// since the probe is no failure, then `--` before the paths. No `-r`:
+/// a directory at a path fails the removal, and nothing in it is taken.
+fn remove_args(paths: &[FilePath]) -> Vec<&std::ffi::OsStr> {
+    let mut args: Vec<&std::ffi::OsStr> = vec!["-f".as_ref(), "--".as_ref()];
+    args.extend(paths.iter().map(|path| path.as_path().as_os_str()));
+    args
 }
 
 async fn stage_path_for(
@@ -270,6 +298,25 @@ mod tests {
             dir.join("state"),
         );
         Context::with_paths(dir, paths)
+    }
+
+    /// A removal deletes the files it names, a link as a link, and
+    /// nothing in a directory.
+    #[test]
+    fn a_removal_hands_rm_its_paths_after_a_double_dash_with_no_recursion() {
+        let paths = [
+            FilePath::new("/etc/apt/sources.list.d/docker.sources"),
+            FilePath::new("/etc/apt/keyrings/docker.asc"),
+        ];
+        assert_eq!(
+            remove_args(&paths),
+            [
+                "-f",
+                "--",
+                "/etc/apt/sources.list.d/docker.sources",
+                "/etc/apt/keyrings/docker.asc"
+            ]
+        );
     }
 
     #[tokio::test]

@@ -523,10 +523,18 @@ impl ResourceType for Podman {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
-        Undo::Wait
+    /// A container lusid created is removed, by the atom that wants it
+    /// gone, among root's containers or the user's as its key says. The
+    /// remove takes no volume: `podman rm` without `--volumes` keeps the
+    /// container's anonymous volumes, and never takes a named one.
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        if !made.first.made() {
+            return Undo::Wait;
+        }
+        Undo::Remove(PodmanResource::Absent {
+            name: made.key.name().to_owned(),
+            sudo: made.key.scope() == Scope::System,
+        })
     }
 
     /// `sudo` picks root's containers, and without it the name is one of
@@ -1615,5 +1623,61 @@ mod first_tests {
             Podman::first(&absent, &PodmanState::Absent),
             First::Thing(Did::Found)
         );
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+    use crate::Did;
+
+    fn undo_of(key: &AtomKey, did: Did) -> Undo<PodmanResource> {
+        Podman::undo(&Made {
+            key,
+            sudo: false,
+            first: First::Thing(did),
+            wrote: None,
+            added: &[],
+        })
+    }
+
+    /// A container lusid created lowers to the type's own remove, among
+    /// root's containers or the user's as its key says, and the remove
+    /// names the container alone: no volume.
+    #[test]
+    fn a_dropped_container_lusid_made_lowers_to_the_type_s_remove_and_names_no_volume() {
+        for (key, sudo) in [
+            (AtomKey::new("podman", "web"), true),
+            (AtomKey::new("podman", "web").in_scope(Scope::User), false),
+        ] {
+            let Undo::Remove(undo) = undo_of(&key, Did::Made) else {
+                panic!("a container lusid made has an undo");
+            };
+            assert_eq!(
+                undo,
+                PodmanResource::Absent {
+                    name: "web".into(),
+                    sudo
+                }
+            );
+            assert_eq!(Podman::key(&undo, &""), key);
+            let found = PodmanState::Present {
+                image: "docker.io/library/nginx:1".into(),
+                running: true,
+                config_hash: None,
+            };
+            let change = Podman::change(&undo, &found).expect("a container there is removed");
+            let operations = crate::key::leaves(Podman::operations(change));
+            let [Operation::Podman(PodmanOperation::Remove { name, sudo: under })] =
+                &operations[..]
+            else {
+                panic!("the undo lowers to one remove, got {operations:?}");
+            };
+            assert_eq!((name.as_str(), *under), ("web", sudo));
+            assert!(Podman::change(&undo, &PodmanState::Absent).is_none());
+        }
+        for did in [Did::Found, Did::Changed] {
+            assert_eq!(undo_of(&AtomKey::new("podman", "web"), did), Undo::Wait);
+        }
     }
 }

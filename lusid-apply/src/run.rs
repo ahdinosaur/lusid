@@ -963,6 +963,16 @@ impl Run {
                 let mut to_remove = Vec::new();
                 for (entry, undo) in made {
                     match undo {
+                        // What cannot be undone on a machine that is not
+                        // booted, as a container, waits for a run on one
+                        // that is: dropped, the thing would be lusid's no
+                        // longer, and never removed.
+                        Undo::Remove(undo)
+                            if self.machine == Machine::Offline
+                                && undo.offline() == Offline::PlanError =>
+                        {
+                            waiting.push(entry)
+                        }
                         Undo::Remove(undo) => to_remove.push(Removing { entry, undo }),
                         Undo::Leave => left.push(entry),
                         Undo::Wait => waiting.push(entry),
@@ -1421,6 +1431,13 @@ impl Run {
     ) {
         loop {
             if let Some(operation) = rest.pop_front() {
+                // An undo's probe reads nothing a machine that is not
+                // booted cannot answer, so its change makes no operation
+                // that is nothing to do there.
+                debug_assert!(
+                    !self.is_nothing_to_do(&operation),
+                    "a removal asked for {operation}, which is nothing to do offline"
+                );
                 // The operation epoch in hand is the last one sent.
                 let index = (self.operation_epochs_sent - 1, self.removal_operations_sent);
                 self.removal_operations_sent += 1;
@@ -3931,6 +3948,16 @@ mod tests {
     /// [`two_epochs_started`], of a plan that names each of `forget` as
     /// a key to forget.
     fn two_epochs_forgetting(writes: Writes, names: &[&str], forget: &[&str]) -> Run {
+        two_epochs_forgetting_on(Machine::Live, writes, names, forget)
+    }
+
+    /// [`two_epochs_forgetting`], on `machine`.
+    fn two_epochs_forgetting_on(
+        machine: Machine,
+        writes: Writes,
+        names: &[&str],
+        forget: &[&str],
+    ) -> Run {
         let forget = forget
             .iter()
             .map(|key| key.parse().expect("the test's key is one"))
@@ -3962,7 +3989,7 @@ mod tests {
             writes,
             Vec::new(),
             Redactor::empty(),
-            Machine::Live,
+            machine,
         );
         assert!(
             opening
@@ -4203,16 +4230,12 @@ mod tests {
 
     /// A dropped thing lusid made, of a type with no undo, waits on its
     /// type's undo: the run says so, asks for no entry to be forgotten
-    /// and for no operation, and goes on. A package and a unit of which
-    /// lusid made one aspect wait, and so does a file's mode, which is
-    /// never made and has no undo.
+    /// and for no operation, and goes on. A package waits, and so does a
+    /// file's mode, which is never made and has no undo. A unit lusid
+    /// found and changed is forgotten.
     #[test]
     fn a_dropped_thing_lusid_made_of_a_type_that_is_no_file_stays_in_the_set_and_is_reported_as_waiting_with_no_operation()
      {
-        let started = First::Unit {
-            enabling: Did::Found,
-            starting: Some(Did::Made),
-        };
         let stood = First::Unit {
             enabling: Did::Changed,
             starting: Some(Did::Found),
@@ -4222,7 +4245,6 @@ mod tests {
             // not refused.
             held("file:/a", "a", MADE),
             held("pacman:curl", "tools/curl", MADE),
-            held("systemd:web.service", "web/unit", started),
             held("systemd:old.service", "web/old", stood),
             held("file.mode:/made", "web/made", MADE),
         ];
@@ -4235,8 +4257,7 @@ mod tests {
             [
                 "-> forget: systemd:old.service",
                 "SetHoldsUnnamed: forgotten [systemd:old.service (web/old)], waiting \
-                 [pacman:curl (tools/curl), systemd:web.service (web/unit), \
-                 file.mode:/made (web/made)]",
+                 [pacman:curl (tools/curl), file.mode:/made (web/made)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                  4 (ResourceStatesNodeStart file:/b)",
             ],
@@ -4367,36 +4388,24 @@ mod tests {
 
     /// A dropped thing lusid made of a type whose undo is not built
     /// still stays in the set and is reported as waiting, beside a
-    /// thing that is left: a package, an apt repository, a unit, a
-    /// flatpak with its remote and a container each wait, and no forget
-    /// names one.
+    /// thing that is left: a pacman and an AUR package each wait, and no
+    /// forget names one.
     #[test]
     fn a_dropped_thing_lusid_made_of_a_type_whose_undo_is_not_built_still_stays_in_the_set_and_is_reported_as_waiting_beside_a_thing_that_is_left()
      {
-        let unit = First::Unit {
-            enabling: Did::Made,
-            starting: Some(Did::Made),
-        };
-        let waits = [
-            "pacman:curl",
-            "aur:paru",
-            "apt-repo:docker",
-            "flatpak:org.gnome.Maps",
-            "flatpak-remote:flathub",
-            "podman:web",
-        ];
+        let waits = ["pacman:curl", "aur:paru"];
         let mut set = vec![
             held("file:/a", "a", MADE),
             held("user:deploy", "web/deploy", MADE),
-            held("systemd:web.service", "web/unit", unit),
         ];
         set.extend(waits.iter().map(|key| held(key, "web/waits", MADE)));
         let mut run = two_epochs_started(asks(), &[]);
 
         let begun: Vec<Effect<Failure>> = run.begin(Some(set), &Others::default());
 
-        let waiting: Vec<String> = std::iter::once("systemd:web.service (web/unit)".to_owned())
-            .chain(waits.iter().map(|key| format!("{key} (web/waits)")))
+        let waiting: Vec<String> = waits
+            .iter()
+            .map(|key| format!("{key} (web/waits)"))
             .collect();
         assert_eq!(
             told(&begun),
@@ -4411,6 +4420,64 @@ mod tests {
         );
         let effects = stepped_to_its_end((run, begun), |atom| probed(atom, present()));
         assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+    }
+
+    /// On a machine that is not booted, a dropped thing lusid made whose
+    /// undo cannot be made there waits, as one whose undo is not built
+    /// does: a unit of a user's own instance, a flatpak and a container.
+    /// A unit of the system's instance is undone there, and on a live
+    /// machine each of them is.
+    #[test]
+    fn offline_a_dropped_thing_whose_undo_cannot_be_made_there_waits_and_a_system_unit_is_removed()
+    {
+        let unit = First::Unit {
+            enabling: Did::Made,
+            starting: Some(Did::Made),
+        };
+        let cannot = ["flatpak:org.gnome.Maps", "podman:web"];
+        let mut set = vec![
+            held("file:/a", "a", MADE),
+            held("systemd:web.service", "web/unit", unit),
+            held("systemd@user:sync.service", "web/sync", unit),
+        ];
+        set.extend(cannot.iter().map(|key| held(key, "web/apps", MADE)));
+        let unnamed = |begun: &[Effect<Failure>]| -> Unnamed {
+            begun
+                .iter()
+                .find_map(|effect| match effect {
+                    Effect::Emit(AppUpdate::SetHoldsUnnamed(unnamed)) => Some(unnamed.clone()),
+                    _ => None,
+                })
+                .expect("the run says what its set holds that the plan stopped naming")
+        };
+        let keys = |keys: &[UnnamedKey]| -> Vec<String> {
+            keys.iter().map(|key| key.key.to_string()).collect()
+        };
+
+        let mut offline = two_epochs_forgetting_on(Machine::Offline, asks(), &[], &[]);
+        let begun: Vec<Effect<Failure>> = offline.begin(Some(set.clone()), &Others::default());
+        let said = unnamed(&begun);
+        assert_eq!(
+            keys(&said.waiting),
+            [
+                "systemd@user:sync.service",
+                "flatpak:org.gnome.Maps",
+                "podman:web",
+            ]
+        );
+        assert_eq!(keys(&said.removing), ["systemd:web.service"]);
+        assert!(
+            !begun
+                .iter()
+                .any(|effect| matches!(effect, Effect::Forget { .. })),
+            "nothing that waits is forgotten"
+        );
+
+        let mut live = two_epochs_started(asks(), &[]);
+        let begun: Vec<Effect<Failure>> = live.begin(Some(set), &Others::default());
+        let said = unnamed(&begun);
+        assert!(said.waiting.is_empty(), "{:?}", said.waiting);
+        assert_eq!(said.removing.len(), 4);
     }
 
     /// The refusal of a run that would remove every key lusid made
@@ -9762,8 +9829,8 @@ mod tests {
     fn unit(name: &str, user: bool) -> Resource {
         Resource::Systemd(lusid_resource::systemd::SystemdResource {
             name: name.into(),
-            enabled: true,
-            active: true,
+            enabled: Some(true),
+            active: Some(true),
             user,
         })
     }

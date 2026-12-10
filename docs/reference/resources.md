@@ -95,7 +95,7 @@ What the atoms of each type compare:
 | --- | --- |
 | `apt` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
 | `aur`, `pacman` | Nothing more than the package, so they always agree. |
-| `apt-repo` | `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
+| `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `directory` | `directory:<path>`: `state`, and `source` where it has one. `directory.keep-only:<path>`: the list. `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`: the value. Each of them: `sudo`. |
 | `file` | `file:<path>`: `state`, and `source` where it has one. `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`: the value. Each of them: `sudo`. |
@@ -185,7 +185,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | --- | --- | --- |
 | `apt` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
 | `aur`, `pacman` | The package is not installed. | Never: a package is installed or it is not. |
-| `apt-repo` | The sources file is not there. The reading is of the sources file alone: the key file is not read where the sources file is missing, so made does not say that lusid made the key file. | The sources file is there and differs, or the key file does. |
+| `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `directory` | Nothing is at the path, for `state: "present"`, `state: "sourced"` and `state: "linked"`. | The directory is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
 | `file`, `secret` | Nothing is at the path, for a file with a `source`, a secret, `state: "present"` and `state: "linked"`. | The file differs from its source or its secret. The file is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `mode`, `user` and `group`, each an atom of its own, differ. |
@@ -200,7 +200,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 - **A unit has two readings**, one for its enabling and one for its starting, since one atom holds both, under one [key](#keys). A unit that was disabled and stopped reads as made twice. Where the probe did not read whether the unit runs, as on a machine that is [offline](#a-unit-offline), there is no reading of its starting.
 - **An atom that wants a thing gone never reads as made.** With `state: "absent"`, with a `command`'s `status: "uninstall"`, and for a unit with `enabled: false` or `active: false`, it reads as found where the thing was already gone and as changed where lusid took it out.
 - **A link reads as made where the path held nothing.** With `state: "linked"`, a file or a directory reads as made where nothing was at the path, as changed where a file, a directory or a link to somewhere else was there, and as found where the path was the wanted link. The probe reads the link itself and follows none, so a link whose target is missing is something there.
-- **Under a state that wants the thing there, a link that leads nowhere reads as nothing there.** The probes of a `file` and a `directory` with `state: "present"` or a source, and those of a `git` checkout and an `apt-repo`'s sources file, follow a link at the path, so a link whose target is missing is read as a path with nothing at it: an atom that wants the thing there reads as made. A file's `state: "absent"` reads the path itself, as `state: "linked"` does: a link there is something there.
+- **Under a state that wants the thing there, a link that leads nowhere reads as nothing there.** The probes of a `file` and a `directory` with `state: "present"` or a source, and that of a `git` checkout, follow a link at the path, so a link whose target is missing is read as a path with nothing at it: an atom that wants the thing there reads as made. A file's `state: "absent"` reads the path itself, as `state: "linked"` does: a link there is something there.
 - **A mode, an owner and a `keep_only` are never made.** Each is an aspect of a file or a directory that is there.
 - The reading is a pure function, `ResourceType::first`. An apply keeps it in the machine's [managed set](./lusid-toml.md#set), in the entry of the atom's key, and the reading of the first apply that applied the atom stays: no later run writes over it.
 
@@ -212,7 +212,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 
 - **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote. So does a directory's: it removes only a directory that is empty.
 - **The thing is left.** lusid never takes a thing of the type back, since it may hold what lusid did not write. The thing stays on the machine as it is, with no probe and no operation. The run says so, and an apply drops the thing from the set, so lusid tracks it no longer.
-- **The thing waits.** The type's undo is not built yet. The thing stays on the machine and in the set, and each run says that it waits.
+- **The thing waits.** The type's undo is not built yet, or the machine is [offline](#offline) and the undo cannot be made there. The thing stays on the machine and in the set, and each run says that it waits.
 
 | Resource | Undo of a thing lusid made |
 | --- | --- |
@@ -220,10 +220,14 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `secret` | As a `file`: the file is deleted where it is still the secret lusid last wrote. Any other file there is left. |
 | `directory` | The directory is removed where it is empty, or holds nothing but what the same apply removes, under `sudo` where the item had `sudo: true`. One that holds anything else is left with all it holds, and so is anything at the path that is no directory. |
 | `apt` | The package is removed, with the packages its install added that nothing left needs. Their configuration files stay: it is a remove and no purge. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
+| `apt-repo` | The sources file and the key file are deleted, where the sources file is still what lusid last wrote. Where it is not, both files are left. |
+| `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
+| `flatpak` | The application is uninstalled from its installation. Its data stays. |
+| `podman` | The container is removed, among root's containers or the user's as its item had them. Its volumes stay. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
-| `apt-repo`, `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman`, `systemd` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
+| `aur`, `flatpak-remote`, `pacman` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
 
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none, and neither have a directory's, nor its `keep_only`.
 - **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
@@ -255,6 +259,19 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
   - **A package apt did not know as lusid probed it has an entry that holds no package beside it.** That is so where `apt-get update` had not yet run for the package's source, as on a fresh machine, or for a package from an `apt-repo` the same apply added. Its removal takes the package alone, and what came with it stays: `apt autoremove` is then yours to run. The same holds for a package an earlier lusid installed, before the set held what an install added.
   - **A package a person installed by hand since stays** where apt holds it as manually installed: apt never counts such a package as one nothing needs.
   - **A package lusid found is only forgotten.** To have it removed, keep its item with `state: "absent"`. That item removes the package it names and what needs it, and none of the packages that came with it: a plan reads no set.
+- **An apt repository lusid made is deleted whole, or left whole.** Its two files are `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`, and lusid made both where nothing was at either path, each read itself.
+  - **The sources file is held to what lusid last wrote**, as a `file`'s is: the set holds its SHA-256 and its count, and the removal reads it no further than one byte past that. A sources file a person edited since, and a link at its path, leave both files as they are, and the run says why and drops the repository from the set.
+  - **The key file is deleted with it, whatever it holds.** lusid made it, and nothing records the key's bytes: a download holds whatever `key_url` serves. Where the sources file is gone since and the key file is there, the key file alone is deleted.
+  - Each file is deleted by `sudo rm -f --`: a link at the path is deleted, and never what it leads to.
+- **A unit lusid made is taken back aspect by aspect.** A unit lusid enabled is disabled, and one lusid started is stopped: the reading of each aspect says which lusid made. An aspect lusid found stays as it is, so a unit lusid enabled and found running is disabled and keeps running.
+  - **Offline, a unit is disabled and never stopped**, as an item starts and stops nothing there: whether a unit runs is not read on a machine that is not booted. A unit lusid only started finds nothing to undo there, and is dropped from the set: nothing runs in a root.
+  - **A unit a build enabled reads as found started** on the machine's first live apply, since the boot started it. So its removal disables it and does not stop it: it stops at the next boot.
+  - **A unit of a user's own instance** is undone in the instance of the user the run is as, since its entry names no user.
+- **A flatpak and a container go by the remove of their own item's `state: "absent"`.**
+  - **An application's data stays**: its uninstall has no `--delete-data`.
+  - **A container's volumes stay**: its remove is `podman rm --force`, with no `--volumes`. Named volumes, and the host paths it mounted, are never taken.
+- **A flatpak remote waits.** A system remote a package ships reads as made where lusid's first probe came before the installation was set up (`@resource/flatpak-remote`), so its delete could take the package's remote. And the delete is never forced, so it fails while a runtime installed from the remote is there, which an application's uninstall leaves. To have a remote gone, keep its item with `state: "absent"`.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a flatpak, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -329,6 +346,23 @@ Manage a third-party APT repository.
 | `types` | list of string | optional | Defaults to `["deb"]`. |
 | `architectures` | list of string | optional | e.g. `["amd64"]`. |
 | `enabled` | boolean | optional | Defaults to `true`. |
+
+To have a repository gone, name it with `state: "absent"` and nothing else:
+
+```yaml
+- module: "@resource/apt-repo"
+  id: "no-nodesource"
+  params:
+    name: "nodesource"
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `name` | string | yes | The repository whose two files are deleted. |
+| `state` | string | yes | `"absent"`: the sources file and the key file are deleted, whatever each holds, and a link at either path is deleted, never what it leads to. Nothing is done where neither is there. |
+
+An item without the word wants its repository there: no item says `state: "present"`. Two items of one name, one with the word, are a key conflict. Dropping the item of a repository lusid made, while its sources file is as lusid wrote it, deletes both files too: see [A type's undo](#a-types-undo).
 
 ### Holding the key to its fingerprints
 

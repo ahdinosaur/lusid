@@ -279,10 +279,19 @@ impl ResourceType for Flatpak {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
-        Undo::Wait
+    /// An application lusid installed is uninstalled, by the atom that
+    /// wants it gone, in its own installation. Its data is kept, as an
+    /// item that wants it gone keeps it unless it says `delete_data`: a
+    /// removal never deletes data lusid did not write.
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        if !made.first.made() {
+            return Undo::Wait;
+        }
+        Undo::Remove(FlatpakResource::Absent {
+            name: made.key.name().to_owned(),
+            user: made.key.scope() == Scope::User,
+            delete_data: false,
+        })
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -629,5 +638,69 @@ mod first_tests {
             Flatpak::first(&absent, &FlatpakState::NotInstalled),
             First::Thing(Did::Found)
         );
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use lusid_operation::operations::flatpak::FlatpakOperation;
+
+    use super::*;
+    use crate::Did;
+
+    /// An application lusid installed lowers to the type's own uninstall,
+    /// in its own installation, and keeps the application's data.
+    #[test]
+    fn a_dropped_flatpak_lusid_made_lowers_to_the_type_s_uninstall_and_keeps_its_data() {
+        for (key, user) in [
+            (AtomKey::new("flatpak", "org.gnome.Maps"), false),
+            (
+                AtomKey::new("flatpak", "org.gnome.Maps").in_scope(Scope::User),
+                true,
+            ),
+        ] {
+            let undo_of = |did| {
+                Flatpak::undo(&Made {
+                    key: &key,
+                    sudo: false,
+                    first: First::Thing(did),
+                    wrote: None,
+                    added: &[],
+                })
+            };
+            let Undo::Remove(undo) = undo_of(Did::Made) else {
+                panic!("an application lusid installed has an undo");
+            };
+            assert_eq!(
+                undo,
+                FlatpakResource::Absent {
+                    name: "org.gnome.Maps".into(),
+                    user,
+                    delete_data: false,
+                }
+            );
+            assert_eq!(Flatpak::key(&undo, &""), key);
+            let change =
+                Flatpak::change(&undo, &FlatpakState::Installed).expect("an installed one goes");
+            let operations = crate::key::leaves(Flatpak::operations(change));
+            let [
+                Operation::Flatpak(FlatpakOperation::Uninstall {
+                    names,
+                    user: scope,
+                    delete_data,
+                }),
+            ] = &operations[..]
+            else {
+                panic!("the undo lowers to one uninstall, got {operations:?}");
+            };
+            assert_eq!(
+                (&names[..], *scope, *delete_data),
+                (&["org.gnome.Maps".to_owned()][..], user, false)
+            );
+            assert!(Flatpak::change(&undo, &FlatpakState::NotInstalled).is_none());
+            for did in [Did::Found, Did::Changed] {
+                assert_eq!(undo_of(did), Undo::Wait);
+            }
+        }
     }
 }

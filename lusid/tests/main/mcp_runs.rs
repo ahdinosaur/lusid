@@ -463,7 +463,7 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
     );
     let waiting = format!(
         "[set] the description stopped naming 1 thing(s) lusid made, which stay on the \
-         machine and in the set, and wait on their type's undo: {WAITS} (made)"
+         machine and in the set, and wait on an undo their type has not built, or one a machine that is not booted cannot make: {WAITS} (made)"
     );
     let at = |said: &str| {
         log.find(said)

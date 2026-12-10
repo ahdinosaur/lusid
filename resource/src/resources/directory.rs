@@ -796,6 +796,10 @@ impl ResourceType for Directory {
         })
     }
 
+    fn left(resource: &Self::Resource, state: &Self::State) -> Option<WhyLeft> {
+        resource.left(state)
+    }
+
     /// The directory itself, however it is asked to be, has no aspect.
     /// `sudo` is how the directory is reached, and no part of what it is.
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

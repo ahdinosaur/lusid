@@ -86,11 +86,15 @@ impl Display for SystemdParams {
     }
 }
 
+/// A unit held to what it is wanted to be. An item holds both aspects:
+/// whether the unit starts at boot and whether it runs. The undo of a
+/// unit lusid made holds only what lusid made, and wants nothing of the
+/// other aspect, which is `None`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SystemdResource {
     pub name: String,
-    pub enabled: bool,
-    pub active: bool,
+    pub enabled: Option<bool>,
+    pub active: Option<bool>,
     /// `true` ⇒ the per-user systemd instance, `false` ⇒ the system instance.
     /// Determines whether `systemctl` runs with `--user` and without `sudo`.
     pub user: bool,
@@ -106,7 +110,7 @@ impl Display for SystemdResource {
         } = self;
         write!(
             f,
-            "Systemd(name = {name}, enabled = {enabled}, active = {active}, user = {user})"
+            "Systemd(name = {name}, enabled = {enabled:?}, active = {active:?}, user = {user})"
         )
     }
 }
@@ -208,8 +212,8 @@ impl ResourceType for Systemd {
             CausalityMeta::default(),
             SystemdResource {
                 name: params.name,
-                enabled: params.enabled.unwrap_or(true),
-                active: params.active.unwrap_or(true),
+                enabled: Some(params.enabled.unwrap_or(true)),
+                active: Some(params.active.unwrap_or(true)),
                 user: params.user.unwrap_or(false),
             },
         )]
@@ -228,14 +232,17 @@ impl ResourceType for Systemd {
             return Offline::PlanError;
         }
         Offline::InPart {
-            left: resource.active.then_some(Left::Start),
+            left: (resource.active == Some(true)).then_some(Left::Start),
         }
     }
 
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there, for each aspect: a unit that is disabled, and a
-        // unit that is stopped.
-        let aspect = |wanted: bool, was: bool| Did::read(wanted == was, !was);
+        // unit that is stopped. An aspect the atom wants nothing of is as
+        // wanted, whatever it was.
+        let aspect = |wanted: Option<bool>, was: bool| {
+            Did::read(wanted.is_none_or(|wanted| wanted == was), !was)
+        };
         let first = First::Unit {
             enabling: aspect(resource.enabled, state.enabled),
             starting: state.active.map(|active| aspect(resource.active, active)),
@@ -254,10 +261,28 @@ impl ResourceType for Systemd {
         first
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
-        Undo::Wait
+    /// A unit lusid made is taken back aspect by aspect: disabled where
+    /// lusid made its enabling, and stopped where lusid made its starting.
+    /// The undo wants nothing of an aspect lusid found or changed, so a
+    /// unit lusid enabled and found running is disabled and left running.
+    ///
+    /// On a machine that is not booted the probe reads no running, so the
+    /// undo stops nothing there, as an atom of a plan starts nothing.
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        let First::Unit { enabling, starting } = made.first else {
+            return Undo::Wait;
+        };
+        let undone = |did: Option<Did>| (did == Some(Did::Made)).then_some(false);
+        let (enabled, active) = (undone(Some(enabling)), undone(starting));
+        if enabled.is_none() && active.is_none() {
+            return Undo::Wait;
+        }
+        Undo::Remove(SystemdResource {
+            name: made.key.name().to_owned(),
+            enabled,
+            active,
+            user: made.key.scope() == Scope::User,
+        })
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
@@ -363,13 +388,12 @@ impl ResourceType for Systemd {
     type Change = SystemdChange;
 
     fn change(resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
-        let enable = (resource.enabled != state.enabled).then_some(resource.enabled);
+        let enable = resource.enabled.filter(|enabled| *enabled != state.enabled);
         // A state that was not read asks for no change: nothing can start
         // or stop on a machine that is not booted.
-        let active = state
+        let active = resource
             .active
-            .is_some_and(|active| active != resource.active)
-            .then_some(resource.active);
+            .filter(|active| state.active.is_some_and(|was| was != *active));
         if enable.is_none() && active.is_none() {
             return None;
         }
@@ -573,8 +597,8 @@ mod probe_tests {
     fn the_probe_hands_systemctl_its_unit_s_name_after_a_double_dash() {
         let unit = |user| SystemdResource {
             name: "-.mount".into(),
-            enabled: true,
-            active: true,
+            enabled: Some(true),
+            active: Some(true),
             user,
         };
         let show = [
@@ -642,8 +666,8 @@ mod offline_probe_tests {
     fn nginx(enabled: bool, active: bool) -> SystemdResource {
         SystemdResource {
             name: "nginx.service".into(),
-            enabled,
-            active,
+            enabled: Some(enabled),
+            active: Some(active),
             user: false,
         }
     }
@@ -783,8 +807,8 @@ mod first_tests {
     fn unit(enabled: bool, active: bool) -> SystemdResource {
         SystemdResource {
             name: "nginx.service".into(),
-            enabled,
-            active,
+            enabled: Some(enabled),
+            active: Some(active),
             user: false,
         }
     }
@@ -859,5 +883,125 @@ mod first_tests {
                 starting: Some(Did::Found),
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+
+    fn undo_of(key: &AtomKey, enabling: Did, starting: Option<Did>) -> Undo<SystemdResource> {
+        Systemd::undo(&Made {
+            key,
+            sudo: false,
+            first: First::Unit { enabling, starting },
+            wrote: None,
+            added: &[],
+        })
+    }
+
+    /// The operations the undo lowers to, where its probe found the unit
+    /// enabled and, where it read it, running.
+    fn undone(undo: &SystemdResource, active: Option<bool>) -> Vec<String> {
+        let found = SystemdState {
+            enabled: true,
+            active,
+        };
+        let Some(change) = Systemd::change(undo, &found) else {
+            return Vec::new();
+        };
+        crate::key::leaves(Systemd::operations(change))
+            .iter()
+            .map(Operation::to_string)
+            .collect()
+    }
+
+    /// Each aspect lusid made is taken back, and no other: a unit lusid
+    /// enabled is disabled, one lusid started is stopped, and the undo
+    /// wants nothing of an aspect lusid found, so it starts or enables
+    /// nothing either.
+    #[test]
+    fn a_dropped_unit_whose_enabling_lusid_made_gives_a_disable_one_whose_starting_lusid_made_gives_a_stop_and_one_lusid_found_gives_neither()
+     {
+        let key = AtomKey::new("systemd", "nginx.service");
+        let undo = |enabling, starting| match undo_of(&key, enabling, starting) {
+            Undo::Remove(undo) => undo,
+            other => panic!("a unit lusid made has an undo, got {other:?}"),
+        };
+
+        let enabling = undo(Did::Made, Some(Did::Found));
+        assert_eq!(Systemd::key(&enabling, &""), key);
+        assert_eq!((enabling.enabled, enabling.active), (Some(false), None));
+        assert_eq!(
+            undone(&enabling, Some(true)),
+            ["Systemd::Disable(nginx.service)"]
+        );
+
+        let starting = undo(Did::Found, Some(Did::Made));
+        assert_eq!((starting.enabled, starting.active), (None, Some(false)));
+        assert_eq!(
+            undone(&starting, Some(true)),
+            ["Systemd::Stop(nginx.service)"]
+        );
+
+        let both = undo(Did::Made, Some(Did::Made));
+        assert_eq!(
+            undone(&both, Some(true)),
+            [
+                "Systemd::Disable(nginx.service)",
+                "Systemd::Stop(nginx.service)"
+            ]
+        );
+
+        // A unit already off has nothing to undo.
+        let off = SystemdState {
+            enabled: false,
+            active: Some(false),
+        };
+        assert!(Systemd::change(&both, &off).is_none());
+
+        for (enabling, starting) in [
+            (Did::Found, Some(Did::Found)),
+            (Did::Changed, Some(Did::Changed)),
+            (Did::Found, None),
+        ] {
+            assert_eq!(undo_of(&key, enabling, starting), Undo::Wait);
+        }
+    }
+
+    /// A unit of a user's own instance is undone in that instance.
+    #[test]
+    fn the_undo_of_a_user_s_unit_is_in_the_user_s_instance() {
+        let key = AtomKey::new("systemd", "syncthing.service").in_scope(Scope::User);
+        let Undo::Remove(undo) = undo_of(&key, Did::Made, Some(Did::Made)) else {
+            panic!("a unit lusid made has an undo");
+        };
+        assert!(undo.user);
+        assert_eq!(Systemd::key(&undo, &""), key);
+        assert_eq!(
+            undone(&undo, Some(true)),
+            [
+                "Systemd::Disable(syncthing.service) --user",
+                "Systemd::Stop(syncthing.service) --user"
+            ]
+        );
+    }
+
+    /// Offline the probe reads no running, so a unit lusid started is not
+    /// stopped there, and the undo is left nothing a machine that is not
+    /// booted cannot give: it wants no unit to start.
+    #[test]
+    fn offline_a_dropped_unit_gives_no_stop() {
+        let key = AtomKey::new("systemd", "nginx.service");
+        let Undo::Remove(undo) = undo_of(&key, Did::Made, Some(Did::Made)) else {
+            panic!("a unit lusid made has an undo");
+        };
+        assert_eq!(undone(&undo, None), ["Systemd::Disable(nginx.service)"]);
+        assert_eq!(Systemd::offline(&undo), Offline::InPart { left: None });
+
+        let Undo::Remove(started) = undo_of(&key, Did::Found, Some(Did::Made)) else {
+            panic!("a unit lusid started has an undo");
+        };
+        assert!(undone(&started, None).is_empty());
     }
 }

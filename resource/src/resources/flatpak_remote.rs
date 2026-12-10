@@ -248,8 +248,17 @@ impl ResourceType for FlatpakRemote {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
+    /// No undo is built for the type: a remote lusid added stays, and its
+    /// entry waits.
+    ///
+    /// Note(cc): the remove a remote's item already has is not its undo.
+    /// The probe cannot see a system remote a package ships before the
+    /// installation is set up, so such a remote reads as made, and its
+    /// delete would take the package's remote. And `remote-delete` with no
+    /// `--force` refuses a remote a runtime still comes from, which an
+    /// application's uninstall leaves, so the removal would fail every
+    /// apply. Trigger: a reading of made that sees a shipped remote, and a
+    /// removal that knows what still comes from the remote.
     fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
         Undo::Wait
     }
@@ -730,5 +739,30 @@ mod first_tests {
             FlatpakRemote::first(&absent, &FlatpakRemoteState::Absent),
             First::Thing(Did::Found)
         );
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use super::*;
+    use crate::Did;
+
+    /// A remote lusid added waits: its delete could take a remote a
+    /// package shipped, and fails while a runtime comes from it.
+    #[test]
+    fn a_dropped_flatpak_remote_lusid_made_waits() {
+        for key in [
+            AtomKey::new("flatpak-remote", "flathub"),
+            AtomKey::new("flatpak-remote", "flathub").in_scope(Scope::User),
+        ] {
+            let undo = FlatpakRemote::undo(&Made {
+                key: &key,
+                sudo: false,
+                first: First::Thing(Did::Made),
+                wrote: None,
+                added: &[],
+            });
+            assert_eq!(undo, Undo::Wait, "{key}");
+        }
     }
 }

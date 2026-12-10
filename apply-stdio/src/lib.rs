@@ -188,7 +188,13 @@ pub use unapproved::{Difference, Unapproved};
 /// holds the packages an install would add, and one that is installed
 /// and wanted gone the packages a removal names and those apt takes. A
 /// change and an operation of apt may each be a `Remove`.
-pub const STREAM_VERSION: u32 = 58;
+///
+/// From 59 on an apt-repo atom says whether it wants its repository there,
+/// as `Present`, or gone, as `Absent` or, for the undo of one lusid made,
+/// `Unmade`. Its state may be `There`, `NotAsWritten` or
+/// `NothingRecorded`, and its change and its operation may each be a
+/// `Remove`. A unit's atom may want nothing of an aspect, as `null`.
+pub const STREAM_VERSION: u32 = 59;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -1357,9 +1363,10 @@ pub struct Unnamed {
     /// apply would forget.
     pub forgotten: Vec<UnnamedKey>,
 
-    /// The things lusid made whose type's undo is not built, in the
-    /// set's order. Each stays in the set and on the machine, and waits
-    /// on its type's undo.
+    /// The things lusid made whose type's undo is not built, and on a
+    /// machine that is not booted those whose undo cannot be made there,
+    /// in the set's order. Each stays in the set and on the machine, and
+    /// waits on an undo.
     pub waiting: Vec<UnnamedKey>,
 
     /// The things lusid made of a type that is never taken back
@@ -1580,7 +1587,8 @@ impl Unnamed {
         if !waiting.is_empty() {
             words.push(format!(
                 "the description stopped naming {} thing(s) lusid made, which stay on the \
-                 machine and in the set, and wait on their type's undo: {}",
+                 machine and in the set, and wait on an undo their type has not built, or one \
+                 a machine that is not booted cannot make: {}",
                 waiting.len(),
                 listed(waiting)
             ));
@@ -4165,7 +4173,7 @@ mod tests {
                  apply forgets and leaves on the machine as lusid last left them: \
                  file:/etc/motd (web/motd, base/motd)",
                 "the description stopped naming 1 thing(s) lusid made, which stay on the \
-                 machine and in the set, and wait on their type's undo: apt:curl (web/tools)",
+                 machine and in the set, and wait on an undo their type has not built, or one a machine that is not booted cannot make: apt:curl (web/tools)",
             ]
         );
 

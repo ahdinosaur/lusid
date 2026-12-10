@@ -229,17 +229,38 @@ impl OperationType for Podman {
             PodmanOperation::Remove { name, sudo } => {
                 info!(sudo, "[podman] remove: {}", name);
                 let mut cmd = Command::new("podman");
-                cmd.arg("rm").arg("--force").arg("--").arg(name);
+                cmd.args(remove_args(name));
                 spawn_checked(if *sudo { cmd.sudo() } else { cmd }).await
             }
         }
     }
 }
 
+/// The arguments `podman` is handed to remove the container `name`.
+/// `--force` stops a running container first. There is no `--volumes`:
+/// the container's anonymous volumes are kept, and `podman rm` never takes
+/// a named one, so a removal deletes no data the container wrote.
+fn remove_args(name: &str) -> [&str; 4] {
+    ["rm", "--force", "--", name]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use indexmap::IndexMap;
+
+    /// A remove takes the container and no volume, whatever made it.
+    #[test]
+    fn a_remove_names_no_volume() {
+        let args = remove_args("web");
+        assert_eq!(args, ["rm", "--force", "--", "web"]);
+        assert!(
+            !args
+                .iter()
+                .any(|arg| *arg == "-v" || arg.starts_with("--volume")),
+            "{args:?}"
+        );
+    }
 
     fn empty_span() -> rimu::Span {
         rimu::Span::new(rimu::SourceId::empty(), 0, 0)

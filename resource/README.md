@@ -61,6 +61,8 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - `Undo::Leave` where lusid is never to take a thing of the type back, since it may hold what lusid did not write, as a user's home does: the thing stays with no probe and no operation, the run says so, and an apply drops its entry.
    - `Undo::Wait` where the type's undo is not built, and for a key that is never made, as an aspect of a thing: the thing stays, and its entry waits.
    - An undo deletes on a reading of made, so its atom's probe reads the thing itself, and never through a link to something else.
+   - An undo whose probe may find the thing there and not lusid's to take says so in `ResourceType::left`, and one that holds the thing against what lusid wrote has `ResourceType::wrote` say what to record. Each answers `None` unless the type gives it.
+   - On a machine that is not booted the core asks the undo's atom `ResourceType::offline`: one that answers `Offline::PlanError` waits there, and one that applies in part has a probe that reads nothing of the part it leaves, so its change makes no operation that is nothing to do there.
    - Give it its row in the table of the [resources reference](../docs/reference/resources.md#a-types-undo).
 9. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
    - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.

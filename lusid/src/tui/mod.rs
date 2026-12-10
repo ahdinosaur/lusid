@@ -11610,7 +11610,7 @@ mod tests {
         );
         assert!(flat.contains("file:/etc/motd (web/motd)"), "{shown}");
         assert!(
-            flat.contains("wait on their type's undo: apt:curl (web/tools)"),
+            flat.contains("wait on an undo their type has not built, or one a machine that is not booted cannot make: apt:curl (web/tools)"),
             "{shown}"
         );
         assert!(

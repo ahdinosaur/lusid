@@ -2583,7 +2583,7 @@ mod tests {
                  which an apply forgets and leaves on the machine as lusid last left them: \
                  file:/etc/motd (web/motd)\n\
                  [set] the description stopped naming 1 thing(s) lusid made, which stay on \
-                 the machine and in the set, and wait on their type's undo: apt:curl (web/tools)"
+                 the machine and in the set, and wait on an undo their type has not built, or one a machine that is not booted cannot make: apt:curl (web/tools)"
             )
         );
         let no_set = AppUpdate::SetHoldsUnnamed(lusid_apply_stdio::Unnamed {
@@ -2621,7 +2621,7 @@ mod tests {
             digest(&left, &AppView::default()).as_deref(),
             Some(
                 "[set] the description stopped naming 1 thing(s) lusid made, which stay on \
-                 the machine and in the set, and wait on their type's undo: apt:curl (web/tools)\n\
+                 the machine and in the set, and wait on an undo their type has not built, or one a machine that is not booted cannot make: apt:curl (web/tools)\n\
                  [set] the description stopped naming 2 thing(s) lusid made and \
                  leaves, which stay on the machine as they are, and which an apply \
                  drops from the set, so lusid tracks them no longer: user:deploy (web/deploy), \

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_ctx::Context;
-use lusid_fs::{self as fs, FsError};
+use lusid_fs::{self as fs, FsError, SymlinkTarget};
 use lusid_operation::{
     Operation,
     openpgp::{Fingerprint, check_holds_exactly},
@@ -19,7 +19,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::warn;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, WhyLeft,
+    Wrote,
+};
 
 const KEYRINGS_DIR: &str = "/etc/apt/keyrings";
 const SOURCES_LIST_DIR: &str = "/etc/apt/sources.list.d";
@@ -32,9 +35,20 @@ const SOURCES_LIST_DIR: &str = "/etc/apt/sources.list.d";
 // TODO(cc): validate `name` at param-time with a filesystem-safe regex
 // (`^[a-z0-9][a-z0-9._-]*$`). `name` is interpolated into `/etc/apt/keyrings/`
 // and `/etc/apt/sources.list.d/`, so a path-traversing value would let a plan
-// author write outside those directories.
+// author write outside those directories, and the `rm` of an item's
+// `state: "absent"` delete outside them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AptRepoParams {
+pub enum AptRepoParams {
+    /// An item with no `state`: the repository is wanted there.
+    Present(AptRepoPresent),
+    /// An item with `state: "absent"`: the repository's two files are
+    /// wanted gone.
+    Absent { name: String },
+}
+
+/// The params of a repository an item wants there.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AptRepoPresent {
     /// Filesystem-safe stem reused as the basename of the sources file
     /// (`<name>.sources`) and keyring (`<name>.asc`).
     pub name: String,
@@ -138,10 +152,24 @@ impl DeclaredParams for AptRepoParams {
                     ENABLED,
                 ],
             ),
+            Shape::when(
+                "state",
+                ABSENT,
+                "The repository's sources file and key file are deleted, whatever each holds.",
+                &[NAME],
+                &[],
+            ),
         ]
     };
 
     fn parse_fields(fields: &mut StructFields) -> Result<Self, Spanned<ParseError>> {
+        // An item that leaves the word out wants its repository there,
+        // and is of one of the two shapes no word picks.
+        if fields.has("state") {
+            fields.take_discriminator("state", &[ABSENT])?;
+            let name = fields.required_string("name")?;
+            return Ok(AptRepoParams::Absent { name });
+        }
         let name = fields.required_string("name")?;
         let uris = fields.required_string_list("uris")?;
         let suites = fields.required("suites", parse_string_list_spanned)?;
@@ -152,7 +180,7 @@ impl DeclaredParams for AptRepoParams {
         let architectures = fields.optional_string_list("architectures")?;
         let enabled = fields.optional_bool("enabled")?;
         let suites = suites.into_inner();
-        Ok(AptRepoParams {
+        Ok(AptRepoParams::Present(AptRepoPresent {
             name,
             uris,
             suites,
@@ -162,9 +190,12 @@ impl DeclaredParams for AptRepoParams {
             types,
             architectures,
             enabled,
-        })
+        }))
     }
 }
+
+/// The word that asks for a repository's files to be deleted.
+const ABSENT: &str = "absent";
 
 fn parse_string_list_spanned(
     value: Spanned<Value>,
@@ -260,6 +291,15 @@ fn parse_fingerprints(value: Spanned<Value>) -> Result<Vec<Fingerprint>, Spanned
 
 impl Display for AptRepoParams {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            AptRepoParams::Present(present) => present.fmt(f),
+            AptRepoParams::Absent { name } => write!(f, "AptRepo(name = {name}, state = absent)"),
+        }
+    }
+}
+
+impl Display for AptRepoPresent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "AptRepo(name = {}, uris = [{}], suites = [{}], components = [{}], key_url = {}",
@@ -281,35 +321,138 @@ impl Display for AptRepoParams {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AptRepoResource {
-    pub name: String,
-    pub sources_path: FilePath,
-    pub sources_content: String,
-    pub key_url: String,
-    pub key_path: FilePath,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key_fingerprints: Option<Vec<Fingerprint>>,
+pub enum AptRepoResource {
+    /// The repository's sources file holds `sources_content`, and its key
+    /// file the key `key_url` serves.
+    Present {
+        name: String,
+        sources_path: FilePath,
+        sources_content: String,
+        key_url: String,
+        key_path: FilePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_fingerprints: Option<Vec<Fingerprint>>,
+    },
+
+    /// Nothing is at either path: an item's `state: "absent"`, which
+    /// deletes whatever is there.
+    Absent {
+        name: String,
+        sources_path: FilePath,
+        key_path: FilePath,
+    },
+
+    /// The undo of a repository lusid made: its two files are deleted
+    /// where its sources file is as lusid last wrote it, `wrote`, as a
+    /// managed set's entry holds it. One the entry holds nothing of is
+    /// left.
+    Unmade {
+        name: String,
+        sources_path: FilePath,
+        key_path: FilePath,
+        wrote: Option<Wrote>,
+    },
+}
+
+impl AptRepoResource {
+    /// The repository's name, which names both of its files.
+    pub fn name(&self) -> &str {
+        let (AptRepoResource::Present { name, .. }
+        | AptRepoResource::Absent { name, .. }
+        | AptRepoResource::Unmade { name, .. }) = self;
+        name
+    }
+
+    /// What an apply of the atom leaves written of its sources file, for
+    /// a managed set's entry to hold: the bytes of an atom that wants the
+    /// repository there. `None` for one that wants it gone.
+    pub fn wrote(&self) -> Option<Wrote> {
+        match self {
+            AptRepoResource::Present {
+                sources_content, ..
+            } => Some(Wrote::bytes(sources_content.as_bytes())),
+            AptRepoResource::Absent { .. } | AptRepoResource::Unmade { .. } => None,
+        }
+    }
+
+    /// For an undo, whose probe was `state` and gives no change: why the
+    /// repository is left. `None` where nothing is there, and for any
+    /// other atom.
+    pub fn left(&self, state: &AptRepoState) -> Option<WhyLeft> {
+        match (self, state) {
+            (AptRepoResource::Unmade { .. }, AptRepoState::NotAsWritten) => {
+                Some(WhyLeft::NotAsWritten)
+            }
+            (AptRepoResource::Unmade { .. }, AptRepoState::NothingRecorded) => {
+                Some(WhyLeft::NothingRecorded)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl Display for AptRepoResource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "AptRepo(name = {}, sources_path = {}, key_path = {}, key_url = {})",
-            self.name, self.sources_path, self.key_path, self.key_url
-        )
+        match self {
+            AptRepoResource::Present {
+                name,
+                sources_path,
+                key_url,
+                key_path,
+                ..
+            } => write!(
+                f,
+                "AptRepo(name = {name}, sources_path = {sources_path}, key_path = {key_path}, key_url = {key_url})"
+            ),
+            AptRepoResource::Absent {
+                name,
+                sources_path,
+                key_path,
+            } => write!(
+                f,
+                "AptRepo::Absent(name = {name}, sources_path = {sources_path}, key_path = {key_path})"
+            ),
+            AptRepoResource::Unmade {
+                name,
+                sources_path,
+                key_path,
+                ..
+            } => write!(
+                f,
+                "AptRepo::Unmade(name = {name}, sources_path = {sources_path}, key_path = {key_path})"
+            ),
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptRepoState {
+    /// Nothing is at either path, each read itself: a link there, to
+    /// anywhere or to nowhere, is something there.
     Absent,
+    /// Of an atom that wants the repository there: something is at one
+    /// path or both.
     Present {
+        /// The sources file is there and holds what the atom writes.
         sources_matches: bool,
         /// The key file is there and, where the resource holds
         /// fingerprints, holds exactly those primary keys.
         key_matches: bool,
     },
+    /// Of an atom that wants the repository gone: what is at each path,
+    /// read itself, and something is at one of them at least.
+    There {
+        /// Something is at the sources file's path.
+        sources: bool,
+        /// Something is at the key file's path.
+        key: bool,
+    },
+    /// Of an undo: the sources file is there and is not as lusid last
+    /// wrote it, or is no regular file. Neither file is read further.
+    NotAsWritten,
+    /// Of an undo: the sources file is there and the entry holds nothing
+    /// of what lusid wrote of it, so nothing says it is lusid's.
+    NothingRecorded,
 }
 
 impl Display for AptRepoState {
@@ -323,6 +466,11 @@ impl Display for AptRepoState {
                 f,
                 "AptRepo::Present(sources_matches = {sources_matches}, key_matches = {key_matches})"
             ),
+            AptRepoState::There { sources, key } => {
+                write!(f, "AptRepo::There(sources = {sources}, key = {key})")
+            }
+            AptRepoState::NotAsWritten => write!(f, "AptRepo::NotAsWritten"),
+            AptRepoState::NothingRecorded => write!(f, "AptRepo::NothingRecorded"),
         }
     }
 }
@@ -333,8 +481,6 @@ pub enum AptRepoStateError {
     Fs(#[from] FsError),
 }
 
-// TODO(cc): add a `Remove` variant mirroring the note on `AptChange`. Today
-// removing an apt-repo from the plan leaves both files on the target.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptRepoChange {
     Install {
@@ -346,6 +492,9 @@ pub enum AptRepoChange {
         key_fingerprints: Option<Vec<Fingerprint>>,
         sources: Option<(FilePath, String)>,
     },
+    /// Delete the files of `paths`, those of the repository that are
+    /// there.
+    Remove { name: String, paths: Vec<FilePath> },
 }
 
 impl Display for AptRepoChange {
@@ -363,6 +512,14 @@ impl Display for AptRepoChange {
                 key.is_some(),
                 sources.is_some()
             ),
+            AptRepoChange::Remove { name, paths } => {
+                let paths: Vec<String> = paths.iter().map(ToString::to_string).collect();
+                write!(
+                    f,
+                    "AptRepo::Remove(name = {name}, paths = [{}])",
+                    paths.join(", ")
+                )
+            }
         }
     }
 }
@@ -371,6 +528,7 @@ impl ResourceChangeTrait for AptRepoChange {
     fn kind(&self) -> ChangeKind {
         match self {
             AptRepoChange::Install { .. } => ChangeKind::Added,
+            AptRepoChange::Remove { .. } => ChangeKind::Removed,
         }
     }
 }
@@ -386,43 +544,15 @@ impl ResourceType for AptRepo {
     type Resource = AptRepoResource;
 
     fn resources(params: Self::Params) -> Vec<CausalityTree<Self::Resource>> {
-        let AptRepoParams {
-            name,
-            uris,
-            suites,
-            components,
-            key_url,
-            key_fingerprints,
-            types,
-            architectures,
-            enabled,
-        } = params;
-
-        let sources_path = FilePath::new(format!("{SOURCES_LIST_DIR}/{name}.sources"));
-        let key_path = FilePath::new(format!("{KEYRINGS_DIR}/{name}.asc"));
-
-        let empty: Vec<String> = Vec::new();
-        let sources_content = render_deb822_content(Deb822Inputs {
-            types: types.as_deref().unwrap_or(&empty),
-            uris: &uris,
-            suites: &suites,
-            components: &components,
-            signed_by: &key_path,
-            architectures: architectures.as_deref().unwrap_or(&empty),
-            enabled: enabled.unwrap_or(true),
-        });
-
-        vec![CausalityTree::leaf(
-            CausalityMeta::default(),
-            AptRepoResource {
+        let resource = match params {
+            AptRepoParams::Present(present) => present_resource(present),
+            AptRepoParams::Absent { name } => AptRepoResource::Absent {
+                sources_path: sources_path(&name),
+                key_path: key_path(&name),
                 name,
-                sources_path,
-                sources_content,
-                key_url,
-                key_path,
-                key_fingerprints,
             },
-        )]
+        };
+        vec![CausalityTree::leaf(CausalityMeta::default(), resource)]
     }
 
     fn offline(_resource: &Self::Resource) -> Offline {
@@ -430,21 +560,42 @@ impl ResourceType for AptRepo {
     }
 
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
-        // Nothing there: no sources file. The probe reads no key file
-        // then, so the reading is of the sources file alone, and made
-        // does not say that lusid made the key file.
+        // Nothing there: neither file, each read itself. So made says
+        // that lusid made both: a key file that was there makes the
+        // reading changed, whether or not lusid wrote over it.
         let nothing_there = matches!(state, AptRepoState::Absent);
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// No undo is built for the type: a thing of it that lusid made stays,
-    /// and its entry waits.
-    fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
-        Undo::Wait
+    /// A repository lusid made has both its files deleted, where its
+    /// sources file is as lusid last wrote it: the atom that wants
+    /// nothing at either path, held against what the entry says lusid
+    /// wrote. A sources file a person edited since, or one the entry
+    /// holds nothing of, leaves both files ([`WhyLeft`]).
+    fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
+        if !made.first.made() {
+            return Undo::Wait;
+        }
+        let name = made.key.name();
+        Undo::Remove(AptRepoResource::Unmade {
+            name: name.to_owned(),
+            sources_path: sources_path(name),
+            key_path: key_path(name),
+            wrote: made.wrote.cloned(),
+        })
     }
 
+    fn wrote(resource: &Self::Resource, _state: &Self::State) -> Option<Wrote> {
+        resource.wrote()
+    }
+
+    fn left(resource: &Self::Resource, state: &Self::State) -> Option<WhyLeft> {
+        resource.left(state)
+    }
+
+    /// The repository, whether the atom wants it there or gone.
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
-        AtomKey::new(Self::ID, &resource.name)
+        AtomKey::new(Self::ID, resource.name())
     }
 
     type State = AptRepoState;
@@ -456,64 +607,155 @@ impl ResourceType for AptRepo {
         false
     }
 
+    /// Each path is first read itself, with no link followed, so a link
+    /// at it is something there. Of an atom that wants the repository
+    /// there, a file that is there is then read as apt reads it, through
+    /// a link. Of an undo, the sources file is held against what lusid
+    /// wrote, and read no further than one byte past it.
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        if !fs::path_exists(resource.sources_path.as_path()).await? {
-            return Ok(AptRepoState::Absent);
+        match resource {
+            AptRepoResource::Present {
+                sources_path,
+                sources_content,
+                key_path,
+                key_fingerprints,
+                ..
+            } => {
+                let sources = sources_path.as_path();
+                let key = key_path.as_path();
+                if !something_at(sources).await? && !something_at(key).await? {
+                    return Ok(AptRepoState::Absent);
+                }
+                let sources_matches = fs::path_exists(sources).await?
+                    && fs::read_file_to_string(sources).await? == *sources_content;
+                let key_matches = key_matches(key, key_fingerprints.as_deref()).await?;
+                Ok(AptRepoState::Present {
+                    sources_matches,
+                    key_matches,
+                })
+            }
+            AptRepoResource::Absent {
+                sources_path,
+                key_path,
+                ..
+            } => {
+                let sources = something_at(sources_path.as_path()).await?;
+                Ok(there(sources, key_path).await?)
+            }
+            AptRepoResource::Unmade {
+                sources_path,
+                key_path,
+                wrote,
+                ..
+            } => {
+                let at = sources_path.as_path();
+                let sources = match (fs::probe_symlink(at).await?, wrote) {
+                    (SymlinkTarget::Missing, _) => false,
+                    (_, None | Some(Wrote::Secret)) => return Ok(AptRepoState::NothingRecorded),
+                    (SymlinkTarget::NotASymlink, Some(wrote @ Wrote::Bytes { len, .. })) => {
+                        // The file type bits of a raw `st_mode`, and
+                        // those of a regular file.
+                        const TYPE: u32 = 0o170000;
+                        const REGULAR: u32 = 0o100000;
+                        let regular = fs::get_mode(at).await? & TYPE == REGULAR;
+                        let as_written = regular
+                            && Wrote::bytes(&fs::read_file_start(at, len.saturating_add(1)).await?)
+                                == *wrote;
+                        if !as_written {
+                            return Ok(AptRepoState::NotAsWritten);
+                        }
+                        true
+                    }
+                    // Lusid writes a regular file there, never a link.
+                    (SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink, Some(_)) => {
+                        return Ok(AptRepoState::NotAsWritten);
+                    }
+                };
+                Ok(there(sources, key_path).await?)
+            }
         }
-
-        let on_disk = fs::read_file_to_string(resource.sources_path.as_path()).await?;
-        let sources_matches = on_disk == resource.sources_content;
-
-        let key_matches = key_matches(
-            resource.key_path.as_path(),
-            resource.key_fingerprints.as_deref(),
-        )
-        .await?;
-
-        Ok(AptRepoState::Present {
-            sources_matches,
-            key_matches,
-        })
     }
 
     type Change = AptRepoChange;
 
     fn change(resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
-        let (sources_matches, key_matches) = match state {
-            AptRepoState::Absent => (false, false),
-            AptRepoState::Present {
-                sources_matches,
-                key_matches,
-            } => (*sources_matches, *key_matches),
+        let (sources_matches, key_matches) = match (resource, state) {
+            (AptRepoResource::Present { .. }, AptRepoState::Absent) => (false, false),
+            (
+                AptRepoResource::Present { .. },
+                AptRepoState::Present {
+                    sources_matches,
+                    key_matches,
+                },
+            ) => (*sources_matches, *key_matches),
+            (
+                AptRepoResource::Absent { .. } | AptRepoResource::Unmade { .. },
+                AptRepoState::Absent | AptRepoState::NotAsWritten | AptRepoState::NothingRecorded,
+            ) => return None,
+            (
+                AptRepoResource::Absent {
+                    name,
+                    sources_path,
+                    key_path,
+                }
+                | AptRepoResource::Unmade {
+                    name,
+                    sources_path,
+                    key_path,
+                    ..
+                },
+                AptRepoState::There { sources, key },
+            ) => {
+                let paths = [(*sources, sources_path), (*key, key_path)]
+                    .into_iter()
+                    .filter(|(there, _)| *there)
+                    .map(|(_, path)| path.clone())
+                    .collect();
+                return Some(AptRepoChange::Remove {
+                    name: name.clone(),
+                    paths,
+                });
+            }
+            (resource, state) => {
+                unreachable!("an apt-repo atom's probe gives {state} for no {resource}")
+            }
         };
 
         if sources_matches && key_matches {
             return None;
         }
 
+        let AptRepoResource::Present {
+            name,
+            sources_path,
+            sources_content,
+            key_url,
+            key_path,
+            key_fingerprints,
+        } = resource
+        else {
+            unreachable!("only an atom that wants the repository there installs it");
+        };
         let key = if key_matches {
             None
         } else {
-            Some((resource.key_url.clone(), resource.key_path.clone()))
+            Some((key_url.clone(), key_path.clone()))
         };
         let sources = if sources_matches {
             None
         } else {
-            Some((
-                resource.sources_path.clone(),
-                resource.sources_content.clone(),
-            ))
+            Some((sources_path.clone(), sources_content.clone()))
         };
         let ensure_dir = key.is_some();
 
         Some(AptRepoChange::Install {
-            name: resource.name.clone(),
+            name: name.clone(),
             ensure_dir,
             key,
-            key_fingerprints: resource.key_fingerprints.clone(),
+            key_fingerprints: key_fingerprints.clone(),
             sources,
         })
     }
@@ -578,8 +820,77 @@ impl ResourceType for AptRepo {
 
                 ops
             }
+            AptRepoChange::Remove { name, paths } => vec![CausalityTree::leaf(
+                CausalityMeta::default(),
+                Operation::AptRepo(AptRepoOperation::Remove { name, paths }),
+            )],
         }
     }
+}
+
+/// Where the sources file of the repository `name` is.
+fn sources_path(name: &str) -> FilePath {
+    FilePath::new(format!("{SOURCES_LIST_DIR}/{name}.sources"))
+}
+
+/// Where the key file of the repository `name` is.
+fn key_path(name: &str) -> FilePath {
+    FilePath::new(format!("{KEYRINGS_DIR}/{name}.asc"))
+}
+
+/// The atom of a repository an item wants there.
+fn present_resource(present: AptRepoPresent) -> AptRepoResource {
+    let AptRepoPresent {
+        name,
+        uris,
+        suites,
+        components,
+        key_url,
+        key_fingerprints,
+        types,
+        architectures,
+        enabled,
+    } = present;
+
+    let sources_path = sources_path(&name);
+    let key_path = key_path(&name);
+
+    let empty: Vec<String> = Vec::new();
+    let sources_content = render_deb822_content(Deb822Inputs {
+        types: types.as_deref().unwrap_or(&empty),
+        uris: &uris,
+        suites: &suites,
+        components: &components,
+        signed_by: &key_path,
+        architectures: architectures.as_deref().unwrap_or(&empty),
+        enabled: enabled.unwrap_or(true),
+    });
+
+    AptRepoResource::Present {
+        name,
+        sources_path,
+        sources_content,
+        key_url,
+        key_path,
+        key_fingerprints,
+    }
+}
+
+/// Whether anything is at `path`, read itself: a link is, wherever it
+/// leads.
+async fn something_at(path: &std::path::Path) -> Result<bool, FsError> {
+    Ok(fs::probe_symlink(path).await? != SymlinkTarget::Missing)
+}
+
+/// The state of an atom that wants the repository gone, where `sources`
+/// says whether its sources file is there to delete: what is at its key
+/// file's path too, and `Absent` where nothing is at either.
+async fn there(sources: bool, key_path: &FilePath) -> Result<AptRepoState, FsError> {
+    let key = something_at(key_path.as_path()).await?;
+    Ok(match sources || key {
+        true => AptRepoState::There { sources, key },
+        false => AptRepoState::Absent,
+    })
 }
 
 struct Deb822Inputs<'a> {
@@ -770,7 +1081,7 @@ Enabled: no
     }
 
     fn resource_with_content(content: &str) -> AptRepoResource {
-        AptRepoResource {
+        AptRepoResource::Present {
             name: "docker".into(),
             sources_path: sources_path(),
             sources_content: content.to_string(),
@@ -806,6 +1117,7 @@ Enabled: no
                 assert!(key.is_some());
                 assert!(sources.is_some());
             }
+            other => panic!("expected an install, got {other}"),
         }
     }
 
@@ -829,6 +1141,7 @@ Enabled: no
                 assert!(key.is_none());
                 assert!(sources.is_some());
             }
+            other => panic!("expected an install, got {other}"),
         }
     }
 
@@ -852,6 +1165,7 @@ Enabled: no
                 assert!(key.is_some());
                 assert!(sources.is_none());
             }
+            other => panic!("expected an install, got {other}"),
         }
     }
 
@@ -883,7 +1197,7 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
     ) -> AptRepoResource {
         let sources = dir.join("repo.sources");
         tokio::fs::write(&sources, "Types: deb\n").await.unwrap();
-        AptRepoResource {
+        AptRepoResource::Present {
             name: "repo".into(),
             sources_path: FilePath::new(sources.to_string_lossy().into_owned()),
             sources_content: "Types: deb\n".into(),
@@ -897,7 +1211,7 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
         let mut ctx = lusid_ctx::Context::create(std::path::Path::new("/")).unwrap();
         match AptRepo::state(&mut ctx, resource).await.unwrap() {
             AptRepoState::Present { key_matches, .. } => key_matches,
-            AptRepoState::Absent => panic!("the sources file is there"),
+            other => panic!("the sources file is there, and the probe gave {other}"),
         }
     }
 
@@ -928,7 +1242,13 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
     #[test]
     fn a_key_that_does_not_match_is_downloaded_again_under_its_fingerprints() {
         let mut resource = resource_with_content("Types: deb\n");
-        resource.key_fingerprints = held(ONE);
+        let AptRepoResource::Present {
+            key_fingerprints, ..
+        } = &mut resource
+        else {
+            unreachable!("the resource wants the repository there");
+        };
+        *key_fingerprints = held(ONE);
         let state = AptRepoState::Present {
             sources_matches: true,
             key_matches: false,
@@ -1014,7 +1334,13 @@ URIs: https://example.com/debian13/
 Suites: /
 Signed-By: /etc/apt/keyrings/repo.asc
 ";
-        assert_eq!(node.sources_content, expected);
+        let AptRepoResource::Present {
+            sources_content, ..
+        } = node
+        else {
+            panic!("an item with no `state` wants the repository there");
+        };
+        assert_eq!(sources_content, expected);
     }
 
     #[test]
@@ -1079,8 +1405,13 @@ Signed-By: /etc/apt/keyrings/repo.asc
         let lusid_tree::Tree::Leaf { node, .. } = &resources[0] else {
             panic!("expected one leaf");
         };
-        let held: Vec<String> = node
-            .key_fingerprints
+        let AptRepoResource::Present {
+            key_fingerprints, ..
+        } = node
+        else {
+            panic!("an item with no `state` wants the repository there");
+        };
+        let held: Vec<String> = key_fingerprints
             .iter()
             .flatten()
             .map(ToString::to_string)
@@ -1114,7 +1445,7 @@ mod key_tests {
 
     #[test]
     fn an_apt_repo_atom_s_key_is_the_repository_s_name() {
-        let params = AptRepoParams {
+        let params = AptRepoParams::Present(AptRepoPresent {
             name: "docker".into(),
             uris: vec!["https://download.docker.com/linux/debian".into()],
             suites: vec!["trixie".into()],
@@ -1124,14 +1455,14 @@ mod key_tests {
             types: None,
             architectures: None,
             enabled: None,
-        };
+        });
         assert_eq!(written_keys::<AptRepo>(params), ["apt-repo:docker"]);
     }
 
     #[test]
     fn two_apt_repo_atoms_of_one_name_agree_on_one_source_and_one_signing_key() {
         let repo = |suite: &str, key_url: &str| {
-            ResourceParams::AptRepo(AptRepoParams {
+            ResourceParams::AptRepo(AptRepoParams::Present(AptRepoPresent {
                 name: "docker".into(),
                 uris: vec!["https://download.docker.com/linux/debian".into()],
                 suites: vec![suite.into()],
@@ -1141,7 +1472,7 @@ mod key_tests {
                 types: None,
                 architectures: None,
                 enabled: None,
-            })
+            }))
         };
         let key_url = "https://download.docker.com/linux/debian/gpg";
         let trixie = || repo("trixie", key_url);
@@ -1193,7 +1524,7 @@ mod unknown_tests {
 
     #[test]
     fn an_apt_repo_atom_applies_offline_as_on_a_live_machine() {
-        let params = AptRepoParams {
+        let params = AptRepoParams::Present(AptRepoPresent {
             name: "docker".into(),
             uris: vec!["https://download.docker.com/linux/debian".into()],
             suites: vec!["trixie".into()],
@@ -1203,7 +1534,7 @@ mod unknown_tests {
             types: None,
             architectures: None,
             enabled: None,
-        };
+        });
         assert_eq!(
             crate::key::offline_answers::<AptRepo>(params),
             [Offline::AsLive]
@@ -1217,8 +1548,8 @@ mod first_tests {
     use crate::Did;
 
     #[test]
-    fn an_apt_repo_with_no_sources_file_reads_as_made_and_one_that_differs_as_changed() {
-        let atom = AptRepoResource {
+    fn an_apt_repo_with_nothing_at_either_path_reads_as_made_and_one_that_differs_as_changed() {
+        let atom = AptRepoResource::Present {
             name: "docker".into(),
             sources_path: FilePath::new("/etc/apt/sources.list.d/docker.sources"),
             sources_content: "Types: deb\n".into(),
@@ -1245,6 +1576,302 @@ mod first_tests {
         assert_eq!(
             AptRepo::first(&atom, &there(true, true)),
             First::Thing(Did::Found)
+        );
+    }
+}
+
+#[cfg(test)]
+mod undo_tests {
+    use std::path::Path;
+
+    use indexmap::IndexMap;
+    use rimu::{SourceId, Span};
+
+    use lusid_params::{ParamsContext, ParseParams};
+
+    use super::*;
+    use crate::Did;
+
+    const SOURCES: &str = "Types: deb\nURIs: https://example.com/debian\n";
+
+    fn at(dir: &Path, name: &str) -> FilePath {
+        FilePath::new(dir.join(name).to_string_lossy().into_owned())
+    }
+
+    /// The undo of the repository `repo`, whose two files are in `dir`,
+    /// held against `wrote`.
+    fn unmade(dir: &Path, wrote: Option<Wrote>) -> AptRepoResource {
+        AptRepoResource::Unmade {
+            name: "repo".into(),
+            sources_path: at(dir, "repo.sources"),
+            key_path: at(dir, "repo.asc"),
+            wrote,
+        }
+    }
+
+    async fn probed(resource: &AptRepoResource) -> AptRepoState {
+        let mut ctx = lusid_ctx::Context::create(Path::new("/")).unwrap();
+        AptRepo::state(&mut ctx, resource).await.unwrap()
+    }
+
+    /// What the probe of `resource` leads to: the operations of its
+    /// change, each as it is shown.
+    async fn undone(resource: &AptRepoResource) -> Vec<String> {
+        let state = probed(resource).await;
+        let Some(change) = AptRepo::change(resource, &state) else {
+            return Vec::new();
+        };
+        assert_eq!(change.kind(), ChangeKind::Removed);
+        crate::key::leaves(AptRepo::operations(change))
+            .iter()
+            .map(Operation::to_string)
+            .collect()
+    }
+
+    /// The undo of a repository lusid made is the atom that wants both
+    /// its files gone, at the places the repository's name gives, held
+    /// against what the entry says lusid wrote of its sources file. A
+    /// repository lusid found or changed has none.
+    #[test]
+    fn the_undo_of_an_apt_repo_lusid_made_is_its_two_files_held_against_what_lusid_wrote() {
+        let key = AtomKey::new("apt-repo", "docker");
+        let wrote = Wrote::bytes(SOURCES.as_bytes());
+        let undo_of = |did| {
+            AptRepo::undo(&Made {
+                key: &key,
+                sudo: false,
+                first: First::Thing(did),
+                wrote: Some(&wrote),
+                added: &[],
+            })
+        };
+        let Undo::Remove(undo) = undo_of(Did::Made) else {
+            panic!("a repository lusid made has an undo");
+        };
+        assert_eq!(
+            undo,
+            AptRepoResource::Unmade {
+                name: "docker".into(),
+                sources_path: FilePath::new("/etc/apt/sources.list.d/docker.sources"),
+                key_path: FilePath::new("/etc/apt/keyrings/docker.asc"),
+                wrote: Some(wrote.clone()),
+            }
+        );
+        assert_eq!(AptRepo::key(&undo, &""), key);
+        for did in [Did::Found, Did::Changed] {
+            assert_eq!(undo_of(did), Undo::Wait);
+        }
+    }
+
+    /// An apply records what lusid writes of the sources file, whatever
+    /// its probe found, for the undo to hold the file against.
+    #[test]
+    fn an_apt_repo_s_entry_holds_the_bytes_of_its_sources_file() {
+        let present = AptRepoResource::Present {
+            name: "repo".into(),
+            sources_path: FilePath::new("/etc/apt/sources.list.d/repo.sources"),
+            sources_content: SOURCES.into(),
+            key_url: "https://example.com/key.asc".into(),
+            key_path: FilePath::new("/etc/apt/keyrings/repo.asc"),
+            key_fingerprints: None,
+        };
+        let found = AptRepoState::Present {
+            sources_matches: true,
+            key_matches: true,
+        };
+        for state in [AptRepoState::Absent, found] {
+            assert_eq!(
+                AptRepo::wrote(&present, &state),
+                Some(Wrote::bytes(SOURCES.as_bytes()))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_dropped_apt_repo_lusid_made_gives_the_removal_of_its_two_files() {
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("repo.sources"), SOURCES)
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join("repo.asc"), "a key\n")
+            .await
+            .unwrap();
+        let undo = unmade(dir.path(), Some(Wrote::bytes(SOURCES.as_bytes())));
+
+        let sources = at(dir.path(), "repo.sources");
+        let key = at(dir.path(), "repo.asc");
+        assert_eq!(
+            undone(&undo).await,
+            [format!(
+                "AptRepo::Remove(name = repo, paths = [{sources}, {key}])"
+            )]
+        );
+
+        // A key file alone, its sources file gone since, is still the
+        // repository's to delete.
+        tokio::fs::remove_file(sources.as_path()).await.unwrap();
+        assert_eq!(
+            undone(&undo).await,
+            [format!("AptRepo::Remove(name = repo, paths = [{key}])")]
+        );
+
+        tokio::fs::remove_file(key.as_path()).await.unwrap();
+        assert!(matches!(probed(&undo).await, AptRepoState::Absent));
+        assert!(undone(&undo).await.is_empty());
+    }
+
+    /// A sources file that is not as lusid wrote it leaves both files: one
+    /// a person edited, one that has grown since, a link at its path,
+    /// to anywhere or to nowhere, and one the entry holds nothing of.
+    #[tokio::test]
+    async fn a_dropped_apt_repo_whose_sources_file_is_not_as_lusid_wrote_it_is_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("repo.sources");
+        tokio::fs::write(dir.path().join("repo.asc"), "a key\n")
+            .await
+            .unwrap();
+        let wrote = || Some(Wrote::bytes(SOURCES.as_bytes()));
+        let left = |state: &AptRepoState, why| {
+            let undo = unmade(dir.path(), wrote());
+            assert!(AptRepo::change(&undo, state).is_none(), "{state}");
+            assert_eq!(AptRepo::left(&undo, state), Some(why), "{state}");
+        };
+
+        for edited in ["Types: deb\n", &format!("{SOURCES}Enabled: no\n")] {
+            tokio::fs::write(&sources, edited).await.unwrap();
+            let state = probed(&unmade(dir.path(), wrote())).await;
+            assert!(matches!(state, AptRepoState::NotAsWritten), "{state}");
+            left(&state, WhyLeft::NotAsWritten);
+        }
+
+        tokio::fs::remove_file(&sources).await.unwrap();
+        let elsewhere = dir.path().join("elsewhere.sources");
+        tokio::fs::write(&elsewhere, SOURCES).await.unwrap();
+        for target in [elsewhere, dir.path().join("nowhere")] {
+            let _ = tokio::fs::remove_file(&sources).await;
+            tokio::fs::symlink(&target, &sources).await.unwrap();
+            let state = probed(&unmade(dir.path(), wrote())).await;
+            assert!(matches!(state, AptRepoState::NotAsWritten), "{state}");
+        }
+
+        tokio::fs::remove_file(&sources).await.unwrap();
+        tokio::fs::write(&sources, SOURCES).await.unwrap();
+        let untold = unmade(dir.path(), None);
+        let state = probed(&untold).await;
+        assert!(matches!(state, AptRepoState::NothingRecorded), "{state}");
+        assert_eq!(
+            AptRepo::left(&untold, &state),
+            Some(WhyLeft::NothingRecorded)
+        );
+        assert!(AptRepo::change(&untold, &state).is_none());
+    }
+
+    /// A link at either path is something there: the first probe of an
+    /// atom that wants the repository there reads a repository whose
+    /// sources file is a link to nowhere, or whose key file alone is
+    /// there, as changed and never as made, so no undo deletes either.
+    #[tokio::test]
+    async fn an_apt_repo_reads_as_made_only_where_nothing_is_at_either_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let present = AptRepoResource::Present {
+            name: "repo".into(),
+            sources_path: at(dir.path(), "repo.sources"),
+            sources_content: SOURCES.into(),
+            key_url: "https://example.com/key.asc".into(),
+            key_path: at(dir.path(), "repo.asc"),
+            key_fingerprints: None,
+        };
+        let first = |state: &AptRepoState| AptRepo::first(&present, state);
+
+        let state = probed(&present).await;
+        assert_eq!(first(&state), First::Thing(Did::Made));
+
+        tokio::fs::symlink(dir.path().join("nowhere"), dir.path().join("repo.sources"))
+            .await
+            .unwrap();
+        let state = probed(&present).await;
+        assert_eq!(first(&state), First::Thing(Did::Changed));
+        tokio::fs::remove_file(dir.path().join("repo.sources"))
+            .await
+            .unwrap();
+
+        tokio::fs::write(dir.path().join("repo.asc"), "a key\n")
+            .await
+            .unwrap();
+        let state = probed(&present).await;
+        assert_eq!(first(&state), First::Thing(Did::Changed));
+        // Only the sources file is written: the key file is there.
+        let change = AptRepo::change(&present, &state).expect("the sources file is missing");
+        assert_eq!(
+            change.to_string(),
+            "AptRepo::Install(name = repo, ensure_dir = false, key = false, sources = true)"
+        );
+    }
+
+    fn spanned(value: Value) -> Spanned<Value> {
+        Spanned::new(value, Span::new(SourceId::empty(), 0, 0))
+    }
+
+    /// An item with `state: "absent"` names its repository alone, and
+    /// wants whatever is at either path gone: its change is a removal.
+    #[tokio::test]
+    async fn an_apt_repo_item_with_the_word_absent_gives_a_removed_change() {
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        map.insert("name".into(), spanned(Value::String("docker".into())));
+        map.insert("state".into(), spanned(Value::String("absent".into())));
+        let params = AptRepoParams::parse_params(
+            spanned(Value::Object(map)),
+            &ParamsContext::new("/project"),
+        )
+        .unwrap();
+        let resources = AptRepo::resources(params);
+        let [CausalityTree::Leaf { node, .. }] = &resources[..] else {
+            panic!("an item gives one atom");
+        };
+        assert_eq!(
+            *node,
+            AptRepoResource::Absent {
+                name: "docker".into(),
+                sources_path: FilePath::new("/etc/apt/sources.list.d/docker.sources"),
+                key_path: FilePath::new("/etc/apt/keyrings/docker.asc"),
+            }
+        );
+        assert_eq!(AptRepo::key(node, &""), AtomKey::new("apt-repo", "docker"));
+
+        // Whatever each file holds, and a link as a link.
+        let dir = tempfile::tempdir().unwrap();
+        tokio::fs::write(dir.path().join("repo.sources"), "edited\n")
+            .await
+            .unwrap();
+        tokio::fs::symlink(dir.path().join("nowhere"), dir.path().join("repo.asc"))
+            .await
+            .unwrap();
+        let absent = AptRepoResource::Absent {
+            name: "repo".into(),
+            sources_path: at(dir.path(), "repo.sources"),
+            key_path: at(dir.path(), "repo.asc"),
+        };
+        let (sources, key) = (at(dir.path(), "repo.sources"), at(dir.path(), "repo.asc"));
+        assert_eq!(
+            undone(&absent).await,
+            [format!(
+                "AptRepo::Remove(name = repo, paths = [{sources}, {key}])"
+            )]
+        );
+        // An item that wants it gone never reads as made.
+        let state = probed(&absent).await;
+        assert_eq!(AptRepo::first(&absent, &state), First::Thing(Did::Changed));
+
+        // Any other word is refused.
+        let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
+        map.insert("name".into(), spanned(Value::String("docker".into())));
+        map.insert("state".into(), spanned(Value::String("present".into())));
+        assert!(
+            AptRepoParams::parse_params(
+                spanned(Value::Object(map)),
+                &ParamsContext::new("/project")
+            )
+            .is_err()
         );
     }
 }
