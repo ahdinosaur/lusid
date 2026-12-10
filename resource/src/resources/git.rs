@@ -106,6 +106,8 @@ pub enum GitState {
     Absent,
     Present {
         head: Option<String>,
+        /// The name of the local branch `HEAD` is on, as an item's
+        /// `version` names it: none where `HEAD` is detached.
         branch: Option<String>,
         is_dirty: bool,
         /// The commit the item's `version` names in the checkout, where it
@@ -312,10 +314,17 @@ impl ResourceType for Git {
             .await
             .ok()
             .map(|s| String::from_utf8_lossy(&s).trim().to_string());
-        let branch = git_run(resource, ["symbolic-ref", "--quiet", "--short", "HEAD"])
+        // The full ref, since `--short` gives `heads/<name>` where a tag
+        // shares the branch's name.
+        let branch = git_run(resource, ["symbolic-ref", "--quiet", "HEAD"])
             .await
             .ok()
-            .map(|s| String::from_utf8_lossy(&s).trim().to_string());
+            .and_then(|s| {
+                String::from_utf8_lossy(&s)
+                    .trim()
+                    .strip_prefix("refs/heads/")
+                    .map(str::to_string)
+            });
         let version_commit = match resource.version.as_deref() {
             Some(version) => version_commit(resource, version).await,
             None => None,
@@ -987,6 +996,46 @@ mod tests {
             Git::change(&r, &state),
             Some(GitChange::Checkout { .. })
         ));
+    }
+
+    // --- state(): the branch `HEAD` is on ------------------------------
+
+    /// Where a tag shares the branch's name, git shortens the branch's ref
+    /// to `heads/<name>`. A checkout on that branch is at its version all
+    /// the same: `git checkout <name>` takes the branch. The branch moves
+    /// past the tag, so the checkout is at its version by its branch alone.
+    #[tokio::test]
+    async fn a_checkout_on_a_branch_that_shares_its_name_with_a_tag_reads_as_at_its_version() {
+        let dir = tempdir().unwrap();
+        init_repo(dir.path(), TEST_REPO_URL).await;
+        run_git(dir.path(), &["tag", "v1"]).await;
+        run_git(dir.path(), &["checkout", "--quiet", "-b", "v1"]).await;
+        run_git(
+            dir.path(),
+            &["commit", "--quiet", "--allow-empty", "-m", "two"],
+        )
+        .await;
+        assert_eq!(
+            run_git(dir.path(), &["symbolic-ref", "--short", "HEAD"]).await,
+            "heads/v1",
+            "git shortens the branch's ref, so this test holds something"
+        );
+
+        let mut ctx = lusid_ctx::Context::create(dir.path()).expect("ctx");
+        let r = resource(Some("v1"), false, false, dir.path(), TEST_REPO_URL);
+        let state = Git::state(&mut ctx, &r).await.expect("state probe");
+        assert!(
+            matches!(&state, GitState::Present { branch: Some(branch), .. } if branch == "v1"),
+            "{state}"
+        );
+        assert!(Git::change(&r, &state).is_none(), "{state}");
+
+        let r = resource(Some("v1"), true, false, dir.path(), TEST_REPO_URL);
+        let state = Git::state(&mut ctx, &r).await.expect("state probe");
+        assert!(
+            matches!(Git::change(&r, &state), Some(GitChange::Pull { .. })),
+            "{state}"
+        );
     }
 }
 
