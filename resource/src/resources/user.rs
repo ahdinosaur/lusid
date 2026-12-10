@@ -6,7 +6,10 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::{file::FilePath, user::UserOperation},
+    operations::{
+        file::FilePath,
+        user::{UserOperation, processes_of},
+    },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
 use rimu::Spanned;
@@ -182,6 +185,10 @@ pub enum UserState {
         comment: String,
         home: String,
         shell: String,
+        /// Whether the account runs a process, where the probe read it:
+        /// for an atom that wants the account gone, on a machine that is
+        /// booted. `None` where it did not.
+        runs_a_process: Option<bool>,
     },
 }
 
@@ -226,6 +233,15 @@ pub enum UserStateError {
         #[source]
         source: nix::Error,
     },
+
+    /// `/proc` could not be read, so the probe cannot say whether the
+    /// account runs a process.
+    #[error("could not read the processes of the user `{name}`: {source}")]
+    Processes {
+        name: String,
+        #[source]
+        source: std::io::Error,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +275,9 @@ pub enum UserChange {
     Delete {
         name: String,
         remove_home: bool,
+        /// The account runs a process, so its sessions and its processes
+        /// are ended before it is removed.
+        ends_processes: bool,
     },
 }
 
@@ -267,11 +286,16 @@ impl Display for UserChange {
         match self {
             UserChange::Create { name, .. } => write!(f, "User::Create(name = {name})"),
             UserChange::Modify { name, .. } => write!(f, "User::Modify(name = {name})"),
-            UserChange::Delete { name, remove_home } => {
-                write!(
-                    f,
-                    "User::Delete(name = {name}, remove_home = {remove_home})"
-                )
+            UserChange::Delete {
+                name,
+                remove_home,
+                ends_processes,
+            } => {
+                write!(f, "User::Delete(name = {name}, remove_home = {remove_home}")?;
+                if *ends_processes {
+                    write!(f, ", runs processes that are ended first")?;
+                }
+                write!(f, ")")
             }
         }
     }
@@ -380,13 +404,28 @@ impl ResourceType for User {
 
         let extra_groups = get_supplementary_groups(name, &primary_group).await?;
 
+        let uid = passwd_entry.uid.as_raw();
+        let wanted_gone = matches!(resource, UserResource::Absent { .. });
+        // A root that is not booted runs nothing, and its `/proc` may be
+        // that of the machine it is built on.
+        let runs_a_process = if wanted_gone && !lusid_cmd::is_told_offline() {
+            let processes = processes_of(uid).map_err(|source| UserStateError::Processes {
+                name: name.clone(),
+                source,
+            })?;
+            Some(!processes.is_empty())
+        } else {
+            None
+        };
+
         Ok(UserState::Present {
-            uid: passwd_entry.uid.as_raw(),
+            uid,
             primary_group,
             extra_groups,
             comment: passwd_entry.gecos.to_string_lossy().into_owned(),
             home: passwd_entry.dir.to_string_lossy().into_owned(),
             shell: passwd_entry.shell.to_string_lossy().into_owned(),
+            runs_a_process,
         })
     }
 
@@ -396,12 +435,14 @@ impl ResourceType for User {
         match (resource, state) {
             (UserResource::Absent { .. }, UserState::Absent) => None,
 
-            (UserResource::Absent { name, remove_home }, UserState::Present { .. }) => {
-                Some(UserChange::Delete {
-                    name: name.clone(),
-                    remove_home: *remove_home,
-                })
-            }
+            (
+                UserResource::Absent { name, remove_home },
+                UserState::Present { runs_a_process, .. },
+            ) => Some(UserChange::Delete {
+                name: name.clone(),
+                remove_home: *remove_home,
+                ends_processes: *runs_a_process == Some(true),
+            }),
 
             (
                 UserResource::Present {
@@ -447,6 +488,7 @@ impl ResourceType for User {
                     comment: current_comment,
                     home: current_home,
                     shell: current_shell,
+                    runs_a_process: _,
                 },
             ) => {
                 let uid_change = uid.filter(|declared| *declared != *current_uid);
@@ -518,6 +560,7 @@ impl ResourceType for User {
     }
 
     fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>> {
+        const ENDED: &str = "end-processes";
         let op = match change {
             UserChange::Create {
                 name,
@@ -557,9 +600,27 @@ impl ResourceType for User {
                 home,
                 shell,
             }),
-            UserChange::Delete { name, remove_home } => {
-                Operation::User(UserOperation::Delete { name, remove_home })
+            UserChange::Delete {
+                name,
+                remove_home,
+                ends_processes: true,
+            } => {
+                return vec![
+                    CausalityTree::leaf(
+                        CausalityMeta::id(ENDED.into()),
+                        Operation::User(UserOperation::EndProcesses { name: name.clone() }),
+                    ),
+                    CausalityTree::leaf(
+                        CausalityMeta::requires(vec![ENDED.into()]),
+                        Operation::User(UserOperation::Delete { name, remove_home }),
+                    ),
+                ];
             }
+            UserChange::Delete {
+                name,
+                remove_home,
+                ends_processes: false,
+            } => Operation::User(UserOperation::Delete { name, remove_home }),
         };
         vec![CausalityTree::leaf(CausalityMeta::default(), op)]
     }
@@ -793,6 +854,7 @@ mod first_tests {
             comment: String::new(),
             home: "/home/deploy".into(),
             shell: shell.into(),
+            runs_a_process: None,
         };
         assert_eq!(
             User::first(&present, &UserState::Absent),
@@ -820,5 +882,85 @@ mod first_tests {
             User::first(&absent, &UserState::Absent),
             First::Thing(Did::Found)
         );
+    }
+}
+
+#[cfg(test)]
+mod absent_tests {
+    use super::*;
+
+    fn there(runs_a_process: Option<bool>) -> UserState {
+        UserState::Present {
+            uid: 1500,
+            primary_group: "ada".into(),
+            extra_groups: Vec::new(),
+            comment: String::new(),
+            home: "/home/ada".into(),
+            shell: "/bin/bash".into(),
+            runs_a_process,
+        }
+    }
+
+    fn absent(remove_home: bool) -> UserResource {
+        UserResource::Absent {
+            name: "ada".into(),
+            remove_home,
+        }
+    }
+
+    /// The operations a change becomes, each as its id, what it requires
+    /// and its words.
+    fn operations(change: UserChange) -> Vec<(Option<String>, Vec<String>, String)> {
+        User::operations(change)
+            .into_iter()
+            .map(|tree| match tree {
+                CausalityTree::Leaf { meta, node } => (meta.id, meta.requires, node.to_string()),
+                CausalityTree::Branch { .. } => panic!("a user's operation is a leaf"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_absent_user_that_runs_a_process_has_its_processes_ended_and_is_then_removed() {
+        let change = User::change(&absent(true), &there(Some(true))).expect("a change");
+        assert_eq!(
+            change.to_string(),
+            "User::Delete(name = ada, remove_home = true, runs processes that are ended first)"
+        );
+        assert_eq!(
+            operations(change),
+            [
+                (
+                    Some("end-processes".to_string()),
+                    vec![],
+                    "User::EndProcesses(name = ada)".to_string()
+                ),
+                (
+                    None,
+                    vec!["end-processes".to_string()],
+                    "User::Delete(name = ada, remove_home = true)".to_string()
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_absent_user_that_runs_nothing_or_whose_processes_were_not_read_is_removed_alone() {
+        for runs_a_process in [Some(false), None] {
+            let change = User::change(&absent(false), &there(runs_a_process)).expect("a change");
+            assert_eq!(
+                change.to_string(),
+                "User::Delete(name = ada, remove_home = false)"
+            );
+            assert_eq!(
+                operations(change),
+                [(
+                    None,
+                    vec![],
+                    "User::Delete(name = ada, remove_home = false)".to_string()
+                )]
+            );
+        }
+        assert!(User::change(&absent(false), &UserState::Absent).is_none());
     }
 }

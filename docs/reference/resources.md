@@ -145,7 +145,7 @@ What each type's probe does where what it rests on is not there:
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
-| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
+| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. For an account an item wants gone it reads `/proc` too, for whether the account runs a process. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
 
 ---
 
@@ -764,5 +764,16 @@ Manage a Unix user.
 `append_groups` is append-only: missing groups are added, existing memberships are left alone, and groups not listed here are **not** removed.
 
 A user lusid made that the description stops naming is left in place, with its home: the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). `state: "absent"` is what removes a user.
+
+`state: "absent"` removes the account with `userdel`, and its home too under `remove_home: true`. An account that still runs a process is not left for that: its processes are ended first.
+
+- **The change says so.** Where the account runs a process, the change reads `runs processes that are ended first`, in a preview and at an apply's ask. A yes to the removal is a yes to ending them.
+- **What is ended.** On a machine booted with systemd that has `loginctl`, the account's linger is turned off and its sessions and its user manager are ended. Then each process still left is sent `SIGTERM`, and ten seconds later `SIGKILL`. A process is the account's where its real, effective or saved user id is.
+- **A process that outlives that fails the run.** One still there ten seconds after its kill ends the run as failed, with the account's name and the process's id and command, and the account is left.
+- **Two accounts are refused.** The run ends no process of root or of the account it runs as, the login whose `sudo` started it among them: either would end the run itself.
+- **Where `/proc` is mounted with `hidepid`** and the run is not root, the probe sees no process of another account. The change then says nothing of them, and `userdel` refuses an account that runs one.
+- **An account that starts its first process after the probe** has none ended. `userdel` then refuses the account in its own words, and the next apply ends it.
+- **An apply held to a preview's change set** stops as not as approved where the account ran no process at the preview and runs one now, or the other way around: take a fresh preview.
+- **On a machine that is not booted** no process is read and none is ended.
 
 The plan does not set passwords. Combine with `@resource/command` shelling out to `chpasswd` for that - see the [arch-desktop example](../../examples/arch-desktop/).

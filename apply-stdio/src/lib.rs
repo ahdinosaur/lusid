@@ -171,7 +171,11 @@ pub use unapproved::{Difference, Unapproved};
 /// answers `Failed` for that atom, with the failure's message, and the
 /// run ends as failed with the kind `Probes`. An `Unknown` answer names
 /// the atoms it waits on, as `waits_on`.
-pub const STREAM_VERSION: u32 = 55;
+///
+/// From 56 on the change that removes a user holds `ends_processes`: the
+/// account runs a process, and its processes are ended before it is
+/// removed, by the user operation `EndProcesses`.
+pub const STREAM_VERSION: u32 = 56;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -5316,7 +5320,7 @@ mod tests {
     #[test]
     fn a_change_set_ends_the_probe_of_an_atom_it_answers_failed_for_and_makes_an_atom_behind_it_unknown_with_no_probe()
      {
-        assert_eq!(STREAM_VERSION, 55);
+        const { assert!(STREAM_VERSION >= 55) };
         let failed = AtomAnswer::failed(&atom_of("/a"), false, "no such program".to_owned());
         let behind = AtomAnswer::unknown(&atom_of("/b"), false, vec![key("/a")]);
         let change_set = ChangeSet::new(vec![failed, behind], vec![]);
@@ -5349,6 +5353,24 @@ mod tests {
         let v = v.update(AppUpdate::RunEnded(ending)).unwrap();
         assert!(matches!(leaf_state(&v, 1), LeafState::ProbeFailed { .. }));
         assert!(matches!(leaf_state(&v, 2), LeafState::Unknown { .. }));
+    }
+
+    /// The version rose with the field, which a reader of the version
+    /// before would skip, and so refuse the change set by its digest.
+    #[test]
+    fn the_change_that_removes_a_user_holds_whether_its_processes_are_ended_and_the_version_rose() {
+        assert_eq!(STREAM_VERSION, 56);
+        let change = ResourceChange::User(lusid_resource::user::UserChange::Delete {
+            name: "ada".to_owned(),
+            remove_home: false,
+            ends_processes: true,
+        });
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({
+                "User": { "Delete": { "name": "ada", "remove_home": false, "ends_processes": true } }
+            }),
+        );
     }
 
     /// A removed thing's key is of no atom of the tree: the fold looks

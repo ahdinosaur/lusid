@@ -619,6 +619,7 @@ mod tests {
             json!({ "Aur": { "Install": { "packages": ["paru-bin"] } } }),
             json!({ "AptRepo": { "EnsureKeyringsDir": { "path": "/etc/apt/keyrings" } } }),
             json!({ "User": { "Delete": { "name": "deploy", "remove_home": false } } }),
+            json!({ "User": { "EndProcesses": { "name": "deploy" } } }),
             json!({ "Group": { "Delete": { "name": "deploy" } } }),
             json!({ "Command": { "command": "true", "executor": "shell", "sudo": true } }),
             json!({ "Podman": { "Start": { "name": "redis", "sudo": true } } }),
