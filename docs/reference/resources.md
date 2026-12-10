@@ -93,8 +93,7 @@ What the atoms of each type compare:
 
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
-| `apt` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
-| `aur`, `pacman` | Nothing more than the package, so they always agree. |
+| `apt`, `aur`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `directory` | `directory:<path>`: `state`, and `source` where it has one. `directory.keep-only:<path>`: the list. `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`: the value. Each of them: `sudo`. |
@@ -137,7 +136,7 @@ What each type's probe does where what it rests on is not there:
 | --- | --- | --- |
 | `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
-| `aur`, `pacman` | Runs `pacman`. A package that is not installed is an answer. | `pacman` is not on the machine. |
+| `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
@@ -183,8 +182,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
-| `apt` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
-| `aur`, `pacman` | The package is not installed. | Never: a package is installed or it is not. |
+| `apt`, `aur`, `pacman` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `directory` | Nothing is at the path, for `state: "present"`, `state: "sourced"` and `state: "linked"`. | The directory is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
@@ -220,6 +218,8 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `secret` | As a `file`: the file is deleted where it is still the secret lusid last wrote. Any other file there is left. |
 | `directory` | The directory is removed where it is empty, or holds nothing but what the same apply removes, under `sudo` where the item had `sudo: true`. One that holds anything else is left with all it holds, and so is anything at the path that is no directory. |
 | `apt` | The package is removed, with the packages its install added that nothing left needs. Their configuration files stay: it is a remove and no purge. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
+| `pacman` | The package is removed, with the packages its install added that nothing left needs. A configuration file that was changed is kept beside its place, as `<file>.pacsave`: the removal never runs with `--nosave`. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
+| `aur` | As a `pacman` package, by pacman's own remove. The set holds the package alone, so what its helper installed with it stays. |
 | `apt-repo` | The sources file and the key file are deleted, where the sources file is still what lusid last wrote. Where it is not, both files are left. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
@@ -228,11 +228,10 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
-| `aur`, `pacman` | None yet. The thing stays on the machine and in the set, and each run says that it waits, until the plan names its key in a [`forget`](./plan-syntax.md#keys-to-forget). |
 
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none, and neither have a directory's, nor its `keep_only`.
 - **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
-- **A removal of a file or a directory never deletes data lusid did not write.** A package's removal is held another way, below: apt takes every package that needs it, and the ask shows each. The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
+- **A removal of a file or a directory never deletes data lusid did not write.** A package's removal is held another way, below: every package that needs it goes too, and the ask shows each. The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
   - **A `sourced` file** is what lusid wrote where it is a regular file of the bytes lusid last wrote, which the set holds as their SHA-256 and their count. A file a person edited since is left, and so is one a person put by hand at a path the set names as made, where a run stopped before it wrote the file. The removal reads a file no further than one byte past what lusid wrote of it, so one that has grown since costs no more to check.
   - **A `linked` file** is what lusid wrote where a link is at the path, wherever it leads now. The link is removed, and never what it leads to: the removal reads the path itself and follows no link, so a link whose target is missing is removed too. A file put in the link's place is left.
   - **A `present` file** lusid made is empty, so it is deleted only while it is empty still.
@@ -250,7 +249,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
   - **The removal never deletes what a directory holds.** It is an `rmdir`: a directory that gained an entry after the removal read it fails the removal and stays, and the apply ends as failed.
   - The removal keeps no more of a directory's listing than one entry past those the apply takes from it, so a directory that holds a great many puts no more on the run's stream or in its memory.
   - The directory's `mode`, `user` and `group` do not count.
-- **A package lusid installed is removed by name, and never purged.**
+- **An apt package lusid installed is removed by name, and never purged.**
   - **The set holds every package the install added**: the package, and those apt pulled in with it. lusid reads them before the install, from a simulation of it (`apt-get -s install`), and an entry keeps each that any apply recorded.
   - **A removal takes, of those, the ones nothing left needs.** lusid reads which from apt, by a simulation, and then names each in the command: `apt-get remove -y --no-auto-remove --no-purge <packages>`. It never asks apt to autoremove, which would take unused packages lusid did not add. A package the install added that something else still needs stays, and so does one the description has come to name or another set of the machine holds. Two packages dropped in one apply that share such a package leave it: each is read with the other still installed.
   - **The removal is simulated first**, and the change holds every package apt would remove: the ones it names, and each package that needs one of them, which apt removes too. The ask and a preview's change set show them all.
@@ -260,6 +259,16 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
   - **A package apt did not know as lusid probed it has an entry that holds no package beside it.** That is so where `apt-get update` had not yet run for the package's source, as on a fresh machine, or for a package from an `apt-repo` the same apply added. Its removal takes the package alone, and what came with it stays: `apt autoremove` is then yours to run. The same holds for a package an earlier lusid installed, before the set held what an install added.
   - **A package a person installed by hand since stays** where apt holds it as manually installed: apt never counts such a package as one nothing needs.
   - **A package lusid found is only forgotten.** To have it removed, keep its item with `state: "absent"`. That item removes the package it names and what needs it, and none of the packages that came with it: a plan reads no set.
+- **A pacman or an aur package lusid installed is removed by name, and never with `--nosave`.** The rules are an apt package's, in pacman's own way.
+  - **pacman keeps a changed configuration file under another name.** A file a package lists as a `backup` file is renamed to `<file>.pacsave` where it was changed since its install, and deleted where it was not. No flag of pacman's leaves such a file in its place, so this is the nearest pacman has to a remove that is no purge. lusid never gives `--nosave`, which would delete the changed file too.
+  - **The set holds every package a `pacman` item's install added**: the package, and those pacman pulled in with it. lusid reads them before the install, from a pacman that only prints (`pacman -S --print`), and an entry keeps each that any apply recorded. A package pacman's databases did not hold as lusid probed it, as on a machine where they were never fetched, has an entry of the package alone.
+  - **The set holds an `aur` package alone.** pacman's databases hold no AUR package, so pacman cannot say what an install adds, and the helper is not asked. Its removal takes the package and leaves what the helper installed to build and to run it: `pacman -Qdt` lists what nothing needs.
+  - **A removal takes, of the packages the entry holds, the ones nothing left needs.** lusid reads which from pacman, by a print of a remove with `--cascade --recursive`, and names only those of them the entry holds. pacman counts a package as needed by nothing only where it holds it as installed as a dependency, so one it holds as installed explicitly stays.
+  - **The removal is printed first**, and the change holds every package it takes: the ones it names, and each package that requires one of them, read from a print of a remove with `--cascade`. The ask and a preview's change set show them all.
+  - **The command names every package it takes**: `pacman -R --noconfirm --color=never -- <packages>`, with no `--cascade` and no `--recursive`. pacman then removes those and no other. Where a package has come to require one of them since the probe, pacman refuses, the operation fails and nothing is removed.
+  - **A run is refused where a package the removal takes is kept**, as for apt. pacman holds one package whichever of `pacman` and `aur` an item names it by, so a package is kept by a key of either type: a `pacman` package dropped and named again as an `aur` item is not removed, and the run is refused by the `aur` key.
+  - **A package pacman.conf lists as `HoldPkg` is not removed**: pacman asks before it removes one, and lusid answers nothing, so the removal's probe fails and the run ends there.
+  - **A package lusid found is only forgotten.** To have it removed, keep its item with `state: "absent"`.
 - **An apt repository lusid made is deleted whole, or left whole.** Its two files are `/etc/apt/sources.list.d/<name>.sources` and `/etc/apt/keyrings/<name>.asc`, and lusid made both where nothing was at either path, each read itself.
   - **The sources file is held to what lusid last wrote**, as a `file`'s is: the set holds its SHA-256 and its count, and the removal reads it no further than one byte past that. A sources file a person edited since, and a link at its path, leave both files as they are, and the run says why and drops the repository from the set.
   - **The key file is deleted with it, whatever it holds.** lusid made it, and nothing records the key's bytes: a download holds whatever `key_url` serves. Where the sources file is gone since and the key file is there, the key file alone is deleted.
@@ -274,7 +283,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -411,7 +420,7 @@ A flat repository's suite is an exact path under the URI, ending in `/`, and it 
 
 ## `@resource/aur`
 
-Install Arch User Repository packages (requires an AUR helper on the target).
+Install Arch User Repository packages (requires an AUR helper on the target), or remove them.
 
 ```yaml
 - module: "@resource/aur"
@@ -424,6 +433,9 @@ Install Arch User Repository packages (requires an AUR helper on the target).
 | --- | --- | --- | --- |
 | `package` | string | one-of | A single AUR package name. |
 | `packages` | list of string | one-of | Multiple packages. |
+| `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
+
+With `state: "absent"` each package is removed where it is installed, by pacman's own remove under `sudo` and with no helper, as a [`pacman`](#resourcepacman) item with the word does.
 
 lusid runs `paru` as the run's user, never as root: `makepkg` refuses to build as root. `paru` starts `sudo` itself to install what it built, so the user needs a `sudo` that grants what `paru` asks of it, `pacman` among it. Where that `sudo` asks for a password, the run asks you once, as it starts, and `paru`'s `sudo` is given the password the run holds: lusid starts `paru` with `--sudoflags -A` and its own askpass helper named, and with `--sudoloop=true`, so `paru`'s `sudo` before the build and through it runs the command the run authenticates with, and a `sudo` that grants nothing ends the install before the build. Where `sudo` asks nothing, nobody is asked. See [A step that needs root](./cli.md#a-step-that-needs-root).
 
@@ -690,21 +702,37 @@ A group lusid made that the description stops naming is left in place: the run s
 
 ## `@resource/pacman`
 
-Install Arch Linux packages.
+Install Arch Linux packages, or remove them.
 
 ```yaml
 - module: "@resource/pacman"
   id: "desktop"
   params:
     packages: ["xorg-server", "xfce4"]
+# or, to have a package gone
+- module: "@resource/pacman"
+  id: "no-telnet"
+  params:
+    package: "inetutils"
+    state: "absent"
 ```
 
 | Field | Type | Required | What |
 | --- | --- | --- | --- |
 | `package` | string | one-of | A single package name. |
 | `packages` | list of string | one-of | Multiple packages. |
+| `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
 
-Same-epoch atoms merge into a single `pacman -S ...` invocation.
+Same-epoch atoms merge into a single `pacman -S ...` invocation, and those that remove into a single `pacman -R ...`, which runs first.
+
+With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
+
+- **A changed configuration file is kept as `<file>.pacsave`**, and one that was not changed goes with the package. That is pacman's own way, and lusid never gives `--nosave`.
+- **Every package that requires it goes too.** lusid reads which from pacman as it probes, by a print that changes nothing, so a preview and the ask show each. Where one of them is a package the description still wants installed, as a `pacman` or an `aur` item, or one another [managed set](./lusid-toml.md#set) of the machine holds, the run is refused by a message that names it.
+- **The command names each package it takes**: `pacman -R --noconfirm --color=never -- <packages>`. pacman removes those and no other, and refuses where a package has come to require one of them since the probe.
+- **The packages that came with it stay.** Dropping the item of a package lusid installed, while the package is installed, is what takes those too: see [A type's undo](#a-types-undo).
+- **The item removes its own package whichever set of the machine holds it**, as every `state: "absent"` does.
+- **Two items of one package that differ in `state` are a key conflict.** A `pacman` and an `aur` item of one package have two keys, so they are none: where one wants the package gone and the other installed, the run is refused as a removal that takes a kept package.
 
 ---
 

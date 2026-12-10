@@ -4244,9 +4244,9 @@ mod tests {
 
     /// A dropped thing lusid made, of a type with no undo, waits on its
     /// type's undo: the run says so, asks for no entry to be forgotten
-    /// and for no operation, and goes on. A package waits, and so does a
-    /// file's mode, which is never made and has no undo. A unit lusid
-    /// found and changed is forgotten.
+    /// and for no operation, and goes on. A thing of a type lusid does
+    /// not know waits, and so does a file's mode, which is never made and
+    /// has no undo. A unit lusid found and changed is forgotten.
     #[test]
     fn a_dropped_thing_lusid_made_of_a_type_that_is_no_file_stays_in_the_set_and_is_reported_as_waiting_with_no_operation()
      {
@@ -4258,7 +4258,7 @@ mod tests {
             // The plan names one thing lusid made still, so the run is
             // not refused.
             held("file:/a", "a", MADE),
-            held("pacman:curl", "tools/curl", MADE),
+            held("no-such-type:curl", "tools/curl", MADE),
             held("systemd:old.service", "web/old", stood),
             held("file.mode:/made", "web/made", MADE),
         ];
@@ -4271,7 +4271,7 @@ mod tests {
             [
                 "-> forget: systemd:old.service",
                 "SetHoldsUnnamed: forgotten [systemd:old.service (web/old)], waiting \
-                 [pacman:curl (tools/curl), file.mode:/made (web/made)]",
+                 [no-such-type:curl (tools/curl), file.mode:/made (web/made)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                  4 (ResourceStatesNodeStart file:/b)",
             ],
@@ -4402,12 +4402,12 @@ mod tests {
 
     /// A dropped thing lusid made of a type whose undo is not built
     /// still stays in the set and is reported as waiting, beside a
-    /// thing that is left: a pacman and an AUR package each wait, and no
-    /// forget names one.
+    /// thing that is left: every type lusid knows has an undo, so a key
+    /// of a type it does not know stands in, and no forget names one.
     #[test]
     fn a_dropped_thing_lusid_made_of_a_type_whose_undo_is_not_built_still_stays_in_the_set_and_is_reported_as_waiting_beside_a_thing_that_is_left()
      {
-        let waits = ["pacman:curl", "aur:paru"];
+        let waits = ["no-such-type:curl", "no-such-type:paru"];
         let mut set = vec![
             held("file:/a", "a", MADE),
             held("user:deploy", "web/deploy", MADE),
@@ -4438,7 +4438,8 @@ mod tests {
 
     /// On a machine that is not booted, a dropped thing lusid made whose
     /// undo cannot be made there waits, as one whose undo is not built
-    /// does: a unit of a user's own instance, a flatpak and a container.
+    /// does: a unit of a user's own instance, a flatpak, a container, and
+    /// a pacman and an aur package.
     /// A unit of the system's instance is undone there, and on a live
     /// machine each of them is.
     #[test]
@@ -4448,7 +4449,12 @@ mod tests {
             enabling: Did::Made,
             starting: Some(Did::Made),
         };
-        let cannot = ["flatpak:org.gnome.Maps", "podman:web"];
+        let cannot = [
+            "flatpak:org.gnome.Maps",
+            "podman:web",
+            "pacman:curl",
+            "aur:paru",
+        ];
         let mut set = vec![
             held("file:/a", "a", MADE),
             held("systemd:web.service", "web/unit", unit),
@@ -4477,6 +4483,8 @@ mod tests {
                 "systemd@user:sync.service",
                 "flatpak:org.gnome.Maps",
                 "podman:web",
+                "pacman:curl",
+                "aur:paru",
             ]
         );
         assert_eq!(keys(&said.removing), ["systemd:web.service"]);
@@ -4491,7 +4499,7 @@ mod tests {
         let begun: Vec<Effect<Failure>> = live.begin(Some(set), &Others::default());
         let said = unnamed(&begun);
         assert!(said.waiting.is_empty(), "{:?}", said.waiting);
-        assert_eq!(said.removing.len(), 4);
+        assert_eq!(said.removing.len(), 6);
     }
 
     /// The refusal of a run that would remove every key lusid made
@@ -5706,10 +5714,10 @@ mod tests {
         let set = vec![
             held("file:/c-gone", "c/gone", FOUND),
             held("file:/b-gone", "b/gone", FOUND),
-            held("pacman:b-made", "b/made", MADE),
+            held("no-such-type:b-made", "b/made", MADE),
             // `c` requires `a`, so a selection of `c` pulls `a` in.
             held("file:/a-gone", "a/gone", CHANGED),
-            held("pacman:c-made", "c/made", MADE),
+            held("no-such-type:c-made", "c/made", MADE),
         ];
         let mut run = two_epochs_started(asks(), &["c"]);
 
@@ -5719,7 +5727,7 @@ mod tests {
             told(&begun),
             [
                 "-> forget: file:/c-gone",
-                "SetHoldsUnnamed: forgotten [file:/c-gone (c/gone)], waiting [pacman:c-made (c/made)]",
+                "SetHoldsUnnamed: forgotten [file:/c-gone (c/gone)], waiting [no-such-type:c-made (c/made)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
             ],
         );
@@ -5743,7 +5751,7 @@ mod tests {
         let set = vec![
             held("file:/a", "a", MADE),
             held("file:/gone", "a/gone", FOUND),
-            held("pacman:curl", "tools", MADE),
+            held("no-such-type:curl", "tools", MADE),
         ];
         let mut run = two_epochs_started(Writes::Off, &[]);
 
@@ -5752,7 +5760,7 @@ mod tests {
         assert_eq!(
             told(&begun),
             [
-                "SetHoldsUnnamed: forgotten [file:/gone (a/gone)], waiting [pacman:curl (tools)]",
+                "SetHoldsUnnamed: forgotten [file:/gone (a/gone)], waiting [no-such-type:curl (tools)]",
                 "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                  4 (ResourceStatesNodeStart file:/b)",
             ],
@@ -6032,6 +6040,225 @@ mod tests {
         assert_eq!(operations, ["Apt::Remove(packages = [legacy])"]);
     }
 
+    /// A plan of two items of packages pacman holds, started and not
+    /// begun. `tools` is an aur item that wants `plugin` installed, the
+    /// atom at 2. `base` is a pacman item that wants `git` installed,
+    /// the atom at 4. Both are in the one epoch.
+    fn a_pacman_and_an_aur_package_started(writes: Writes) -> Run {
+        use lusid_resource::aur::AurResource;
+        use lusid_resource::pacman::PacmanResource;
+
+        let plugin = Resource::Aur(AurResource::Present {
+            package: "plugin".into(),
+        });
+        let git = Resource::Pacman(PacmanResource::Present {
+            package: "git".into(),
+        });
+        let item = |id: &str, node: &Resource| PlanTree::Branch {
+            meta: PlanMeta {
+                id: Some(PlanNodeId::PlanItem {
+                    path: id.parse().expect("the test's path is one"),
+                    plan_id: PlanId::Path(PathBuf::from("test.lusid")),
+                }),
+                ..PlanMeta::default()
+            },
+            children: vec![PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: node.clone(),
+            }],
+        };
+        let tree = atoms(plain_branch(vec![
+            item("tools", &plugin),
+            item("base", &git),
+        ]));
+        let (run, _) = Run::start::<Failure>(
+            Planned {
+                tree,
+                epochs: vec![vec![(2, plugin), (4, git)]],
+                requires: HashMap::new(),
+                forget: BTreeSet::new(),
+            },
+            None,
+            writes,
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        run
+    }
+
+    /// The removal pacman was read to make of `packages`, which takes
+    /// `takes`.
+    fn pacman_s_removal(packages: &[&str], takes: &[&str]) -> lusid_resource::pacman::Removal {
+        let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+        lusid_resource::pacman::Removal {
+            packages: owned(packages),
+            takes: owned(takes),
+        }
+    }
+
+    /// The set's entry for a pacman package lusid installs lists the
+    /// packages its install adds, as the probe before that install read
+    /// them from pacman: the package and those pulled in with it. The
+    /// entry for an aur package lists the package alone, since what its
+    /// helper installs with it is not read.
+    #[test]
+    fn the_set_s_entry_for_an_installed_pacman_package_lists_the_packages_its_install_added_and_an_aur_package_s_lists_the_package()
+     {
+        use lusid_resource::aur::AurState;
+        use lusid_resource::pacman::PacmanState;
+
+        let mut run = a_pacman_and_an_aur_package_started(asks());
+        let _: Vec<Effect<Failure>> = run.begin(Some(Vec::new()), &Others::default());
+        run.step(probed(2, ResourceState::Aur(AurState::NotInstalled)));
+        let adds = ["perl", "zlib", "git"].map(str::to_owned);
+        run.step(probed(
+            4,
+            ResourceState::Pacman(PacmanState::NotInstalled {
+                adds: adds.to_vec(),
+            }),
+        ));
+        let approved = run.step(Input::Approved);
+        let Some(Effect::Record { entries, .. }) = approved.first() else {
+            panic!(
+                "the yes records the epoch's atoms first: {:?}",
+                told_with_records(&approved)
+            );
+        };
+        let added: Vec<(String, &[String])> = entries
+            .iter()
+            .map(|entry| (entry.key.to_string(), entry.added.as_slice()))
+            .collect();
+        let alone = ["plugin".to_owned()];
+        assert_eq!(
+            added,
+            [
+                ("aur:plugin".to_owned(), &alone[..]),
+                ("pacman:git".to_owned(), &adds[..]),
+            ]
+        );
+        assert!(entries.iter().all(|entry| entry.first == MADE));
+    }
+
+    /// The removal of the dropped `key`, whose entry holds `added`, in a
+    /// run of [`a_pacman_and_an_aur_package_started`] whose machine's
+    /// other sets are `others`: the undo the run probes, and what it
+    /// does once that probe found `removal`.
+    fn a_dropped_package_s_removal_found(
+        writes: Writes,
+        key: &str,
+        others: &Others,
+        removal: lusid_resource::pacman::Removal,
+    ) -> (String, Vec<String>) {
+        use lusid_resource::aur::AurState;
+        use lusid_resource::pacman::PacmanState;
+
+        let mut run = a_pacman_and_an_aur_package_started(writes);
+        let preview = matches!(run.writes, Writes::Off);
+        let dropped = Entry {
+            added: ["plugin", "lib-a", "app", "git", "other"]
+                .map(str::to_owned)
+                .to_vec(),
+            ..held(key, "old", MADE)
+        };
+        let set = vec![held("aur:plugin", "tools", MADE), dropped];
+        let mut effects: Vec<Effect<Failure>> = run.begin(Some(set), others);
+        if !preview {
+            effects = run.step(Input::Reread {
+                others: others.clone(),
+            });
+        }
+        let Some(Effect::ProbeRemovals { probes }) = effects.last() else {
+            panic!("the run probes its removal: {:?}", told(&effects));
+        };
+        let [probe] = &probes[..] else {
+            panic!("one removal, one probe");
+        };
+        let undo = probe.resource.to_string();
+        let found = match &probe.resource {
+            Resource::Pacman(_) => ResourceState::Pacman(PacmanState::Removable(removal)),
+            Resource::Aur(_) => ResourceState::Aur(AurState::Removable(removal)),
+            other => panic!("the undo of a package pacman holds: {other}"),
+        };
+        (undo, step(&mut run, probed(0, found)))
+    }
+
+    /// pacman holds one package whichever of `pacman` and `aur` an item
+    /// names it by, so a removal by either type is held against a key of
+    /// both. Of the packages its entry holds, the undo names none that
+    /// the plan names or another set holds, by either type's key. And
+    /// where pacman was read to take such a package, since it requires
+    /// one that goes, the run is refused by that package's key: an apply
+    /// before its ask and before any entry is dropped, and a preview
+    /// alike. A removal that takes nothing kept is asked about.
+    #[test]
+    fn a_pacman_or_an_aur_removal_that_takes_a_package_still_named_in_the_tree_or_one_another_set_holds_by_either_type_is_refused_by_the_package_s_name()
+     {
+        let infra = Others::of([other_set("infra", &["aur:other"])]);
+        for (key, undo) in [
+            ("pacman:app", "Pacman::Absent(app, with = [lib-a])"),
+            ("aur:app", "Aur::Absent(app, with = [lib-a])"),
+        ] {
+            for writes in [asks(), Writes::Off] {
+                // `plugin` requires `app`, and the plan names `plugin`,
+                // as an aur item.
+                let takes_named = pacman_s_removal(&["app", "lib-a"], &["plugin", "app", "lib-a"]);
+                let (probed_undo, refused) =
+                    a_dropped_package_s_removal_found(writes, key, &infra, takes_named);
+                // `plugin` and `git` are the plan's, and `other` the
+                // set `infra`'s: the undo names none of the three.
+                assert_eq!(probed_undo, undo);
+                assert_eq!(
+                    refused,
+                    [format!(
+                        "-> end: a removal takes a kept thing: {key} takes aur:plugin, named at tools"
+                    )],
+                );
+            }
+
+            // `other` requires `lib-a`, and the set `infra` holds `other`.
+            let takes_held = pacman_s_removal(&["app", "lib-a"], &["other", "app", "lib-a"]);
+            let (_, refused) = a_dropped_package_s_removal_found(asks(), key, &infra, takes_held);
+            assert_eq!(
+                refused,
+                [format!(
+                    "-> end: a removal takes a kept thing: {key} takes aur:other, held by infra"
+                )],
+            );
+
+            // Nothing kept is taken: the removal is asked about.
+            let as_named = pacman_s_removal(&["app", "lib-a"], &["app", "lib-a"]);
+            let (_, asked) = a_dropped_package_s_removal_found(asks(), key, &infra, as_named);
+            assert_eq!(
+                asked,
+                [
+                    format!("EpochReady, of the removals: 1 of 1 remove: {key} Removed"),
+                    "-> ask, of the removals".to_owned(),
+                ],
+            );
+        }
+    }
+
+    /// A package the set holds as a pacman item's, and that the plan
+    /// names now as an aur item's, is the plan's still: its removal
+    /// would take the package the aur item wants, so the run is refused.
+    #[test]
+    fn a_package_dropped_as_a_pacman_item_s_and_named_as_an_aur_item_s_is_not_removed() {
+        let (undo, refused) = a_dropped_package_s_removal_found(
+            asks(),
+            "pacman:plugin",
+            &Others::default(),
+            pacman_s_removal(&["plugin"], &["plugin"]),
+        );
+        assert_eq!(undo, "Pacman::Absent(plugin, with = [lib-a, app, other])");
+        assert_eq!(
+            refused,
+            [
+                "-> end: a removal takes a kept thing: pacman:plugin takes aur:plugin, named at tools"
+            ],
+        );
+    }
+
     /// A set of the machine named `name` that holds each of `keys`, as a
     /// thing lusid made for that description.
     fn other_set(name: &str, keys: &[&str]) -> crate::set::Set {
@@ -6277,12 +6504,12 @@ mod tests {
     fn a_run_of_a_part_is_refused_only_where_its_candidates_are_every_made_key_of_the_set() {
         let under_b = [
             held("file:/b-made", "b/made", MADE),
-            held("pacman:b-tool", "b/tool", MADE),
+            held("no-such-type:b-tool", "b/tool", MADE),
             held("file:/c-found", "c/found", FOUND),
         ];
         assert_eq!(
             begun_on(&under_b, &Others::default(), &["b"]),
-            ["-> end: every made key dropped: file:/b-made, pacman:b-tool"],
+            ["-> end: every made key dropped: file:/b-made, no-such-type:b-tool"],
         );
 
         // A made key the plan dropped too, recorded outside the
@@ -6294,14 +6521,14 @@ mod tests {
         assert_eq!(
             begun_on(&and_outside, &Others::default(), &["b"]),
             [
-                "SetHoldsUnnamed: forgotten [], waiting [pacman:b-tool (b/tool)], removing \
+                "SetHoldsUnnamed: forgotten [], waiting [no-such-type:b-tool (b/tool)], removing \
                  [file:/b-made (b/made)]",
                 "-> probe, of the removals: 0 (FileUnmade(/b-made))",
             ],
         );
         assert_eq!(
             begun_on(&and_outside, &Others::default(), &[]),
-            ["-> end: every made key dropped: file:/b-made, pacman:b-tool, file:/c-made"],
+            ["-> end: every made key dropped: file:/b-made, no-such-type:b-tool, file:/c-made"],
         );
     }
 

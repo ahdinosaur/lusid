@@ -31,7 +31,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | --- | --- |
 | `@resource/apt` | Install Debian/Ubuntu packages. |
 | `@resource/apt-repo` | Manage `/etc/apt/sources.list.d/` repository definitions and signing keys. |
-| `@resource/aur` | Install AUR packages on Arch (via an AUR helper). |
+| `@resource/aur` | Install AUR packages on Arch (via an AUR helper), or remove them. |
 | `@resource/command` | Idempotent shell commands with an `is_installed` probe. |
 | `@resource/directory` | Create / source / link directories on the target. |
 | `@resource/file` | Create / source / link / remove files on the target. |
@@ -39,7 +39,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/flatpak-remote` | Manage Flatpak remotes (experimental). |
 | `@resource/git` | Clone / update a git working tree. |
 | `@resource/group` | Manage Unix groups. |
-| `@resource/pacman` | Install Arch Linux packages. |
+| `@resource/pacman` | Install or remove Arch Linux packages. |
 | `@resource/podman` | Manage podman containers. |
 | `@resource/secret` | Materialise an [age-encrypted secret](../guides/secrets.md) as a file. |
 | `@resource/systemd` | Enable / start / stop systemd units. |

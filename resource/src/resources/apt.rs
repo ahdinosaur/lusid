@@ -274,11 +274,15 @@ impl ResourceChangeTrait for AptChange {
 }
 
 /// The packages a removal of `package` names: the package, then each of
-/// `with` that is among `unneeded`, the packages apt says nothing would
-/// need once `package` is gone. So a package lusid's install added that
-/// something still needs stays, and so does an unused package lusid did
-/// not add.
-fn named_by_a_removal(package: &str, with: &[String], unneeded: &[String]) -> Vec<String> {
+/// `with` that is among `unneeded`, the packages its package manager
+/// says nothing would need once `package` is gone. So a package lusid's
+/// install added that something still needs stays, and so does an
+/// unused package lusid did not add.
+pub(crate) fn named_by_a_removal(
+    package: &str,
+    with: &[String],
+    unneeded: &[String],
+) -> Vec<String> {
     let mut named = vec![package.to_owned()];
     for other in with {
         if unneeded.contains(other) && !named.contains(other) {
@@ -379,6 +383,15 @@ impl ResourceType for Apt {
             with: with.cloned().collect(),
             package,
         })
+    }
+
+    /// The packages an install of the atom's adds, as its probe read
+    /// them.
+    fn added(resource: &Self::Resource, state: &Self::State) -> Vec<String> {
+        match (resource, state) {
+            (AptResource::Present { .. }, AptState::NotInstalled { adds }) => adds.clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// The package, whether the atom wants it there or gone.

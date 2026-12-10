@@ -30,7 +30,7 @@ use crate::set::set_file;
 
 /// A `sudo` that grants: it runs the command it is handed, which may
 /// open with variables for its environment, as apt's does.
-const GRANTS: &str = "#!/bin/sh
+pub(crate) const GRANTS: &str = "#!/bin/sh
 [ \"$1\" = -A ] || { echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }
 shift
 exec env \"$@\"

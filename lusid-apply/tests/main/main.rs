@@ -15,6 +15,7 @@ mod held;
 mod offline;
 mod others;
 mod output;
+mod pacman;
 mod plan_names;
 mod podman;
 mod preview;

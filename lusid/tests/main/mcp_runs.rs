@@ -389,20 +389,20 @@ fn the_preview_tool_names_a_file_an_apply_would_leave_since_it_is_not_as_lusid_w
     assert_eq!(holds, "a person's own\n");
 }
 
-/// A machine whose set holds a directory lusid found and a package it
-/// made, under a plan that names neither any more. The preview tool's
-/// result lists the first as forgotten and the second as waiting, since
-/// no undo is built for a package, and writes nothing. An apply then
-/// forgets the first, says both in its plain log before its first
-/// probe, and the events tool gives its event as an entry with both
-/// keys. The directory stands.
+/// A machine whose set holds a directory lusid found and a thing it
+/// made of a type it does not know, under a plan that names neither any
+/// more. The preview tool's result lists the first as forgotten and the
+/// second as waiting, since no undo is built for such a type, and
+/// writes nothing. An apply then forgets the first, says both in its
+/// plain log before its first probe, and the events tool gives its
+/// event as an entry with both keys. The directory stands.
 ///
-/// The package's entry is written into the set here, as an apply of an
-/// `@resource/pacman` item would leave it: a key that waits is never
-/// probed, so no `pacman` is started.
+/// The second entry is written into the set here. Every type lusid
+/// knows has an undo, so a key of no type stands in for one whose undo
+/// is not built: a key that waits is never probed.
 #[test]
 fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_one() {
-    const WAITS: &str = "pacman:lusid-test-waits";
+    const WAITS: &str = "no-such-type:lusid-test-waits";
     let project = ScratchProject::new();
     let target = project.target();
     fs::create_dir_all(target.join("found")).expect("make the directory lusid finds");

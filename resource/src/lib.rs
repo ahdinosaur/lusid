@@ -192,6 +192,14 @@ pub trait ResourceType {
         None
     }
 
+    /// The packages an apply of `resource` adds, read from `state`, the
+    /// atom's probe: what a managed set's entry holds of a package, for
+    /// its undo to take with it. None for a type whose things are no
+    /// packages, and where the probe says none.
+    fn added(_resource: &Self::Resource, _state: &Self::State) -> Vec<String> {
+        Vec::new()
+    }
+
     /// What `resource` is on the machine: this type, what names the thing
     /// there and, where one item makes several atoms, which aspect of the
     /// thing this atom holds. Two atoms that manage one thing have one key,
@@ -887,40 +895,53 @@ impl Resource {
     }
 
     /// For the undo of a package: the same undo, taking with the
-    /// package none of the things `kept` says the run keeps
-    /// ([`AptResource::taking_none_of`]). Any other atom is returned as
-    /// it is.
+    /// package none of the things `kept` says the run keeps. Any other
+    /// atom is returned as it is.
+    ///
+    /// pacman holds one package under two types, so a pacman or an aur
+    /// undo takes none that `kept` holds under either key
+    /// ([`held_by_pacman`]).
     pub fn taking_none_of(self, kept: impl Fn(&AtomKey) -> bool) -> Self {
+        let by_pacman = |package: &str| held_by_pacman(package).iter().any(&kept);
         match self {
             Resource::Apt(resource) => Resource::Apt(
                 resource.taking_none_of(|package| kept(&AtomKey::new(Apt::ID, package))),
             ),
+            Resource::Pacman(resource) => Resource::Pacman(resource.taking_none_of(by_pacman)),
+            Resource::Aur(resource) => Resource::Aur(resource.taking_none_of(by_pacman)),
             other => other,
         }
     }
 
     /// Whether the atom wants its thing off the machine, where its
-    /// type's removal can take other things with it: an apt atom that
-    /// wants its package gone. A removal that takes such a thing takes
-    /// nothing the plan keeps. `false` for every other atom.
+    /// type's removal can take other things with it: an atom that wants
+    /// a package gone. A removal that takes such a thing takes nothing
+    /// the plan keeps. `false` for every other atom.
     pub fn wants_gone(&self) -> bool {
-        matches!(self, Resource::Apt(AptResource::Absent { .. }))
+        matches!(
+            self,
+            Resource::Apt(AptResource::Absent { .. })
+                | Resource::Pacman(PacmanResource::Absent { .. })
+                | Resource::Aur(AurResource::Absent { .. })
+        )
     }
 
     /// The packages an apply of this atom adds, read from `state`, the
-    /// atom's probe: what a managed set's entry holds of a package, for
-    /// its undo to take with it ([`AptState::NotInstalled`]). Empty for
-    /// an atom of any other type, and where the probe says none.
+    /// atom's probe: [`ResourceType::added`], asked of a type whose
+    /// things are packages. Empty for an atom of any other type.
     ///
-    /// Note(cc): an apt package alone says it, so this asks no other
-    /// type. A second type that does, as a pacman package, makes it a
-    /// method of [`ResourceType`].
+    /// Panics if the state variant does not match the resource variant, as
+    /// [`Self::change`] does.
     pub fn added(&self, state: &ResourceState) -> Vec<String> {
         match (self, state) {
-            (
-                Resource::Apt(AptResource::Present { .. }),
-                ResourceState::Apt(AptState::NotInstalled { adds }),
-            ) => adds.clone(),
+            (Resource::Apt(resource), ResourceState::Apt(state)) => Apt::added(resource, state),
+            (Resource::Pacman(resource), ResourceState::Pacman(state)) => {
+                Pacman::added(resource, state)
+            }
+            (Resource::Aur(resource), ResourceState::Aur(state)) => Aur::added(resource, state),
+            (Resource::Apt(_) | Resource::Pacman(_) | Resource::Aur(_), _) => {
+                panic!("Unmatched resource and state")
+            }
             _ => Vec::new(),
         }
     }
@@ -1386,19 +1407,38 @@ async fn check_source_is_directory(
     Ok(())
 }
 
+/// The keys a package in pacman's database may be managed by: a
+/// `pacman` item's and an `aur` item's. Both types install into the one
+/// database, and a removal by either takes the package from it.
+fn held_by_pacman(package: &str) -> [AtomKey; 2] {
+    [
+        AtomKey::new(Pacman::ID, package),
+        AtomKey::new(Aur::ID, package),
+    ]
+}
+
 impl ResourceChange {
     /// The key of every thing the change removes: for the removal of a
-    /// package, each package it names and each that apt takes with
-    /// them ([`AptChange::takes`]). None for any other change, which
-    /// removes its own thing alone or nothing.
+    /// package, each package it names and each that goes with them
+    /// ([`AptChange::takes`], [`PacmanChange::takes`]). None for any
+    /// other change, which removes its own thing alone or nothing.
+    ///
+    /// A package pacman removes is given under both of its keys
+    /// ([`held_by_pacman`]): whichever type an item or a set holds it
+    /// by, it is the one package.
     ///
     /// A run reads it to refuse a removal that takes a thing it keeps.
     pub fn takes(&self) -> Vec<AtomKey> {
+        let by_pacman = |packages: Vec<&str>| -> Vec<AtomKey> {
+            packages.into_iter().flat_map(held_by_pacman).collect()
+        };
         match self {
             ResourceChange::Apt(change) => change
                 .takes()
                 .map(|package| AtomKey::new(Apt::ID, package))
                 .collect(),
+            ResourceChange::Pacman(change) => by_pacman(change.takes()),
+            ResourceChange::Aur(change) => by_pacman(change.takes()),
             _ => Vec::new(),
         }
     }
@@ -1874,18 +1914,13 @@ mod tests {
         }
     }
 
-    /// A type whose undo is not built answers that its key waits, and so
-    /// does a key of no type.
+    /// A key of no type lusid knows answers that it waits, as a type
+    /// whose undo is not built would.
     #[test]
     fn the_undo_of_a_type_whose_undo_is_not_built_answers_that_its_key_waits() {
-        let made = First::Thing(Did::Made);
-        for key in [
-            AtomKey::new("pacman", "curl"),
-            AtomKey::new("aur", "paru"),
-            AtomKey::new("no-such-type", "thing"),
-        ] {
-            assert_eq!(undo_of(&key, false, made), Undo::Wait, "{key}");
-        }
+        let key = AtomKey::new("no-such-type", "thing");
+
+        assert_eq!(undo_of(&key, false, First::Thing(Did::Made)), Undo::Wait);
     }
 
     /// A unit, a flatpak, a flatpak remote and a container that lusid
@@ -1939,8 +1974,10 @@ mod dispatch_tests {
         for written in [
             json!({ "Apt": { "Present": { "package": "curl" } } }),
             json!({ "Apt": { "Absent": { "package": "curl", "with": ["libcurl4t64"] } } }),
-            json!({ "Pacman": { "package": "curl" } }),
-            json!({ "Aur": { "package": "paru-bin" } }),
+            json!({ "Pacman": { "Present": { "package": "curl" } } }),
+            json!({ "Pacman": { "Absent": { "package": "curl", "with": ["libcurl"] } } }),
+            json!({ "Aur": { "Present": { "package": "paru-bin" } } }),
+            json!({ "Aur": { "Absent": { "package": "paru-bin", "with": [] } } }),
             json!({ "AptRepo": { "Present": {
                 "name": "docker",
                 "sources_path": "/etc/apt/sources.list.d/docker.sources",

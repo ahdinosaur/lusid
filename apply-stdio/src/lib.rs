@@ -200,7 +200,14 @@ pub use unapproved::{Difference, Unapproved};
 /// removal may come as `InUse`, its thing kept in the set while something
 /// installed comes from it, and a `Removal` that came as `Left` may say
 /// why as `Shipped`.
-pub const STREAM_VERSION: u32 = 60;
+///
+/// From 61 on a pacman atom and an aur atom each say whether it wants its
+/// package there, as `Present`, or gone, as `Absent`. A pacman state that
+/// is not installed holds the packages an install would add. A state of
+/// either that is installed and wanted gone is `Removable`, and a change
+/// of either may be a `Remove`: each holds the packages the removal names
+/// and those pacman takes. A pacman operation may be a `Remove`.
+pub const STREAM_VERSION: u32 = 61;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -5508,6 +5515,46 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&state).unwrap(),
             serde_json::json!({ "Apt": { "NotInstalled": { "adds": ["lib-a", "app"] } } }),
+        );
+    }
+
+    /// The version rose with the pacman and the aur change that removes,
+    /// and with the shape of each one's atom and of a state of it that
+    /// is wanted gone.
+    #[test]
+    fn the_change_that_removes_a_pacman_or_an_aur_package_holds_every_package_pacman_takes_and_the_version_rose()
+     {
+        use lusid_resource::aur::{AurChange, AurResource};
+        use lusid_resource::pacman::{PacmanChange, PacmanState, Removal};
+
+        const { assert!(STREAM_VERSION >= 61) };
+        let removal = || Removal {
+            packages: vec!["app".to_owned(), "lib-a".to_owned()],
+            takes: vec!["plugin".to_owned(), "app".to_owned(), "lib-a".to_owned()],
+        };
+        let written = serde_json::json!({
+            "packages": ["app", "lib-a"],
+            "takes": ["plugin", "app", "lib-a"],
+        });
+        assert_eq!(
+            serde_json::to_value(ResourceChange::Pacman(PacmanChange::Remove(removal()))).unwrap(),
+            serde_json::json!({ "Pacman": { "Remove": written } }),
+        );
+        assert_eq!(
+            serde_json::to_value(ResourceChange::Aur(AurChange::Remove(removal()))).unwrap(),
+            serde_json::json!({ "Aur": { "Remove": written } }),
+        );
+        assert_eq!(
+            serde_json::to_value(ResourceState::Pacman(PacmanState::Removable(removal()))).unwrap(),
+            serde_json::json!({ "Pacman": { "Removable": written } }),
+        );
+        let gone = Resource::Aur(AurResource::Absent {
+            package: "app".to_owned(),
+            with: vec!["lib-a".to_owned()],
+        });
+        assert_eq!(
+            serde_json::to_value(&gone).unwrap(),
+            serde_json::json!({ "Aur": { "Absent": { "package": "app", "with": ["lib-a"] } } }),
         );
     }
 

@@ -2468,7 +2468,7 @@ mod first_tests {
         };
         assert!(matches!(made(&key), Undo::Remove(crate::Resource::File(_))));
         assert_eq!(
-            made(&AtomKey::new("pacman", "curl")),
+            made(&AtomKey::new("no-such-type", "thing")),
             Undo::Wait,
             "no undo is built"
         );
