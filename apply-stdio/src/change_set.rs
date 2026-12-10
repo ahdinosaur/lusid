@@ -58,14 +58,16 @@ pub struct ChangeSet {
 }
 
 /// The removal of one thing lusid made that the plan stopped naming, as a
-/// preview found it: the thing is there, and an apply would remove it.
+/// preview found it: the thing is there, as lusid wrote it, and an apply
+/// would remove it.
 ///
 /// Its key is of no atom of the plan, so it is an entry of its own and no
 /// answer. A preview reads it off the machine's managed set and probes
-/// the thing. One it finds already gone is no entry here: an apply only
-/// drops that key from the set. A removal is made before the plan's first
-/// probe, so it is never a prediction, and every answer of a change set
-/// that holds one follows a change.
+/// the thing. One it finds already gone, or there and not as lusid wrote
+/// it, is no entry here: an apply only drops that key from the set. A
+/// removal is made before the plan's first probe, so it is never a
+/// prediction, and every answer of a change set that holds one follows a
+/// change.
 ///
 /// On the wire:
 ///

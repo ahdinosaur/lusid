@@ -82,8 +82,9 @@ use tokio_util::sync::CancellationToken;
 
 use lusid_apply::Read;
 use lusid_apply_stdio::{
-    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, RemovedChange, RunEnding,
-    RunError, RunErrorKind, RunName, RunNameError, RunStart, Runs, StreamReader, Unnamed,
+    Answer, AppUpdate, AtomAnswer, ChangeSet, FiredHandler, ListedRun, Removal, RemovalCame,
+    RemovedChange, RunEnding, RunError, RunErrorKind, RunName, RunNameError, RunStart, Runs,
+    StreamReader, Unnamed,
 };
 use lusid_machine::Remote;
 use lusid_plan::{
@@ -2504,6 +2505,8 @@ const PREVIEW_KEYS: &[&str] = &[
     "covers",
     "set_names_another_plan",
     "set_holds_unnamed",
+    "would_be_left",
+    "would_be_left_cut",
 ];
 
 /// What every tool's description says of a tool error's bound.
@@ -2847,11 +2850,16 @@ impl<V: DevVms> Server<V> {
             an apply drops such a key from this set and never removes the thing, \
             and `removing`, the things lusid made whose type's undo removes them, as a file's does, \
             in the order an apply removes them: an apply with no change set asks about them once, \
-            before its first epoch, and a yes or `--yes` deletes each. \
+            before its first epoch, and a yes or `--yes` deletes each that is there and is what lusid wrote. \
             This preview removes nothing. It probes each such thing, and its change set holds \
             the removal of each that is there, as a `removed` entry: `change_set_apply` then deletes \
-            those, on the yes to its ask, which lists them. One that is gone already is in `removing` \
-            and in no entry, and an apply only drops its key. \
+            those, on the yes to its ask, which lists them. One of `removing` that is in no entry \
+            is not deleted, and an apply only drops its key: it is gone already, or it is in `would_be_left`. \
+            `would_be_left` lists each thing of `removing` that is there and is not what lusid wrote, \
+            which an apply leaves as it is, with its `paths` and `why`: `not-as-written`, as a file a person edited, \
+            or `nothing-recorded`, where the set holds nothing to tell by, as of a file with a secret's content, \
+            which stays on the machine until a person deletes it. \
+            Tell the operator each: lusid stops tracking it. It is cut as the lists above, with `would_be_left_cut`. \
             Each list is cut at a whole key to 1 KiB, and `forgotten_cut`, `waiting_cut`, \
             `left_cut`, `named_to_forget_cut`, `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
             The run is a preview: it probes every atom of every epoch and runs no operation. \
@@ -2921,10 +2929,28 @@ impl<V: DevVms> Server<V> {
             AppUpdate::SetHoldsUnnamed(unnamed) => Some(UnnamedShown::of(unnamed)),
             _ => None,
         });
+        // What an apply would leave, of what the set gives to remove.
+        let left: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|event| match event {
+                AppUpdate::Removal(Removal {
+                    key,
+                    paths,
+                    came: RemovalCame::Left { why, .. },
+                }) => Some(json!({
+                    "key": key,
+                    "paths": paths,
+                    "why": runs::why_left_word(*why),
+                })),
+                _ => None,
+            })
+            .collect();
         // What the keys take comes out of the list's room, so the result
         // is as long as it was at most.
-        let unnamed_bytes = match serde_json::to_string(&unnamed) {
-            Ok(written) => written.len(),
+        let fitted = bound::fit(&left, UNNAMED_LIST_BYTES)
+            .and_then(|fitted| Ok((serde_json::to_string(&(&unnamed, &fitted))?.len(), fitted)));
+        let (unnamed_bytes, (would_be_left, would_be_left_cut)) = match fitted {
+            Ok(fitted) => fitted,
             Err(error) => {
                 let error = format!("failed to encode what the set holds as JSON: {error}");
                 return Ok(tool_error("plan_preview", error));
@@ -2950,6 +2976,8 @@ impl<V: DevVms> Server<V> {
                         "covers": covers(&change_set),
                         "set_names_another_plan": another,
                         "set_holds_unnamed": unnamed,
+                        "would_be_left": would_be_left,
+                        "would_be_left_cut": would_be_left_cut,
                     });
                     debug_assert!(holds_each(&result, PREVIEW_KEYS));
                     CallToolResult::structured(with_vm(result, dev))
@@ -3084,6 +3112,7 @@ impl<V: DevVms> Server<V> {
             as `lusid apply <machine> --dev --yes` approves it. \
             The run is held to no change set: it applies what the plan asks of the VM as it finds it. \
             Where the plan stopped naming a file lusid made in the VM, the run deletes that file there, unasked too, \
+            where it is still what lusid wrote, and leaves any other, \
             before anything else: its `SetHoldsUnnamed` entry lists the key under `removing`, and a `Removal` entry says what came of it. \
             Returns `run`, the name of the run that started, with the `machine` and the `select` \
             it was started for, and `vm`, which is then `up`. \
@@ -3458,7 +3487,10 @@ impl<V: DevVms> Server<V> {
             Their operations are an `OperationsApplyEpochAdded` of the `phase` `removal`. \
             `Removal` says what came of one, with its `key`, its `paths` and `came`: `removed`, \
             `nothing-there`, where the set named a thing that was not there and only dropped the key, \
-            or `held-by-others`, where another set came to hold the key, named in `sets`, and the thing was left. \
+            `held-by-others`, where another set came to hold the key, named in `sets`, and the thing was left, \
+            or `left`, where the thing is there and is not what lusid wrote, so it stays as it is and only the key was dropped: \
+            `why` is `not-as-written`, or `nothing-recorded` where the set holds nothing to tell by, as of a secret's file. \
+            A preview says `would-be-left` of such a thing, and its change set holds no removal of it. \
             A run that ended as failed with the kind `removal` could not read or remove the thing its message names. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \
             stands for each chunk of output from its `seq` through its `through`, and holds how many \

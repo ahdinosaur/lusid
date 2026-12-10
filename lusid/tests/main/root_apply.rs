@@ -321,7 +321,7 @@ fn after_a_build_the_root_holds_the_set_the_two_directories_above_it_and_nothing
     // The set is on the root's own disk, and says the entry's name and
     // the plan file that wrote it.
     let set = fs::read_to_string(root.at("var/lib/lusid/sets/lusid-test.json"));
-    let opens = format!(r#"{{"version":2,"name":"lusid-test","plan":"{PLAN_NAME}","entries":["#);
+    let opens = format!(r#"{{"version":3,"name":"lusid-test","plan":"{PLAN_NAME}","entries":["#);
     let set = set.expect("read the set");
     assert!(set.starts_with(&opens), "{set}");
     for (place, mode) in [
@@ -366,6 +366,11 @@ fn after_a_build_the_set_in_the_root_holds_an_entry_for_each_atom_of_the_plan() 
             "requires": [],
             "sudo": false,
             "first": { "thing": "made" },
+            // What lusid wrote: a file with nothing in it.
+            "wrote": { "bytes": {
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "len": 0,
+            } },
         }]),
         "{run}"
     );

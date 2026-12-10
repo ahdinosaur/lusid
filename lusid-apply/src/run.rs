@@ -70,6 +70,8 @@
 //!     lock. A key another set has come to hold is dropped and left.
 //!   - Each removal is probed ([`Effect::ProbeRemovals`]). One that
 //!     finds nothing there has its entry dropped, with nothing asked.
+//!     So has one that finds its thing there and not as lusid wrote it
+//!     ([`Resource::left`]): the thing is left, and the run says why.
 //!   - With no change set the rest are asked about in one ask
 //!     ([`EpochAsk::Removals`]), and a yes removes them one at a time, a
 //!     thing before what it required ([`removal_order`]). An entry is
@@ -78,8 +80,9 @@
 //!     fires no handler.
 //!   - A preview probes them too, with no second read, since it takes no
 //!     lock and removes nothing. Its change set holds each whose thing
-//!     is there ([`RemovedChange`]), and every answer of such a change
-//!     set follows a change: an apply makes the removals first.
+//!     is there, as lusid wrote it ([`RemovedChange`]), and every answer
+//!     of such a change set follows a change: an apply makes the
+//!     removals first.
 //!   - An apply held to a change set asks nothing: it makes the removals
 //!     its change set holds, and ends before any removal and any
 //!     operation where they are not as approved
@@ -204,7 +207,8 @@ use std::mem::Discriminant;
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, AtomAnswer, Carried, ChangeLabel, ChangeSet, Covered,
     Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, HeldByOthers, Phase,
-    Removal, RemovalCame, RemovedChange, RunName, Unapproved, Unnamed, UnnamedKey, written_alike,
+    Removal, RemovalCame, RemovedChange, RunName, Unapproved, Unnamed, UnnamedKey, WhyLeft,
+    written_alike,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -1107,12 +1111,16 @@ impl Run {
 
     /// Every removal's probe is back. One that found nothing there has
     /// nothing to do: its entry is dropped, with nothing asked, and the
-    /// run says so. With no change set the rest are asked about in one
-    /// ask, which shows each removal, and none is made before a yes.
+    /// run says so. So has one that found its thing there and not as
+    /// lusid wrote it ([`Resource::left`]): the thing is left as it is,
+    /// and the run says why. With no change set the rest are asked about
+    /// in one ask, which shows each removal, and none is made before a
+    /// yes.
     ///
     /// A preview drops nothing and asks nothing: it keeps each removal
-    /// that found its thing there for its change set, and goes on to the
-    /// first epoch, whose answers then follow a change.
+    /// that found its thing there, as lusid wrote it, for its change set,
+    /// says each thing an apply would leave, and goes on to the first
+    /// epoch, whose answers then follow a change.
     ///
     /// A run held to a change set holds each removal against it first,
     /// with what its probe found. Where one is not as approved the run
@@ -1126,6 +1134,7 @@ impl Run {
     ) {
         let total = removing.len();
         let mut nothing_there: Vec<Entry> = Vec::new();
+        let mut left: Vec<(Entry, WhyLeft)> = Vec::new();
         let mut removes: VecDeque<Removes> = VecDeque::new();
         let mut labels: Vec<ChangeLabel> = Vec::new();
         let mut unapproved: Vec<Unapproved> = Vec::new();
@@ -1141,7 +1150,10 @@ impl Run {
                 });
             }
             let Some(change) = change else {
-                nothing_there.push(entry);
+                match undo.left(&state) {
+                    Some(why) => left.push((entry, why)),
+                    None => nothing_there.push(entry),
+                }
                 continue;
             };
             if matches!(self.writes, Writes::Off) {
@@ -1169,15 +1181,32 @@ impl Run {
             }));
             return;
         }
-        if matches!(self.writes, Writes::Off) {
+        let preview = matches!(self.writes, Writes::Off);
+        let mut left_entries: Vec<Entry> = Vec::new();
+        let mut said_left: Vec<Effect<F>> = Vec::new();
+        for (entry, why) in left {
+            said_left.push(Effect::Emit(AppUpdate::Removal(Removal {
+                key: entry.key.clone(),
+                paths: entry.paths.clone(),
+                came: RemovalCame::Left {
+                    why,
+                    dropped: !preview,
+                },
+            })));
+            left_entries.push(entry);
+        }
+        if preview {
+            effects.extend(said_left);
             // An apply makes these before it probes the plan's first atom.
             self.found_changes = self.found_changes || !self.removals.is_empty();
             return self.begin_epoch(0, effects);
         }
-        if !nothing_there.is_empty() {
-            effects.push(Effect::Forget {
-                entries: nothing_there.clone(),
-            });
+        // One write of the set drops both kinds, and neither is asked
+        // about: nothing is done to the machine for either.
+        let mut entries = nothing_there.clone();
+        entries.extend(left_entries);
+        if !entries.is_empty() {
+            effects.push(Effect::Forget { entries });
             effects.extend(nothing_there.into_iter().map(|entry| {
                 Effect::Emit(AppUpdate::Removal(Removal {
                     key: entry.key,
@@ -1185,6 +1214,7 @@ impl Run {
                     came: RemovalCame::NothingThere {},
                 }))
             }));
+            effects.extend(said_left);
         }
         if removes.is_empty() {
             return self.begin_epoch(0, effects);
@@ -1792,7 +1822,8 @@ impl Run {
     /// What the run's set holds of the atom at `atom`, which is `resource`
     /// and was probed as `state`: where the plan declares it and what it
     /// requires, as this run read them, and what lusid did first to its
-    /// thing, as its type reads `state`.
+    /// thing and what this apply leaves written of it, each as its type
+    /// reads `state`.
     fn entry_of(&self, atom: usize, resource: &Resource, state: &ResourceState) -> Entry {
         let Atom { key, paths, .. } = self.atom_at(atom);
         let required = self.requires.get(&atom).into_iter().flatten();
@@ -1804,6 +1835,7 @@ impl Run {
             // `sudo: true`: no type's probe is always under it.
             sudo: resource.under_sudo().probe,
             first: resource.first(state),
+            wrote: resource.wrote(state),
         }
     }
 
@@ -2712,6 +2744,7 @@ pub(crate) fn candidates(
             key: &entry.key,
             sudo: entry.sudo,
             first: entry.first,
+            wrote: entry.wrote.as_ref(),
         };
         let undo = Resource::undo(&made);
         candidates.made.push((entry, undo));
@@ -3518,6 +3551,9 @@ mod tests {
                     RemovalCame::Removed {} => "removed".to_string(),
                     RemovalCame::NothingThere {} => "nothing there".to_string(),
                     RemovalCame::HeldByOthers { sets } => format!("held by {}", sets.join(" and ")),
+                    RemovalCame::Left { why, dropped } => {
+                        format!("left, {why:?}, dropped: {dropped}")
+                    }
                 };
                 format!(
                     "Removal {} ({}): {came}",
@@ -3538,6 +3574,7 @@ mod tests {
             requires: Vec::new(),
             sudo: false,
             first,
+            wrote: None,
         }
     }
 
@@ -4135,8 +4172,8 @@ mod tests {
                 "SetHoldsUnnamed: forgotten [], waiting [], removing [file:/z (conf), \
                  file:/y (conf), file:/x (conf)]",
                 "-> read the sets again, holding: file:/z, file:/y, file:/x",
-                "-> probe, of the removals: 0 (FileAbsent(/z)), 1 (FileAbsent(/y)), \
-                 2 (FileAbsent(/x))",
+                "-> probe, of the removals: 0 (FileUnmade(/z)), 1 (FileUnmade(/y)), \
+                 2 (FileUnmade(/x))",
                 "EpochReady, of the removals: 3 of 3 remove: file:/z Removed, file:/y Removed, \
                  file:/x Removed",
                 "-> ask, of the removals",
@@ -4243,7 +4280,7 @@ mod tests {
         let begun: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
         assert_eq!(
             told(&reread(&mut run, Others::default())),
-            ["-> probe, of the removals: 0 (FileAbsent(/gone))"]
+            ["-> probe, of the removals: 0 (FileUnmade(/gone))"]
         );
 
         let found = run.step(probed(0, absent()));
@@ -4265,6 +4302,102 @@ mod tests {
             told(&begun).len(),
             2,
             "what the set holds, and the second read"
+        );
+    }
+
+    fn not_as_written() -> ResourceState {
+        ResourceState::File(FileState::NotAsWritten)
+    }
+
+    /// A removal that finds its file there and not as lusid wrote it
+    /// deletes nothing: the file is left with no operation and nobody
+    /// asked, its entry is dropped, and the run says so by the key, an
+    /// apply that asks and one held to a change set alike. The entries
+    /// here hold nothing of what lusid wrote, as one of a set of the
+    /// version before does, so the reason is that nothing is recorded.
+    #[test]
+    fn a_removal_whose_file_is_not_as_lusid_wrote_it_gives_no_operation_drops_its_entry_and_says_that_the_file_is_left()
+     {
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("file:/edited", "old", MADE),
+            held("file:/gone", "old", MADE),
+        ];
+        let left = [
+            "-> forget: file:/gone, file:/edited",
+            "Removal file:/gone (old): nothing there",
+            "Removal file:/edited (old): left, NothingRecorded, dropped: true",
+            "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+             4 (ResourceStatesNodeStart file:/b)",
+        ];
+        // A preview that found neither thing as lusid wrote it.
+        let nothing_approved = change_set_of(&previewed_with(&set, &[], |_| false));
+        assert!(nothing_approved.removals().is_empty());
+        for mut run in [
+            two_epochs_started(asks(), &[]),
+            two_epochs_started_held_to(&nothing_approved),
+        ] {
+            let _: Vec<Effect<Failure>> = run.begin(Some(set.clone()), &Others::default());
+            assert_eq!(
+                told(&reread(&mut run, Others::default())),
+                ["-> probe, of the removals: 0 (FileUnmade(/gone)), 1 (FileUnmade(/edited))"]
+            );
+            assert!(run.step(probed(0, absent())).is_empty());
+            assert_eq!(step(&mut run, probed(1, not_as_written())), left);
+        }
+
+        // An apply held to a change set that approved the removal stops:
+        // the file was as lusid wrote it at the preview, and is not now.
+        let there = |probe: &str| probe == "FileUnmade(/edited)";
+        let approved = change_set_of(&previewed_with(&set, &[], there));
+        assert_eq!(approved.removals().len(), 1);
+        let mut run = two_epochs_started_held_to(&approved);
+        let _: Vec<Effect<Failure>> = run.begin(Some(set), &Others::default());
+        let _ = reread(&mut run, Others::default());
+        assert!(run.step(probed(0, absent())).is_empty());
+        assert_eq!(
+            step(&mut run, probed(1, not_as_written())),
+            [
+                "-> end: removals not as approved: file:/edited would not be removed, where its \
+              removal was approved"
+            ]
+        );
+    }
+
+    /// A preview's change set holds no `removed` change for a file that
+    /// is not as lusid wrote it, as it holds none for one that is gone.
+    /// The preview says that an apply would leave the file, drops no
+    /// entry, and ends as one with no change.
+    #[test]
+    fn a_preview_s_change_set_holds_no_removed_change_for_a_file_that_is_not_as_lusid_wrote_it_and_the_preview_says_that_it_would_be_left()
+     {
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("file:/edited", "old", MADE),
+        ];
+        let mut preview = two_epochs_started(Writes::Off, &[]);
+        let begun: Vec<Effect<Failure>> = preview.begin(Some(set), &Others::default());
+        assert_eq!(
+            told(&begun),
+            [
+                "SetHoldsUnnamed: forgotten [], waiting [], removing [file:/edited (old)]",
+                "-> probe, of the removals: 0 (FileUnmade(/edited))",
+            ],
+        );
+        let found = preview.step(probed(0, not_as_written()));
+        assert_eq!(
+            told(&found),
+            [
+                "Removal file:/edited (old): left, NothingRecorded, dropped: false",
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                 4 (ResourceStatesNodeStart file:/b)",
+            ],
+        );
+        let effects = stepped_to_its_end((preview, found), |atom| probed(atom, present()));
+        assert!(change_set_of(&effects).removals().is_empty());
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: succeeded, with no change")
         );
     }
 
@@ -4352,7 +4485,7 @@ mod tests {
             [
                 "-> forget: file:/shared",
                 "Removal file:/shared (old): held by infra",
-                "-> probe, of the removals: 0 (FileAbsent(/ours))",
+                "-> probe, of the removals: 0 (FileUnmade(/ours))",
             ],
         );
         let rest = stepped((run, effects), |atom| probed(atom, present()), There::Yes);
@@ -4453,7 +4586,7 @@ mod tests {
             [
                 "SetHoldsUnnamed: forgotten [file:/found (old)], waiting [], removing \
                  [file:/missing (old), file:/gone (old)]",
-                "-> probe, of the removals: 0 (FileAbsent(/missing)), 1 (FileAbsent(/gone))",
+                "-> probe, of the removals: 0 (FileUnmade(/missing)), 1 (FileUnmade(/gone))",
             ],
         );
         assert!(preview.step(probed(0, absent())).is_empty());
@@ -4466,7 +4599,7 @@ mod tests {
             "a preview drops no entry, asks nothing and removes nothing",
         );
 
-        let there = |probe: &str| probe == "FileAbsent(/gone)";
+        let there = |probe: &str| probe == "FileUnmade(/gone)";
         let effects = previewed_with(&set, &[], there);
         assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
         let change_set = change_set_of(&effects);
@@ -4691,8 +4824,8 @@ mod tests {
         assert_eq!(
             under_sudo,
             [
-                ("FileAbsent(/plain)".to_owned(), false),
-                ("FileAbsent(/etc/gone)".to_owned(), true),
+                ("FileUnmade(/plain)".to_owned(), false),
+                ("FileUnmade(/etc/gone)".to_owned(), true),
             ]
         );
         let operations: Vec<bool> = effects
@@ -5128,7 +5261,7 @@ mod tests {
             told(&begun),
             [
                 said,
-                "-> probe, of the removals: 0 (FileAbsent(/made-gone))"
+                "-> probe, of the removals: 0 (FileUnmade(/made-gone))"
             ]
         );
         let mut apply = two_epochs_started(asks(), &[]);
@@ -5169,7 +5302,7 @@ mod tests {
             [
                 "SetHoldsUnnamed: forgotten [], waiting [apt:b-tool (b/tool)], removing \
                  [file:/b-made (b/made)]",
-                "-> probe, of the removals: 0 (FileAbsent(/b-made))",
+                "-> probe, of the removals: 0 (FileUnmade(/b-made))",
             ],
         );
         assert_eq!(
@@ -5319,6 +5452,8 @@ mod tests {
                 requires: vec![key("file:/a")],
                 sudo: false,
                 first: First::Thing(Did::Made),
+                // The atom makes a file with nothing in it.
+                wrote: Some(lusid_resource::Wrote::bytes(b"")),
             }]
         );
 

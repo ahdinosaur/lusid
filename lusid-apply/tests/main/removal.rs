@@ -546,74 +546,296 @@ fn a_key_another_set_came_to_hold_after_the_run_s_first_read_of_the_sets_and_bef
     assert_ne!(SET, "another", "the other set is none of the run's own");
 }
 
-/// A link stands at the made file's path. The removal reads the path
-/// itself and follows no link: a link whose target is missing is
-/// something there, and is removed, the link and nothing else. A link
-/// to a file is removed the same way, and the file it led to stays.
+/// What a run says of a made file it left: `why`, and whether it dropped
+/// the key, which an apply does and a preview does not.
+fn left(scratch: &Scratch, name: &str, why: &str, dropped: bool) -> Value {
+    let mut removal = listed(scratch, name);
+    removal["came"] = json!({ "Left": { "why": why, "dropped": dropped } });
+    removal
+}
+
+/// Assert that `apply` left the file `name` of `scratch` and did nothing
+/// to the machine: it asked nothing and ran no operation, said why, and
+/// dropped the key from the set, where every other key stays.
+fn assert_left_and_dropped(scratch: &Scratch, apply: &Run, name: &str, why: &str) {
+    assert_eq!(apply.code, Some(0), "{apply}");
+    assert_eq!(
+        apply.events_named(REMOVAL),
+        [&left(scratch, name, why, true)],
+        "{apply}"
+    );
+    for event in ["EpochReady", "OperationsApplyEpochAdded"] {
+        assert!(apply.events_named(event).is_empty(), "{event}: {apply}");
+    }
+    let key = file(scratch, name, "").0;
+    let held = readings(&sets_dir(scratch.dir.path()));
+    assert!(held.iter().all(|(held, _)| *held != key), "{apply}");
+    assert!(held.contains(&file(scratch, "stays", "made")), "{apply}");
+    assert_eq!(
+        apply.events.last(),
+        Some(&json!({ "RunEnded": { "Succeeded": { "had_changes": false } } })),
+        "{apply}"
+    );
+}
+
+/// A removal never deletes data lusid did not write. A made file whose
+/// bytes a person changed since lusid wrote it is left as the person
+/// left it: no ask, no operation, its entry dropped, and the run says so
+/// by the key, an apply under `--yes` and one held to a change set
+/// alike. The next run has nothing more to say of it.
 #[test]
-fn a_removal_at_a_path_that_holds_a_link_whose_target_is_missing_removes_the_link_and_never_what_a_link_leads_to()
+fn a_dropped_file_lusid_made_whose_bytes_changed_since_is_left_as_it_is_dropped_from_the_set_and_reported_under_yes_and_held_to_a_change_set_alike()
  {
-    for target_is_there in [false, true] {
+    const EDITED: &str = "edited by hand since\n";
+    for held_to_a_change_set in [false, true] {
         let (scratch, less) = made_and_dropped();
         let made = scratch.target().join("made");
-        let leads_to = scratch.dir.path().join("elsewhere");
-        if target_is_there {
-            fs::write(&leads_to, "a person's own\n").expect("write the link's target");
-        }
-        fs::remove_file(&made).expect("take the file away");
-        symlink(&leads_to, &made).expect("put a link at the path");
+        fs::write(&made, EDITED).expect("edit the file");
 
-        let run = scratch.run(&less, &["--yes"]);
+        let apply = match held_to_a_change_set {
+            false => scratch.run(&less, &["--yes"]),
+            true => {
+                let approved = written_change_set(&scratch, &scratch.preview(&less));
+                scratch.run(&less, &["--change-set", &approved])
+            }
+        };
 
-        assert_eq!(run.code, Some(0), "{run}");
-        assert_eq!(
-            run.events_named(REMOVAL),
-            [&came(&scratch, json!({ "Removed": {} }))],
-            "{run}"
-        );
-        assert!(fs::symlink_metadata(&made).is_err(), "the link is gone");
-        assert_eq!(leads_to.exists(), target_is_there, "{run}");
-        if target_is_there {
-            let holds = fs::read_to_string(&leads_to).expect("read the link's target");
-            assert_eq!(holds, "a person's own\n", "{run}");
-        }
+        assert_left_and_dropped(&scratch, &apply, "made", "NotAsWritten");
+        assert_eq!(fs::read_to_string(&made).expect("read the file"), EDITED);
+        let again = scratch.run(&less, &["--yes"]);
+        assert_eq!(again.code, Some(0), "{again}");
+        assert!(again.events_named(UNNAMED).is_empty(), "{again}");
+        assert_eq!(fs::read_to_string(&made).expect("read the file"), EDITED);
     }
 }
 
-/// An entry holds nothing of a file's content, so a made file whose
-/// bytes a person changed since lusid wrote it is deleted as any made
-/// file is, and only behind an ask that shows its removal: with nobody
-/// there the file stands as the person left it, and a yes deletes it.
+/// A preview's change set holds no `removed` change for a made file
+/// whose bytes changed, as it holds none for one that is gone, and the
+/// preview names the file as one an apply would leave. It writes
+/// nothing: the set is as it was.
 #[test]
-fn a_made_file_whose_bytes_changed_since_lusid_wrote_it_is_deleted_only_behind_an_ask_that_shows_its_removal()
+fn a_preview_s_change_set_holds_no_removed_change_for_a_file_whose_bytes_changed_and_the_preview_names_the_file()
  {
     let (scratch, less) = made_and_dropped();
-    let made = scratch.target().join("made");
-    fs::write(&made, "edited by hand since\n").expect("edit the file");
+    let sets = sets_dir(scratch.dir.path());
+    let before = files_in(&sets);
+    fs::write(scratch.target().join("made"), "edited\n").expect("edit the file");
 
-    let nobody = scratch.run(&less, &[]);
+    let preview = scratch.preview(&less);
 
-    assert_eq!(nobody.code, Some(4), "{nobody}");
-    let asks = removal_asks(&nobody);
-    assert_eq!(asks.len(), 1, "{nobody}");
-    let label = &asks[0]["change_labels"][0];
-    assert_eq!(label["atom"], file(&scratch, "made", "").0, "{nobody}");
-    assert_eq!(label["kind"], "Removed", "{nobody}");
+    assert_eq!(change_set(&preview)["removals"], json!([]), "{preview}");
     assert_eq!(
-        fs::read_to_string(&made).expect("read the file"),
-        "edited by hand since\n",
-        "{nobody}"
+        preview.events_named(REMOVAL),
+        [&left(&scratch, "made", "NotAsWritten", false)],
+        "{preview}"
     );
-    assert_made_is_held(&scratch, &nobody);
+    assert_eq!(files_in(&sets), before, "a preview writes nothing");
+    assert_eq!(
+        preview.events.last(),
+        Some(&json!({ "RunEnded": { "Succeeded": { "had_changes": false } } })),
+        "{preview}"
+    );
+}
 
-    let yes = scratch.run_answering(&less, &["--answers"], &[Say::Yes]);
-    assert_eq!(yes.code, Some(0), "{yes}");
-    assert_eq!(removal_asks(&yes).len(), 1, "{yes}");
-    assert!(
-        place_of(&yes, "EpochReady") < place_of(&yes, REMOVAL),
-        "{yes}"
+/// An entry is written before its epoch's first operation, so the set
+/// may name a file as made that lusid never wrote: here the write fails,
+/// since the file's directory is not there. A file a person then puts at
+/// that path by hand is not lusid's, and a removal leaves it.
+#[test]
+fn a_file_put_by_hand_at_a_path_whose_entry_was_written_by_a_run_that_stopped_before_its_operation_is_left()
+ {
+    let scratch = Scratch::new();
+    let plan = and_stays(&scratch, &three_files(&scratch));
+    let never = scratch.target().join("missing/never");
+    let with_never = format!(
+        r#"{plan}  - module: "@resource/file"
+    id: "never"
+    params:
+      state: "sourced"
+      source: "./files/motd"
+      path: "{}"
+"#,
+        never.display()
     );
-    assert!(!made.exists(), "{yes}");
+    let failed = scratch.run(&with_never, &["--yes"]);
+    assert_eq!(failed.code, Some(1), "{failed}");
+    assert!(!never.exists(), "{failed}");
+    let key = format!("file:{}", never.display());
+    let held = readings(&sets_dir(scratch.dir.path()));
+    assert!(held.contains(&(key.clone(), json!({ "thing": "made" }))));
+    fs::create_dir(never.parent().expect("a parent")).expect("make the directory");
+    fs::write(&never, "a person's own\n").expect("put a file there by hand");
+
+    let apply = scratch.run(&plan, &["--yes"]);
+
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let said = json!({
+        "key": key,
+        "paths": ["never"],
+        "came": { "Left": { "why": "NotAsWritten", "dropped": true } },
+    });
+    assert_eq!(apply.events_named(REMOVAL), [&said], "{apply}");
+    let holds = fs::read_to_string(&never).expect("read the file");
+    assert_eq!(holds, "a person's own\n", "{apply}");
+    let held = readings(&sets_dir(scratch.dir.path()));
+    assert!(held.iter().all(|(held, _)| *held != key), "{apply}");
+}
+
+/// The SHA-256 of the source every file of [`three_files`] has.
+const AS_WANTED: &str = "58b771b2dd9fe4ef80c935a37f5956b8e8e2db0506a76e3196b7d0d6bebc4eee";
+
+/// The set holds what lusid wrote of a file as the digest of its bytes,
+/// and nothing of a file with a secret's content: no digest of it, which
+/// any user of the machine could check a guess against. So lusid cannot
+/// tell that such a file is as it wrote it, and a removal leaves it,
+/// untouched as it is, and says that nothing is recorded.
+#[test]
+fn the_entry_of_a_file_with_a_secret_s_content_holds_nothing_of_what_lusid_wrote_and_the_set_gives_no_bare_digest_of_it_so_a_removal_leaves_the_file()
+ {
+    const TOKEN: &str = "pin4827";
+    // `printf pin4827 | sha256sum`
+    const TOKEN_DIGEST: &str = "3bac1ad3b0b7554c3d2b03081ad58102f03690ee604772eaf63665d073d74949";
+    let scratch = Scratch::new();
+    let plan = and_stays(&scratch, &three_files(&scratch));
+    let secrets = scratch.dir.path().join("project/secrets");
+    fs::create_dir_all(&secrets).expect("make the secrets directory");
+    fs::write(secrets.join("token"), TOKEN).expect("write the secret");
+    let with_token = format!(
+        r#"{plan}  - module: "@resource/file"
+    id: "token"
+    params:
+      state: "sourced"
+      source: "./secrets/token"
+      path: "{}/token"
+"#,
+        scratch.target().display()
+    );
+    scratch.apply(&with_token);
+
+    let text = fs::read_to_string(set_file(&sets_dir(scratch.dir.path()))).expect("read the set");
+    let set: Value = serde_json::from_str(&text).expect("the set is JSON");
+    let entry = |name: &str| {
+        let key = file(&scratch, name, "").0;
+        let entries = set["entries"].as_array().expect("entries").iter();
+        let mut of_key = entries.filter(|entry| entry["key"] == key.as_str());
+        of_key.next().expect("the set holds the key").clone()
+    };
+    assert_eq!(entry("token")["first"], json!({ "thing": "made" }));
+    assert_eq!(entry("token").get("wrote"), None, "{text}");
+    assert!(
+        !text.contains(TOKEN_DIGEST) && !text.contains(TOKEN),
+        "{text}"
+    );
+    assert_eq!(
+        entry("made")["wrote"],
+        json!({ "bytes": { "sha256": AS_WANTED, "len": 10 } }),
+        "{text}"
+    );
+
+    let apply = scratch.run(&plan, &["--yes"]);
+
+    assert_left_and_dropped(&scratch, &apply, "token", "NothingRecorded");
+    let holds = fs::read_to_string(scratch.target().join("token")).expect("read the file");
+    assert_eq!(holds, TOKEN, "{apply}");
+}
+
+/// An entry of a set of the version before holds nothing of what lusid
+/// wrote, and reads as one that holds none: its file is left, as it is,
+/// though its bytes are those lusid wrote. The apply writes the set as
+/// this version.
+#[test]
+fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_a_removal_leaves_its_file()
+ {
+    let (scratch, less) = made_and_dropped();
+    let path = set_file(&sets_dir(scratch.dir.path()));
+    let mut set: Value =
+        serde_json::from_str(&fs::read_to_string(&path).expect("read the set")).expect("JSON");
+    assert_eq!(set["version"], 3);
+    set["version"] = json!(2);
+    for entry in set["entries"].as_array_mut().expect("entries") {
+        let wrote = entry.as_object_mut().expect("an entry").remove("wrote");
+        assert!(wrote.is_some(), "every file here has what lusid wrote");
+    }
+    fs::write(&path, set.to_string()).expect("write the set of the version before");
+
+    let apply = scratch.run(&less, &["--yes"]);
+
+    assert_left_and_dropped(&scratch, &apply, "made", "NothingRecorded");
+    assert!(scratch.target().join("made").is_file(), "{apply}");
+    let text = fs::read_to_string(&path).expect("read the set");
+    assert!(text.starts_with(r#"{"version":3,"#), "{text}");
+}
+
+/// A plan of [`and_stays`] and one more item, `link`: a link lusid makes
+/// at `link` under the target, to the project's `files/motd`.
+fn and_link(scratch: &Scratch, plan: &str) -> String {
+    format!(
+        r#"{plan}  - module: "@resource/file"
+    id: "link"
+    params:
+      state: "linked"
+      source: "./files/motd"
+      path: "{}/link"
+"#,
+        scratch.target().display()
+    )
+}
+
+/// What lusid wrote of a `linked` file is a link, and a removal takes
+/// the link itself and follows none: a link whose target has gone since
+/// is something there, and is removed, and where the target is there it
+/// stays. Anything at the path that is no link is not what lusid wrote,
+/// and is left.
+#[test]
+fn a_removal_of_a_link_lusid_made_removes_the_link_and_never_what_it_leads_to_and_leaves_a_file_put_in_its_place()
+ {
+    for (case, target_is_there) in [("gone", false), ("there", true), ("a file", true)] {
+        let scratch = Scratch::new();
+        let plan = and_stays(&scratch, &three_files(&scratch));
+        scratch.apply(&and_link(&scratch, &plan));
+        let link = scratch.target().join("link");
+        let leads_to = scratch.dir.path().join("project/files/motd");
+        assert_eq!(fs::read_link(&link).expect("a link"), leads_to, "{case}");
+        if !target_is_there {
+            fs::remove_file(&leads_to).expect("take the link's target away");
+        }
+        if case == "a file" {
+            fs::remove_file(&link).expect("take the link away");
+            fs::write(&link, "a person's own\n").expect("put a file in its place");
+        }
+
+        let run = scratch.run(&less(&plan, &["stays"]), &["--yes"]);
+
+        assert_eq!(run.code, Some(0), "{case}: {run}");
+        let came = match case {
+            "a file" => left(&scratch, "link", "NotAsWritten", true)["came"].clone(),
+            _ => json!({ "Removed": {} }),
+        };
+        let said: Vec<&Value> = run.events_named(REMOVAL);
+        let of_link = said.iter().find(|said| said["paths"] == json!(["link"]));
+        assert_eq!(of_link.expect("the link's removal")["came"], came, "{run}");
+        assert_eq!(
+            fs::symlink_metadata(&link).is_ok(),
+            case == "a file",
+            "{case}"
+        );
+        assert_eq!(leads_to.exists(), target_is_there, "{case}: {run}");
+    }
+}
+
+/// A link put by hand at the path of a file lusid wrote is not what
+/// lusid wrote: it is left, with what it leads to.
+#[test]
+fn a_link_put_at_the_path_of_a_file_lusid_wrote_is_left() {
+    let (scratch, less) = made_and_dropped();
+    let made = scratch.target().join("made");
+    fs::remove_file(&made).expect("take the file away");
+    symlink(scratch.dir.path().join("elsewhere"), &made).expect("put a link at the path");
+
+    let run = scratch.run(&less, &["--yes"]);
+
+    assert_left_and_dropped(&scratch, &run, "made", "NotAsWritten");
+    assert!(fs::symlink_metadata(&made).is_ok(), "the link is there");
 }
 
 /// At the seam of a worker that is not root: it reads the sets again

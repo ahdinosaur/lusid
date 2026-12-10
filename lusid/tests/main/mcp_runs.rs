@@ -340,6 +340,55 @@ fn named_directories(project: &ScratchProject, names: &[&str]) -> String {
     plan
 }
 
+/// A plan of a file with nothing in it at each of `names` under the
+/// project's target, each an item of that name.
+fn named_files(project: &ScratchProject, names: &[&str]) -> String {
+    let mut plan =
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
+    for name in names {
+        plan.push_str(&format!(
+            "  - module: \"@resource/file\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: \"{}/{name}\"\n",
+            project.target().display()
+        ));
+    }
+    plan
+}
+
+/// A file lusid made that a person wrote into since, under a plan that
+/// names it no more: an apply would leave it. The preview tool's result
+/// names it under `would_be_left`, with why, and holds no `removed` entry
+/// for it, so an agent can tell the operator that the file stays.
+#[test]
+fn the_preview_tool_names_a_file_an_apply_would_leave_since_it_is_not_as_lusid_wrote_it() {
+    let project = ScratchProject::new();
+    let target = project.target();
+    fs::create_dir_all(&target).expect("make the target");
+    project.write_plan(&named_files(&project, &["kept", "edited"]));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    fs::write(target.join("edited"), "a person's own\n").expect("write into the file");
+    project.write_plan(&named_files(&project, &["kept"]));
+
+    let (previewed, server) = project.mcp(&["mcp"], async |client| {
+        crate::mcp::plan_preview(client, MACHINE).await
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    let previewed = value(&previewed);
+    let key = format!("file:{}/edited", target.display());
+    assert_eq!(
+        previewed["would_be_left"],
+        json!([{ "key": key, "paths": ["edited"], "why": "not-as-written" }]),
+        "{server}"
+    );
+    assert_eq!(previewed["would_be_left_cut"], json!(null), "{server}");
+    assert_eq!(previewed["set_holds_unnamed"]["removing"][0]["key"], key);
+    let entries = previewed["entries"].as_array().expect("entries");
+    assert!(entries.iter().all(|entry| entry["entry"] != "removed"));
+    let holds = fs::read_to_string(target.join("edited")).expect("read the file");
+    assert_eq!(holds, "a person's own\n");
+}
+
 /// A machine whose set holds a directory lusid found and one it made,
 /// under a plan that names neither any more. The preview tool's result
 /// lists the first as forgotten and the second as waiting, and writes

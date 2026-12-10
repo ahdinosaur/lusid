@@ -101,6 +101,7 @@ use jiff::Timestamp;
 use lusid_operation::{Left, Operation};
 use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
+pub use lusid_resource::WhyLeft;
 use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
 use lusid_tree::Tree;
 use secrecy::{SecretBox, zeroize::Zeroizing};
@@ -153,7 +154,10 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 51 on a run says which keys its plan names to forget
 /// ([`Unnamed::named_to_forget`]).
-pub const STREAM_VERSION: u32 = 51;
+///
+/// From 52 on a removal may say that it left its thing
+/// ([`RemovalCame::Left`]), and a preview sends such a removal too.
+pub const STREAM_VERSION: u32 = 52;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -448,10 +452,12 @@ pub enum AppUpdate {
     SetHoldsUnnamed(Unnamed),
 
     /// What came of the removal of one thing lusid made that the plan
-    /// stopped naming. Sent by an apply alone, once for each key the
+    /// stopped naming. An apply sends one for each key the
     /// [`AppUpdate::SetHoldsUnnamed`] before it lists as `removing`,
     /// before the run's first probe of the plan, and once the run's set
-    /// holds the key no longer. The key is of no atom of the tree.
+    /// holds the key no longer. A preview sends one only of a thing an
+    /// apply would leave ([`RemovalCame::Left`], with `dropped` false),
+    /// and drops no key. The key is of no atom of the tree.
     ///
     /// A removal that deletes is asked about first: an
     /// [`AppUpdate::EpochReady`] whose `ask` is [`EpochAsk::Removals`].
@@ -1374,15 +1380,16 @@ pub struct Unnamed {
     /// ([`AppUpdate::Removal`]). An apply held to a change set asks
     /// nothing and removes each its change set holds. A preview lists
     /// them as it begins, read off the set alone, then probes each: its
-    /// change set holds those whose thing is there
-    /// ([`ChangeSet::removals`]), and one already gone is here and not
-    /// there.
+    /// change set holds those whose thing is there, as lusid wrote it
+    /// ([`ChangeSet::removals`]), and one already gone, or one an apply
+    /// would leave ([`RemovalCame::Left`]), is here and not there.
     pub removing: Vec<UnnamedKey>,
 }
 
 /// What came of the removal of one thing lusid made: what
-/// [`AppUpdate::Removal`] holds. By the time it is sent the run's set
-/// holds the key no longer.
+/// [`AppUpdate::Removal`] holds. By the time an apply sends it the run's
+/// set holds the key no longer. A preview sends it of a thing it would
+/// leave alone ([`RemovalCame::Left`]), and drops nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Removal {
     /// What the thing is on the machine.
@@ -1412,6 +1419,13 @@ pub enum RemovalCame {
     /// first read of the sets and its taking of their lock: `sets`, by
     /// name. The thing is that description's, and was left.
     HeldByOthers { sets: Vec<String> },
+
+    /// The thing is there, and is not what lusid wrote, `why`: a removal
+    /// never deletes data lusid did not write. It was left as it is, with
+    /// no operation and nobody asked. `dropped` says whether the run
+    /// dropped the key from its set: an apply did, and a preview, which
+    /// writes nothing, says what an apply would leave.
+    Left { why: WhyLeft, dropped: bool },
 }
 
 impl Removal {
@@ -1432,6 +1446,33 @@ impl Removal {
                  dropped from this run's set, and not removed",
                 held_by(sets)
             ),
+            RemovalCame::Left { why, dropped } => {
+                // A file of a secret's content is the one a person most
+                // wants gone, so its line says what it may be and the two
+                // ways to take it off the machine.
+                let (why, how) = match why {
+                    WhyLeft::NotAsWritten => ("it is not as lusid last wrote it", ""),
+                    WhyLeft::NothingRecorded => (
+                        "the set holds nothing of what lusid wrote there, so nothing says that \
+                         it is as lusid wrote it. It may hold a secret, of which the set holds \
+                         no digest, or an older lusid recorded it",
+                        ". It stays on the machine, whatever it holds: to take it off, delete \
+                         it by hand, or name its path in a `@resource/file` item with `state: \
+                         \"absent\"` for one run",
+                    ),
+                };
+                let (left, set) = match dropped {
+                    true => ("left", "dropped from this run's set, and not removed"),
+                    false => (
+                        "would leave",
+                        "an apply drops it from this run's set, and does not remove it",
+                    ),
+                };
+                format!(
+                    "{left} {thing}, which lusid made and the description stopped naming, as \
+                     it is, since {why}: {set}{how}"
+                )
+            }
         }
     }
 }
@@ -4138,7 +4179,7 @@ mod tests {
     #[test]
     fn a_view_fed_the_event_holds_a_key_the_plan_names_to_forget_apart_from_every_other_list_and_the_stream_s_version_rose()
      {
-        assert_eq!(STREAM_VERSION, 51);
+        const { assert!(STREAM_VERSION >= 51) };
         let of = |key: AtomKey, path: &str| UnnamedKey {
             key,
             paths: vec![path.parse().unwrap()],
@@ -4183,7 +4224,7 @@ mod tests {
     #[test]
     fn a_view_fed_a_removal_holds_what_an_apply_removes_and_what_came_of_each_beside_the_tree_and_the_stream_s_version_rose()
      {
-        const { assert!(STREAM_VERSION >= 48) };
+        assert_eq!(STREAM_VERSION, 52);
         let motd = UnnamedKey {
             key: key("/etc/motd"),
             paths: vec!["web/motd".parse().unwrap()],
@@ -4221,6 +4262,19 @@ mod tests {
             serde_json::to_string(&AppUpdate::Removal(removed.clone())).unwrap(),
             removed_line
         );
+        let left = came(RemovalCame::Left {
+            why: WhyLeft::NotAsWritten,
+            dropped: true,
+        });
+        let would_leave = came(RemovalCame::Left {
+            why: WhyLeft::NothingRecorded,
+            dropped: false,
+        });
+        let left_line = r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"Left":{"why":"NotAsWritten","dropped":true}}}}"#;
+        assert_eq!(
+            serde_json::to_string(&AppUpdate::Removal(left.clone())).unwrap(),
+            left_line
+        );
         let theirs_line = r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"HeldByOthers":{"sets":["infra"]}}}}"#;
         assert_eq!(
             serde_json::to_string(&AppUpdate::Removal(theirs.clone())).unwrap(),
@@ -4243,11 +4297,33 @@ mod tests {
             .update(AppUpdate::Removal(nothing.clone()))
             .unwrap()
             .update(serde_json::from_str(theirs_line).unwrap())
+            .unwrap()
+            .update(serde_json::from_str(left_line).unwrap())
             .unwrap();
         assert_eq!(v.set_holds_unnamed, Some(unnamed));
         assert_eq!(
             v.removals,
-            [removed.clone(), nothing.clone(), theirs.clone()]
+            [
+                removed.clone(),
+                nothing.clone(),
+                theirs.clone(),
+                left.clone()
+            ]
+        );
+        assert_eq!(
+            [left.words(), would_leave.words()],
+            [
+                "left file:/etc/motd (web/motd), which lusid made and the description stopped \
+                 naming, as it is, since it is not as lusid last wrote it: dropped from this run's \
+                 set, and not removed",
+                "would leave file:/etc/motd (web/motd), which lusid made and the description \
+                 stopped naming, as it is, since the set holds nothing of what lusid wrote there, \
+                 so nothing says that it is as lusid wrote it. It may hold a secret, of which the \
+                 set holds no digest, or an older lusid recorded it: an apply drops it \
+                 from this run's set, and does not remove it. It stays on the machine, whatever \
+                 it holds: to take it off, delete it by hand, or name its path in a \
+                 `@resource/file` item with `state: \"absent\"` for one run",
+            ]
         );
         assert_eq!(v.operation_epoch_meta[0].phase, Phase::Removal);
         assert_eq!(

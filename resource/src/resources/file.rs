@@ -18,7 +18,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, WhyLeft,
+    Wrote,
+};
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
 ///
@@ -379,6 +382,16 @@ pub enum FileResource {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sudo: bool,
     },
+    /// The undo of a file lusid made ([`File::undo`]): nothing at the
+    /// path, where what is there is what lusid last wrote, `wrote`. No
+    /// item of a plan makes this atom.
+    Unmade {
+        path: FilePath,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wrote: Option<Wrote>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        sudo: bool,
+    },
     Mode {
         path: FilePath,
         mode: FileMode,
@@ -409,6 +422,7 @@ impl FileResource {
             | FileResource::Secret { sudo, .. }
             | FileResource::Present { sudo, .. }
             | FileResource::Absent { sudo, .. }
+            | FileResource::Unmade { sudo, .. }
             | FileResource::Mode { sudo, .. }
             | FileResource::User { sudo, .. }
             | FileResource::Group { sudo, .. } => *sudo,
@@ -460,9 +474,52 @@ impl FileResource {
                 FileAspect::User(told) => owner.user = Some(told),
                 FileAspect::Group(told) => owner.group = Some(told),
             },
-            Linked { .. } | Absent { .. } | Mode { .. } | User { .. } | Group { .. } => {}
+            Linked { .. }
+            | Absent { .. }
+            | Unmade { .. }
+            | Mode { .. }
+            | User { .. }
+            | Group { .. } => {}
         }
         self
+    }
+
+    /// What an apply of this atom leaves written at its path, read from
+    /// `state`, its probe: the bytes of a `sourced` file, by their
+    /// digest, a link for a `linked` one, and no bytes for a `present`
+    /// one, which lusid makes empty. `None` for an atom that writes no
+    /// file, and for a secret's content, which a state holds redacted: a
+    /// set is read by every user of its machine, who could check a guess
+    /// at a secret against its digest.
+    pub fn wrote(&self, state: &FileState) -> Option<Wrote> {
+        match (self, state) {
+            (
+                FileResource::Sourced { .. },
+                FileState::Sourced { content }
+                | FileState::NotSourced {
+                    desired: content, ..
+                },
+            ) => match content {
+                Content::Bytes(bytes) => Some(Wrote::bytes(bytes)),
+                Content::Redacted { .. } => None,
+            },
+            (FileResource::Linked { .. }, _) => Some(Wrote::Link),
+            (FileResource::Present { .. }, _) => Some(Wrote::bytes(&[])),
+            _ => None,
+        }
+    }
+
+    /// For the undo of a file, whose probe was `state`: why the file is
+    /// left, where something is at the path that is not what lusid last
+    /// wrote. `None` for every other atom and state.
+    pub fn left(&self, state: &FileState) -> Option<WhyLeft> {
+        match (self, state) {
+            (FileResource::Unmade { wrote, .. }, FileState::NotAsWritten) => Some(match wrote {
+                Some(_) => WhyLeft::NotAsWritten,
+                None => WhyLeft::NothingRecorded,
+            }),
+            _ => None,
+        }
     }
 }
 
@@ -485,6 +542,7 @@ impl Display for FileResource {
             }
             FileResource::Present { path, .. } => write!(f, "FilePresent({path})"),
             FileResource::Absent { path, .. } => write!(f, "FileAbsent({path})"),
+            FileResource::Unmade { path, .. } => write!(f, "FileUnmade({path})"),
             FileResource::Mode { path, mode, .. } => write!(f, "FileMode({path}, mode = {mode})"),
             FileResource::User { path, user, .. } => write!(f, "FileUser({path}, user = {user})"),
             FileResource::Group { path, group, .. } => {
@@ -520,6 +578,9 @@ pub enum FileState {
     },
     Present,
     Absent,
+    /// For a file's undo: something is at the path, and it is not what
+    /// lusid last wrote, or the set holds nothing to tell by.
+    NotAsWritten,
     ModeCorrect,
     ModeIncorrect,
     UserCorrect,
@@ -546,6 +607,7 @@ impl Display for FileState {
             } => write!(f, "NotLinked"),
             Present => write!(f, "Present"),
             Absent => write!(f, "Absent"),
+            NotAsWritten => write!(f, "NotAsWritten"),
             ModeCorrect => write!(f, "ModeCorrect"),
             ModeIncorrect => write!(f, "ModeIncorrect"),
             UserCorrect => write!(f, "UserCorrect"),
@@ -828,20 +890,23 @@ impl ResourceType for File {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// A file lusid made is deleted: its undo is the atom that wants
-    /// nothing at the path, reached as the item reached it. A mode, a
-    /// user and a group are never made, and have none.
+    /// A file lusid made is deleted where it is as lusid last wrote it:
+    /// its undo is the atom that wants nothing at the path where what is
+    /// there is what the entry says lusid wrote, reached as the item
+    /// reached it. A mode, a user and a group are never made, and have
+    /// none.
     ///
-    /// The entry holds nothing of the file's content, so the undo cannot
-    /// tell a file as lusid wrote it from one a person edited since, or
-    /// put there by hand: whatever file or link is at the path is what
-    /// the remove takes.
+    /// A removal never deletes data lusid did not write. So a file a
+    /// person edited since, one put by hand at the path of an entry whose
+    /// operation never ran, and one whose entry holds nothing of what
+    /// lusid wrote, as a secret's does, are each left ([`WhyLeft`]).
     fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
         if made.key.aspect().is_some() || !made.first.made() {
             return Undo::Wait;
         }
-        Undo::Remove(FileResource::Absent {
+        Undo::Remove(FileResource::Unmade {
             path: FilePath::new(made.key.name()),
+            wrote: made.wrote.cloned(),
             sudo: made.sudo,
         })
     }
@@ -856,7 +921,8 @@ impl ResourceType for File {
             | Linked { path, .. }
             | Secret { path, .. }
             | Present { path, .. }
-            | Absent { path, .. } => at(path),
+            | Absent { path, .. }
+            | Unmade { path, .. } => at(path),
             Mode { path, .. } => at(path).with_aspect("mode"),
             User { path, .. } => at(path).with_aspect("user"),
             Group { path, .. } => at(path).with_aspect("group"),
@@ -958,14 +1024,49 @@ impl ResourceType for File {
 
             // The path itself is read, and no link followed: a link at
             // the path is something there, to anywhere or to nowhere, and
-            // the remove takes the link and never what it leads to. A
-            // removal reads this state too ([`File::undo`]), and a link
-            // lusid made whose source has gone is still lusid's to
-            // remove.
+            // the remove takes the link and never what it leads to.
             FileResource::Absent { path, sudo } => {
                 match probe::probe_symlink(path.as_path(), *sudo).await? {
                     SymlinkTarget::Missing => FileState::Absent,
                     SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink => FileState::Present,
+                }
+            }
+
+            // The path itself is read, as above. A link is as written
+            // where lusid wrote a link, wherever it leads now: a link
+            // lusid made whose source has gone is still lusid's to
+            // remove. Bytes are read only of a regular file, so nothing
+            // is read of a directory or of a pipe a person put there,
+            // and no further than one byte past what lusid wrote, so a
+            // file that has grown since costs no more to read than the
+            // one lusid wrote. Where the entry holds nothing of what
+            // lusid wrote, nothing of the file is read.
+            FileResource::Unmade { path, wrote, sudo } => {
+                let at = path.as_path();
+                let as_written = match (probe::probe_symlink(at, *sudo).await?, wrote) {
+                    (SymlinkTarget::Missing, _) => None,
+                    (SymlinkTarget::Symlink(_), wrote) => Some(*wrote == Some(Wrote::Link)),
+                    (SymlinkTarget::NotASymlink, Some(wrote @ Wrote::Bytes { len, .. })) => {
+                        // The file type bits of a raw `st_mode`, and
+                        // those of a regular file: the same on Linux
+                        // and macOS.
+                        const TYPE: u32 = 0o170000;
+                        const REGULAR: u32 = 0o100000;
+                        let regular = probe::get_mode(at, *sudo).await? & TYPE == REGULAR;
+                        Some(
+                            regular
+                                && Wrote::bytes(
+                                    &probe::read_file_start(at, len.saturating_add(1), *sudo)
+                                        .await?,
+                                ) == *wrote,
+                        )
+                    }
+                    (SymlinkTarget::NotASymlink, _) => Some(false),
+                };
+                match as_written {
+                    None => FileState::Absent,
+                    Some(true) => FileState::Present,
+                    Some(false) => FileState::NotAsWritten,
                 }
             }
 
@@ -1098,6 +1199,15 @@ impl ResourceType for File {
             }),
 
             (FileResource::Absent { .. }, FileState::Absent) => None,
+
+            (FileResource::Unmade { path, sudo, .. }, FileState::Present) => {
+                Some(FileChange::Remove {
+                    path: path.clone(),
+                    sudo: *sudo,
+                })
+            }
+
+            (FileResource::Unmade { .. }, FileState::Absent | FileState::NotAsWritten) => None,
 
             (FileResource::Mode { path, mode, sudo }, FileState::ModeIncorrect) => {
                 Some(FileChange::ChangeMode {
@@ -2167,32 +2277,60 @@ mod first_tests {
     }
 
     /// The undo of a file lusid made is the atom that wants nothing at
-    /// its path, reached under `sudo` where the entry says so, and its
-    /// change is a remove. A file lusid found or changed, and a mode, a
-    /// user and a group, have none.
+    /// its path where what is there is what the entry says lusid wrote,
+    /// reached under `sudo` where the entry says so, and its change is a
+    /// remove. A file lusid found or changed, and a mode, a user and a
+    /// group, have none.
     #[test]
-    fn the_undo_of_a_file_lusid_made_is_the_atom_that_wants_it_gone_under_the_entry_s_sudo_and_no_other_reading_or_aspect_has_one()
+    fn the_undo_of_a_file_lusid_made_is_the_atom_that_wants_it_gone_where_it_is_as_the_entry_says_lusid_wrote_it_and_no_other_reading_or_aspect_has_one()
      {
         let key = file_key(&path());
-        let made = |key: &AtomKey, sudo: bool, did: Did| {
+        let wrote = Wrote::bytes(b"as lusid wrote it");
+        let made = |key: &AtomKey, sudo: bool, did: Did, wrote: Option<&Wrote>| {
             let first = First::Thing(did);
-            File::undo(&Made { key, sudo, first })
+            File::undo(&Made {
+                key,
+                sudo,
+                first,
+                wrote,
+            })
         };
         for sudo in [false, true] {
-            let Undo::Remove(undo) = made(&key, sudo, Did::Made) else {
+            let Undo::Remove(undo) = made(&key, sudo, Did::Made, Some(&wrote)) else {
                 panic!("a made file is removed");
             };
-            assert_eq!(undo, FileResource::Absent { path: path(), sudo });
+            let unmade = FileResource::Unmade {
+                path: path(),
+                wrote: Some(wrote.clone()),
+                sudo,
+            };
+            assert_eq!(undo, unmade);
             assert_eq!(File::key(&undo, &"dropped"), key, "the undo is of the key");
             let change = File::change(&undo, &FileState::Present).expect("a file there is removed");
             assert_eq!(change.kind(), ChangeKind::Removed);
             assert!(File::change(&undo, &FileState::Absent).is_none());
+            assert_eq!(undo.left(&FileState::Absent), None);
+            // A file that is not as lusid wrote it is left, by no change.
+            assert!(File::change(&undo, &FileState::NotAsWritten).is_none());
+            assert_eq!(
+                undo.left(&FileState::NotAsWritten),
+                Some(WhyLeft::NotAsWritten)
+            );
         }
-        assert_eq!(made(&key, false, Did::Changed), Undo::Wait);
-        assert_eq!(made(&key, false, Did::Found), Undo::Wait);
+        // An entry that holds nothing of what lusid wrote still has its
+        // undo, which leaves whatever is there.
+        let Undo::Remove(untold) = made(&key, false, Did::Made, None) else {
+            panic!("a made file is removed");
+        };
+        assert_eq!(
+            untold.left(&FileState::NotAsWritten),
+            Some(WhyLeft::NothingRecorded)
+        );
+        assert_eq!(made(&key, false, Did::Changed, Some(&wrote)), Undo::Wait);
+        assert_eq!(made(&key, false, Did::Found, Some(&wrote)), Undo::Wait);
         for aspect in ["mode", "user", "group"] {
             let key = key.clone().with_aspect(aspect);
-            assert_eq!(made(&key, false, Did::Made), Undo::Wait, "{aspect}");
+            assert_eq!(made(&key, false, Did::Made, None), Undo::Wait, "{aspect}");
         }
         // By the key's type, for any atom.
         let first = First::Thing(Did::Made);
@@ -2201,6 +2339,7 @@ mod first_tests {
                 key,
                 sudo: false,
                 first,
+                wrote: None,
             })
         };
         assert!(matches!(made(&key), Undo::Remove(crate::Resource::File(_))));
@@ -2211,9 +2350,112 @@ mod first_tests {
         );
     }
 
-    /// The probe of a file wanted gone reads the path itself: a link is
-    /// something there, whatever it leads to, so a link whose target is
-    /// missing is removed, the link and nothing else.
+    /// What an apply leaves written: the digest of a `sourced` file's
+    /// bytes, whether the probe found them there or not, a link, and no
+    /// bytes for a `present` file. Of a secret's content it is nothing:
+    /// no digest of it reaches a set.
+    #[test]
+    fn what_lusid_wrote_is_the_digest_of_a_sourced_file_s_bytes_a_link_or_no_bytes_and_nothing_of_a_secret_s_content()
+     {
+        let bytes = b"hello\n".to_vec();
+        let digest = Wrote::Bytes {
+            sha256: "5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03".into(),
+            len: 6,
+        };
+        let found = FileState::Sourced {
+            content: Content::Bytes(bytes.clone()),
+        };
+        assert_eq!(sourced().wrote(&found), Some(digest.clone()));
+        assert_eq!(sourced().wrote(&differs(None)), Some(Wrote::bytes(b"new")));
+        assert_ne!(Wrote::bytes(b"new"), digest);
+
+        let secret_content = FileState::NotSourced {
+            current: None,
+            desired: Content::redacted(&bytes),
+        };
+        assert_eq!(sourced().wrote(&secret_content), None);
+        // A file's mode decides nothing: only a secret's content is
+        // kept out of the set.
+        let told = FileAspect::Mode(FileMode::new(0o440));
+        assert_eq!(sourced().told(told).wrote(&found), Some(digest.clone()));
+        let secret = FileResource::Secret {
+            name: "token".into(),
+            path: path(),
+            mode: None,
+            owner: FileOwner::default(),
+            sudo: false,
+        };
+        assert_eq!(secret.wrote(&secret_content), None);
+
+        let linked = FileResource::Linked {
+            source: SourceName::Outside("/plan/motd".into()),
+            path: path(),
+            sudo: false,
+        };
+        assert_eq!(linked.wrote(&FileState::Linked), Some(Wrote::Link));
+        let present = FileResource::Present {
+            path: path(),
+            mode: None,
+            owner: FileOwner::default(),
+            sudo: false,
+        };
+        assert_eq!(present.wrote(&FileState::Absent), Some(Wrote::bytes(b"")));
+        assert_eq!(
+            serde_json::to_string(&[digest, Wrote::Link]).unwrap(),
+            r#"[{"bytes":{"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","len":6}},"link"]"#
+        );
+    }
+
+    /// The probe of a file's undo reads the path itself, and finds the
+    /// file there only where it is what lusid wrote: a regular file of
+    /// those bytes, or a link where lusid wrote a link, whatever it leads
+    /// to. Anything else at the path is not as written, with nothing of
+    /// a directory read.
+    #[tokio::test]
+    async fn the_probe_of_a_file_s_undo_finds_the_file_there_only_where_it_is_what_lusid_wrote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ctx = lusid_ctx::Context::create(dir.path()).unwrap();
+        tokio::fs::write(dir.path().join("file"), b"x")
+            .await
+            .unwrap();
+        tokio::fs::write(dir.path().join("grown"), b"x and more since")
+            .await
+            .unwrap();
+        tokio::fs::create_dir(dir.path().join("dir")).await.unwrap();
+        tokio::fs::symlink(dir.path().join("gone"), dir.path().join("dangling"))
+            .await
+            .unwrap();
+        let bytes = |bytes: &[u8]| Some(Wrote::bytes(bytes));
+        let cases = [
+            ("nothing", bytes(b"x"), "Absent"),
+            ("nothing", None, "Absent"),
+            ("file", bytes(b"x"), "Present"),
+            ("file", bytes(b"y"), "NotAsWritten"),
+            ("file", Some(Wrote::Link), "NotAsWritten"),
+            ("file", None, "NotAsWritten"),
+            // A file that has grown past what lusid wrote, as a log does,
+            // is not as written, though it starts with those bytes.
+            ("grown", bytes(b"x"), "NotAsWritten"),
+            ("grown", bytes(b""), "NotAsWritten"),
+            ("grown", bytes(b"x and more since"), "Present"),
+            ("dir", bytes(b""), "NotAsWritten"),
+            ("dangling", Some(Wrote::Link), "Present"),
+            ("dangling", bytes(b"x"), "NotAsWritten"),
+            ("dangling", None, "NotAsWritten"),
+        ];
+        for (name, wrote, found) in cases {
+            let undo = FileResource::Unmade {
+                path: FilePath::new(dir.path().join(name).to_string_lossy().into_owned()),
+                wrote: wrote.clone(),
+                sudo: false,
+            };
+            let state = File::state(&mut ctx, &undo).await.unwrap();
+            assert_eq!(state.to_string(), found, "{name}, {wrote:?}");
+        }
+    }
+
+    /// The probe of a file a plan wants gone reads the path itself: a
+    /// link is something there, whatever it leads to.
     #[tokio::test]
     async fn a_file_wanted_gone_is_there_where_a_link_whose_target_is_missing_is_at_its_path() {
         let dir = tempfile::tempdir().unwrap();

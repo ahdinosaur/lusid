@@ -8,7 +8,7 @@ pub use crate::catalog::{CatalogEntry, catalog};
 pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
-pub use crate::undo::{Made, Undo};
+pub use crate::undo::{Made, Undo, WhyLeft, Wrote};
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
@@ -837,6 +837,43 @@ impl Resource {
         }
     }
 
+    /// What an apply of this atom leaves written of its thing, read from
+    /// `state`, the atom's probe: what a managed set's entry holds, for a
+    /// removal to hold the thing against. `None` where the type says
+    /// nothing of it, and for a file of a secret's content
+    /// ([`FileResource::wrote`](file::FileResource::wrote)).
+    ///
+    /// Panics if the state variant does not match the resource variant, as
+    /// [`Self::change`] does.
+    ///
+    /// Note(cc): a file alone says it, so this asks no other type. A
+    /// second type that does makes it a method of [`ResourceType`].
+    pub fn wrote(&self, state: &ResourceState) -> Option<Wrote> {
+        match (self, state) {
+            (Resource::File(resource), ResourceState::File(state)) => resource.wrote(state),
+            (Resource::File(_), _) => panic!("Unmatched resource and state"),
+            _ => None,
+        }
+    }
+
+    /// For an undo, whose probe was `state` and gives no change: why the
+    /// thing is left, where it is still there and is not lusid's to
+    /// remove. `None` where nothing is there.
+    ///
+    /// Note(cc): a file's undo alone leaves a thing, so this asks no
+    /// other type. A second type whose undo does makes it a method of
+    /// [`ResourceType`].
+    ///
+    /// Panics if the state variant does not match the resource variant, as
+    /// [`Self::change`] does.
+    pub fn left(&self, state: &ResourceState) -> Option<WhyLeft> {
+        match (self, state) {
+            (Resource::File(resource), ResourceState::File(state)) => resource.left(state),
+            (Resource::File(_), _) => panic!("Unmatched resource and state"),
+            _ => None,
+        }
+    }
+
     /// Where this atom starts `sudo` on a live machine: a run that covers
     /// it then has a privileged step, and authenticates to `sudo` as it
     /// starts. Read from the atom alone, never from the machine, and an
@@ -1590,7 +1627,12 @@ mod tests {
     }
 
     fn undo_of(key: &AtomKey, sudo: bool, first: First) -> Undo<Resource> {
-        Resource::undo(&Made { key, sudo, first })
+        Resource::undo(&Made {
+            key,
+            sudo,
+            first,
+            wrote: None,
+        })
     }
 
     /// A user, a group, a git checkout and a command that lusid made are

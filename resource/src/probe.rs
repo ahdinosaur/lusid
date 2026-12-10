@@ -130,6 +130,21 @@ pub async fn read_file_to_bytes(path: &Path, sudo: bool) -> Result<Vec<u8>, Prob
     Ok(cmd.sudo().run().await?)
 }
 
+/// Read the first `most` bytes of the file at `path`, or the whole of a
+/// shorter one: a read whose cost the caller bounds, whatever the file
+/// has grown to.
+///
+/// Sudo path uses `sudo -A head -c <most> -- <path>`, binary-safe as
+/// [`read_file_to_bytes`] is.
+pub async fn read_file_start(path: &Path, most: u64, sudo: bool) -> Result<Vec<u8>, ProbeError> {
+    if !sudo {
+        return Ok(fs::read_file_start(path, most).await?);
+    }
+    let mut cmd = Command::new("head");
+    cmd.arg("-c").arg(most.to_string()).arg("--").arg(path);
+    Ok(cmd.sudo().run().await?)
+}
+
 /// Stat `path` and return its raw `st_mode`.
 ///
 /// Sudo path uses `sudo -A stat -L -c %f -- <path>`. `%f` is the raw

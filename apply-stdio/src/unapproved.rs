@@ -77,10 +77,11 @@ pub enum Difference {
 
     /// The change set holds the removal of the thing, and the run would
     /// not make it: the set holds it no longer or not as made, another
-    /// set of the machine came to hold it, or nothing is there to
-    /// remove. A plan that names the thing again is so too where the
-    /// change set's selection leaves that atom out, and else the change
-    /// set is refused first, as one that does not answer for the atom.
+    /// set of the machine came to hold it, nothing is there to remove,
+    /// or what is there is no longer what lusid wrote. A plan that names
+    /// the thing again is so too where the change set's selection leaves
+    /// that atom out, and else the change set is refused first, as one
+    /// that does not answer for the atom.
     NoRemoval {},
 
     /// The run would remove the thing another way than was approved.

@@ -205,15 +205,16 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 A description that stops naming a thing lusid [made](#what-lusid-did-first) has the thing removed, where its type's undo removes it. An apply makes each removal before anything else it does, behind an ask that shows it or as the change set of a preview holds it: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 
-A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, and what lusid did first.
+A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, what lusid did first, and what lusid last wrote.
 
-- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal does to a thing what an item that wants it gone does.
+- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote.
 - **The thing is left.** lusid never takes a thing of the type back, since it may hold what lusid did not write. The thing stays on the machine as it is, with no probe and no operation. The run says so, and an apply drops the thing from the set, so lusid tracks it no longer.
 - **The thing waits.** The type's undo is not built yet. The thing stays on the machine and in the set, and each run says that it waits.
 
 | Resource | Undo of a thing lusid made |
 | --- | --- |
-| `file`, `secret` | The file is deleted, as `state: "absent"` at its path does, under `sudo` where the item had `sudo: true`. |
+| `file` | The file is deleted where it is still what lusid last wrote, under `sudo` where the item had `sudo: true`. Any other file there is left. |
+| `secret` | None that deletes: the file is left, and lusid stops tracking it. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
@@ -221,8 +222,14 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none.
 - **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
-- **A file is deleted whatever it holds now.** The set holds nothing of a file's content. So a file a person has edited since lusid wrote it is deleted as any made file is, and so is one a person put by hand at a path the set names as made. The ask shows each removal before it is made.
-- **A link at the path is removed, and never what it leads to.** The removal reads the path itself and follows no link, so a link whose target is missing is removed too.
+- **A removal never deletes data lusid did not write.** The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
+  - **A `sourced` file** is what lusid wrote where it is a regular file of the bytes lusid last wrote, which the set holds as their SHA-256 and their count. A file a person edited since is left, and so is one a person put by hand at a path the set names as made, where a run stopped before it wrote the file. The removal reads a file no further than one byte past what lusid wrote of it, so one that has grown since costs no more to check.
+  - **A `linked` file** is what lusid wrote where a link is at the path, wherever it leads now. The link is removed, and never what it leads to: the removal reads the path itself and follows no link, so a link whose target is missing is removed too. A file put in the link's place is left.
+  - **A `present` file** lusid made is empty, so it is deleted only while it is empty still.
+  - **A file with a secret's content is always left**: one a `secret` wrote, and one sourced from the secrets directory. Every user of the machine can read the set, and could check a guess at a secret against a digest, so the set holds none of it, and lusid cannot tell that the file is as it wrote it. The run's line says so, and says the two ways to take the file off the machine: delete it yourself, or give the description a `@resource/file` item with `state: "absent"` at its path for one run.
+  - **The set holds the SHA-256 of every other file lusid wrote**, whatever the file's `mode`. So keep bytes that other users of the machine must not be able to check a guess against under the secrets directory, and not only behind a mode.
+  - **A file lusid made before it kept what it wrote** is left the same way, until an apply that still names it has recorded it again.
+  - The file's `mode`, `user` and `group` do not count: a file whose bytes are as lusid wrote them is deleted whoever owns it now.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 

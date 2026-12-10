@@ -31,7 +31,7 @@ use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
     ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding, RunErrorKind,
-    RunName, Sequenced, ToldBy, Unapproved, fold_owed,
+    RunName, Sequenced, ToldBy, Unapproved, WhyLeft, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -295,6 +295,14 @@ fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
     }
 }
 
+/// Why a removal left its thing, as a tool's result says it.
+pub(super) fn why_left_word(why: WhyLeft) -> &'static str {
+    match why {
+        WhyLeft::NotAsWritten => "not-as-written",
+        WhyLeft::NothingRecorded => "nothing-recorded",
+    }
+}
+
 /// How the run ended whose final event is the line `seq`, written at `at`,
 /// which leaves the handlers of `owed` owed, and which `told` told to
 /// stop, where its record says that something did.
@@ -507,13 +515,18 @@ enum EventEntry {
     SetHoldsUnnamed(UnnamedShown),
 
     /// What came of the removal of one thing lusid made that the plan
-    /// stopped naming: `removed`, `nothing-there` or `held-by-others`,
-    /// the last with the `sets` that hold the key.
+    /// stopped naming: `removed`, `nothing-there`, `held-by-others`, with
+    /// the `sets` that hold the key, `left` or, from a preview,
+    /// `would-be-left`. The last two are of a thing still there that is
+    /// not what lusid wrote, and `why` says which: `not-as-written`, or
+    /// `nothing-recorded` where the set holds nothing to tell by.
     Removal {
         key: AtomKey,
         paths: Vec<PlanPath>,
         came: &'static str,
         sets: Vec<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        why: Option<&'static str>,
     },
 
     /// The run was told to stop, and by what: `cancel` or `signal`.
@@ -790,16 +803,21 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             EventEntry::SetHoldsUnnamed(UnnamedShown::of(&unnamed))
         }
         AppUpdate::Removal(Removal { key, paths, came }) => {
-            let (came, sets) = match came {
-                RemovalCame::Removed {} => ("removed", Vec::new()),
-                RemovalCame::NothingThere {} => ("nothing-there", Vec::new()),
-                RemovalCame::HeldByOthers { sets } => ("held-by-others", sets),
+            let (came, sets, why) = match came {
+                RemovalCame::Removed {} => ("removed", Vec::new(), None),
+                RemovalCame::NothingThere {} => ("nothing-there", Vec::new(), None),
+                RemovalCame::HeldByOthers { sets } => ("held-by-others", sets, None),
+                RemovalCame::Left { why, dropped } => {
+                    let came = if dropped { "left" } else { "would-be-left" };
+                    (came, Vec::new(), Some(why_left_word(why)))
+                }
             };
             EventEntry::Removal {
                 key,
                 paths,
                 came,
                 sets,
+                why,
             }
         }
         AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
@@ -1980,6 +1998,14 @@ mod tests {
                     sets: vec!["infra".to_owned()],
                 },
             }),
+            AppUpdate::Removal(lusid_apply_stdio::Removal {
+                key: "file:/etc/edited".parse().expect("a key"),
+                paths: vec!["web/edited".parse().expect("a path")],
+                came: lusid_apply_stdio::RemovalCame::Left {
+                    why: WhyLeft::NotAsWritten,
+                    dropped: false,
+                },
+            }),
             AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false }),
         ];
 
@@ -2021,6 +2047,21 @@ mod tests {
                 "paths": ["web/old"],
                 "came": "held-by-others",
                 "sets": ["infra"],
+                "shortened": [],
+            })
+        );
+        // A thing that is left says why, and a preview's says "would".
+        assert_eq!(
+            whole["events"][4],
+            json!({
+                "seq": 4,
+                "at": AT_SHOWN,
+                "event": "Removal",
+                "key": "file:/etc/edited",
+                "paths": ["web/edited"],
+                "came": "would-be-left",
+                "sets": [],
+                "why": "not-as-written",
                 "shortened": [],
             })
         );

@@ -87,7 +87,7 @@ use tracing::{debug, info};
 use lusid_apply_stdio::AnotherPlan;
 use lusid_cmd::{Command, CommandError, CommandOutput};
 use lusid_plan::{ItemId, ItemIdError, PlanPath};
-use lusid_resource::{AtomKey, First};
+use lusid_resource::{AtomKey, First, Wrote};
 
 /// Where a machine's sets lie, on the machine and in a root alike. A
 /// constant, and never read from the worker's state directory or from the
@@ -97,12 +97,16 @@ pub const SETS_DIR: &str = "/var/lib/lusid/sets";
 
 /// The version a set opens with. A set of a later one is refused: what it
 /// holds may mean something this worker does not know.
-pub const SET_VERSION: u32 = 2;
+///
+/// A set of an earlier one says nothing another way, so it is read as it
+/// is, and written as this version by the apply that reads it: one of
+/// version 1 held no entries, and an entry of version 2 held nothing of
+/// what lusid wrote ([`Entry::wrote`]), which reads as an entry of this
+/// version that holds none.
+pub const SET_VERSION: u32 = 3;
 
-/// The version of a set that held no entries, which says nothing else
-/// another way: it is read as a set with none, and written as
-/// [`SET_VERSION`] by the apply that reads it.
-const VERSION_WITH_NO_ENTRIES: u32 = 1;
+/// The first version of a set.
+const FIRST_VERSION: u32 = 1;
 
 /// What a set's file name ends in, after the set's name: the file holds
 /// one JSON object.
@@ -190,7 +194,7 @@ pub struct Set {
 /// beside it.
 ///
 /// On disk:
-/// `{"key":"file:/etc/motd","paths":["web/motd"],"requires":[],"sudo":true,"first":{"thing":"made"}}`.
+/// `{"key":"file:/etc/motd","paths":["web/motd"],"requires":[],"sudo":true,"first":{"thing":"made"},"wrote":{"bytes":{"sha256":"5891…be03","len":6}}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
@@ -212,13 +216,24 @@ pub struct Entry {
     /// What lusid did first to the thing: the reading of the first apply
     /// that applied the atom, which no later one writes over.
     pub first: First,
+
+    /// What the apply that applied the atom last leaves written of the
+    /// thing, where its type says ([`Wrote`]): a file's bytes by their
+    /// digest, or that it is a link. A removal deletes a file only where
+    /// it is this still. `None` for a thing of another type, for an entry
+    /// written before version 3, and for a file of a secret's content: a
+    /// set holds no digest of a secret, since every user of the machine
+    /// reads it. A file whose entry holds none is never deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrote: Option<Wrote>,
 }
 
 impl Set {
     /// Record `entries`, the atoms an apply is about to apply, each as
     /// this run read it. An atom the set holds keeps its first reading
     /// ([`First::kept_beside`]) and its place, and takes the rest from
-    /// this run. An atom the set does not hold is added after every entry
+    /// this run: its paths, what it requires, its `sudo` and what lusid
+    /// wrote. An atom the set does not hold is added after every entry
     /// it holds, in the order given.
     pub fn record(&mut self, entries: Vec<Entry>) {
         let mut held: HashMap<AtomKey, usize> = HashMap::new();
@@ -487,7 +502,7 @@ pub enum SetError {
     /// The set opens with a version this worker does not know: a newer
     /// lusid wrote it. Run that lusid.
     #[error(
-        "the set {} is of version {found}, and this worker reads the versions {VERSION_WITH_NO_ENTRIES} and {SET_VERSION} alone", path.display()
+        "the set {} is of version {found}, and this worker reads the versions {FIRST_VERSION} to {SET_VERSION} alone", path.display()
     )]
     OtherVersion {
         /// The set's file.
@@ -994,7 +1009,7 @@ fn read_set(text: &str, asked: &SetName, path: &Path) -> Result<Set, SetError> {
         source,
     };
     let Versioned { version } = serde_json::from_str(text).map_err(not_a_set)?;
-    if version != u64::from(SET_VERSION) && version != u64::from(VERSION_WITH_NO_ENTRIES) {
+    if !(u64::from(FIRST_VERSION)..=u64::from(SET_VERSION)).contains(&version) {
         return Err(SetError::OtherVersion {
             path: path.to_owned(),
             found: version,
@@ -1394,6 +1409,7 @@ mod tests {
             requires: Vec::new(),
             sudo: false,
             first,
+            wrote: None,
         }
     }
 
@@ -1447,12 +1463,48 @@ mod tests {
         let before = read(r#"{"version":1,"name":"web","plan":"web.lusid"}"#).expect("a set");
         assert_eq!(before.entries, []);
 
-        let later = read(r#"{"version":3,"name":"web","plan":"web.lusid","entries":[]}"#);
+        let later = read(r#"{"version":4,"name":"web","plan":"web.lusid","entries":[]}"#);
         let refused = later.expect_err("refused");
         assert!(
-            matches!(refused, SetError::OtherVersion { found: 3, .. }),
+            matches!(refused, SetError::OtherVersion { found: 4, .. }),
             "{refused:?}"
         );
+        assert!(read(r#"{"version":0,"name":"web","plan":"web.lusid"}"#).is_err());
+    }
+
+    /// An entry of a set of version 2 held nothing of what lusid wrote,
+    /// and reads as one that holds none, so its file is never deleted. An
+    /// entry of this version holds a file's bytes by their digest, or
+    /// that it is a link, and one that holds none is written with no
+    /// such key.
+    #[test]
+    fn an_entry_of_a_set_of_the_version_before_reads_as_one_that_holds_nothing_of_what_lusid_wrote()
+    {
+        let path = Path::new("/scratch/sets/web.json");
+        let read = |text: &str| read_set(text, &name("web"), path).expect("a set");
+        let made = r#"{"key":"file:/etc/motd","paths":["motd"],"requires":[],"sudo":false,"first":{"thing":"made"}"#;
+
+        let before = read(&format!(
+            r#"{{"version":2,"name":"web","plan":"web.lusid","entries":[{made}}}]}}"#
+        ));
+        assert_eq!(
+            before.entries,
+            [entry("file:/etc/motd", "motd", First::Thing(Did::Made))]
+        );
+        assert_eq!(before.entries[0].wrote, None);
+        assert_eq!(
+            serde_json::to_string(&before.entries[0]).expect("write the entry"),
+            format!("{made}}}")
+        );
+
+        assert_eq!(SET_VERSION, 3);
+        let wrote = r#""wrote":{"bytes":{"sha256":"00","len":6}}"#;
+        let now = read(&format!(
+            r#"{{"version":3,"name":"web","plan":"web.lusid","entries":[{made},{wrote}}},{{"key":"file:/etc/link","paths":["link"],"requires":[],"sudo":false,"first":{{"thing":"made"}},"wrote":"link"}}]}}"#
+        ));
+        let sha256 = "00".to_owned();
+        assert_eq!(now.entries[0].wrote, Some(Wrote::Bytes { sha256, len: 6 }));
+        assert_eq!(now.entries[1].wrote, Some(Wrote::Link));
     }
 
     /// What the start that keeps a set as root answers a line with: how

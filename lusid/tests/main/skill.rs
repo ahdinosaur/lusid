@@ -23,7 +23,13 @@ const REPOSITORY: &str = "https://github.com/ahdinosaur/lusid/blob/main/";
 
 /// The words the page writes with a `_` that are no tool's name: fields of
 /// a plan item, and an argument of a tool.
-const NO_TOOLS: [&str; 4] = ["is_installed", "on_change", "required_by", "change_set"];
+const NO_TOOLS: [&str; 5] = [
+    "is_installed",
+    "on_change",
+    "required_by",
+    "change_set",
+    "would_be_left",
+];
 
 /// The tools of the loop, which the page must name.
 const LOOP_TOOLS: [&str; 4] = [

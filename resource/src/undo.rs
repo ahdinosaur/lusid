@@ -1,6 +1,54 @@
 //! The undo of a thing lusid made, read from what a managed set holds of it.
 
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
 use crate::{AtomKey, First};
+
+/// What lusid last wrote of a thing, as a managed set's entry holds it:
+/// what a removal holds the thing on the machine against, so that it
+/// deletes nothing lusid did not write.
+///
+/// Written as `{"bytes":{"sha256":"<64 hex digits>","len":<bytes>}}` or
+/// as `"link"`. Nothing is held of a secret's content: the set is read by
+/// every user of its machine, who could check a guess against a digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Wrote {
+    /// A regular file of these bytes, by their SHA-256 in hex and their
+    /// count. The count bounds what a removal's probe reads of a file:
+    /// one that has grown since is read no further than one byte past
+    /// what lusid wrote.
+    Bytes { sha256: String, len: u64 },
+    /// A link. Its target is not held: a link holds no data of its own.
+    Link,
+}
+
+impl Wrote {
+    /// A regular file of `bytes`.
+    pub fn bytes(bytes: &[u8]) -> Self {
+        let mut sha256 = String::with_capacity(64);
+        for byte in Sha256::digest(bytes) {
+            write!(sha256, "{byte:02x}").expect("a write to a string does not fail");
+        }
+        let len = bytes.len() as u64;
+        Wrote::Bytes { sha256, len }
+    }
+}
+
+/// Why a removal left a thing lusid made that is still on the machine:
+/// what the undo's probe found is not what lusid wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WhyLeft {
+    /// The thing is not as lusid last wrote it.
+    NotAsWritten,
+    /// The set holds nothing of what lusid wrote, so nothing says that
+    /// the thing is as lusid wrote it: a file of a secret's content, and
+    /// an entry written before a set held this. The thing was not read.
+    NothingRecorded,
+}
 
 /// What a managed set's entry says of a thing lusid made, as far as an
 /// undo reads it: what no probe can read back.
@@ -16,6 +64,9 @@ pub struct Made<'a> {
     /// What lusid did first to the thing, which says which aspect lusid
     /// made where an atom manages two.
     pub first: First,
+
+    /// What lusid last wrote of the thing, where the entry holds it.
+    pub wrote: Option<&'a Wrote>,
 }
 
 /// A type's answer of what undoes a thing of it that lusid made.

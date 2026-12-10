@@ -1092,6 +1092,8 @@ setup: (params, system) =>
                 "covers": null,
                 "set_names_another_plan": null,
                 "set_holds_unnamed": null,
+                "would_be_left": null,
+                "would_be_left_cut": null,
                 "vm": "booting",
             }))
         );

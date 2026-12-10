@@ -28,6 +28,7 @@ use std::time::SystemTime;
 use filetime::FileTime;
 use thiserror::Error;
 use tokio::fs::{self};
+use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
@@ -884,6 +885,23 @@ pub async fn read_file_to_bytes<P: AsRef<Path>>(path: P) -> Result<Vec<u8>, FsEr
     })
 }
 
+/// The first `most` bytes of the file at `path`, or the whole of a shorter
+/// one.
+pub async fn read_file_start<P: AsRef<Path>>(path: P, most: u64) -> Result<Vec<u8>, FsError> {
+    let p = path.as_ref();
+    let read_file = |source| FsError::ReadFile {
+        path: p.to_path_buf(),
+        source,
+    };
+    let file = fs::File::open(p).await.map_err(read_file)?;
+    let mut bytes = Vec::new();
+    file.take(most)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(read_file)?;
+    Ok(bytes)
+}
+
 /// Atomically copy `from` → `to`, with the source's permission bits and times.
 ///
 /// The copy is the caller's own: its owner and its group are those of a file
@@ -1126,6 +1144,25 @@ mod tests {
 
         assert!(!path_exists(&file).await.unwrap());
         assert!(!path_exists(&tree).await.unwrap());
+    }
+
+    /// The start of a file is read no further than asked, and a shorter
+    /// file is read whole.
+    #[tokio::test]
+    async fn read_file_start_reads_no_further_than_asked_and_a_shorter_file_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log");
+        fs::write(&path, b"as written, and more since")
+            .await
+            .unwrap();
+        assert_eq!(read_file_start(&path, 10).await.unwrap(), b"as written");
+        assert_eq!(read_file_start(&path, 0).await.unwrap(), b"");
+        assert_eq!(
+            read_file_start(&path, 1024).await.unwrap(),
+            b"as written, and more since"
+        );
+        let missing = read_file_start(dir.path().join("gone"), 10).await;
+        assert!(matches!(missing, Err(FsError::ReadFile { .. })));
     }
 
     /// A symlink to a directory is unlinked, and the directory it points at

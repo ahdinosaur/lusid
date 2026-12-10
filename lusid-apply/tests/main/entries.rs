@@ -85,10 +85,12 @@ fn after_an_apply_the_set_holds_an_entry_for_each_atom_a_file_that_was_not_there
         ]
     );
     // An entry whole: where the plan declares the atom, what it requires
-    // and whether its item reaches it under `sudo`, beside the reading.
+    // and whether its item reaches it under `sudo`, beside the reading,
+    // and what lusid wrote: the source's bytes, `as wanted\n`, by their
+    // SHA-256 and their count.
     let set: Value = serde_json::from_str(&fs::read_to_string(set_file(&sets)).expect("read"))
         .expect("the set is JSON");
-    assert_eq!(set["version"], 2);
+    assert_eq!(set["version"], 3);
     assert_eq!(
         set["entries"][0],
         json!({
@@ -97,6 +99,10 @@ fn after_an_apply_the_set_holds_an_entry_for_each_atom_a_file_that_was_not_there
             "requires": [],
             "sudo": false,
             "first": { "thing": "made" },
+            "wrote": { "bytes": {
+                "sha256": "58b771b2dd9fe4ef80c935a37f5956b8e8e2db0506a76e3196b7d0d6bebc4eee",
+                "len": 10,
+            } },
         })
     );
 }
