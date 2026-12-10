@@ -476,6 +476,45 @@ fn after_an_apply_of_a_plan_that_names_a_made_file_s_key_to_forget_the_file_is_t
     assert!(again.events_named(UNNAMED).is_empty(), "{again}");
 }
 
+/// `forgot:` written for `forget:` would name nothing to forget, and the
+/// file lusid made that the plan stopped naming would be removed under
+/// `--yes`. It is a plan's error that names the key, before any probe, a
+/// preview and an apply alike: the file is there as it was, and the set
+/// is byte for byte as it was.
+#[test]
+fn a_plan_whose_forget_is_written_forgot_is_refused_by_the_key_s_name_and_removes_nothing() {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let plan = and_stays(&scratch, &three_files(&scratch));
+    scratch.apply(&plan);
+    let before = fs::read(set_file(&sets)).expect("read the set");
+    let made = file(&scratch, "made", "made").0;
+    let forgot = forgetting(&less(&plan, &["changed", "found", "stays"]), &[&made])
+        .replace("\nforget:\n", "\nforgot:\n");
+    let line = forgot.lines().count();
+
+    for args in [&["--preview"][..], &["--yes"][..]] {
+        let run = scratch.run(&forgot, args);
+
+        assert_eq!(run.code, Some(1), "{run}");
+        assert!(run.events_named(A_PROBE_STARTS).is_empty(), "{run}");
+        assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
+        let ended = run.events_named("RunEnded");
+        let error: &Value = &ended[0]["Failed"]["error"];
+        assert_eq!(error["kind"], "Plan", "{run}");
+        assert_eq!(error["file"], "plan.lusid", "{run}");
+        assert_eq!(error["span"]["start"]["line"], line, "{run}");
+        let message = error["message"].as_str().expect("a message");
+        assert!(message.contains("Unknown property \"forgot\""), "{message}");
+        assert_eq!(fs::read(set_file(&sets)).expect("read the set"), before);
+        assert_eq!(
+            scratch.target_holds(),
+            ["changed", "found", "made", "stays"]
+        );
+        assert_eq!(holds(&scratch, "made"), "as wanted\n");
+    }
+}
+
 /// A plan that names a key to forget and declares it in an item says
 /// two things of one thing: the run ends as a plan's error at the entry
 /// of `forget`, before any probe, a preview and an apply alike, and the

@@ -25,11 +25,13 @@ A plan is a single Rimu object. Its top-level keys:
 
 | Key | Type | Required | What |
 | --- | --- | --- | --- |
-| `name` | string | yes | Identifying name. |
-| `version` | string | yes | Version, like a Cargo manifest. |
+| `name` | string | optional | Identifying name. |
+| `version` | string | optional | Version, like a Cargo manifest. |
 | `params` | object or list (schema) | optional | Schema for params the plan accepts. See [param schema](#param-schema). |
 | `setup` | function `(params, system) => [items]` | yes | Returns the list of plan items. |
 | `forget` | list of keys | optional | Things the machine keeps and lusid stops tracking. See [keys to forget](#keys-to-forget). |
+
+Any other key is an error that names it and points at its value, in the root plan and in each plan it calls, so `forgot:` written for `forget:` stops the plan instead of forgetting nothing.
 
 ## Plan items
 

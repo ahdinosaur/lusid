@@ -52,6 +52,10 @@ impl FromRimu for Version {
     }
 }
 
+/// The keys of a plan file. Any other is an error, so that `forgot:`
+/// written for `forget:` is reported, not dropped.
+const PLAN_FIELDS: [&str; 5] = ["name", "version", "params", "setup", "forget"];
+
 /// The fields of a plan item. Any other is an error, so that a misspelled
 /// field such as `require:` is reported, not dropped.
 const PLAN_ITEM_FIELDS: [&str; 6] = [
@@ -491,6 +495,9 @@ pub enum PlanFromRimuError {
         error: AtomKeyError,
         item_span: Span,
     },
+
+    /// Unknown property "{field}": a plan file has only "name", "version", "params", "setup" and "forget"
+    UnknownField { field: String, span: Span },
 }
 
 impl PlanFromRimuError {
@@ -502,7 +509,7 @@ impl PlanFromRimuError {
             Self::Version(error) => Some(error.span()),
             Self::Params(error) => Some(innermost_span(error, ParamTypesFromRimuError::span)),
             Self::SetupNotAFunction(error) => Some(error.span()),
-            Self::ForgetNotAList { span } => Some(span.clone()),
+            Self::ForgetNotAList { span } | Self::UnknownField { span, .. } => Some(span.clone()),
             Self::ForgetItemNotAString { item_span }
             | Self::ForgetItemRefused { item_span, .. } => Some(item_span.clone()),
             Self::NotAnObject | Self::SetupMissing => None,
@@ -517,6 +524,12 @@ impl FromRimu for Plan {
         let Value::Object(mut object) = value else {
             return Err(PlanFromRimuError::NotAnObject);
         };
+
+        // Checked first, so that `setp:` is named rather than reported as a
+        // missing `setup`.
+        if let Some((field, span)) = unknown_field(&object, &PLAN_FIELDS) {
+            return Err(PlanFromRimuError::UnknownField { field, span });
+        }
 
         let name = object
             .swap_remove("name")
@@ -645,6 +658,40 @@ mod tests {
             panic!("expected ForgetItemNotAString, got {error:?}");
         };
         assert_eq!(&code[item_span.range()], "7");
+    }
+
+    /// `forgot:` written for `forget:` would forget nothing, so the file
+    /// meant to be kept would be removed: a key of a plan file lusid does
+    /// not know is an error that names it, at its value, before any
+    /// other reading.
+    #[test]
+    fn a_plan_file_with_a_key_lusid_does_not_know_is_an_error_naming_it() {
+        let code = "name: \"web\"\nsetup: (params, system) => []\nforgot: [\"file:/etc/motd\"]\n";
+        let error = Plan::from_rimu(item_value(code).into_inner())
+            .expect_err("`forgot` is no key of a plan file");
+        let PlanFromRimuError::UnknownField { field, span } = &error else {
+            panic!("expected UnknownField, got {error:?}");
+        };
+        assert_eq!(field, "forgot");
+        assert_eq!(&code[span.range()], "[\"file:/etc/motd\"]");
+        assert_eq!(error.span(), Some(span.clone()));
+        assert_eq!(
+            error.to_string(),
+            "Unknown property \"forgot\": a plan file has only \"name\", \"version\", \
+             \"params\", \"setup\" and \"forget\""
+        );
+
+        // Named ahead of a missing `setup`, so `setp:` is reported as itself.
+        let code = "name: \"web\"\nsetp: (params, system) => []\n";
+        let error = Plan::from_rimu(item_value(code).into_inner())
+            .expect_err("`setp` is no key of a plan file");
+        assert!(
+            matches!(&error, PlanFromRimuError::UnknownField { field, .. } if field == "setp"),
+            "{error:?}"
+        );
+
+        let code = "name: \"web\"\nversion: \"0.1.0\"\nparams: {}\nsetup: (params, system) => []\nforget: []\n";
+        Plan::from_rimu(item_value(code).into_inner()).expect("each key is known");
     }
 
     #[test]

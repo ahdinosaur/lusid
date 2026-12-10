@@ -677,6 +677,32 @@ setup: (params, system) =>
         );
     }
 
+    /// A plan file that a root plan calls is held to the plan file's keys
+    /// as the root is: one lusid does not know ends the read as a plan
+    /// error that names it, at its value, in the file that holds it.
+    #[tokio::test]
+    async fn a_plan_a_root_plan_calls_with_a_key_lusid_does_not_know_is_an_error_in_that_file() {
+        const ROOT: &str = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./web.lusid"
+    id: "web"
+"#;
+        const WEB: &str =
+            "name: \"web\"\nforgot: [\"user:deploy\"]\nsetup: (params, system) => []\n";
+        let error = planned(&[("plan.lusid", ROOT), ("web.lusid", WEB)], None)
+            .await
+            .expect_err("`forgot` is no key of a plan file");
+        let span = error.span().expect("the error is at the value");
+        assert_eq!(&WEB[span.range()], "[\"user:deploy\"]");
+        assert!(span.source().as_str().ends_with("web.lusid"), "{span:?}");
+        assert!(
+            error.to_string().contains("Unknown property \"forgot\""),
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn a_plan_reads_the_user_its_system_holds() {
         let tree = planned(&READS_THE_USER, None)

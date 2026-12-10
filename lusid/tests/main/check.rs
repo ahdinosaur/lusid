@@ -431,6 +431,52 @@ fn check_finds_a_plan_that_names_the_compose_resource_a_mistake_as_it_finds_any_
     );
 }
 
+/// A plan file's key lusid does not know is a mistake that names it, at
+/// its value: `forgot:` on line 4, from column 9.
+#[test]
+fn check_finds_a_plan_file_s_key_lusid_does_not_know_a_mistake_that_names_it() {
+    let project = elsewhere("");
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+forgot: ["file:/etc/motd"]
+
+setup: (params, system) => []
+"#,
+    );
+
+    let run = project.lusid(&["check", "--json"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_no_worker_was_started(&project, &run);
+    assert_eq!(
+        report(&run),
+        json!({
+            "sound": false,
+            "machines": [{
+                "id": ELSEWHERE,
+                "plan": PLAN_NAME,
+                "system": declared_system(),
+                "sound": false,
+                "error": {
+                    "kind": "Plan",
+                    "file": PLAN_NAME,
+                    "span": {
+                        "start": { "line": 4, "column": 9 },
+                        "end": { "line": 4, "column": 27 },
+                    },
+                    "message": "Failed to load plan source: Failed to convert Rimu value \
+                                into Plan: Unknown property \
+                                \"forgot\": a plan file has only \"name\", \"version\", \
+                                \"params\", \"setup\" and \"forget\"",
+                },
+            }],
+        }),
+        "{run}"
+    );
+}
+
 #[test]
 fn check_of_a_sound_plan_never_says_no_changes() {
     let project = elsewhere("");

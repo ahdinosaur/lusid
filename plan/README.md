@@ -9,7 +9,7 @@ Entry point: `plan()` in `src/lib.rs`.
 For each `.lusid` source:
 
 1. **Read** bytes from the [`Store`](../store).
-2. **Load** - parse + evaluate Rimu, project into a [`Plan`](src/model.rs) (name, version, params schema, setup function, keys to forget).
+2. **Load** - parse + evaluate Rimu, project into a [`Plan`](src/model.rs) (name, version, params schema, setup function, keys to forget). Any other key of the file is a plan error that names it, at its value.
 3. **Validate** user params against the plan's schema (via [`lusid-params`](../params)).
 4. **Evaluate** `setup(params, system)` to get a list of [`PlanItem`](src/model.rs)s.
 5. **Convert** each item:

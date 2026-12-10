@@ -28,6 +28,8 @@ setup: (params, system) =>
 - **`setup`** - a function that takes `(params, system)` and returns a list of plan items.
 - **`forget`** - optional, and not in the example: a list of [keys to forget](../reference/plan-syntax.md#keys-to-forget), things the machine keeps and lusid stops tracking.
 
+Any other top-level field is a plan error that names it.
+
 ## The `setup` function
 
 `setup` is the only logic in a plan. It returns a list of items, each being either:
