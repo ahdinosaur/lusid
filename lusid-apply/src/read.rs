@@ -117,6 +117,18 @@ pub enum ReadError {
         source: io::Error,
     },
 
+    /// A follow came to the final event of a run it saw in flight, and the
+    /// record cannot be synced to the disk before that line is handed on:
+    /// the disk went away, or the file system refuses a sync. The line is
+    /// not written, so its reader is not told the run ended.
+    #[error("the record {} cannot be synced to the disk before its final event is handed on: {source}", path.display())]
+    Sync {
+        /// The record's file.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     /// A follow was asked to start past the final event of a run that has
     /// ended, so it has no line to write and no ending to come to.
     #[error("the run {run} ended at line {ended_at}, and its record holds no line {point}")]
@@ -504,6 +516,17 @@ async fn show_in(
         let mut ended_at = None;
         if whole > written.bytes {
             ended_at = final_event_at(&mut file, whole).await.map_err(unread)?;
+            // The run syncs its record once it has written its final event,
+            // and a follower may read the line before that sync is done: it
+            // syncs the record itself before it hands the line on, so a run
+            // its reader is told ended keeps that through a machine that
+            // goes down.
+            if ended_at.is_some() && going {
+                file.sync_all().await.map_err(|source| ReadError::Sync {
+                    path: dir.record_path(run),
+                    source,
+                })?;
+            }
             if let Some(ended_at) = ended_at
                 && follow
                 && ended_at < from

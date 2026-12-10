@@ -1075,8 +1075,8 @@ fn ending_line(ending: &RunEnding, app: &AppView) -> String {
 /// it changed anything, which a listing reads from the final event alone,
 /// with no count. A record with no final event is a run `in flight` where
 /// its worker still holds the record, and else one that `did not end`: it
-/// was killed, or could not write its record to the end. A record that
-/// does not read says why.
+/// was killed, its machine went down while it ran, or it could not write
+/// its record to the end. A record that does not read says why.
 pub(crate) fn listed_ending(run: &ListedRun) -> String {
     if let Some(why) = &run.unread {
         return format!("unread: {why}");

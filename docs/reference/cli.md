@@ -502,7 +502,7 @@ What `ended` holds:
 | `aborted at epoch <n>` | Was told no at an ask, or was [canceled](#canceling-a-run). |
 | `needs approval at epoch <n>` | Asked, and nobody was there to answer: at once, for an ask about a change, and after ten minutes for [the password `sudo` wants](#a-step-that-needs-root). |
 | `in flight` | Is still going: its record holds no final event, and its worker still holds the record. |
-| `did not end` | Has no final event in its record, and no worker holds it: the worker was killed, or could not write the record to the end. Nothing more will be written to it. |
+| `did not end` | Has no final event in its record, and no worker holds it: the worker was killed, its machine went down while it ran, or it could not write the record to the end. Nothing more will be written to it. A run that ended keeps its final event through a machine that goes down after it ended: the record is synced to the disk once that event is written. |
 | `unread: <why>` | Has a record this lusid cannot read, as one another version of lusid wrote. |
 
 Under `--json` the listing is one JSON object on one line:
@@ -516,7 +516,7 @@ Under `--json` the listing is one JSON object on one line:
 - `began` is when the record's first line was written.
 - `started` is what the run said of itself as it began: the payload of the `RunStarted` event of [its stream](#--json), with its `kind`, its `plan`, its `selection` and its `change_set`.
 - `ended` is `null` for a run that has not ended. Else its `at` is when the final event was written, and its `ending` is that event's payload, as the stream holds it: `Succeeded`, `Failed` with the error, `Aborted` or `NeedsApproval`.
-- `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, or could not write the record to the end.
+- `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, its machine went down while it ran, or it could not write the record to the end.
 - `unread` is `null` for a record that reads. Else it says why the record does not, and `began`, `started` and `ended` are `null`.
 - A record that holds no first line, or no second, has `null` for what that line would say.
 
@@ -524,7 +524,7 @@ With a run named, that run is shown from its record, as its live run was shown, 
 
 - **A run in flight is followed.** What its record holds is shown, then each event as the run writes it, up to the final event. A run that is over is shown whole, at once. So one command shows a run whenever it is asked.
 - **Following changes nothing.** The run is its worker's, and a follower only reads its record. Any number may follow one run at once, and each may leave and come back. Leaving is ending the command, as with Ctrl-C, or with `q` in the TUI.
-- **It exits as the run ended**, with the code the run's worker exited with, which is what the run's own `apply` or `preview` gives where it stays to the end: see [Exit codes](#exit-codes). After the line of a run that did not succeed, lusid's log says why it exits as it does.
+- **It exits as the run ended**, with the code the run's worker exited with, which is what the run's own `apply` or `preview` gives where it stays to the end: see [Exit codes](#exit-codes). One run parts from that: a run that succeeded whose final event was written and then could not be synced to the disk exited `2`, and this exits `0`, by its record. After the line of a run that did not succeed, lusid's log says why it exits as it does.
 - **A follower that leaves says which run it stopped following, and exits `6`.** lusid exits as the run ended only once it has shown how the run ended: the plain log's last line is printed, under `--json` the final event is passed on, or the TUI has read the final event. Where it stops watching before that, with the record still there to read, it prints one line on stderr and exits `6`, the code of a lusid that [left a run it started](#a-run-goes-on-without-lusid), which no run ends with:
 
   ```
@@ -597,7 +597,7 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it. The `[told to stop]` line above another ending than aborted is how to read that the cancel came too late.
 - **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
 - **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is.
-- **A run that is over is refused by its name**, with exit code `1`, and nothing changes: it ended, or its worker was killed. So is a run the machine keeps no record of.
+- **A run that is over is refused by its name**, with exit code `1`, and nothing changes: it ended, its worker was killed, or its machine went down while it ran. So is a run the machine keeps no record of.
 - **A preview takes a cancel too**, and then sends no change set. A run that only parses takes none: it is over in a moment.
 - `--cancel` takes a run, and goes with `--json` and `--from`. lusid's line that the run was told to stop is on stderr.
 - [On a terminal](#a-run-on-a-terminal) the TUI of `runs <machine> <run>` cancels with `x`, which asks first.
@@ -1229,7 +1229,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
     - `signal`: a signal to its worker.
   - Each of these is `null` where it does not apply.
 - A row holds no message and no difference, so that a failed run takes no more of the list than another. `run_events` returns both for one run, in its `ended`.
-- `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, or could not write its record to the end.
+- `in_flight` is `true` for a run that has not ended and whose worker still holds its record. A run with no `ended` that is not in flight did not end: its worker was killed, its machine went down while it ran, or it could not write its record to the end.
 - `unread` is `null` for a record that reads. Else it says why the record does not, as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` are `null`. `shortened` says whether that text or the `plan` was cut, or the `selection` left out: see [A bounded result](#a-bounded-result).
 - A machine keeps the newest 100 runs of each kind, which is more than one result holds. A list that was cut holds the newest, and `next` is then the cursor to ask for the rest with: the name of the last run the list holds. It is `null` for a whole list.
 - `before` is the cursor. With it the list holds the runs that began before the run it names, and not that run, and the `total` of `cut` counts those alone. Call again with `before` set to each `next` until `cut` is `null`: the tool has then given every run the machine kept throughout, none missing and none twice.
@@ -1655,7 +1655,7 @@ Each takes `machine` and `run`, and no `dev`. No argument picks a way in, and an
 - The tool does not wait for the run to end. `ended` is null where the run has not ended as the tool returns, and else says how it ended, as a row of `runs_list` says it: for a run that was aborted, `stood` and `by` say where it stood and whether a cancel stopped it or something else did. `in_flight` is whether the run is in flight still.
 - Read the run with `run_events` until its `ended` is set and its `cut` is `null`.
 - `owed` is `null` where the run has not ended, a run that did not end among them, as `run_events` gives no `ended` for one. Else it names each item whose `on_change` handlers the run leaves owed, by its path, as [`run_events`](#tools) does in its `ended`: the tool reads the run's record once more for it, since the listing reads no record's middle. It is at most 8 KiB, and `owed_cut` says what was cut, as `cut` does, and is `null` for all of it.
-- **A run that is over is told nothing.** `told` is false, `ended` says how the run ended, and nothing changes. `ended` is null there for a run that did not end, whose worker was killed.
+- **A run that is over is told nothing.** `told` is false, `ended` says how the run ended, and nothing changes. `ended` is null there for a run that did not end, whose worker was killed or whose machine went down while it ran.
 
 Each of these is a tool error, and no run is told to stop. Such an error ends with the sentence "No run was told to stop.":
 
@@ -1905,7 +1905,7 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 - A record holds a bounded part of what each operation printed, on its stdout and on its stderr apart. The first of an output is kept as it comes, up to 1 MiB counted with 128 bytes more for each chunk, which is a line or 8 KiB of one. Of an output that prints more, the record says where it stops, `OperationApplyOutputCut`, and holds the end: the last 256 KiB, counted the same way, behind `OperationApplyOutputLeftOut`, which says how many chunks and bytes are in no record. The bytes are counted as a record would hold them, so what is no UTF-8 counts as the U+FFFD it is written as, three bytes for as little as one. The end is written when the operation's output ends. [`lusid-apply`](../../lusid-apply/README.md#what-the-stream-holds-of-an-output) has the rest.
 - Only the user the worker ran as can read a record. It holds each change in full, and what it may hold of a secret is in [the secrets guide](../guides/secrets.md#where-plaintext-lives).
 - A run whose record cannot be kept fails before it reads the plan, and exits `2`. The error names the directory, the record whose name stands in the way of the run's, or the variable of the environment at fault.
-- Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept.
+- Where a write to a record fails mid-run, the record ends there and holds no final event, and the run ends as one whose record cannot be kept. A final event that was written and then could not be synced to the disk may stay in the record.
 
 [`runs <machine>`](#runs-machine) lists a machine's records, and shows one or follows its run. [`lusid-apply`](../../lusid-apply/README.md#the-record) has the rest.
 

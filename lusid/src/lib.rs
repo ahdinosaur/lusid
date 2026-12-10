@@ -727,8 +727,9 @@ pub enum AppError {
     },
 
     /// `runs` followed a run to the end of its record, which holds no
-    /// final event, and no worker holds the record: the run was killed, or
-    /// could not write its record to the end.
+    /// final event, and no worker holds the record: the run was killed, its
+    /// machine went down while it ran, or it could not write its record to
+    /// the end.
     #[error(
         "the run {run} of machine {machine_id:?} did not end: its record holds no final \
          event, and no worker holds it"

@@ -50,9 +50,10 @@ pub struct ListedRun {
     /// the record has its name until its process ends.
     ///
     /// So a row with no `ended` that is not in flight is a run that did
-    /// not end: its worker was killed, or could not write its record to
-    /// the end. Nothing more will be written to that record. For a record
-    /// that is `unread`, this is whether its worker still holds it.
+    /// not end: its worker was killed, its machine went down while it ran,
+    /// or it could not write its record to the end. Nothing more will be
+    /// written to that record. For a record that is `unread`, this is
+    /// whether its worker still holds it.
     pub in_flight: bool,
 
     /// Why the record does not read as a stream of this worker's version,

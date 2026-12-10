@@ -2681,7 +2681,8 @@ macro_rules! canceling {
         `owed_cut` says what was cut of it past 8 KiB, and is null for all of it. \
         A run that is over is told nothing, and nothing changes: \
         `told` is false, and `ended` says how the run ended, \
-        or is null for a run that did not end, whose worker was killed. \
+        or is null for a run that did not end, whose worker was killed or whose machine \
+        went down while it ran. \
         A run the machine keeps no record of is a tool error, \
         and so is a `run` that is no run's name, before any machine is reached. \
         A tool error ends with `No run was told to stop.`, \
@@ -3379,7 +3380,8 @@ impl<V: DevVms> Server<V> {
             in its `ended`. \
             `in_flight` is true for a run that has not ended and whose worker still holds \
             its record. A run with no `ended` that is not in flight did not end: \
-            its worker was killed, or could not write its record to the end. \
+            its worker was killed, its machine went down while it ran, or it could not write \
+            its record to the end. \
             `unread` is null for a record that reads. Else it says why the record does not, \
             as one another version of lusid wrote, and `began`, `plan`, `change_set` and `ended` \
             are null. \

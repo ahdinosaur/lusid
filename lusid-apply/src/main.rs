@@ -61,8 +61,9 @@
 //! The code of a run is read off the ending its final event says, by
 //! [`RunEnding::exit_code`](lusid_apply_stdio::RunEnding::exit_code): the
 //! one table that gives a run's code to its worker and to every reader of
-//! its record. A run that succeeded whose final event could not be written
-//! exits as the error of that write ends a run, with `2`.
+//! its record. A run that succeeded whose final event could not be written,
+//! or could not be synced to the disk in its record, exits as the error of
+//! that write ends a run, with `2`.
 //!
 //! A run started with `--carry-on` has a session of its own, with no
 //! terminal, which the worker makes as it starts. A worker that leads a
@@ -485,8 +486,8 @@ struct Cli {
     /// write each line the run writes after them as it comes, until the
     /// run is over: its final event is written, or its worker has gone.
     /// For a run that is over this changes nothing. A run that is over
-    /// with no final event did not end: it was killed, or could not write
-    /// its record to the end.
+    /// with no final event did not end: it was killed, its machine went down
+    /// while it ran, or it could not write its record to the end.
     // `main` refuses it without `--show-run`, as it does
     // `--change-set-name` without `--change-set`: clap drops a `requires`
     // where `--list-runs` is given, which conflicts with the required flag.
@@ -861,6 +862,7 @@ fn read_exit_code(error: &ReadError) -> i32 {
         ReadError::Paths(_)
         | ReadError::Records(_)
         | ReadError::Read { .. }
+        | ReadError::Sync { .. }
         | ReadError::EndedBeforePoint { .. }
         | ReadError::Cancel { .. }
         | ReadError::Json(_)

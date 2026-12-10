@@ -156,7 +156,7 @@ Each entry is what three lines of one record hold, newest run first:
 | `began` | The `at` of the record's first line. |
 | `started` | The payload of its second line, `RunStarted`. |
 | `ended` | The `at` of its last whole line, and under `ending` that line's payload, `RunEnded`. `null` where the last whole line is no final event: the run has not ended. |
-| `in_flight` | Whether the run is in flight: it has not ended, and its worker still holds the record. A run with no `ended` that is not in flight did not end: it was killed, or could not write its record to the end. |
+| `in_flight` | Whether the run is in flight: it has not ended, and its worker still holds the record. A run with no `ended` that is not in flight did not end: it was killed, its machine went down while it ran, or it could not write its record to the end. |
 | `unread` | Why the record does not read as a stream of this version, and `null` where it does. `began`, `started` and `ended` are then `null`. |
 
 A time is written as a line's `at` is, with three digits after the second. The listing has no version of its own: `lusid` embeds its worker, so the two are one build.

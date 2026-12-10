@@ -194,6 +194,30 @@ pub enum RecordError {
         source: io::Error,
     },
 
+    /// The directory cannot be synced to the disk once the run's record is
+    /// made in it, so the record's name would not be kept through a machine
+    /// that goes down: the disk went away, or the file system refuses a
+    /// sync. The run does not begin, and its file is taken away again.
+    #[error("the directory for the records of runs, {}, cannot be synced to the disk once this run's record is made in it: {source}", dir.display())]
+    SyncDir {
+        /// The records' directory.
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
+    /// The run's record cannot be synced to the disk once its final line
+    /// is written: the disk went away, or the file system refuses a sync.
+    /// The line may be in the record, and the record takes no later line,
+    /// as after a write that fails.
+    #[error("the record of this run, {}, cannot be synced to the disk: {source}", path.display())]
+    Sync {
+        /// The record's file.
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+
     /// A line was not written to the run's record, since a write to it
     /// failed before: the record ends where that write failed.
     #[error("the record of this run, {}, ended where a write to it failed, and takes no later line", path.display())]
@@ -247,6 +271,8 @@ impl Record {
     ///   name sorts after a record's, the run does not begin.
     /// - The run takes the lock on its record, and holds it until the
     ///   record is dropped: for a worker, until its process ends.
+    /// - The directory is synced once the record is made in it, so the
+    ///   record's name is on the disk before any line is written to it.
     /// - Then the oldest records of `kind` are dropped, so that `keep` of
     ///   them are left, this one among them, and beside them every older
     ///   one whose run is in flight: no run in flight loses its record.
@@ -328,6 +354,15 @@ impl Record {
                 source,
             });
         }
+        // The record's name is on the disk before its first line, so a
+        // machine that goes down mid-run leaves the record of that run.
+        if let Err(source) = dir.sync() {
+            let _ = dir.remove_record(&name);
+            return Err(RecordError::SyncDir {
+                dir: dir.path.clone(),
+                source,
+            });
+        }
         let file = File::from_std(file);
         info!(run = %name, record = %record.display(), "keeping the run's record");
 
@@ -390,6 +425,35 @@ impl Record {
                 source,
             }
         })
+    }
+
+    /// Write `line`, the run's final event, as [`Record::write_line`]
+    /// does, then sync the record to the disk, so a run that said how it
+    /// ended keeps that through a machine that goes down after. A sync
+    /// that fails ends the record as a write that fails does.
+    ///
+    /// No line before the final one is synced as it is written: a machine
+    /// that goes down mid-run can lose the last lines of the run in flight.
+    pub(crate) async fn write_final_line(&mut self, line: &[u8]) -> Result<(), RecordError> {
+        self.write_line(line).await?;
+        self.file.sync_all().await.map_err(|source| {
+            self.failed = true;
+            RecordError::Sync {
+                path: self.path.clone(),
+                source,
+            }
+        })
+    }
+
+    /// The record of a run, kept in `file` and named `path`, for a test to
+    /// write through to a file of its own.
+    #[cfg(test)]
+    pub(crate) fn in_file(path: PathBuf, file: std::os::fd::OwnedFd) -> Self {
+        Record {
+            path,
+            file: File::from_std(file.into()),
+            failed: false,
+        }
     }
 }
 
@@ -545,6 +609,12 @@ impl Held {
     pub(crate) fn open_record(&self, name: &RunName) -> io::Result<std::fs::File> {
         let flags = OFlag::O_RDONLY | OFlag::O_CLOEXEC;
         Ok(openat(self, record_name(name).as_str(), flags, Mode::empty())?.into())
+    }
+
+    /// Sync this directory to the disk, so the names made in it are kept
+    /// through a machine that goes down.
+    fn sync(&self) -> io::Result<()> {
+        self.dir.sync_all()
     }
 
     /// Remove the record of the run `name` from this directory.
@@ -1159,6 +1229,38 @@ mod tests {
             "{refusal:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// A pipe takes a write and refuses a sync (fsync(2), `EINVAL`), so it
+    /// stands in for a disk that refuses to keep what was written.
+    #[tokio::test]
+    async fn a_record_whose_final_line_cannot_be_synced_takes_no_later_line() {
+        let (mut reader, writer) = io::pipe().unwrap();
+        let path = PathBuf::from("record.jsonl");
+        let mut record = Record::in_file(path.clone(), writer.into());
+
+        let refusal = record.write_final_line(b"{\"seq\":0}\n").await.unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::Sync { path: named, source }
+                    if named == &path && source.raw_os_error() == Some(libc::EINVAL)
+            ),
+            "{refusal:?}"
+        );
+        let refusal = record.write_line(b"{\"seq\":1}\n").await.unwrap_err();
+        assert!(
+            matches!(&refusal, RecordError::Ended { path: named } if named == &path),
+            "{refusal:?}"
+        );
+
+        drop(record);
+        let mut written = String::new();
+        io::Read::read_to_string(&mut reader, &mut written).unwrap();
+        assert_eq!(
+            written, "{\"seq\":0}\n",
+            "the final line is written before the sync"
+        );
     }
 
     #[tokio::test]

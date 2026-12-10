@@ -1114,7 +1114,8 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
             ending,
         }),
         // The run succeeded, and nothing that reads its stdout or its
-        // record was told so: it ends as the write's own error ends a run.
+        // record was told so, or its record says so and could not be synced
+        // to the disk: it ends as the error of that write ends a run.
         (Ok(_), Err(error)) => Err(RunNotSucceeded {
             message: message_for_stream(&error, &redactor),
             ending: error_ending(&error, &root, &plan_id, read_plan_source, &redactor),
@@ -1128,8 +1129,9 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
 /// The worker exits with [`RunEnding::exit_code`] of `ending`, the code a
 /// reader of the run's record gives the final event, so one table gives a
 /// run's code to its worker and to every reader. A run that succeeded
-/// whose final event could not be written is one too: its `ending` is the
-/// one the error of that write makes, which no line holds.
+/// whose final event could not be written, or could not be synced to the
+/// disk in its record, is one too: its `ending` is the one the error of
+/// that write or sync makes, which no line holds.
 #[derive(Debug)]
 pub struct RunNotSucceeded {
     /// The message of the error the run ended on, as the stream holds
@@ -3316,12 +3318,19 @@ async fn emit_together(updates: Vec<AppUpdate>) -> Result<(), ApplyError> {
 /// `AsyncBufRead::lines()`, so buffering would make progress updates
 /// invisible to the reader even though the work completed long before.
 ///
+/// The record is synced to the disk once the final event is written to it
+/// ([`Record::write_final_line`]), so a run that said how it ended keeps
+/// that through a machine that goes down after.
+///
 /// A test's hold is waited at here, once the line of its event is written
 /// and under the stream's lock, so the held run writes no line after it.
 //
-// Note(cc): a record is not synced to the disk, so a machine that loses
-// power may lose a record's last lines. The trigger to sync is a record
-// that is read to see what a run did before its machine went down.
+// Note(cc): no line before the final event is synced as it is written, so
+// a machine that goes down mid-run may lose the last lines of the run in
+// flight. A lost `HandlersOwed` leaves a handler that was owed unfired by
+// the next apply, and a lost `HandlersSettled` has it fire again. The
+// trigger to sync each line is a record read to see what a run in flight
+// did before its machine went down.
 async fn write_next(stream: &mut Stream, update: AppUpdate) -> Result<(), ApplyError> {
     let sequenced = Sequenced::at(stream.next_seq, Timestamp::now(), update);
     let held_here = stream
@@ -3333,6 +3342,9 @@ async fn write_next(stream: &mut Stream, update: AppUpdate) -> Result<(), ApplyE
     stream.next_seq += 1;
 
     let recorded = match &mut stream.record {
+        Some(record) if matches!(sequenced.event, AppUpdate::RunEnded(_)) => {
+            record.write_final_line(&line).await
+        }
         Some(record) => record.write_line(&line).await,
         None => Ok(()),
     };
@@ -4953,5 +4965,56 @@ setup: (params, system) => []
         ] {
             assert_eq!(Again::of(previews, offline), again, "{previews} {offline}");
         }
+    }
+
+    /// A record is synced to the disk once its final event is written, and
+    /// at no line before. A pipe takes a write and refuses a sync, so a run
+    /// whose record is a pipe has each line before the final one written
+    /// with no error, and fails the sync of the final one, which is written.
+    #[tokio::test]
+    async fn a_record_is_synced_to_the_disk_once_its_final_event_is_written_and_at_no_line_before()
+    {
+        let (mut reader, writer) = std::io::pipe().unwrap();
+        let path = PathBuf::from("record.jsonl");
+        // A run that has named itself writes nothing more on stdout.
+        let mut stream = Stream {
+            next_seq: 0,
+            record: Some(Record::in_file(path.clone(), writer.into())),
+            carry_on: true,
+            stdout_over: true,
+            hold: None,
+        };
+
+        let before = [
+            AppUpdate::StreamVersion {
+                version: STREAM_VERSION,
+            },
+            AppUpdate::RunToldToStop { by: ToldBy::Signal },
+        ];
+        for update in before {
+            write_next(&mut stream, update).await.unwrap();
+        }
+        let ending = AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false });
+        let refusal = write_next(&mut stream, ending).await.unwrap_err();
+
+        assert!(
+            matches!(
+                &refusal,
+                ApplyError::Record(RecordError::Sync { path: named, source })
+                    if named == &path && source.raw_os_error() == Some(nix::libc::EINVAL)
+            ),
+            "{refusal:?}"
+        );
+        drop(stream);
+        let mut written = String::new();
+        std::io::Read::read_to_string(&mut reader, &mut written).unwrap();
+        let events: Vec<String> = written
+            .lines()
+            .map(|line| {
+                let line: serde_json::Value = serde_json::from_str(line).unwrap();
+                event_name(&serde_json::from_value(line["event"].clone()).unwrap())
+            })
+            .collect();
+        assert_eq!(events, ["StreamVersion", "RunToldToStop", "RunEnded"]);
     }
 }
