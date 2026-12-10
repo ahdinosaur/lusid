@@ -160,7 +160,9 @@
 //! turns out not to be needed stops nothing: the atom is as the plan wants
 //! it, nothing is done for it, and the epoch goes on. Its item's handlers
 //! fire for those of their approved atoms that did change, with the
-//! operations approved for them, and not at all where none did.
+//! operations approved for them, and not at all where none did. Nor does
+//! a predicted write of a file that leaves what the approved one does and
+//! replaces other bytes ([`Approved::difference`]).
 //!
 //! An atom the preview could not probe is as approved where it turns out
 //! not to change. Where it turns out to change, nothing has approved that

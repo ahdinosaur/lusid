@@ -22,6 +22,11 @@
 //! field: a file's bytes before and after among them. A secret's bytes are
 //! there by their length alone, so a secret that changed to another of its
 //! length since the preview is the same change.
+//!
+//! A prediction's change of a file is held to what it leaves, and not to
+//! what it replaces ([`leaves_alike`]): an earlier change of the run may
+//! have made or rewritten the file, as a package that ships the config a
+//! later item writes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -208,8 +213,9 @@ impl Approved {
     /// How `found`, the change an apply found for the atom of `key`,
     /// differs from what was approved for it. `None` where it is what was
     /// approved: the approved change, no change where none was approved or
-    /// the preview could not know, or no change where the approved change
-    /// was a prediction.
+    /// the preview could not know, or, where the approved change was a
+    /// prediction, no change or a change that [leaves](leaves_alike) what
+    /// the approved one does.
     ///
     /// A predicted change that is not needed leaves the atom as the plan
     /// wants it, and the run does nothing for it: an earlier change of the
@@ -233,6 +239,11 @@ impl Approved {
             (Answer::NoChange {} | Answer::Unknown { .. }, None) => None,
             (Answer::Change { .. }, None) if predicted => None,
             (Answer::Change { change, .. }, Some(found)) if written_alike(change, found) => None,
+            (Answer::Change { change, .. }, Some(found))
+                if predicted && leaves_alike(change, found) =>
+            {
+                None
+            }
             (Answer::NoChange {}, Some(_)) => Some(Difference::Change { predicted }),
             (Answer::Unknown { .. }, Some(_)) => Some(Difference::WasUnknown {}),
             (Answer::Change { .. }, None) => Some(Difference::NoChange {}),
@@ -280,6 +291,23 @@ impl Approved {
     }
 }
 
+/// Whether two changes leave the same thing, whatever each replaces. For a
+/// file's write that is the same path, source, bytes, mode, owner and
+/// `sudo`, with the bytes it replaces not compared. A change of any other type holds no
+/// such part, and is compared whole.
+///
+/// An apply holds a prediction to this: the preview read what the file
+/// held before the run's earlier changes, one of which may have written
+/// it. The cost is that a file something outside the run wrote after the
+/// preview, before the run began or in the middle of it, is overwritten
+/// with no stop.
+fn leaves_alike(approved: &ResourceChange, found: &ResourceChange) -> bool {
+    written_alike(
+        &approved.less_what_it_replaces(),
+        &found.less_what_it_replaces(),
+    )
+}
+
 /// Read off `tree` each item that has handlers, with their operations.
 fn read_handlers<'tree>(
     tree: &'tree PlanTree<Atom>,
@@ -294,5 +322,73 @@ fn read_handlers<'tree>(
         for child in children {
             read_handlers(child, declared);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use lusid_operation::operations::file::{FileMode, FileOwner, FilePath, FileSource, FileUser};
+    use lusid_resource::{
+        ResourceChangeTrait,
+        file::{Content, FileChange},
+    };
+
+    use super::*;
+
+    const PATH: &str = "/etc/conf";
+
+    fn key() -> AtomKey {
+        AtomKey::new("file", PATH)
+    }
+
+    /// A write of `after` to the file, as `user`'s and at the mode `0644`,
+    /// that replaces `before`.
+    fn write(before: Option<&str>, after: &str, user: &str) -> ResourceChange {
+        ResourceChange::File(FileChange::Write {
+            path: FilePath::new(PATH),
+            source: FileSource::Contents(after.as_bytes().to_vec()),
+            mode: Some(FileMode::new(0o644)),
+            owner: FileOwner {
+                user: Some(FileUser::new(user)),
+                group: None,
+            },
+            before: before.map(|bytes| Content::Bytes(bytes.as_bytes().to_vec())),
+            after: Content::Bytes(after.as_bytes().to_vec()),
+            sudo: false,
+        })
+    }
+
+    /// An approval whose one answer is `change` for the file, as a
+    /// prediction or not.
+    fn approved(change: ResourceChange, follows_a_change: bool) -> Approved {
+        let answer = AtomAnswer {
+            atom: key(),
+            paths: Vec::new(),
+            resource_type: "file".to_string(),
+            follows_a_change,
+            pulled_in: false,
+            answer: Answer::Change {
+                kind: change.kind(),
+                change,
+            },
+            left_offline: None,
+        };
+        Approved {
+            answers: BTreeMap::from([(key(), answer)]),
+            handlers: BTreeMap::new(),
+            removals: BTreeMap::new(),
+        }
+    }
+
+    #[test]
+    fn a_predicted_write_that_leaves_the_file_another_owner_s_is_another_change() {
+        let approved = approved(write(None, "mine", "root"), true);
+
+        let found = write(Some("package"), "mine", "www-data");
+
+        assert_eq!(
+            approved.difference(&key(), Some(&found)),
+            Some(Difference::OtherChange { predicted: true })
+        );
     }
 }

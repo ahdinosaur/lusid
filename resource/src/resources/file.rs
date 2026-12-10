@@ -755,6 +755,38 @@ pub enum FileChange {
     },
 }
 
+impl FileChange {
+    /// The change with what it replaces left out: a write with no `before`,
+    /// and any other change as it is, since it holds only what it leaves.
+    ///
+    /// Two writes that are equal so leave one file: the same path, bytes of
+    /// the same source, mode and owner, written under the same `sudo`. A
+    /// secret's bytes are there by their length alone
+    /// ([`Content::Redacted`]).
+    pub fn less_what_it_replaces(&self) -> Self {
+        match self.clone() {
+            FileChange::Write {
+                path,
+                source,
+                mode,
+                owner,
+                before: _,
+                after,
+                sudo,
+            } => FileChange::Write {
+                path,
+                source,
+                mode,
+                owner,
+                before: None,
+                after,
+                sudo,
+            },
+            other => other,
+        }
+    }
+}
+
 impl Display for FileChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

@@ -1382,6 +1382,22 @@ impl ResourceChange {
         }
     }
 
+    /// The change with what it replaces left out, for a type whose change
+    /// holds that: a file's write ([`FileChange::less_what_it_replaces`]).
+    /// A change of any other type as it is: each holds what it leaves
+    /// alone. The match names every type, so that a new one says which it
+    /// is.
+    pub fn less_what_it_replaces(&self) -> Self {
+        use ResourceChange::*;
+        match self {
+            File(change) => File(change.less_what_it_replaces()),
+            Apt(_) | AptRepo(_) | Aur(_) | Directory(_) | Flatpak(_) | FlatpakRemote(_)
+            | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => {
+                self.clone()
+            }
+        }
+    }
+
     /// Lower a change into the concrete operations that execute it, preserving any
     /// intra-change ordering (e.g. `apt update` before `apt install`).
     pub fn operations(self) -> Vec<CausalityTree<Operation>> {

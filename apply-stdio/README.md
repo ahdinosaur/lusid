@@ -580,7 +580,9 @@ Outline:
      there twice where it differs itself and fires such a handler.
    - `{"Change":{"predicted":...}}`: the atom would change, and no change
      was approved. `{"OtherChange":{"predicted":...}}`: it would change
-     another way than was approved.
+     another way than was approved. A predicted write of a file is
+     another change only where it would leave the file other than was
+     approved: what it replaces is not compared.
    - `{"NoChange":{}}`: the atom would not change, and a change was
      approved on an answer that was no prediction, so the machine or the
      plan has changed since the preview. It has no mark: a predicted change
@@ -730,7 +732,9 @@ since the one that was approved.
   compares, and where their `left_offline` is the same too, which such an
   apply does not compare: what is left of an atom makes no operation. Two
   entries of `handlers` are the same where the whole entry is. Two
-  removals are the same where their `change` is written the same.
+  removals are the same where their `change` is written the same. The
+  bytes a file's write replaces are compared here always: an apply alone
+  leaves them out, of a predicted write.
 - `follows_a_change`, `pulled_in`, `paths` and `selection` are not
   compared: they say how an answer was come by, and not what an apply
   would do. So two change sets of different digests may differ in nothing.

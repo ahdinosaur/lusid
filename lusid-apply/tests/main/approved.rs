@@ -533,9 +533,9 @@ fn an_apply_of_a_plan_that_gained_an_on_change_says_the_plan_was_edited() {
 /// A plan in which a command writes the file that a later item manages,
 /// as a package ships the config a later item writes, with no package: the
 /// command `package` writes `conf` under `target`, and the file `conf`,
-/// which requires it, is to hold the bytes of the project's `conf`. A
-/// preview finds no file, and predicts that it is added.
-fn package_then_config_plan(target: &Path) -> String {
+/// which requires it, is to hold the bytes of the project's `conf`, at the
+/// mode `mode`. A preview finds no file, and predicts that it is added.
+fn package_then_config_plan(target: &Path, mode: &str) -> String {
     let target = target.display();
     format!(
         r#"name: "scratch"
@@ -554,32 +554,64 @@ setup: (params, system) =>
       state: "sourced"
       source: "./conf"
       path: "{target}/conf"
+      mode: {mode}
     requires: ["package"]
 "#
     )
 }
 
-/// Nothing but the run touched the machine. The run's own command wrote
-/// the file, so the apply finds it would be modified where the preview
-/// predicted it added. The final event holds that difference and its
-/// mark, and the message claims no machine that moved.
-#[test]
-fn an_apply_stops_at_a_prediction_that_missed_and_says_its_own_earlier_change_may_be_why() {
+/// A scratch project whose `conf` holds `mine`, the source of the file
+/// `conf` under the target, and the key of that file's atom.
+fn project_with_a_conf() -> (Scratch, PathBuf, String) {
     let scratch = Scratch::new();
     let project = scratch.dir.path().join("project");
     fs::create_dir(&project).expect("create the project");
     fs::write(project.join("conf"), "mine\n").expect("write the plan's source");
+    let conf = format!("file:{}/conf", scratch.target().display());
+    (scratch, project, conf)
+}
+
+/// Nothing but the run touched the machine. The run's own command wrote
+/// the file, so the apply finds it would be modified where the preview
+/// predicted it added. The write leaves the file as approved, with the
+/// bytes, the mode and the owner the preview showed, so the run writes it
+/// and goes on.
+#[test]
+fn an_apply_writes_a_file_predicted_as_added_that_an_earlier_epoch_made_and_goes_on() {
+    let (scratch, _project, conf) = project_with_a_conf();
     let target = scratch.target();
-    let plan = package_then_config_plan(&target);
+    let plan = package_then_config_plan(&target, "0o640");
 
     let preview = scratch.preview(&plan);
     let approved = change_set(&preview);
-    let conf = format!("file:{}/conf", target.display());
     let predicted = answer(approved, &conf);
     assert_eq!(predicted["follows_a_change"], true, "{preview}");
     assert_eq!(predicted["answer"]["Change"]["kind"], "Added", "{preview}");
 
     let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    let written = fs::read_to_string(target.join("conf")).expect("read the file");
+    assert_eq!(written, "mine\n", "{run}");
+    let mode = fs::metadata(target.join("conf")).expect("stat the file");
+    assert_eq!(mode.permissions().mode() & 0o7777, 0o640, "{run}");
+}
+
+/// The run's own command wrote the file, and the plan's source changed
+/// after the preview, so the write would leave other bytes than were
+/// approved. The run stops there. The final event holds that difference
+/// and its mark, and the message claims no machine that moved.
+#[test]
+fn an_apply_stops_at_a_predicted_file_that_would_end_with_other_bytes_than_approved() {
+    let (scratch, project, conf) = project_with_a_conf();
+    let target = scratch.target();
+    let plan = package_then_config_plan(&target, "0o640");
+    let approved = scratch.keep(change_set(&scratch.preview(&plan)));
+    fs::write(project.join("conf"), "theirs\n").expect("change the plan's source");
+
+    let run = scratch.apply_held_to(&plan, &approved);
 
     assert_eq!(run.code, Some(3), "{run}");
     let error = failure(&run);
@@ -603,6 +635,87 @@ fn an_apply_stops_at_a_prediction_that_missed_and_says_its_own_earlier_change_ma
     // the file's epoch was run.
     let written = fs::read_to_string(target.join("conf")).expect("read the file");
     assert_eq!(written, "package\n", "{run}");
+}
+
+/// The run's own command wrote the file, and the plan's `mode` for it
+/// changed after the preview, so the write would leave the approved bytes
+/// at another mode than was approved. The run stops there.
+#[test]
+fn an_apply_stops_at_a_predicted_file_that_would_end_at_another_mode_than_approved() {
+    let (scratch, _project, conf) = project_with_a_conf();
+    let target = scratch.target();
+    let previewed = package_then_config_plan(&target, "0o640");
+    let approved = scratch.keep(change_set(&scratch.preview(&previewed)));
+    let plan = package_then_config_plan(&target, "0o600");
+
+    let run = scratch.apply_held_to(&plan, &approved);
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(error["resource_epoch"], 1, "{run}");
+    let differences = error["differences"].as_array().expect("differences");
+    let of_the_file =
+        json!({ "atom": conf, "difference": { "OtherChange": { "predicted": true } } });
+    assert!(differences.contains(&of_the_file), "{run}");
+    let written = fs::read_to_string(target.join("conf")).expect("read the file");
+    assert_eq!(written, "package\n", "{run}");
+}
+
+/// A plan of one file under `target`, which is to hold the bytes of the
+/// project's `conf`. Its epoch is the run's first, so a preview's answer
+/// for it is no prediction.
+fn one_sourced_file_plan(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "sourced"
+      source: "./conf"
+      path: "{target}/conf"
+"#
+    )
+}
+
+/// The file was edited after the preview, and the run had changed nothing
+/// when it probed it. The write would leave the bytes that were approved,
+/// and would replace others than the preview showed. The answer was no
+/// prediction, so it is held to both, and the run stops and leaves the
+/// edit.
+#[test]
+fn an_apply_stops_at_a_file_that_was_no_prediction_where_it_would_replace_other_bytes_than_approved()
+ {
+    let (scratch, _project, conf) = project_with_a_conf();
+    let target = scratch.target();
+    let plan = one_sourced_file_plan(&target);
+    fs::write(target.join("conf"), "old\n").expect("write the file the preview reads");
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    assert_eq!(
+        answer(approved, &conf)["follows_a_change"],
+        false,
+        "{preview}"
+    );
+    fs::write(target.join("conf"), "edited\n").expect("edit the file after the preview");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(error["resource_epoch"], 0, "{run}");
+    assert_eq!(
+        error["differences"],
+        json!([{ "atom": conf, "difference": { "OtherChange": { "predicted": false } } }]),
+        "{run}"
+    );
+    let written = fs::read_to_string(target.join("conf")).expect("read the file");
+    assert_eq!(written, "edited\n", "{run}");
 }
 
 /// The plan of the `lusid` binary's fixture `program_then_command_plan`,
