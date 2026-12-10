@@ -64,7 +64,7 @@ use lusid_plan::{
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
-    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError,
+    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError, Wrote,
 };
 use lusid_secrets::{LoadError, Redactor, Secret, Secrets};
 use lusid_store::Store;
@@ -100,8 +100,8 @@ pub use crate::run::DroppedMade;
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::set::{
-    Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, Set, SetError, SetName,
-    SetNameError, Sets, keep_until_let_go, starts_what_keeps_a_set,
+    Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, SecretsWrote, Set, SetError,
+    SetName, SetNameError, Sets, keep_until_let_go, say_secrets_wrote, starts_as_root_for_a_worker,
 };
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
@@ -1841,10 +1841,16 @@ async fn run(
     // rest of the run. The core has been handed the set by now, so a
     // removal under `sudo` counts among its privileged steps.
     let for_the_set_alone = as_root && !run.has_privileged_step();
+    // One thing more takes root of a worker that is not root, a preview
+    // too: what lusid wrote of a secret's file the plan stopped naming
+    // is in a file only root reads, and the removal's probe holds the
+    // secret's file against it.
+    let reads_as_root = !offline && sets.need_root() && !run.removals_of_secrets().is_empty();
+    let for_the_secrets_alone = reads_as_root && !as_root && !run.has_privileged_step();
     // The password the run holds for its later `sudo`s, where it was
     // asked for one, from here to the end of its effects.
     let mut held = None;
-    if !refused_by_its_set && (run.has_privileged_step() || as_root) {
+    if !refused_by_its_set && (run.has_privileged_step() || as_root || reads_as_root) {
         let took = match authenticate(&mut stops, epochs_count, again, redactor).await {
             // An apply whose set cannot be kept does not go on. Where the
             // set is all the run wanted root for, the refusal says so, by
@@ -1854,6 +1860,17 @@ async fn run(
                 if for_the_set_alone =>
             {
                 return Err(sets.not_kept_as_root(&set, error.to_string()).into());
+            }
+            // Nor does the plan say it where the read of what lusid wrote
+            // of a dropped secret's file is: the refusal names the file
+            // that holds it, and each secret's file.
+            Err(error @ (ApplyError::SudoNotStarted(_) | ApplyError::SudoNotGranted { .. }))
+                if for_the_secrets_alone =>
+            {
+                let keys = run.removals_of_secrets();
+                return Err(sets
+                    .secrets_not_read_as_root(&set, keys, error.to_string())
+                    .into());
             }
             // Nor does the plan say it where a removal is the run's one
             // step under `sudo`: the refusal names what was to be
@@ -1891,6 +1908,7 @@ async fn run(
         keeper: keeper.as_mut(),
         sets: &sets,
         set: &set,
+        offline,
     };
     let ending = drive(run, opening, driven, stops).await;
     // Whatever ended the run, its set takes a writer again before the
@@ -2603,11 +2621,15 @@ fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> 
 ///   held to the entries it is to remove the things of, and the other
 ///   sets as they are now that the run is their one writer
 ///   ([`Sets::read_again`]). A set that no longer holds one of those
-///   entries as read ends the run at once, as [`ApplyError::Set`].
+///   entries as read ends the run at once, as [`ApplyError::Set`]. The
+///   removal of a secret's file is probed against what lusid wrote of it,
+///   read from the file beside the set ([`held_against_secrets`]).
 /// - An epoch's entries are recorded in the run's set through its keeper,
-///   and are on disk before the next effect is done. A set that cannot be
-///   written ends the run at once, as [`ApplyError::Set`]: no operation
-///   starts that the set does not name.
+///   with what lusid wrote of each secret's file among them, which the
+///   driver made as it probed the atom and the core never held
+///   ([`SecretsWrote`]). They are on disk before the next effect is
+///   done. A set that cannot be written ends the run at once, as
+///   [`ApplyError::Set`]: no operation starts that the set does not name.
 ///
 /// A cancel is looked for through `stops` before an epoch's probes are
 /// made and before an operation is started, and is fed in place of each.
@@ -2633,7 +2655,12 @@ async fn drive(
         mut keeper,
         sets,
         set,
+        offline,
     } = driven;
+    // What lusid wrote of each secret's file this apply probed and has
+    // not recorded yet: made as the atom is probed, and handed to the
+    // set's keeper with the atom's entry. Nothing else holds it.
+    let mut secrets = SecretsWrote::default();
     let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
     loop {
         let effect = effects
@@ -2655,7 +2682,13 @@ async fn drive(
                     total = epochs_count,
                     "processing resource epoch"
                 );
-                for input in probe_together(probes, ctx).await? {
+                // A preview records nothing, so it makes no digest.
+                let records = keeper.is_some();
+                let (inputs, wrote) = probe_together(probes, ctx, records).await?;
+                for (key, wrote) in wrote {
+                    secrets.hold(key, wrote);
+                }
+                for input in inputs {
                     effects.extend(run.step(input));
                 }
             }
@@ -2669,7 +2702,9 @@ async fn drive(
                     removals = probes.len(),
                     "reading what is at each thing to remove"
                 );
-                for input in probe_together(probes, ctx).await? {
+                let probes = held_against_secrets(probes, sets, set, offline).await?;
+                let (inputs, _) = probe_together(probes, ctx, false).await?;
+                for input in inputs {
                     effects.extend(run.step(input));
                 }
             }
@@ -2762,7 +2797,13 @@ async fn drive(
                 let keeper = keeper
                     .as_mut()
                     .expect("the core records for an apply alone, which keeps its set");
-                keeper.record(entries).await?;
+                let mut of_these = SecretsWrote::default();
+                for entry in &entries {
+                    if let Some(wrote) = secrets.take(&entry.key) {
+                        of_these.hold(entry.key.clone(), wrote);
+                    }
+                }
+                keeper.record(entries, of_these).await?;
             }
 
             Effect::Forget { entries } => {
@@ -2791,6 +2832,47 @@ struct Driven<'a> {
     /// an apply makes of them once it is their writer.
     sets: &'a Sets,
     set: &'a SetName,
+    /// Whether the machine is not booted, where nothing runs under
+    /// `sudo`.
+    offline: bool,
+}
+
+/// The probes of a run's removals, each of a secret's file holding the
+/// file against what lusid wrote of it: the digest in the file beside the
+/// run's set that only the set's owner reads, which is read once, and
+/// only where a removal is of a secret's file. The core's own atom holds
+/// no digest, and neither does anything the run sends or writes.
+///
+/// A secret's file the set names with no digest beside it is probed as
+/// it is, and so left, with nothing of it read: nothing says that it is
+/// as lusid wrote it.
+async fn held_against_secrets(
+    mut probes: Vec<Probe>,
+    sets: &Sets,
+    set: &SetName,
+    offline: bool,
+) -> Result<Vec<Probe>, SetError> {
+    let keys: Vec<AtomKey> = probes
+        .iter()
+        .filter_map(|probe| probe.resource.undoes_a_secret())
+        .collect();
+    if keys.is_empty() {
+        return Ok(probes);
+    }
+    let wrote = sets.read_secrets_wrote(set, offline, &keys).await?;
+    for probe in &mut probes {
+        let Some(key) = probe.resource.undoes_a_secret() else {
+            continue;
+        };
+        match wrote.of(&key) {
+            Some(wrote) => probe.resource = probe.resource.clone().held_against(wrote.clone()),
+            None => warn!(
+                %key,
+                "the set names a secret's file, and the file beside it holds nothing of what lusid wrote there: the file is left"
+            ),
+        }
+    }
+    Ok(probes)
 }
 
 /// Make the probes of one epoch together, and return what to feed the
@@ -2809,7 +2891,17 @@ struct Driven<'a> {
 /// One failure is an answer, fed back with the rest: that of a probe the
 /// core marked [`Probe::may_be_unknown`], where the atom's type says the
 /// atom cannot be probed yet. The core makes the atom unknown.
-async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Input<F>>, ApplyError> {
+///
+/// Where the run `records`, each atom that writes a secret's file gives
+/// what lusid wrote of it beside its answer, by the file's key
+/// ([`Resource::wrote_of_a_secret`]): the plaintext is at hand here and
+/// in no state, and the digest goes to the set's keeper alone. An atom
+/// whose digest cannot be made has failed its probe.
+async fn probe_together<F>(
+    probes: Vec<Probe>,
+    ctx: &Context,
+    records: bool,
+) -> Result<(Vec<Input<F>>, Vec<(AtomKey, Wrote)>), ApplyError> {
     /// Why a probe gave no answer.
     enum NoAnswer {
         /// Its start event could not be written.
@@ -2835,30 +2927,45 @@ async fn probe_together<F>(probes: Vec<Probe>, ctx: &Context) -> Result<Vec<Inpu
             if let Some(started) = started {
                 emit(started).await.map_err(NoAnswer::Unsent)?;
             }
+            let failed = |error| NoAnswer::Failed { atom, error };
             match resource.state(&mut ctx).await {
-                Ok(state) => Ok((atom, Ok(state))),
+                Ok(state) if records => {
+                    let wrote = resource.wrote_of_a_secret(&ctx).await.map_err(failed)?;
+                    Ok((atom, Ok(state), wrote))
+                }
+                Ok(state) => Ok((atom, Ok(state), None)),
                 Err(error) if may_be_unknown && error.cannot_probe_yet() => {
                     debug!(
                         %resource,
                         %error,
                         "an atom cannot be probed until what it requires is applied"
                     );
-                    Ok((atom, Err(error)))
+                    Ok((atom, Err(error), None))
                 }
-                Err(error) => Err(NoAnswer::Failed { atom, error }),
+                Err(error) => Err(failed(error)),
             }
         }
     });
     let ended = futures_util::future::join_all(probing).await;
     match ended.into_iter().collect::<Result<Vec<_>, NoAnswer>>() {
-        Ok(probed) => Ok(probed
-            .into_iter()
-            .map(|(atom, found)| Input::Probed { atom, found })
-            .collect()),
-        Err(NoAnswer::Failed { atom, error }) => Ok(vec![Input::Probed {
-            atom,
-            found: Err(error),
-        }]),
+        Ok(probed) => {
+            let mut wrote = Vec::new();
+            let inputs: Vec<Input<F>> = probed
+                .into_iter()
+                .map(|(atom, found, of_a_secret)| {
+                    wrote.extend(of_a_secret);
+                    Input::Probed { atom, found }
+                })
+                .collect();
+            Ok((inputs, wrote))
+        }
+        Err(NoAnswer::Failed { atom, error }) => Ok((
+            vec![Input::Probed {
+                atom,
+                found: Err(error),
+            }],
+            Vec::new(),
+        )),
         Err(NoAnswer::Unsent(error)) => Err(error),
     }
 }

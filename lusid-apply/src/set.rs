@@ -46,6 +46,15 @@
 //! run as its own would: read as a set that holds nothing, it would let a
 //! removal delete what it holds.
 //!
+//! A set says of a file of a secret's content only that it is one, and
+//! every user of the machine reads the set. What lusid wrote of each such
+//! file, the digest of its bytes, is in a file beside the set,
+//! `<name>.secrets` ([`SecretsWrote`]), which is the set's owner's and
+//! which nobody else reads: a guess at a secret can be checked against
+//! its digest. The set's writer writes it with the set, and a removal
+//! reads it ([`Sets::secrets_wrote`]), a worker that is not root by a
+//! start of itself under `sudo` ([`say_secrets_wrote`]).
+//!
 //! A worker that is not root reads the machine's set itself, and keeps it
 //! as root: it starts its own binary under `sudo`
 //! ([`Sets::keep_as_root`]), and that start is the writer, for as long as
@@ -56,7 +65,7 @@
 //! is.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{File, TryLockError},
     future::Future,
@@ -100,10 +109,11 @@ pub const SETS_DIR: &str = "/var/lib/lusid/sets";
 ///
 /// A set of an earlier one says nothing another way, so it is read as it
 /// is, and written as this version by the apply that reads it: one of
-/// version 1 held no entries, and an entry of version 2 held nothing of
-/// what lusid wrote ([`Entry::wrote`]), which reads as an entry of this
-/// version that holds none.
-pub const SET_VERSION: u32 = 3;
+/// version 1 held no entries, an entry of version 2 held nothing of
+/// what lusid wrote ([`Entry::wrote`]), and neither did the entry of a
+/// file of a secret's content of version 3. Each reads as an entry of
+/// this version that holds none.
+pub const SET_VERSION: u32 = 4;
 
 /// The first version of a set.
 const FIRST_VERSION: u32 = 1;
@@ -115,6 +125,15 @@ const SET_SUFFIX: &str = ".json";
 /// What the name of the file a set is written whole into ends in, before
 /// it is renamed over the set.
 const NEW_SUFFIX: &str = ".json.new";
+
+/// What the name of the file beside a set ends in that holds what lusid
+/// wrote of each secret's file. It ends as no set does, so no run lists
+/// it as one.
+const SECRETS_SUFFIX: &str = ".secrets";
+
+/// What the name of the file that one is written whole into ends in,
+/// before it is renamed over it.
+const NEW_SECRETS_SUFFIX: &str = ".secrets.new";
 
 /// The name of a managed set, held to the rule on a plan item's `id`
 /// ([`ItemId`]): the letters `a` to `z`, digits and `-`, one or more, the
@@ -219,11 +238,13 @@ pub struct Entry {
 
     /// What the apply that applied the atom last leaves written of the
     /// thing, where its type says ([`Wrote`]): a file's bytes by their
-    /// digest, or that it is a link. A removal deletes a file only where
-    /// it is this still. `None` for a thing of another type, for an entry
-    /// written before version 3, and for a file of a secret's content: a
-    /// set holds no digest of a secret, since every user of the machine
-    /// reads it. A file whose entry holds none is never deleted.
+    /// digest, that it is a link, or that it is a secret's bytes. A
+    /// removal deletes a file only where it is this still. A set holds
+    /// no digest of a secret, since every user of the machine reads it:
+    /// that one is in the file beside the set ([`SecretsWrote`]). `None`
+    /// for a thing of another type, for an entry written before version
+    /// 3, and for a file of a secret's content written before version 4.
+    /// A file whose entry holds none is never deleted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<Wrote>,
 }
@@ -299,6 +320,57 @@ impl Set {
             plan: plan.to_owned(),
         })
     }
+}
+
+/// What lusid wrote of each secret's file of one set, by the file's key:
+/// the digest and the count of its bytes, as a [`Wrote::Bytes`]. A
+/// removal holds a dropped secret's file against it, and deletes the file
+/// only where it is that still.
+///
+/// A guess at a secret can be checked against its digest, so this is
+/// held in a file beside the set that is the set's owner's and that
+/// nobody else reads, `<name>.secrets`, as
+/// `{"version":4,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
+/// It is never part of a set, an event, a change set or a record, and
+/// shows nothing of what it holds where it is printed.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretsWrote(BTreeMap<AtomKey, Wrote>);
+
+impl fmt::Debug for SecretsWrote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SecretsWrote({} held)", self.0.len())
+    }
+}
+
+impl SecretsWrote {
+    /// What lusid wrote of the secret's file `key`, where this holds it.
+    pub fn of(&self, key: &AtomKey) -> Option<&Wrote> {
+        self.0.get(key)
+    }
+
+    /// Hold `wrote` as what lusid wrote of the secret's file `key`.
+    pub fn hold(&mut self, key: AtomKey, wrote: Wrote) {
+        self.0.insert(key, wrote);
+    }
+
+    /// Take out what this holds of the secret's file `key`.
+    pub fn take(&mut self, key: &AtomKey) -> Option<Wrote> {
+        self.0.remove(key)
+    }
+}
+
+/// What the file beside a set holds, as the file says it.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SecretsFile {
+    /// The version of the set the file lies beside, [`SET_VERSION`].
+    version: u32,
+
+    /// The name of that set.
+    name: String,
+
+    wrote: SecretsWrote,
 }
 
 /// The keys the other sets of a machine hold, and for each the names of
@@ -584,6 +656,59 @@ pub enum SetError {
         source: io::Error,
     },
 
+    /// The file beside a set that holds what lusid wrote of each secret's
+    /// file is refused, for what `source` says, which names the file. It
+    /// is held to what a set is held to, and to one thing more
+    /// ([`SetError::SecretsNotKept`]). A removal of a secret's file reads
+    /// it. Mend it, or move it away: each secret's file the set names is
+    /// then left on the machine when its item is dropped.
+    #[error(
+        "the file beside a set that holds what lusid wrote of each secret's file is read as a set is, and is refused: {source}"
+    )]
+    Secrets {
+        /// Why the file is refused.
+        #[source]
+        source: Box<SetError>,
+    },
+
+    /// The file beside a set that holds what lusid wrote of each secret's
+    /// file is another user's, or one that another user can read or
+    /// write: a guess at a secret can be checked against what it holds.
+    /// Give it to `wanted` with mode `0600`.
+    #[error(
+        "{} is not a file that uid {wanted} alone can read and write: its owner is uid {owner} and its mode is {mode:o}", path.display()
+    )]
+    SecretsNotKept {
+        /// The file.
+        path: PathBuf,
+        /// The user it has to be.
+        wanted: u32,
+        /// The user that owns it.
+        owner: u32,
+        /// Its permission bits.
+        mode: u32,
+    },
+
+    /// The file that holds what lusid wrote of each secret's file is
+    /// root's alone to read, and this worker, which is not root, could
+    /// not read it as root: `why` is what `sudo`, or the start of this
+    /// worker it ran, said. `keys` are the secrets' files the run was to
+    /// remove, or as a preview to read, each of which is held against
+    /// what that file says. Nothing was probed, removed or changed.
+    #[error(
+        "{} is root's alone to read, and this worker (uid {uid}) did not come to read it as root under sudo, which the removal of a secret's file the description stopped naming needs ({}): {why}", path.display(), keys.iter().map(AtomKey::to_string).collect::<Vec<_>>().join(", ")
+    )]
+    SecretsNotReadAsRoot {
+        /// The file.
+        path: PathBuf,
+        /// The user this worker runs as.
+        uid: u32,
+        /// The secrets' files that were to be removed.
+        keys: Vec<AtomKey>,
+        /// What `sudo`, or the start it ran, said.
+        why: String,
+    },
+
     /// The set under its writer's lock does not hold an entry as the run
     /// read it before it took the lock: another run wrote the set
     /// between the two. None of the entries named with it was forgotten,
@@ -630,6 +755,77 @@ impl Sets {
 
     fn set_path(&self, name: &SetName) -> PathBuf {
         self.dir.join(format!("{name}{SET_SUFFIX}"))
+    }
+
+    fn secrets_path(&self, name: &SetName) -> PathBuf {
+        self.dir.join(format!("{name}{SECRETS_SUFFIX}"))
+    }
+
+    /// Read what lusid wrote of each secret's file of the set `name`,
+    /// from the file beside the set, as its owner. None where there is
+    /// no sets' directory, or no such file in it. Nothing is made.
+    ///
+    /// This holds no lock, as [`Sets::others`] holds none: the file is
+    /// written whole and renamed into place.
+    pub fn secrets_wrote(&self, name: &SetName) -> Result<SecretsWrote, SetError> {
+        match self.open()? {
+            Some(dir) => self.read_secrets_in(&dir, name),
+            None => Ok(SecretsWrote::default()),
+        }
+    }
+
+    /// [`Sets::secrets_wrote`], for whoever the worker is. One that may
+    /// not read the machine's own file starts its own binary under
+    /// `sudo` ([`Command::sudo`]) as what says it
+    /// ([`say_secrets_wrote`]), and reads the one line that start
+    /// writes down a pipe of their own. On a machine that is not booted
+    /// nothing runs under `sudo`, `offline`, and the worker reads as
+    /// itself, or is refused by the file's name.
+    ///
+    /// `keys` are the secrets' files the run holds against what this
+    /// gives, for the refusal to name.
+    pub async fn read_secrets_wrote(
+        &self,
+        name: &SetName,
+        offline: bool,
+        keys: &[AtomKey],
+    ) -> Result<SecretsWrote, SetError> {
+        if offline || !self.need_root() {
+            return self.secrets_wrote(name);
+        }
+        let not_read = |why: String| self.secrets_not_read_as_root(name, keys, why);
+        let mut says = Command::new(crate::askpass::helper(std::process::id()));
+        says.arg(SECRETS_OF).arg(name.as_str());
+        let said = says
+            .sudo()
+            .run()
+            .await
+            .map_err(|error| not_read(error.to_string()))?;
+        // Not the parser's own words, which can quote what was said.
+        serde_json::from_slice(&said).map_err(|error| {
+            not_read(format!(
+                "what it said is no answer, at column {}",
+                error.column()
+            ))
+        })
+    }
+
+    /// What a worker that is not root says where it was not granted root
+    /// to read what lusid wrote of the secrets' files `keys` of the set
+    /// `name`: `why` is what `sudo` said, or the run's own words for how
+    /// its `sudo` ended.
+    pub fn secrets_not_read_as_root(
+        &self,
+        name: &SetName,
+        keys: &[AtomKey],
+        why: String,
+    ) -> SetError {
+        SetError::SecretsNotReadAsRoot {
+            path: self.secrets_path(name),
+            uid: nix::unistd::geteuid().as_raw(),
+            keys: keys.to_vec(),
+            why,
+        }
     }
 
     /// Read the set `name`, as a run that writes none does. `None` where
@@ -792,9 +988,12 @@ impl Sets {
             Some(found) => (Some(found.plan), found.entries),
             None => (None, Vec::new()),
         };
+        let secrets = self.read_secrets_in(&dir, name)?;
         let kept = Kept {
             dir,
             path,
+            secrets_path: self.secrets_path(name),
+            secrets,
             name: name.clone(),
             set: Set {
                 version: SET_VERSION,
@@ -994,6 +1193,81 @@ impl Sets {
         file.read_to_string(&mut text).map_err(unread)?;
         read_set(&text, name, &path).map(Some)
     }
+
+    /// Read what lusid wrote of each secret's file of the set `name`
+    /// through `dir`, the directory as it was opened and checked. None
+    /// where no such file is there. The file is held to the three things
+    /// a set's is, and to a fourth: nobody but its owner reads it. Each
+    /// refusal names the file ([`SetError::Secrets`]).
+    fn read_secrets_in(&self, dir: &File, name: &SetName) -> Result<SecretsWrote, SetError> {
+        let path = self.secrets_path(name);
+        let refused = |source: SetError| SetError::Secrets {
+            source: Box::new(source),
+        };
+        let unread = |source: io::Error| {
+            refused(SetError::Read {
+                path: path.clone(),
+                source,
+            })
+        };
+        // Not the parser's own words, which can quote what the file
+        // holds: where it reads no further is enough to mend it by.
+        let not_read = |error: serde_json::Error| {
+            unread(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "it does not read as what lusid wrote of a set's secrets, at line {} column {}",
+                    error.line(),
+                    error.column()
+                ),
+            ))
+        };
+        // No wait on a FIFO, which is refused below as no real file.
+        let flags = OFlag::O_RDONLY | OFlag::O_NOFOLLOW | OFlag::O_NONBLOCK | OFlag::O_CLOEXEC;
+        let file_name = format!("{name}{SECRETS_SUFFIX}");
+        let mut file: File = match openat(dir, file_name.as_str(), flags, Mode::empty()) {
+            Ok(file) => file.into(),
+            Err(Errno::ENOENT) => return Ok(SecretsWrote::default()),
+            Err(Errno::ELOOP) => return Err(refused(SetError::NotReal { path })),
+            Err(error) => return Err(unread(error.into())),
+        };
+        let found = file.metadata().map_err(unread)?;
+        if !found.is_file() {
+            return Err(refused(SetError::NotReal { path }));
+        }
+        let (wanted, mode) = (self.owner.uid(), found.mode() & 0o7777);
+        if found.uid() != wanted || mode & 0o077 != 0 {
+            return Err(SetError::SecretsNotKept {
+                path,
+                wanted,
+                owner: found.uid(),
+                mode,
+            });
+        }
+        let mut text = String::new();
+        file.read_to_string(&mut text).map_err(unread)?;
+        let SecretsFile {
+            version,
+            name: says,
+            wrote,
+        } = serde_json::from_str(&text).map_err(not_read)?;
+        // No set before version 4 had this file, and one that says an
+        // earlier version of a set says nothing another way.
+        if !(FIRST_VERSION..=SET_VERSION).contains(&version) {
+            return Err(refused(SetError::OtherVersion {
+                path,
+                found: version.into(),
+            }));
+        }
+        if says != name.as_str() {
+            return Err(refused(SetError::OtherName {
+                path,
+                says,
+                asked: name.clone(),
+            }));
+        }
+        Ok(wrote)
+    }
 }
 
 /// Read `text`, what the file at `path` holds, as the set `asked`: the
@@ -1039,10 +1313,18 @@ pub struct Kept {
     /// Where the set is, for a message alone.
     path: PathBuf,
 
+    /// Where the file beside the set is that holds what lusid wrote of
+    /// each secret's file, for a message alone.
+    secrets_path: PathBuf,
+
     name: SetName,
 
     /// What the set holds, as its last write left it.
     set: Set,
+
+    /// What lusid wrote of each secret's file the set names, as the last
+    /// write of the file beside the set left it.
+    secrets: SecretsWrote,
 }
 
 impl Kept {
@@ -1063,39 +1345,93 @@ impl Kept {
         text.push('\n');
         let new = format!("{}{NEW_SUFFIX}", self.name);
         let set = format!("{}{SET_SUFFIX}", self.name);
-        // One a killed writer left is no part of any set.
-        match unlinkat(&self.dir, new.as_str(), UnlinkatFlags::NoRemoveDir) {
+        self.write_whole(&text, &new, &set, 0o644)
+            .map_err(unwritten)
+    }
+
+    /// Write the file beside the set whole, as the set is written, for
+    /// its owner alone to read and write. Where it holds nothing, no
+    /// file is left there: a set that names no secret's file has nothing
+    /// beside it.
+    fn write_secrets(&self) -> Result<(), SetError> {
+        let unwritten = |source: io::Error| SetError::Secrets {
+            source: Box::new(SetError::Write {
+                path: self.secrets_path.clone(),
+                source,
+            }),
+        };
+        let new = format!("{}{NEW_SECRETS_SUFFIX}", self.name);
+        let secrets = format!("{}{SECRETS_SUFFIX}", self.name);
+        if self.secrets == SecretsWrote::default() {
+            return match unlinkat(&self.dir, secrets.as_str(), UnlinkatFlags::NoRemoveDir) {
+                Ok(()) | Err(Errno::ENOENT) => Ok(()),
+                Err(error) => Err(unwritten(error.into())),
+            };
+        }
+        let file = SecretsFile {
+            version: SET_VERSION,
+            name: self.name.to_string(),
+            wrote: self.secrets.clone(),
+        };
+        let mut text = serde_json::to_string(&file).map_err(|error| unwritten(error.into()))?;
+        text.push('\n');
+        self.write_whole(&text, &new, &secrets, 0o600)
+            .map_err(unwritten)
+    }
+
+    /// Write `text` into the new file `new` of the sets' directory, at
+    /// `mode` from its first byte, whatever the umask, and rename it
+    /// over `over`.
+    fn write_whole(&self, text: &str, new: &str, over: &str, mode: u32) -> io::Result<()> {
+        // One a killed writer left is no part of anything.
+        match unlinkat(&self.dir, new, UnlinkatFlags::NoRemoveDir) {
             Ok(()) | Err(Errno::ENOENT) => {}
-            Err(error) => return Err(unwritten(error.into())),
+            Err(error) => return Err(error.into()),
         }
         let flags = OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC;
-        let mut file: File = openat(
-            &self.dir,
-            new.as_str(),
-            flags,
-            Mode::from_bits_truncate(0o644),
-        )
-        .map_err(|error| unwritten(error.into()))?
-        .into();
-        // Whatever the umask took from the mode it was made with.
-        file.set_permissions(std::fs::Permissions::from_mode(0o644))
-            .and_then(|()| file.write_all(text.as_bytes()))
-            .and_then(|()| file.sync_all())
-            .map_err(unwritten)?;
-        renameat(&self.dir, new.as_str(), &self.dir, set.as_str())
-            .map_err(|error| unwritten(error.into()))
+        // Made for its owner alone, so that nobody else reads it before
+        // its mode is set.
+        let mut file: File = openat(&self.dir, new, flags, Mode::from_bits_truncate(0o600))?.into();
+        file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        renameat(&self.dir, new, &self.dir, over)?;
+        Ok(())
     }
 
     /// Record `entries` in the set ([`Set::record`]) and write it. They
     /// are on disk once this returns.
-    pub fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+    ///
+    /// `secrets` holds what lusid wrote of each of them that is a
+    /// secret's file ([`Wrote::Secret`]), and goes into the file beside
+    /// the set, which is written first: at no instant does the set name
+    /// a secret's file of this apply with the digest of an earlier one
+    /// beside it. An entry that is recorded with none there has none
+    /// kept, so its file is left when it is dropped.
+    pub fn record(
+        &mut self,
+        entries: Vec<Entry>,
+        mut secrets: SecretsWrote,
+    ) -> Result<(), SetError> {
+        let mut kept = self.secrets.clone();
+        for entry in &entries {
+            let wrote = secrets
+                .take(&entry.key)
+                .filter(|_| entry.wrote == Some(Wrote::Secret));
+            match wrote {
+                Some(wrote) => kept.hold(entry.key.clone(), wrote),
+                None => drop(kept.take(&entry.key)),
+            }
+        }
+        self.keep_secrets(kept)?;
         self.set.record(entries);
         self.write()
     }
 
     /// Forget `entries` ([`Set::forget`]) and write the set: all of them,
     /// or none where the set does not hold each as named, which is
-    /// refused. The set is on disk without them once this returns.
+    /// refused. The set is on disk without them once this returns, and
+    /// then the file beside it without what lusid wrote of each.
     pub fn forget(&mut self, entries: &[Entry]) -> Result<(), SetError> {
         self.set
             .forget(entries)
@@ -1103,18 +1439,40 @@ impl Kept {
                 path: self.path.clone(),
                 key,
             })?;
-        self.write()
+        self.write()?;
+        let mut kept = self.secrets.clone();
+        for entry in entries {
+            kept.take(&entry.key);
+        }
+        self.keep_secrets(kept)
+    }
+
+    /// Hold `secrets` as what lusid wrote of each secret's file, and
+    /// write the file beside the set where that differs from what it
+    /// holds.
+    fn keep_secrets(&mut self, secrets: SecretsWrote) -> Result<(), SetError> {
+        if secrets == self.secrets {
+            return Ok(());
+        }
+        self.secrets = secrets;
+        self.write_secrets()
     }
 }
 
 /// What a worker that is not root asks of the start that keeps its set,
-/// as one line of JSON down that start's stdin: `{"record":[...]}`, the
-/// entries of an epoch to record, or `{"forget":[...]}`, entries to
-/// forget, each whole as the worker read it.
+/// as one line of JSON down that start's stdin:
+/// `{"record":{"entries":[...],"secrets":{...}}}`, the entries of an epoch
+/// to record with what lusid wrote of each secret's file among them, or
+/// `{"forget":[...]}`, entries to forget, each whole as the worker read
+/// it. The line goes down a pipe of the two alone, and is logged nowhere.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Asked {
-    Record(Vec<Entry>),
+    Record {
+        entries: Vec<Entry>,
+        #[serde(default)]
+        secrets: SecretsWrote,
+    },
     Forget(Vec<Entry>),
 }
 
@@ -1143,12 +1501,20 @@ enum Answer {
 fn answer_line(kept: &mut Kept, line: &str) -> Answer {
     let asked: Asked = match serde_json::from_str(line) {
         Ok(asked) => asked,
-        Err(error) => return Answer::NotDone(format!("the line asks for nothing: {error}")),
+        // Not the parser's own words, which can quote the line, and a
+        // line may hold what lusid wrote of a secret.
+        Err(error) => {
+            return Answer::NotDone(format!(
+                "the line asks for nothing: it reads no further than column {}",
+                error.column()
+            ));
+        }
     };
     let done = match asked {
-        Asked::Record(entries) => {
+        Asked::Record { entries, secrets } => {
             let count = entries.len();
-            kept.record(entries).map(|()| Answer::Recorded(count))
+            kept.record(entries, secrets)
+                .map(|()| Answer::Recorded(count))
         }
         Asked::Forget(entries) => kept
             .forget(&entries)
@@ -1161,13 +1527,46 @@ fn answer_line(kept: &mut Kept, line: &str) -> Answer {
 /// worker that is not root, with the set's name.
 const KEEP_SET: &str = "--keep-set";
 
+/// The argument that starts the worker's binary as what says what lusid
+/// wrote of each secret's file of a set, for a worker that is not root,
+/// with the set's name.
+const SECRETS_OF: &str = "--secrets-of";
+
 /// Whether `args`, the arguments after the program's name, start the
-/// worker's binary as what keeps a set ([`keep_until_let_go`]). `main`
-/// asks before it asks whether `sudo` started it as its helper: this
-/// start is under `sudo` too, which hands it the helper's mark where the
-/// machine's sudoers keeps the environment.
-pub fn starts_what_keeps_a_set(args: &[std::ffi::OsString]) -> bool {
-    args.first().is_some_and(|first| first == KEEP_SET)
+/// worker's binary as what keeps a set ([`keep_until_let_go`]) or as what
+/// says a set's secrets ([`say_secrets_wrote`]), for a worker that is not
+/// root. `main` asks before it asks whether `sudo` started it as its
+/// helper: each such start is under `sudo` too, which hands it the
+/// helper's mark where the machine's sudoers keeps the environment.
+pub fn starts_as_root_for_a_worker(args: &[std::ffi::OsString]) -> bool {
+    args.first()
+        .is_some_and(|first| first == KEEP_SET || first == SECRETS_OF)
+}
+
+/// Say what lusid wrote of each secret's file of the machine's set
+/// `name`, as [`Sets::secrets_wrote`] reads it: one line of JSON on
+/// stdout, an object that holds each by its key. Returns the code the
+/// worker exits with: `0`, or `2`, with nothing on stdout and the
+/// refusal as one line on stderr, where the file could not be read.
+///
+/// This is what a worker that is not root starts as root
+/// ([`Sets::read_secrets_wrote`]), which reads the line down a pipe of
+/// the two alone. One that is not root itself cannot read the file.
+pub fn say_secrets_wrote(name: &SetName) -> i32 {
+    match Sets::of_the_machine().secrets_wrote(name) {
+        Ok(wrote) => {
+            let line = serde_json::to_string(&wrote).expect("what lusid wrote is written as JSON");
+            let mut stdout = io::stdout().lock();
+            // Where nobody takes the line the worker has gone.
+            let _ = writeln!(stdout, "{line}").and_then(|()| stdout.flush());
+            0
+        }
+        Err(error) => {
+            // A stderr that has gone changes no exit.
+            let _ = writeln!(io::stderr().lock(), "lusid-apply: {error}");
+            2
+        }
+    }
 }
 
 /// The argument that gives such a start the name of the plan file that
@@ -1258,12 +1657,16 @@ impl KeptAsRoot {
         let _ = status.await;
     }
 
-    /// Record `entries` as [`Kept::record`] does, by the start that keeps
-    /// the set: one line down its stdin, and its answer back once the set
-    /// is on disk.
-    pub async fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+    /// Record `entries` as [`Kept::record`] does, with `secrets`, by the
+    /// start that keeps the set: one line down its stdin, and its answer
+    /// back once the set is on disk.
+    pub async fn record(
+        &mut self,
+        entries: Vec<Entry>,
+        secrets: SecretsWrote,
+    ) -> Result<(), SetError> {
         let count = entries.len();
-        self.ask(Asked::Record(entries), Answer::Recorded(count))
+        self.ask(Asked::Record { entries, secrets }, Answer::Recorded(count))
             .await
     }
 
@@ -1315,11 +1718,17 @@ pub enum Keeper {
 }
 
 impl Keeper {
-    /// Record `entries` in the set: they are on disk once this returns.
-    pub async fn record(&mut self, entries: Vec<Entry>) -> Result<(), SetError> {
+    /// Record `entries` in the set, and `secrets`, what lusid wrote of
+    /// each secret's file among them, in the file beside it
+    /// ([`Kept::record`]): they are on disk once this returns.
+    pub async fn record(
+        &mut self,
+        entries: Vec<Entry>,
+        secrets: SecretsWrote,
+    ) -> Result<(), SetError> {
         match self {
-            Keeper::Itself(kept) => kept.record(entries),
-            Keeper::AsRoot(kept) => kept.record(entries).await,
+            Keeper::Itself(kept) => kept.record(entries, secrets),
+            Keeper::AsRoot(kept) => kept.record(entries, secrets).await,
         }
     }
 
@@ -1429,15 +1838,19 @@ mod tests {
             entry("file:/b", "b", found),
             entry("file:/c", "c", made),
         ];
-        kept.record(first.clone()).expect("record the entries");
+        kept.record(first.clone(), SecretsWrote::default())
+            .expect("record the entries");
         drop(kept);
 
         let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
         assert_eq!(kept.set().entries, first);
-        kept.record(vec![
-            entry("file:/d", "d", made),
-            entry("file:/a", "moved/a", found),
-        ])
+        kept.record(
+            vec![
+                entry("file:/d", "d", made),
+                entry("file:/a", "moved/a", found),
+            ],
+            SecretsWrote::default(),
+        )
         .expect("record the entries");
 
         let read = sets.read(&name("web")).expect("read the set");
@@ -1463,10 +1876,10 @@ mod tests {
         let before = read(r#"{"version":1,"name":"web","plan":"web.lusid"}"#).expect("a set");
         assert_eq!(before.entries, []);
 
-        let later = read(r#"{"version":4,"name":"web","plan":"web.lusid","entries":[]}"#);
+        let later = read(r#"{"version":5,"name":"web","plan":"web.lusid","entries":[]}"#);
         let refused = later.expect_err("refused");
         assert!(
-            matches!(refused, SetError::OtherVersion { found: 4, .. }),
+            matches!(refused, SetError::OtherVersion { found: 5, .. }),
             "{refused:?}"
         );
         assert!(read(r#"{"version":0,"name":"web","plan":"web.lusid"}"#).is_err());
@@ -1497,14 +1910,188 @@ mod tests {
             format!("{made}}}")
         );
 
-        assert_eq!(SET_VERSION, 3);
+        assert_eq!(SET_VERSION, 4);
         let wrote = r#""wrote":{"bytes":{"sha256":"00","len":6}}"#;
         let now = read(&format!(
-            r#"{{"version":3,"name":"web","plan":"web.lusid","entries":[{made},{wrote}}},{{"key":"file:/etc/link","paths":["link"],"requires":[],"sudo":false,"first":{{"thing":"made"}},"wrote":"link"}}]}}"#
+            r#"{{"version":4,"name":"web","plan":"web.lusid","entries":[{made},{wrote}}},{{"key":"file:/etc/link","paths":["link"],"requires":[],"sudo":false,"first":{{"thing":"made"}},"wrote":"link"}},{{"key":"file:/etc/token","paths":["token"],"requires":[],"sudo":false,"first":{{"thing":"made"}},"wrote":"secret"}}]}}"#
         ));
         let sha256 = "00".to_owned();
         assert_eq!(now.entries[0].wrote, Some(Wrote::Bytes { sha256, len: 6 }));
         assert_eq!(now.entries[1].wrote, Some(Wrote::Link));
+        assert_eq!(now.entries[2].wrote, Some(Wrote::Secret));
+    }
+
+    /// The mode and the text of the file beside the set `web` in `sets`
+    /// that holds what lusid wrote of each secret's file, and `None`
+    /// where no such file is there.
+    fn secrets_file(sets: &Path) -> Option<(u32, String)> {
+        let path = sets.join("web.secrets");
+        let mode = std::fs::metadata(&path).ok()?.mode() & 0o7777;
+        Some((mode, std::fs::read_to_string(&path).expect("read the file")))
+    }
+
+    /// The entry of a file of a secret's content, as a set holds it.
+    fn secret(key: &str) -> Entry {
+        Entry {
+            wrote: Some(Wrote::Secret),
+            ..entry(key, "token", First::Thing(Did::Made))
+        }
+    }
+
+    /// What a keeper is handed of the secret's file `key`: the digest of
+    /// `bytes`.
+    fn wrote_of(key: &str, bytes: &[u8]) -> SecretsWrote {
+        let mut wrote = SecretsWrote::default();
+        wrote.hold(key.parse().expect("a key"), Wrote::bytes(bytes));
+        wrote
+    }
+
+    /// The keeper's own step. What lusid wrote of a secret's file goes
+    /// into a file beside the set that its owner alone reads, whatever
+    /// the umask, and never into the set, which everyone reads. An entry
+    /// recorded again takes the digest of that apply, one recorded as no
+    /// secret, or with no digest handed, keeps none, and one forgotten
+    /// has none left. A set that names no secret's file has nothing
+    /// beside it.
+    #[test]
+    fn what_lusid_wrote_of_a_secret_s_file_is_kept_beside_the_set_for_its_owner_alone_and_goes_with_its_entry()
+     {
+        const TOKEN_DIGEST: &str =
+            "3bac1ad3b0b7554c3d2b03081ad58102f03690ee604772eaf63665d073d74949";
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let dir = scratch.path().join("sets");
+        let sets = Sets::handed(dir.clone());
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        let plain = entry("file:/plain", "plain", First::Thing(Did::Made));
+        assert_eq!(secrets_file(&dir), None);
+
+        kept.record(
+            vec![plain.clone(), secret("file:/token")],
+            wrote_of("file:/token", b"pin4827"),
+        )
+        .expect("record the entries");
+
+        let (mode, text) = secrets_file(&dir).expect("the file is there");
+        assert_eq!(mode, 0o600);
+        assert_eq!(
+            text,
+            format!(
+                r#"{{"version":4,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
+                "\n"
+            )
+        );
+        let set = std::fs::read_to_string(dir.join("web.json")).expect("read the set");
+        assert!(set.contains(r#""wrote":"secret""#), "{set}");
+        assert!(!set.contains(TOKEN_DIGEST), "{set}");
+        let read = |sets: &Sets| sets.secrets_wrote(&name("web")).expect("read the file");
+        assert_eq!(read(&sets), wrote_of("file:/token", b"pin4827"));
+        assert_eq!(format!("{:?}", read(&sets)), "SecretsWrote(1 held)");
+        assert_eq!(names_in(&dir), ["web.json", "web.secrets"]);
+
+        // The next writer holds it, and an entry recorded again takes
+        // what its apply wrote.
+        drop(kept);
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        kept.record(vec![secret("file:/token")], wrote_of("file:/token", b"new"))
+            .expect("record the entry");
+        assert_eq!(read(&sets), wrote_of("file:/token", b"new"));
+
+        // A digest handed for an entry that says no secret is not kept,
+        // and neither is the one held of an entry that says one no more.
+        kept.record(
+            vec![entry("file:/token", "token", First::Thing(Did::Made))],
+            wrote_of("file:/token", b"new"),
+        )
+        .expect("record the entry");
+        assert_eq!(read(&sets), SecretsWrote::default());
+        assert_eq!(secrets_file(&dir), None, "nothing is left beside the set");
+
+        // An entry that says a secret with no digest handed keeps none.
+        kept.record(vec![secret("file:/token")], wrote_of("file:/token", b"new"))
+            .expect("record the entry");
+        kept.record(vec![secret("file:/token")], SecretsWrote::default())
+            .expect("record the entry");
+        assert_eq!(read(&sets), SecretsWrote::default());
+
+        kept.record(
+            vec![secret("file:/token"), secret("file:/other")],
+            SecretsWrote(
+                [("file:/token", b"one"), ("file:/other", b"two")]
+                    .map(|(key, bytes)| (key.parse().expect("a key"), Wrote::bytes(bytes)))
+                    .into(),
+            ),
+        )
+        .expect("record the entries");
+        kept.forget(&[secret("file:/token")]).expect("forget");
+        assert_eq!(read(&sets), wrote_of("file:/other", b"two"));
+        assert_eq!(kept.set().entries, [plain, secret("file:/other")]);
+    }
+
+    /// The file beside a set is held to what a set is held to, and to
+    /// one thing more: nobody but its owner reads it. Each refusal names
+    /// the file, and none reads as a file that holds nothing, which
+    /// would leave a secret's file with nothing said.
+    #[test]
+    fn the_file_beside_a_set_is_refused_where_another_user_reads_it_or_it_is_no_file_of_this_set_s()
+    {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let dir = scratch.path().join("sets");
+        let sets = Sets::handed(dir.clone());
+        let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
+        kept.record(
+            vec![secret("file:/token")],
+            wrote_of("file:/token", b"pin4827"),
+        )
+        .expect("record the entry");
+        drop(kept);
+        let path = dir.join("web.secrets");
+        let text = std::fs::read_to_string(&path).expect("read the file");
+        let refused = |sets: &Sets| {
+            let read = sets.secrets_wrote(&name("web")).expect_err("refused");
+            let kept = sets.keep(&name("web"), "web.lusid").expect_err("refused");
+            assert_eq!(read.to_string(), kept.to_string());
+            assert!(read.to_string().contains("web.secrets"), "{read}");
+            read
+        };
+
+        for mode in [0o640, 0o604, 0o620] {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode))
+                .expect("set the mode");
+            let error = refused(&sets);
+            assert!(
+                matches!(error, SetError::SecretsNotKept { mode: found, .. } if found == mode),
+                "{error}"
+            );
+        }
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("set the mode");
+
+        for (holds, why) in [
+            (
+                text.replace(r#""version":4"#, r#""version":5"#),
+                "version 5",
+            ),
+            (
+                text.replace(r#""name":"web""#, r#""name":"nas""#),
+                "\"nas\"",
+            ),
+            ("not JSON".to_owned(), "does not read"),
+            // What the file holds is in no refusal.
+            (
+                text.replace(r#""bytes""#, r#""3bac1ad3b0b7554c""#),
+                "at line 1 column",
+            ),
+        ] {
+            std::fs::write(&path, holds).expect("write the file");
+            let error = refused(&sets);
+            assert!(matches!(error, SetError::Secrets { .. }), "{error}");
+            assert!(error.to_string().contains(why), "{error}");
+        }
+
+        std::fs::remove_file(&path).expect("remove the file");
+        std::os::unix::fs::symlink(dir.join("web.json"), &path).expect("link");
+        let error = refused(&sets);
+        assert!(error.to_string().contains("no real file"), "{error}");
     }
 
     /// What the start that keeps a set as root answers a line with: how
@@ -1521,11 +2108,15 @@ mod tests {
             entry("file:/b", "b", First::Thing(Did::Found)),
         );
         let line = |asked: Asked| serde_json::to_string(&asked).expect("write what is asked");
-        let record = line(Asked::Record(vec![a.clone(), b.clone()]));
+        let record = line(Asked::Record {
+            entries: vec![a.clone(), b.clone()],
+            secrets: SecretsWrote::default(),
+        });
         assert!(
-            record.starts_with(r#"{"record":[{"key":"file:/a","#),
+            record.starts_with(r#"{"record":{"entries":[{"key":"file:/a","#),
             "{record}"
         );
+        assert!(record.ends_with(r#"],"secrets":{}}}"#), "{record}");
 
         assert_eq!(answer_line(&mut kept, &record), Answer::Recorded(2));
         let answer = answer_line(&mut kept, "not a line");
@@ -1577,7 +2168,8 @@ mod tests {
             entry("file:/c", "c", found),
         ];
         let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
-        kept.record(held.clone()).expect("record the entries");
+        kept.record(held.clone(), SecretsWrote::default())
+            .expect("record the entries");
         let read = || {
             let read = sets.read(&name("web")).expect("read the set");
             read.expect("the set is there").entries
@@ -1617,7 +2209,8 @@ mod tests {
         let made = First::Thing(Did::Made);
         let held = vec![entry("file:/a", "a", made), entry("file:/b", "b", made)];
         let mut kept = sets.keep(&name("web"), "web.lusid").expect("keep the set");
-        kept.record(held.clone()).expect("record the entries");
+        kept.record(held.clone(), SecretsWrote::default())
+            .expect("record the entries");
         drop(kept);
         // The run's first read, with no lock: no other set is there.
         let first = sets.others(&name("web")).expect("read the other sets");
@@ -1625,7 +2218,9 @@ mod tests {
 
         // Another description's apply comes to hold `/a`, and ends.
         let mut other = sets.keep(&name("nas"), "nas.lusid").expect("keep the set");
-        other.record(vec![held[0].clone()]).expect("record");
+        other
+            .record(vec![held[0].clone()], SecretsWrote::default())
+            .expect("record");
         drop(other);
 
         // The run takes the lock, and reads again.
@@ -1743,8 +2338,11 @@ mod tests {
         for set in ["web", "nas"] {
             let mut kept = sets.keep(&name(set), "plan.lusid").expect("keep the set");
             let own = entry(&format!("file:/{set}"), "own", made);
-            kept.record(vec![own, entry("file:/both", "both", made)])
-                .expect("record the entries");
+            kept.record(
+                vec![own, entry("file:/both", "both", made)],
+                SecretsWrote::default(),
+            )
+            .expect("record the entries");
         }
         (scratch, sets)
     }
@@ -1874,29 +2472,32 @@ mod tests {
         assert!(handed.may_be_written_by(1000).is_ok());
     }
 
-    /// The start that keeps a set is told from `sudo`'s helper by its
+    /// The start that keeps a set, and the one that says a set's
+    /// secrets, is told from `sudo`'s helper by its
     /// first argument, whatever its environment holds: a prompt is the
     /// helper's one argument, and a run's first is another flag.
     #[test]
-    fn what_keeps_a_set_is_known_by_its_first_argument_and_says_the_set_s_name_once_it_is_kept() {
+    fn what_a_worker_starts_as_root_is_known_by_its_first_argument_and_what_keeps_a_set_says_the_set_s_name_once_it_is_kept()
+     {
         let args =
             |args: &[&str]| -> Vec<std::ffi::OsString> { args.iter().map(Into::into).collect() };
-        assert!(starts_what_keeps_a_set(&args(&[
+        assert!(starts_as_root_for_a_worker(&args(&[
             "--keep-set",
             "web",
             "--of-plan",
             "web.lusid"
         ])));
-        assert!(!starts_what_keeps_a_set(&args(&[
+        assert!(starts_as_root_for_a_worker(&args(&["--secrets-of", "web"])));
+        assert!(!starts_as_root_for_a_worker(&args(&[
             "[sudo] password for me: "
         ])));
-        assert!(!starts_what_keeps_a_set(&args(&[
+        assert!(!starts_as_root_for_a_worker(&args(&[
             "--root",
             ".",
             "--keep-set",
             "web"
         ])));
-        assert!(!starts_what_keeps_a_set(&args(&[])));
+        assert!(!starts_as_root_for_a_worker(&args(&[])));
 
         assert_eq!(kept_line(&name("web")), r#"{"kept":"web"}"#);
     }

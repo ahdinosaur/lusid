@@ -1447,15 +1447,15 @@ impl Removal {
                 held_by(sets)
             ),
             RemovalCame::Left { why, dropped } => {
-                // A file of a secret's content is the one a person most
-                // wants gone, so its line says what it may be and the two
-                // ways to take it off the machine.
+                // Such a file may be of a secret's content, the one a
+                // person most wants gone, so its line says so and the
+                // two ways to take it off the machine.
                 let (why, how) = match why {
                     WhyLeft::NotAsWritten => ("it is not as lusid last wrote it", ""),
                     WhyLeft::NothingRecorded => (
                         "the set holds nothing of what lusid wrote there, so nothing says that \
-                         it is as lusid wrote it. It may hold a secret, of which the set holds \
-                         no digest, or an older lusid recorded it",
+                         it is as lusid wrote it. It may hold a secret: an older lusid recorded \
+                         it, or what lusid wrote of a secret there is beside the set no longer",
                         ". It stays on the machine, whatever it holds: to take it off, delete \
                          it by hand, or name its path in a `@resource/file` item with `state: \
                          \"absent\"` for one run",
@@ -4318,8 +4318,9 @@ mod tests {
                  set, and not removed",
                 "would leave file:/etc/motd (web/motd), which lusid made and the description \
                  stopped naming, as it is, since the set holds nothing of what lusid wrote there, \
-                 so nothing says that it is as lusid wrote it. It may hold a secret, of which the \
-                 set holds no digest, or an older lusid recorded it: an apply drops it \
+                 so nothing says that it is as lusid wrote it. It may hold a secret: an older \
+                 lusid recorded it, or what lusid wrote of a secret there is beside the set no \
+                 longer: an apply drops it \
                  from this run's set, and does not remove it. It stays on the machine, whatever \
                  it holds: to take it off, delete it by hand, or name its path in a \
                  `@resource/file` item with `state: \"absent\"` for one run",

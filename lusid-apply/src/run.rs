@@ -72,6 +72,9 @@
 //!     finds nothing there has its entry dropped, with nothing asked.
 //!     So has one that finds its thing there and not as lusid wrote it
 //!     ([`Resource::left`]): the thing is left, and the run says why.
+//!     The undo of a secret's file holds no digest here: the driver
+//!     probes it against the one beside the set
+//!     ([`Run::removals_of_secrets`]).
 //!   - With no change set the rest are asked about in one ask
 //!     ([`EpochAsk::Removals`]), and a yes removes them one at a time, a
 //!     thing before what it required ([`removal_order`]). An entry is
@@ -627,6 +630,9 @@ pub(crate) struct Run {
     /// `sudo`, and none where the plan gives it another or no removal
     /// runs under it: [`Run::privileged_by_removals_alone`].
     removed_under_sudo_alone: Vec<AtomKey>,
+    /// The keys of the removals of a secret's file:
+    /// [`Run::removals_of_secrets`].
+    removed_secrets: Vec<AtomKey>,
     stage: Stage,
 }
 
@@ -816,6 +822,7 @@ impl Run {
             machine,
             privileged: false,
             removed_under_sudo_alone: Vec::new(),
+            removed_secrets: Vec::new(),
             stage: Stage::Ended,
         };
         // Read before the first epoch's atoms are taken.
@@ -961,6 +968,11 @@ impl Run {
         }
         if !removing.is_empty() {
             self.note_removals_under_sudo(&removing);
+            self.removed_secrets = removing
+                .iter()
+                .filter(|removing| removing.undo.undoes_a_secret().is_some())
+                .map(|removing| removing.entry.key.clone())
+                .collect();
             if matches!(self.writes, Writes::Off) {
                 self.probe_removals(removing, &mut effects);
                 return effects;
@@ -1044,6 +1056,15 @@ impl Run {
     /// under `sudo`. Known once the run has begun.
     pub(crate) fn privileged_by_removals_alone(&self) -> &[AtomKey] {
         &self.removed_under_sudo_alone
+    }
+
+    /// The keys of the removals the run is to make, or a preview to
+    /// probe, of a secret's file: the driver holds each against what
+    /// lusid wrote of it, which is in a file only the set's owner reads,
+    /// so a worker that is not that user reads it under `sudo`. Known
+    /// once the run has begun.
+    pub(crate) fn removals_of_secrets(&self) -> &[AtomKey] {
+        &self.removed_secrets
     }
 
     /// The sets were read again under their lock, and `others` is what
@@ -4305,8 +4326,10 @@ mod tests {
         );
     }
 
-    fn not_as_written() -> ResourceState {
-        ResourceState::File(FileState::NotAsWritten)
+    /// What the probe of a file's undo gives where the entry holds
+    /// nothing of what lusid wrote, as each entry of these tests does.
+    fn nothing_recorded() -> ResourceState {
+        ResourceState::File(FileState::NothingRecorded)
     }
 
     /// A removal that finds its file there and not as lusid wrote it
@@ -4343,7 +4366,7 @@ mod tests {
                 ["-> probe, of the removals: 0 (FileUnmade(/gone)), 1 (FileUnmade(/edited))"]
             );
             assert!(run.step(probed(0, absent())).is_empty());
-            assert_eq!(step(&mut run, probed(1, not_as_written())), left);
+            assert_eq!(step(&mut run, probed(1, nothing_recorded())), left);
         }
 
         // An apply held to a change set that approved the removal stops:
@@ -4356,7 +4379,7 @@ mod tests {
         let _ = reread(&mut run, Others::default());
         assert!(run.step(probed(0, absent())).is_empty());
         assert_eq!(
-            step(&mut run, probed(1, not_as_written())),
+            step(&mut run, probed(1, nothing_recorded())),
             [
                 "-> end: removals not as approved: file:/edited would not be removed, where its \
               removal was approved"
@@ -4384,7 +4407,7 @@ mod tests {
                 "-> probe, of the removals: 0 (FileUnmade(/edited))",
             ],
         );
-        let found = preview.step(probed(0, not_as_written()));
+        let found = preview.step(probed(0, nothing_recorded()));
         assert_eq!(
             told(&found),
             [

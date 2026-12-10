@@ -10,8 +10,8 @@
 
 use std::{
     fs,
-    os::unix::fs::{PermissionsExt, symlink},
-    path::Path,
+    os::unix::fs::{MetadataExt as _, PermissionsExt, symlink},
+    path::{Path, PathBuf},
 };
 
 use serde_json::{Value, json};
@@ -684,35 +684,163 @@ fn a_file_put_by_hand_at_a_path_whose_entry_was_written_by_a_run_that_stopped_be
 /// The SHA-256 of the source every file of [`three_files`] has.
 const AS_WANTED: &str = "58b771b2dd9fe4ef80c935a37f5956b8e8e2db0506a76e3196b7d0d6bebc4eee";
 
-/// The set holds what lusid wrote of a file as the digest of its bytes,
-/// and nothing of a file with a secret's content: no digest of it, which
-/// any user of the machine could check a guess against. So lusid cannot
-/// tell that such a file is as it wrote it, and a removal leaves it,
-/// untouched as it is, and says that nothing is recorded.
-#[test]
-fn the_entry_of_a_file_with_a_secret_s_content_holds_nothing_of_what_lusid_wrote_and_the_set_gives_no_bare_digest_of_it_so_a_removal_leaves_the_file()
- {
-    const TOKEN: &str = "pin4827";
-    // `printf pin4827 | sha256sum`
-    const TOKEN_DIGEST: &str = "3bac1ad3b0b7554c3d2b03081ad58102f03690ee604772eaf63665d073d74949";
-    let scratch = Scratch::new();
-    let plan = and_stays(&scratch, &three_files(&scratch));
-    let secrets = scratch.dir.path().join("project/secrets");
+/// A secret short enough to guess: every text of its length is hashed in
+/// no time.
+const TOKEN: &str = "pin4827";
+
+/// The SHA-256 of [`TOKEN`]'s bytes, as `printf pin4827 | sha256sum`
+/// gives it.
+const TOKEN_DIGEST: &str = "3bac1ad3b0b7554c3d2b03081ad58102f03690ee604772eaf63665d073d74949";
+
+/// Put [`TOKEN`] under the secrets directory of the project at `root`,
+/// and return the item `token`: a file under `target` with that source,
+/// so a file of a secret's content.
+fn token_item(root: &Path, target: &Path) -> String {
+    let secrets = root.join("secrets");
     fs::create_dir_all(&secrets).expect("make the secrets directory");
     fs::write(secrets.join("token"), TOKEN).expect("write the secret");
-    let with_token = format!(
-        r#"{plan}  - module: "@resource/file"
+    format!(
+        r#"  - module: "@resource/file"
     id: "token"
     params:
       state: "sourced"
       source: "./secrets/token"
       path: "{}/token"
 "#,
-        scratch.target().display()
-    );
-    scratch.apply(&with_token);
+        target.display()
+    )
+}
 
-    let text = fs::read_to_string(set_file(&sets_dir(scratch.dir.path()))).expect("read the set");
+/// The plan of [`three_files`], `stays` and `token`, a file of a
+/// secret's content, and that plan with the item of `token` dropped.
+fn with_and_without_token(scratch: &Scratch) -> (String, String) {
+    let less = and_stays(scratch, &three_files(scratch));
+    let token = token_item(&scratch.dir.path().join("project"), &scratch.target());
+    (format!("{less}{token}"), less)
+}
+
+/// The file beside the set every run here is handed, in `sets`, that
+/// holds what lusid wrote of each secret's file.
+fn secrets_file(sets: &Path) -> PathBuf {
+    sets.join(format!("{SET}.secrets"))
+}
+
+/// Every file under `dir` whose bytes hold `text`, by its path.
+fn files_holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut holding = Vec::new();
+    for entry in fs::read_dir(dir).expect("read the directory") {
+        let path = entry.expect("read an entry").path();
+        let kind = fs::symlink_metadata(&path).expect("look at the entry");
+        if kind.is_dir() {
+            holding.extend(files_holding(&path, text));
+        } else if kind.is_file() {
+            let holds = fs::read(&path).expect("read the file");
+            if String::from_utf8_lossy(&holds).contains(text) {
+                holding.push(path);
+            }
+        }
+    }
+    holding
+}
+
+/// A secret dropped from a plan has its file deleted where the file is
+/// still what lusid wrote, as any other file lusid made is: an apply
+/// under `--yes` and one held to a preview's change set alike remove it,
+/// drop its entry and leave nothing of it beside the set.
+#[test]
+fn a_dropped_secret_s_file_whose_bytes_are_as_lusid_wrote_them_is_deleted_and_its_entry_dropped() {
+    for held_to_a_change_set in [false, true] {
+        let scratch = Scratch::new();
+        let sets = sets_dir(scratch.dir.path());
+        let (with_token, less) = with_and_without_token(&scratch);
+        scratch.apply(&with_token);
+        let token = scratch.target().join("token");
+        assert_eq!(fs::read_to_string(&token).expect("read the file"), TOKEN);
+        assert!(secrets_file(&sets).is_file());
+
+        let apply = match held_to_a_change_set {
+            false => scratch.run(&less, &["--yes"]),
+            true => {
+                let preview = scratch.preview(&less);
+                let removals = &change_set(&preview)["removals"];
+                assert_eq!(
+                    removals[0]["key"],
+                    file(&scratch, "token", "").0.as_str(),
+                    "{preview}"
+                );
+                assert!(token.exists(), "a preview removes nothing: {preview}");
+                assert!(secrets_file(&sets).is_file(), "{preview}");
+                let approved = written_change_set(&scratch, &preview);
+                scratch.run(&less, &["--change-set", &approved])
+            }
+        };
+
+        assert_eq!(apply.code, Some(0), "{apply}");
+        let mut removed = listed(&scratch, "token");
+        removed["came"] = json!({ "Removed": {} });
+        assert_eq!(apply.events_named(REMOVAL), [&removed], "{apply}");
+        assert!(!token.exists(), "{apply}");
+        let key = file(&scratch, "token", "").0;
+        let held = readings(&sets);
+        assert!(held.iter().all(|(held, _)| *held != key), "{apply}");
+        assert!(held.contains(&file(&scratch, "stays", "made")), "{apply}");
+        assert!(!secrets_file(&sets).exists(), "{apply}");
+    }
+}
+
+/// A removal never deletes data lusid did not write, and a secret's file
+/// is held to that as any other is: one whose bytes a person changed
+/// since is left as the person left it, with no ask and no operation,
+/// its entry dropped, and the run says so by the key. What lusid wrote
+/// of it goes with the entry.
+#[test]
+fn a_dropped_secret_s_file_whose_bytes_changed_since_is_left_dropped_from_the_set_and_reported() {
+    // Of the secret's own length, so the length says nothing.
+    const EDITED: &str = "pin9310";
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let (with_token, less) = with_and_without_token(&scratch);
+    scratch.apply(&with_token);
+    let token = scratch.target().join("token");
+    fs::write(&token, EDITED).expect("edit the file");
+
+    let preview = scratch.preview(&less);
+    assert_eq!(change_set(&preview)["removals"], json!([]), "{preview}");
+    assert_eq!(
+        preview.events_named(REMOVAL),
+        [&left(&scratch, "token", "NotAsWritten", false)],
+        "{preview}"
+    );
+
+    let apply = scratch.run(&less, &["--yes"]);
+
+    assert_left_and_dropped(&scratch, &apply, "token", "NotAsWritten");
+    assert_eq!(fs::read_to_string(&token).expect("read the file"), EDITED);
+    assert!(!secrets_file(&sets).exists(), "{apply}");
+}
+
+/// What lusid wrote of a secret's file is its digest, which a guess at
+/// the secret can be checked against. So the set holds of it only that
+/// it is a secret, where it holds the digest of any other file, and
+/// neither the stream, a change set, a run's record nor anything else a
+/// run leaves holds the digest: one file does, beside the set, which is
+/// its owner's alone to read, whatever the umask.
+#[test]
+fn the_set_the_stream_a_change_set_and_a_run_s_record_hold_no_digest_of_a_secret_and_the_one_file_that_holds_it_is_its_owner_s_alone_to_read()
+ {
+    let scratch = Scratch::new();
+    let sets = sets_dir(scratch.dir.path());
+    let (with_token, less) = with_and_without_token(&scratch);
+
+    let made = scratch.run_under_umask(&with_token, &["--yes"], "000");
+    assert_eq!(made.code, Some(0), "{made}");
+    // A second apply finds the file as wanted, and records it again.
+    let found = scratch.run(&with_token, &["--yes"]);
+    assert_eq!(found.code, Some(0), "{found}");
+    let preview = scratch.preview(&less);
+    let approved = written_change_set(&scratch, &preview);
+
+    let text = fs::read_to_string(set_file(&sets)).expect("read the set");
     let set: Value = serde_json::from_str(&text).expect("the set is JSON");
     let entry = |name: &str| {
         let key = file(&scratch, name, "").0;
@@ -721,22 +849,90 @@ fn the_entry_of_a_file_with_a_secret_s_content_holds_nothing_of_what_lusid_wrote
         of_key.next().expect("the set holds the key").clone()
     };
     assert_eq!(entry("token")["first"], json!({ "thing": "made" }));
-    assert_eq!(entry("token").get("wrote"), None, "{text}");
-    assert!(
-        !text.contains(TOKEN_DIGEST) && !text.contains(TOKEN),
-        "{text}"
-    );
+    assert_eq!(entry("token")["wrote"], json!("secret"), "{text}");
     assert_eq!(
         entry("made")["wrote"],
         json!({ "bytes": { "sha256": AS_WANTED, "len": 10 } }),
         "{text}"
     );
 
-    let apply = scratch.run(&plan, &["--yes"]);
+    let beside = secrets_file(&sets);
+    let found_at = fs::metadata(&beside).expect("the file is there");
+    assert_eq!(found_at.mode() & 0o7777, 0o600);
+    assert_eq!(found_at.uid(), fs::metadata(&sets).expect("the sets").uid());
+    assert_eq!(
+        serde_json::from_str::<Value>(&fs::read_to_string(&beside).expect("read the file"))
+            .expect("the file is JSON"),
+        json!({
+            "version": 4,
+            "name": SET,
+            "wrote": { file(&scratch, "token", "").0: { "bytes": { "sha256": TOKEN_DIGEST, "len": 7 } } },
+        })
+    );
+    // The records, the logs, the set and the change set are all under
+    // the scratch directory, and the secret's file is the one other
+    // place the secret itself is.
+    assert_eq!(files_holding(scratch.dir.path(), TOKEN_DIGEST), [beside]);
+    assert!(
+        !fs::read_to_string(&approved)
+            .expect("read the change set")
+            .contains(TOKEN_DIGEST)
+    );
+    let dropped = scratch.run(&less, &["--change-set", &approved]);
+    assert_eq!(dropped.code, Some(0), "{dropped}");
+    for run in [&made, &found, &preview, &dropped] {
+        for said in [&run.stdout, &run.stderr] {
+            assert!(!said.contains(TOKEN_DIGEST), "{run}");
+            assert!(!said.contains(&TOKEN_DIGEST[..16]), "{run}");
+        }
+    }
+    assert_eq!(
+        files_holding(scratch.dir.path(), TOKEN_DIGEST),
+        Vec::<PathBuf>::new()
+    );
+}
 
-    assert_left_and_dropped(&scratch, &apply, "token", "NothingRecorded");
-    let holds = fs::read_to_string(scratch.target().join("token")).expect("read the file");
-    assert_eq!(holds, TOKEN, "{apply}");
+/// An entry of a secret's file written before a set held that it is one
+/// holds nothing of what lusid wrote, and nothing is beside the set: it
+/// reads as one that holds none, and its file is left, as it is, though
+/// its bytes are those lusid wrote. So is one the set names as a
+/// secret's whose digest somebody took from beside the set.
+#[test]
+fn an_entry_of_a_secret_s_file_written_before_a_set_held_what_lusid_wrote_of_one_reads_as_holding_nothing_so_a_removal_leaves_its_file()
+ {
+    for version_before in [true, false] {
+        let scratch = Scratch::new();
+        let sets = sets_dir(scratch.dir.path());
+        let (with_token, less) = with_and_without_token(&scratch);
+        scratch.apply(&with_token);
+        fs::remove_file(secrets_file(&sets)).expect("remove the file beside the set");
+        if version_before {
+            let path = set_file(&sets);
+            let mut set: Value =
+                serde_json::from_str(&fs::read_to_string(&path).expect("read the set"))
+                    .expect("JSON");
+            assert_eq!(set["version"], 4);
+            set["version"] = json!(3);
+            let token = file(&scratch, "token", "").0;
+            for entry in set["entries"].as_array_mut().expect("entries") {
+                if entry["key"] == token.as_str() {
+                    let wrote = entry.as_object_mut().expect("an entry").remove("wrote");
+                    assert_eq!(wrote, Some(json!("secret")));
+                }
+            }
+            fs::write(&path, set.to_string()).expect("write the set of the version before");
+        }
+
+        let preview = scratch.preview(&less);
+        assert_eq!(change_set(&preview)["removals"], json!([]), "{preview}");
+        let apply = scratch.run(&less, &["--yes"]);
+
+        assert_left_and_dropped(&scratch, &apply, "token", "NothingRecorded");
+        let holds = fs::read_to_string(scratch.target().join("token")).expect("read the file");
+        assert_eq!(holds, TOKEN, "{apply}");
+        let text = fs::read_to_string(set_file(&sets)).expect("read the set");
+        assert!(text.starts_with(r#"{"version":4,"#), "{text}");
+    }
 }
 
 /// An entry of a set of the version before holds nothing of what lusid
@@ -750,7 +946,7 @@ fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_
     let path = set_file(&sets_dir(scratch.dir.path()));
     let mut set: Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read the set")).expect("JSON");
-    assert_eq!(set["version"], 3);
+    assert_eq!(set["version"], 4);
     set["version"] = json!(2);
     for entry in set["entries"].as_array_mut().expect("entries") {
         let wrote = entry.as_object_mut().expect("an entry").remove("wrote");
@@ -763,7 +959,7 @@ fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_
     assert_left_and_dropped(&scratch, &apply, "made", "NothingRecorded");
     assert!(scratch.target().join("made").is_file(), "{apply}");
     let text = fs::read_to_string(&path).expect("read the set");
-    assert!(text.starts_with(r#"{"version":3,"#), "{text}");
+    assert!(text.starts_with(r#"{"version":4,"#), "{text}");
 }
 
 /// A plan of [`and_stays`] and one more item, `link`: a link lusid makes
@@ -882,5 +1078,86 @@ fn a_worker_that_is_not_root_removes_a_dropped_file_once_its_start_as_root_holds
             ],
             "{name}: {second}"
         );
+    }
+}
+
+/// A worker that is not root hands what lusid wrote of a secret's file
+/// to the start of itself that keeps the set as root, so the file that
+/// holds it is root's, and no other user reads it: not the worker
+/// itself. So its removal of a dropped secret's file reads that under
+/// `sudo`, a preview too, and a `sudo` that grants nothing refuses the
+/// run by the file's name before anything is probed.
+#[test]
+fn a_worker_that_is_not_root_keeps_what_lusid_wrote_of_a_secret_s_file_as_root_s_alone_and_reads_it_under_sudo_to_delete_the_file()
+ {
+    const GRANTS_NOTHING: &str = "#!/bin/sh\necho 'sudo: a password is required' >&2\nexit 1\n";
+    let machine = ScratchVarLib::new();
+    let dir = machine.dir_of("worker");
+    let target = dir.join("target");
+    let kept = kept_and_dropped(&target, false);
+    let with_token = format!("{kept}{}", token_item(&dir.join("project"), &target));
+    let run = |plan: &str, args: &[&str], sudo: &str| {
+        machine.run("worker", Who::NotRoot, plan, args, sudo, &[])
+    };
+    let key = format!("file:{}/token", target.display());
+
+    let first = run(&with_token, &["--yes"], &grants_root());
+    assert_eq!(first.code, Some(0), "{first}");
+    assert_eq!(
+        machine.var_lib_holds(),
+        [
+            "lusid 0:0 755".to_owned(),
+            "lusid/sets 0:0 755".to_owned(),
+            format!("lusid/sets/{SET}.json 0:0 644"),
+            format!("lusid/sets/{SET}.secrets 0:0 600"),
+        ],
+        "{first}"
+    );
+    let set = machine.read(&format!("lusid/sets/{SET}.json"));
+    assert!(set.contains(r#""wrote":"secret""#), "{set}");
+    assert!(!set.contains(TOKEN_DIGEST), "{set}");
+
+    // With nobody to grant it root, a preview is refused, and says what
+    // it wanted root for.
+    let refused = run(&kept, &["--preview"], GRANTS_NOTHING);
+    assert_eq!(refused.code, Some(2), "{refused}");
+    let ended = refused.events.last().expect("a final event").to_string();
+    assert!(ended.contains(r#""kind":"Environment""#), "{refused}");
+    assert!(
+        ended.contains(&format!(
+            "/var/lib/lusid/sets/{SET}.secrets is root's alone to read"
+        )) && ended.contains(&key),
+        "{refused}"
+    );
+    assert!(refused.events_named(REMOVAL).is_empty(), "{refused}");
+    assert!(target.join("token").exists(), "{refused}");
+
+    let preview = run(&kept, &["--preview"], &grants_root());
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(change_set(&preview)["removals"][0]["key"], key.as_str());
+    assert!(target.join("token").exists(), "{preview}");
+
+    let second = run(&kept, &["--yes"], &grants_root());
+
+    assert_eq!(second.code, Some(0), "{second}");
+    assert_eq!(
+        second.events_named(REMOVAL),
+        [&json!({ "key": key, "paths": ["token"], "came": { "Removed": {} } })],
+        "{second}"
+    );
+    assert!(!target.join("token").exists(), "{second}");
+    assert_eq!(
+        machine.var_lib_holds(),
+        [
+            "lusid 0:0 755".to_owned(),
+            "lusid/sets 0:0 755".to_owned(),
+            format!("lusid/sets/{SET}.json 0:0 644"),
+        ],
+        "{second}"
+    );
+    for run in [&first, &preview, &second] {
+        for said in [&run.stdout, &run.stderr] {
+            assert!(!said.contains(TOKEN_DIGEST), "{run}");
+        }
     }
 }

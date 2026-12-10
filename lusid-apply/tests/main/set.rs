@@ -195,10 +195,10 @@ fn after_an_apply_the_set_says_its_version_the_name_it_was_asked_by_and_the_plan
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
         said_beside_its_entries(set_in(&sets)),
-        json!({"version": 3, "name": SET, "plan": "plan.lusid"})
+        json!({"version": 4, "name": SET, "plan": "plan.lusid"})
     );
     let text = fs::read_to_string(set_file(&sets)).expect("read the set");
-    assert!(text.starts_with(r#"{"version":3,"#), "{text}");
+    assert!(text.starts_with(r#"{"version":4,"#), "{text}");
     assert_eq!(mode_of(&sets), 0o755);
     assert_eq!(mode_of(&set_file(&sets)), 0o644);
     // The file the writer wrote the set into is gone, and it left no lock.
@@ -359,11 +359,11 @@ fn a_run_with_no_set_and_a_run_whose_set_names_its_own_plan_file_each_say_nothin
 #[test]
 fn a_set_that_cannot_be_read_and_one_that_says_another_name_each_refuse_the_run_before_any_probe() {
     let another = json!({"version": 1, "name": "another", "plan": "plan.lusid"}).to_string();
-    let newer = json!({"version": 4, "name": SET, "plan": "plan.lusid", "more": []}).to_string();
+    let newer = json!({"version": 5, "name": SET, "plan": "plan.lusid", "more": []}).to_string();
     let cases = [
         ("not a set", "does not read as a set"),
         (another.as_str(), r#"says it is the set "another""#),
-        (newer.as_str(), "is of version 4"),
+        (newer.as_str(), "is of version 5"),
     ];
     for (text, why) in cases {
         for args in [&["--yes"][..], &["--preview"][..]] {
@@ -506,7 +506,7 @@ fn an_apply_by_a_worker_that_is_not_root_leaves_a_set_that_is_root_s_at_0644_in_
         .expect("the set is JSON");
     assert_eq!(
         said_beside_its_entries(set),
-        json!({"version": 3, "name": SET, "plan": "plan.lusid"})
+        json!({"version": 4, "name": SET, "plan": "plan.lusid"})
     );
     // The plan's own change is the worker's, and no doing of root's: the
     // test's user, which the worker ran as, owns what it made.

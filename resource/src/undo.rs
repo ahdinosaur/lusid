@@ -11,10 +11,15 @@ use crate::{AtomKey, First};
 /// what a removal holds the thing on the machine against, so that it
 /// deletes nothing lusid did not write.
 ///
-/// Written as `{"bytes":{"sha256":"<64 hex digits>","len":<bytes>}}` or
-/// as `"link"`. Nothing is held of a secret's content: the set is read by
-/// every user of its machine, who could check a guess against a digest.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Written as `{"bytes":{"sha256":"<64 hex digits>","len":<bytes>}}`, as
+/// `"link"` or as `"secret"`. A set holds no digest of a secret's content:
+/// it is read by every user of its machine, who could check a guess
+/// against one. That digest is in the file beside the set that only the
+/// set's owner reads.
+///
+/// A [`Wrote::Bytes`] may be of a secret's bytes, where it came of that
+/// file, so its digest is shown nowhere this is printed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Wrote {
     /// A regular file of these bytes, by their SHA-256 in hex and their
@@ -24,6 +29,20 @@ pub enum Wrote {
     Bytes { sha256: String, len: u64 },
     /// A link. Its target is not held: a link holds no data of its own.
     Link,
+    /// A regular file of a secret's bytes. Their digest is not here: the
+    /// file beside the set that only the set's owner reads holds it, by
+    /// the entry's key, as a [`Wrote::Bytes`].
+    Secret,
+}
+
+impl std::fmt::Debug for Wrote {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Wrote::Bytes { len, .. } => write!(f, "Bytes {{ len: {len}, .. }}"),
+            Wrote::Link => f.write_str("Link"),
+            Wrote::Secret => f.write_str("Secret"),
+        }
+    }
 }
 
 impl Wrote {
@@ -45,8 +64,10 @@ pub enum WhyLeft {
     /// The thing is not as lusid last wrote it.
     NotAsWritten,
     /// The set holds nothing of what lusid wrote, so nothing says that
-    /// the thing is as lusid wrote it: a file of a secret's content, and
-    /// an entry written before a set held this. The thing was not read.
+    /// the thing is as lusid wrote it: an entry written before a set
+    /// held this, of any file before version 3 and of a file of a
+    /// secret's content before version 4, and a secret's file whose
+    /// digest is not beside the set. The thing was not read.
     NothingRecorded,
 }
 

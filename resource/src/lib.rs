@@ -840,8 +840,8 @@ impl Resource {
     /// What an apply of this atom leaves written of its thing, read from
     /// `state`, the atom's probe: what a managed set's entry holds, for a
     /// removal to hold the thing against. `None` where the type says
-    /// nothing of it, and for a file of a secret's content
-    /// ([`FileResource::wrote`](file::FileResource::wrote)).
+    /// nothing of it. A file of a secret's content is said as that, with
+    /// no digest ([`FileResource::wrote`](file::FileResource::wrote)).
     ///
     /// Panics if the state variant does not match the resource variant, as
     /// [`Self::change`] does.
@@ -853,6 +853,53 @@ impl Resource {
             (Resource::File(resource), ResourceState::File(state)) => resource.wrote(state),
             (Resource::File(_), _) => panic!("Unmatched resource and state"),
             _ => None,
+        }
+    }
+
+    /// What an apply of this atom leaves written of its thing where that
+    /// is a secret's bytes: the thing's key and the digest of the bytes,
+    /// made from the plaintext, which no state holds. `None` for every
+    /// other atom.
+    ///
+    /// The digest is for the file beside a managed set that only the
+    /// set's owner reads
+    /// ([`FileResource::wrote_of_a_secret`](file::FileResource::wrote_of_a_secret)).
+    pub async fn wrote_of_a_secret(
+        &self,
+        ctx: &Context,
+    ) -> Result<Option<(AtomKey, Wrote)>, ResourceStateError> {
+        let Resource::File(resource) = self else {
+            return Ok(None);
+        };
+        let wrote = resource
+            .wrote_of_a_secret(ctx)
+            .await
+            .map_err(ResourceStateError::File)?;
+        // A file's key is its path, whichever item declared it.
+        Ok(wrote.map(|wrote| (File::key(resource, &""), wrote)))
+    }
+
+    /// For an undo: the key of its thing, where the entry says lusid
+    /// wrote a secret's bytes there, so the digest to hold the thing
+    /// against is in the file that only the set's owner reads. `None`
+    /// for every other atom.
+    pub fn undoes_a_secret(&self) -> Option<AtomKey> {
+        match self {
+            Resource::File(resource) if resource.undoes_a_secret() => {
+                Some(File::key(resource, &""))
+            }
+            _ => None,
+        }
+    }
+
+    /// The undo of [`Self::undoes_a_secret`], holding its thing against
+    /// `wrote`, the digest of the secret's bytes
+    /// ([`FileResource::held_against`](file::FileResource::held_against)).
+    /// Any other atom is returned as it is.
+    pub fn held_against(self, wrote: Wrote) -> Self {
+        match self {
+            Resource::File(resource) => Resource::File(resource.held_against(wrote)),
+            other => other,
         }
     }
 

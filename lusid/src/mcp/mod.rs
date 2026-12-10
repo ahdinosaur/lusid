@@ -2857,8 +2857,9 @@ impl<V: DevVms> Server<V> {
             is not deleted, and an apply only drops its key: it is gone already, or it is in `would_be_left`. \
             `would_be_left` lists each thing of `removing` that is there and is not what lusid wrote, \
             which an apply leaves as it is, with its `paths` and `why`: `not-as-written`, as a file a person edited, \
-            or `nothing-recorded`, where the set holds nothing to tell by, as of a file with a secret's content, \
+            or `nothing-recorded`, where the set holds nothing to tell by, as of a file an older lusid recorded, \
             which stays on the machine until a person deletes it. \
+            A dropped secret's file is held to the same rule: it is deleted where it is still the secret lusid wrote. \
             Tell the operator each: lusid stops tracking it. It is cut as the lists above, with `would_be_left_cut`. \
             Each list is cut at a whole key to 1 KiB, and `forgotten_cut`, `waiting_cut`, \
             `left_cut`, `named_to_forget_cut`, `held_by_others_cut` or `removing_cut` then says how many of how many it holds. A preview of a part lists only keys recorded under its selection. \
@@ -3489,7 +3490,7 @@ impl<V: DevVms> Server<V> {
             `nothing-there`, where the set named a thing that was not there and only dropped the key, \
             `held-by-others`, where another set came to hold the key, named in `sets`, and the thing was left, \
             or `left`, where the thing is there and is not what lusid wrote, so it stays as it is and only the key was dropped: \
-            `why` is `not-as-written`, or `nothing-recorded` where the set holds nothing to tell by, as of a secret's file. \
+            `why` is `not-as-written`, or `nothing-recorded` where the set holds nothing to tell by, as of a file an older lusid recorded. \
             A preview says `would-be-left` of such a thing, and its change set holds no removal of it. \
             A run that ended as failed with the kind `removal` could not read or remove the thing its message names. \
             No result of this tool holds what an operation printed: an `OperationOutput` entry \

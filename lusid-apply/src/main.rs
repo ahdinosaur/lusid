@@ -119,7 +119,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 use lusid_apply::{
     ApplyOptions, Approval, Hold, Holder, Mode, Project, Read, ReadError, RunNotSucceeded, SetName,
     Staged, apply, keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records,
-    starts_what_keeps_a_set,
+    say_secrets_wrote, starts_as_root_for_a_worker,
 };
 use lusid_apply_stdio::RunName;
 use lusid_ctx::{Paths, PathsError};
@@ -158,7 +158,7 @@ struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
     /// were staged. Every run takes it, and a read of the records does not.
-    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set"])]
+    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set", "secrets_of"])]
     root_path: Option<PathBuf>,
 
     /// Absolute or relative path to the .lusid plan file, which lies in
@@ -167,7 +167,7 @@ struct Cli {
     /// same way, by its `module` string resolved against the name of the
     /// file that calls it. Every run takes it, and a read of the records
     /// does not.
-    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set"])]
+    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set", "secrets_of"])]
     plan_path: Option<PathBuf>,
 
     /// What the plan reads as `system`, as JSON: what the machine's entry
@@ -428,6 +428,19 @@ struct Cli {
     #[arg(long = "of-plan", value_name = "PLAN", requires = "keep_set")]
     of_plan: Option<String>,
 
+    /// Say what lusid wrote of each secret's file of the machine's
+    /// managed set NAME, as root, for a worker that is not root, and run
+    /// no plan: that worker starts this under `sudo`, to hold a secret's
+    /// file its plan stopped naming against it.
+    ///
+    /// Stdout is one line of JSON, an object that holds the digest and
+    /// the count of each file's bytes by the file's key, read from the
+    /// file beside the set that only root reads. Where that cannot be
+    /// read, stdout is empty, stderr holds the refusal as one line, and
+    /// the exit code is 2. Takes no other argument, and writes no log.
+    #[arg(long = "secrets-of", value_name = "NAME", conflicts_with_all = OF_A_RUN, conflicts_with_all = ["list_runs", "show_run", "cancel_run", "hold_staged", "stage_of", "answers", "follow", "from", "within", "log", "keep_set", "of_plan"])]
+    secrets_of: Option<SetName>,
+
     /// List the runs this machine keeps a record of, as the user this is
     /// run as, newest first, and run no plan. Stdout is one JSON document
     /// on one line: for each record the run's name, when it began, what it
@@ -522,9 +535,10 @@ fn main() {
     // Before a single argument is read: where `sudo` started this as its
     // helper, its one argument is a prompt and no flag.
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    // What keeps a set is started under `sudo` too, and is no helper,
-    // whatever `sudo` handed on of the worker's environment.
-    if !starts_what_keeps_a_set(&args) {
+    // What keeps a set, and what says a set's secrets, is started under
+    // `sudo` too, and is no helper, whatever `sudo` handed on of the
+    // worker's environment.
+    if !starts_as_root_for_a_worker(&args) {
         let mark = std::env::var_os(lusid_cmd::ASKPASS_MARK);
         if let Some(code) = lusid_apply::askpass::asked_by_sudo(mark, &args) {
             std::process::exit(code);
@@ -535,6 +549,10 @@ fn main() {
     // no runtime, and writes its one line of stderr itself.
     if let (Some(name), Some(plan)) = (&cli.keep_set, &cli.of_plan) {
         std::process::exit(keep_until_let_go(name, plan));
+    }
+    // Nor is what says a set's secrets to such a worker.
+    if let Some(name) = &cli.secrets_of {
+        std::process::exit(say_secrets_wrote(name));
     }
     // Read here, and never in the runtime: what a run reads its
     // directories from is taken out of the environment below.

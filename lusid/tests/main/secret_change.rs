@@ -158,3 +158,75 @@ fn an_apply_held_to_the_change_set_of_a_preview_over_a_sealed_secret_is_as_appro
     let file = project.target().join("pin");
     assert_eq!(fs::read_to_string(file).expect("read the file"), SECRET);
 }
+
+/// A `@resource/secret` dropped from a plan has its file deleted, as any
+/// file lusid made is, where the file is still the secret lusid wrote:
+/// the worker made the digest of the decrypted secret as it recorded the
+/// file, and kept it beside the set, for the set's owner alone. Nothing
+/// `lusid` wrote out holds that digest, and one edited since is left.
+#[test]
+fn a_secret_dropped_from_a_plan_has_its_file_deleted_where_it_is_still_the_secret_lusid_wrote_and_is_left_where_it_was_edited()
+ {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    for edited in [false, true] {
+        let (project, identity) = pin_project(SECRET);
+        let target = project.target();
+        let plan = |with_pin: bool| {
+            let pin = format!(
+                r#"  - module: "@resource/secret"
+    id: "pin"
+    params:
+      name: "pin"
+      path: "{}/pin"
+"#,
+                target.display()
+            );
+            format!(
+                r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "stays"
+    params:
+      state: "present"
+      path: "{}/stays"
+{}"#,
+                target.display(),
+                if with_pin { pin.as_str() } else { "" }
+            )
+        };
+        let apply = |with_pin: bool| {
+            project.write_plan(&plan(with_pin));
+            let run = project.lusid(&["--identity", &identity, "apply", MACHINE, "-y", "--json"]);
+            assert_eq!(run.code, Some(0), "{run}");
+            run
+        };
+        let made = apply(true);
+        let file = target.join("pin");
+        assert_eq!(fs::read_to_string(&file).expect("read the file"), SECRET);
+        let beside = project.sets_dir().join("lusid-test.secrets");
+        let held = fs::read_to_string(&beside).expect("read the file beside the set");
+        assert!(held.contains(SECRET_SHA_256), "{held}");
+        let mode = fs::metadata(&beside)
+            .expect("the file")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o7777, 0o600);
+        if edited {
+            fs::write(&file, OTHER).expect("edit the file");
+        }
+
+        let dropped = apply(false);
+
+        assert_eq!(file.exists(), edited, "{dropped}");
+        assert!(!beside.exists(), "{dropped}");
+        let came = if edited { "\"Left\"" } else { "\"Removed\"" };
+        assert!(dropped.stdout.contains(came), "{dropped}");
+        for run in [&made, &dropped] {
+            assert!(!run.stdout.contains(SECRET_SHA_256), "{run}");
+            assert!(!run.stderr.contains(SECRET_SHA_256), "{run}");
+        }
+    }
+}

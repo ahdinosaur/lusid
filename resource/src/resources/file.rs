@@ -487,10 +487,13 @@ impl FileResource {
     /// What an apply of this atom leaves written at its path, read from
     /// `state`, its probe: the bytes of a `sourced` file, by their
     /// digest, a link for a `linked` one, and no bytes for a `present`
-    /// one, which lusid makes empty. `None` for an atom that writes no
-    /// file, and for a secret's content, which a state holds redacted: a
-    /// set is read by every user of its machine, who could check a guess
-    /// at a secret against its digest.
+    /// one, which lusid makes empty. A secret's content, which a state
+    /// holds redacted, is said as that alone ([`Wrote::Secret`]): a set
+    /// is read by every user of its machine, who could check a guess at
+    /// a secret against its digest, which
+    /// [`wrote_of_a_secret`](Self::wrote_of_a_secret) makes for the file
+    /// that only the set's owner reads. `None` for an atom that writes
+    /// no file.
     pub fn wrote(&self, state: &FileState) -> Option<Wrote> {
         match (self, state) {
             (
@@ -501,12 +504,77 @@ impl FileResource {
                 },
             ) => match content {
                 Content::Bytes(bytes) => Some(Wrote::bytes(bytes)),
-                Content::Redacted { .. } => None,
+                Content::Redacted { .. } => Some(Wrote::Secret),
             },
+            (FileResource::Secret { .. }, _) => Some(Wrote::Secret),
             (FileResource::Linked { .. }, _) => Some(Wrote::Link),
             (FileResource::Present { .. }, _) => Some(Wrote::bytes(&[])),
             _ => None,
         }
+    }
+
+    /// What an apply of this atom leaves written at its path, where that
+    /// is a secret's bytes: their digest, made here from the plaintext,
+    /// which no state holds. `None` for every other atom.
+    ///
+    /// What this returns is for the file beside a managed set that only
+    /// the set's owner reads, and for nothing that is sent, logged or
+    /// written anywhere else: a guess at a secret can be checked against
+    /// it.
+    pub async fn wrote_of_a_secret(&self, ctx: &Context) -> Result<Option<Wrote>, FileStateError> {
+        match self {
+            FileResource::Sourced {
+                source,
+                is_secret: true,
+                ..
+            } => {
+                let source = source.location(ctx.root());
+                let bytes = probe::read_file_to_bytes(&source, false).await?;
+                Ok(Some(Wrote::bytes(&bytes)))
+            }
+            FileResource::Secret { name, .. } => {
+                let secret = ctx
+                    .secrets()
+                    .get(name)
+                    .ok_or_else(|| FileStateError::MissingSecret { name: name.clone() })?;
+                Ok(Some(Wrote::bytes(secret.expose_secret().as_bytes())))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// For the undo of a file whose entry says lusid wrote a secret's
+    /// bytes there ([`Wrote::Secret`]): the same undo, holding the file
+    /// against `wrote`, the digest of those bytes. Any other atom is
+    /// returned as it is.
+    ///
+    /// The atom this returns holds that digest, so it is probed and
+    /// never sent, logged or written.
+    pub fn held_against(self, wrote: Wrote) -> Self {
+        match self {
+            FileResource::Unmade {
+                path,
+                wrote: Some(Wrote::Secret),
+                sudo,
+            } => FileResource::Unmade {
+                path,
+                wrote: Some(wrote),
+                sudo,
+            },
+            other => other,
+        }
+    }
+
+    /// Whether this is the undo of a file whose entry says lusid wrote a
+    /// secret's bytes there, and holds no digest to tell by.
+    pub fn undoes_a_secret(&self) -> bool {
+        matches!(
+            self,
+            FileResource::Unmade {
+                wrote: Some(Wrote::Secret),
+                ..
+            }
+        )
     }
 
     /// For the undo of a file, whose probe was `state`: why the file is
@@ -514,10 +582,10 @@ impl FileResource {
     /// wrote. `None` for every other atom and state.
     pub fn left(&self, state: &FileState) -> Option<WhyLeft> {
         match (self, state) {
-            (FileResource::Unmade { wrote, .. }, FileState::NotAsWritten) => Some(match wrote {
-                Some(_) => WhyLeft::NotAsWritten,
-                None => WhyLeft::NothingRecorded,
-            }),
+            (FileResource::Unmade { .. }, FileState::NotAsWritten) => Some(WhyLeft::NotAsWritten),
+            (FileResource::Unmade { .. }, FileState::NothingRecorded) => {
+                Some(WhyLeft::NothingRecorded)
+            }
             _ => None,
         }
     }
@@ -579,8 +647,12 @@ pub enum FileState {
     Present,
     Absent,
     /// For a file's undo: something is at the path, and it is not what
-    /// lusid last wrote, or the set holds nothing to tell by.
+    /// lusid last wrote.
     NotAsWritten,
+    /// For a file's undo: something is at the path, and the undo holds
+    /// nothing to tell by whether it is what lusid last wrote. Nothing
+    /// of it was read.
+    NothingRecorded,
     ModeCorrect,
     ModeIncorrect,
     UserCorrect,
@@ -608,6 +680,7 @@ impl Display for FileState {
             Present => write!(f, "Present"),
             Absent => write!(f, "Absent"),
             NotAsWritten => write!(f, "NotAsWritten"),
+            NothingRecorded => write!(f, "NothingRecorded"),
             ModeCorrect => write!(f, "ModeCorrect"),
             ModeIncorrect => write!(f, "ModeIncorrect"),
             UserCorrect => write!(f, "UserCorrect"),
@@ -899,7 +972,8 @@ impl ResourceType for File {
     /// A removal never deletes data lusid did not write. So a file a
     /// person edited since, one put by hand at the path of an entry whose
     /// operation never ran, and one whose entry holds nothing of what
-    /// lusid wrote, as a secret's does, are each left ([`WhyLeft`]).
+    /// lusid wrote, as one of an earlier version does, are each left
+    /// ([`WhyLeft`]).
     fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
         if made.key.aspect().is_some() || !made.first.made() {
             return Undo::Wait;
@@ -1040,11 +1114,15 @@ impl ResourceType for File {
             // and no further than one byte past what lusid wrote, so a
             // file that has grown since costs no more to read than the
             // one lusid wrote. Where the entry holds nothing of what
-            // lusid wrote, nothing of the file is read.
+            // lusid wrote, nothing of the file is read, and neither is
+            // it where the entry says a secret and the driver put no
+            // digest in its place ([`FileResource::held_against`]).
             FileResource::Unmade { path, wrote, sudo } => {
                 let at = path.as_path();
                 let as_written = match (probe::probe_symlink(at, *sudo).await?, wrote) {
                     (SymlinkTarget::Missing, _) => None,
+                    // Nothing to hold what is there against.
+                    (_, None | Some(Wrote::Secret)) => return Ok(FileState::NothingRecorded),
                     (SymlinkTarget::Symlink(_), wrote) => Some(*wrote == Some(Wrote::Link)),
                     (SymlinkTarget::NotASymlink, Some(wrote @ Wrote::Bytes { len, .. })) => {
                         // The file type bits of a raw `st_mode`, and
@@ -1207,7 +1285,10 @@ impl ResourceType for File {
                 })
             }
 
-            (FileResource::Unmade { .. }, FileState::Absent | FileState::NotAsWritten) => None,
+            (
+                FileResource::Unmade { .. },
+                FileState::Absent | FileState::NotAsWritten | FileState::NothingRecorded,
+            ) => None,
 
             (FileResource::Mode { path, mode, sudo }, FileState::ModeIncorrect) => {
                 Some(FileChange::ChangeMode {
@@ -2322,8 +2403,9 @@ mod first_tests {
         let Undo::Remove(untold) = made(&key, false, Did::Made, None) else {
             panic!("a made file is removed");
         };
+        assert!(File::change(&untold, &FileState::NothingRecorded).is_none());
         assert_eq!(
-            untold.left(&FileState::NotAsWritten),
+            untold.left(&FileState::NothingRecorded),
             Some(WhyLeft::NothingRecorded)
         );
         assert_eq!(made(&key, false, Did::Changed, Some(&wrote)), Undo::Wait);
@@ -2352,10 +2434,10 @@ mod first_tests {
 
     /// What an apply leaves written: the digest of a `sourced` file's
     /// bytes, whether the probe found them there or not, a link, and no
-    /// bytes for a `present` file. Of a secret's content it is nothing:
-    /// no digest of it reaches a set.
+    /// bytes for a `present` file. Of a secret's content it is that it
+    /// is one, and no digest: none reaches a set.
     #[test]
-    fn what_lusid_wrote_is_the_digest_of_a_sourced_file_s_bytes_a_link_or_no_bytes_and_nothing_of_a_secret_s_content()
+    fn what_lusid_wrote_is_the_digest_of_a_sourced_file_s_bytes_a_link_or_no_bytes_and_of_a_secret_s_content_that_it_is_one()
      {
         let bytes = b"hello\n".to_vec();
         let digest = Wrote::Bytes {
@@ -2373,7 +2455,7 @@ mod first_tests {
             current: None,
             desired: Content::redacted(&bytes),
         };
-        assert_eq!(sourced().wrote(&secret_content), None);
+        assert_eq!(sourced().wrote(&secret_content), Some(Wrote::Secret));
         // A file's mode decides nothing: only a secret's content is
         // kept out of the set.
         let told = FileAspect::Mode(FileMode::new(0o440));
@@ -2385,7 +2467,7 @@ mod first_tests {
             owner: FileOwner::default(),
             sudo: false,
         };
-        assert_eq!(secret.wrote(&secret_content), None);
+        assert_eq!(secret.wrote(&secret_content), Some(Wrote::Secret));
 
         let linked = FileResource::Linked {
             source: SourceName::Outside("/plan/motd".into()),
@@ -2401,8 +2483,8 @@ mod first_tests {
         };
         assert_eq!(present.wrote(&FileState::Absent), Some(Wrote::bytes(b"")));
         assert_eq!(
-            serde_json::to_string(&[digest, Wrote::Link]).unwrap(),
-            r#"[{"bytes":{"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","len":6}},"link"]"#
+            serde_json::to_string(&[digest, Wrote::Link, Wrote::Secret]).unwrap(),
+            r#"[{"bytes":{"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","len":6}},"link","secret"]"#
         );
     }
 
@@ -2432,7 +2514,7 @@ mod first_tests {
             ("file", bytes(b"x"), "Present"),
             ("file", bytes(b"y"), "NotAsWritten"),
             ("file", Some(Wrote::Link), "NotAsWritten"),
-            ("file", None, "NotAsWritten"),
+            ("file", None, "NothingRecorded"),
             // A file that has grown past what lusid wrote, as a log does,
             // is not as written, though it starts with those bytes.
             ("grown", bytes(b"x"), "NotAsWritten"),
@@ -2441,7 +2523,12 @@ mod first_tests {
             ("dir", bytes(b""), "NotAsWritten"),
             ("dangling", Some(Wrote::Link), "Present"),
             ("dangling", bytes(b"x"), "NotAsWritten"),
-            ("dangling", None, "NotAsWritten"),
+            ("dangling", None, "NothingRecorded"),
+            // A secret's file with no digest put in the entry's place
+            // is read no further than its path.
+            ("nothing", Some(Wrote::Secret), "Absent"),
+            ("file", Some(Wrote::Secret), "NothingRecorded"),
+            ("dangling", Some(Wrote::Secret), "NothingRecorded"),
         ];
         for (name, wrote, found) in cases {
             let undo = FileResource::Unmade {
@@ -2452,6 +2539,53 @@ mod first_tests {
             let state = File::state(&mut ctx, &undo).await.unwrap();
             assert_eq!(state.to_string(), found, "{name}, {wrote:?}");
         }
+    }
+
+    /// The undo of a secret's file holds no digest as the core has it,
+    /// and takes the one the driver read from beside the set. The digest
+    /// is made from the plaintext, by the atom that writes the file, and
+    /// by no other atom.
+    #[tokio::test]
+    async fn the_undo_of_a_secret_s_file_is_held_against_the_digest_made_of_the_secret_s_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = lusid_ctx::Context::create(dir.path()).unwrap();
+        tokio::fs::write(dir.path().join("token"), b"pin4827")
+            .await
+            .unwrap();
+        let writes = |is_secret: bool| FileResource::Sourced {
+            source: SourceName::InProject("token".into()),
+            path: path(),
+            is_secret,
+            mode: None,
+            owner: FileOwner::default(),
+            sudo: false,
+        };
+        let wrote = writes(true).wrote_of_a_secret(&ctx).await.unwrap();
+        assert_eq!(wrote, Some(Wrote::bytes(b"pin4827")));
+        assert_eq!(writes(false).wrote_of_a_secret(&ctx).await.unwrap(), None);
+
+        let undo = |wrote: Option<Wrote>| FileResource::Unmade {
+            path: path(),
+            wrote,
+            sudo: true,
+        };
+        let digest = wrote.unwrap();
+        assert!(undo(Some(Wrote::Secret)).undoes_a_secret());
+        assert_eq!(
+            undo(Some(Wrote::Secret)).held_against(digest.clone()),
+            undo(Some(digest.clone()))
+        );
+        // No other undo takes one: its entry says what lusid wrote.
+        for other in [None, Some(Wrote::Link), Some(Wrote::bytes(b""))] {
+            assert!(!undo(other.clone()).undoes_a_secret());
+            assert_eq!(
+                undo(other.clone()).held_against(digest.clone()),
+                undo(other)
+            );
+        }
+        // Nothing that prints what lusid wrote shows a digest.
+        let printed = format!("{:?}", undo(Some(digest.clone())));
+        assert!(printed.contains("Bytes { len: 7, .. }"), "{printed}");
     }
 
     /// The probe of a file a plan wants gone reads the path itself: a
