@@ -42,15 +42,17 @@ fn preview(plan: &str, podman: &str) -> Run {
     run_worker_with_podman(scratch.dir.path(), plan, &["--preview"], podman)
 }
 
-/// The run failed in the probe of the atom `key`, and sent no change set:
-/// the probe gave no state to read a change from.
+/// The probe of the atom `key` failed, and gave no state to read a
+/// change from: the preview's change set answers failed for it, and the
+/// run ended as failed, naming it.
 fn assert_probe_failed(run: &Run, key: &str) {
     assert_eq!(run.code, Some(1), "{run}");
-    assert_eq!(run.events_named("ChangeSet").len(), 0, "{run}");
+    let failed = &answer(change_set(run), key)["answer"]["Failed"];
+    assert!(failed["error"].is_string(), "{run}");
     let ended = run.events.last().expect("a final event");
     let error = &ended["RunEnded"]["Failed"]["error"];
-    assert_eq!(error["kind"], "Probe", "{run}");
-    assert_eq!(error["atom"], key, "{run}");
+    assert_eq!(error["kind"], "Probes", "{run}");
+    assert_eq!(error["atoms"], json!([key]), "{run}");
 }
 
 /// The item wants the container gone. A probe that read podman's failure

@@ -431,7 +431,7 @@ fn a_worker_not_told_it_is_offline_behaves_as_before_for_the_same_plans() {
     let run = run(&scratch, &with_a_secret, &["--preview"]);
     assert_eq!(run.code, Some(1), "{run}");
     let error = &run.events.last().expect("a final event")["RunEnded"]["Failed"]["error"];
-    assert_eq!(error["kind"], "Probe", "{run}");
+    assert_eq!(error["kind"], "Probes", "{run}");
 
     // Each command of a `sudo: true` item goes through `sudo`, and finds
     // neither variable.

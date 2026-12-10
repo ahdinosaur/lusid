@@ -507,8 +507,16 @@ enum PreviewEntry {
         /// for every atom of a preview of the whole plan.
         pulled_in: bool,
 
-        /// Which of the three answers the change set gives for the atom.
+        /// Which of the four answers the change set gives for the atom.
         answer: AnswerWord,
+
+        /// The keys of the atoms an unknown atom waits on
+        /// ([`Answer::Unknown`]). Empty for any other answer.
+        waits_on: Vec<AtomKey>,
+
+        /// The message of the atom's probe, where it failed. `None` for
+        /// any other answer.
+        error: Option<String>,
 
         /// The kind of the change, and `None` unless the atom would change.
         kind: Option<ChangeKind>,
@@ -581,13 +589,14 @@ enum PreviewEntry {
     },
 }
 
-/// Which of its three answers a change set gives for an atom, by the name
+/// Which of its four answers a change set gives for an atom, by the name
 /// the stream gives the answer ([`Answer`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 enum AnswerWord {
     NoChange,
     Change,
     Unknown,
+    Failed,
 }
 
 /// What an entry says of a text of its own that was cut.
@@ -707,6 +716,9 @@ struct Counts {
 
     /// How many of them the preview could not know of.
     unknown: usize,
+
+    /// How many of them have a probe that failed.
+    failed: usize,
 
     /// How many plan items would run their `on_change` handlers.
     handlers: usize,
@@ -2101,6 +2113,16 @@ fn succeeded(events: &[AppUpdate], result: Result<(), AppError>) -> Result<(), N
     }
 }
 
+/// Whether a preview's run went on past a probe that failed: its final
+/// event says so, and its change set, sent before it, marks each.
+fn went_on_past_failed_probes(events: &[AppUpdate]) -> bool {
+    matches!(
+        events.last(),
+        Some(AppUpdate::RunEnded(RunEnding::Failed { error }))
+            if matches!(error.kind, RunErrorKind::Probes { .. })
+    )
+}
+
 /// The tree of atoms a run that parsed wrote, and the epoch of each atom
 /// by its key. `None` for events that lack either.
 fn parsed_tree(events: Vec<AppUpdate>) -> Option<(PlanTree<Atom>, AtomEpochs)> {
@@ -2188,6 +2210,7 @@ fn counts(change_set: &ChangeSet) -> Counts {
         atoms: change_set.answers().len(),
         would_change: change_set.count_changes(),
         unknown: change_set.count_unknown(),
+        failed: change_set.count_failed(),
         handlers: change_set.handlers().len(),
         removals: change_set.removals().len(),
     }
@@ -2195,7 +2218,8 @@ fn counts(change_set: &ChangeSet) -> Counts {
 
 /// The entries of `change_set` in the order the preview tool lists them:
 /// each thing an apply would remove, in the order of the keys, then
-/// each atom that would change or is unknown, in the order of the keys,
+/// each atom that would change, is unknown or has a probe that failed, in
+/// the order of the keys,
 /// then each handler that would fire, in the order of the items' paths,
 /// then each atom that would not change, in the order of the keys.
 ///
@@ -2247,10 +2271,19 @@ fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
             let text = render_change(change, DiffOptions::default()).to_plain_string();
             (AnswerWord::Change, Some(*kind), Some(text))
         }
-        Answer::Unknown {} => (AnswerWord::Unknown, None, None),
+        Answer::Unknown { .. } => (AnswerWord::Unknown, None, None),
+        Answer::Failed { .. } => (AnswerWord::Failed, None, None),
+    };
+    let waits_on = match &answer.answer {
+        Answer::Unknown { waits_on } => waits_on.clone(),
+        _ => Vec::new(),
     };
     let mut shortened = Vec::new();
     let change = change.map(|text| shorten("change", &text, &mut shortened));
+    let error = match &answer.answer {
+        Answer::Failed { error } => Some(shorten("error", error, &mut shortened)),
+        _ => None,
+    };
     PreviewEntry::Atom {
         key: answer.atom.clone(),
         paths: answer.paths.clone(),
@@ -2258,6 +2291,8 @@ fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
         follows_a_change: answer.follows_a_change,
         pulled_in: answer.pulled_in,
         answer: word,
+        waits_on,
+        error,
         kind,
         change,
         left_offline: answer.left_offline.map(|left| left.to_string()),
@@ -2328,6 +2363,15 @@ fn covers(change_set: &ChangeSet) -> String {
             "No atom would change, and an apply would remove {removals} thing(s) lusid made."
         ),
         removals => format!("{found} An apply would remove {removals} thing(s) lusid made."),
+    };
+    // A failed probe leaves the change set short of an answer, whatever
+    // the rest of it says.
+    let found = match counts.failed {
+        0 => found,
+        failed => format!(
+            "The probe of {failed} atom(s) failed, so this change set is not whole and no \
+             apply takes it: mend what failed, and preview again. Of the rest: {found}"
+        ),
     };
     let names: Vec<String> = change_set
         .selection()
@@ -2785,12 +2829,19 @@ impl<V: DevVms> Server<V> {
             Returns `entries`, the change set as one list. \
             An entry whose `entry` is `atom` is what the preview found for one atom: \
             its `key` and its `paths`, which name the atom as `plan_tree` does, \
-            its `resource_type`, and its `answer`, `Change`, `NoChange` or `Unknown`. \
+            its `resource_type`, and its `answer`, `Change`, `NoChange`, `Unknown` or `Failed`. \
             A `Change` has its `kind`, `Added`, `Removed` or `Modified`, and the `change` as \
             lusid shows it to a person, a file's write as a diff of its text. \
             Both are null for any other answer. \
             `Unknown` is an atom that cannot be probed until something it requires is applied, \
-            such as a program its probe runs: nothing says whether it would change. \
+            such as a program its probe runs, or one that requires an atom whose probe failed \
+            and was not probed: nothing says whether it would change, \
+            and `waits_on` holds the keys of the atoms it waits on. \
+            `Failed` is an atom whose probe failed, with the probe's message as `error`: \
+            the preview goes on past it and answers for every other atom. \
+            A result whose `counts` holds a `failed` above 0 is not whole: \
+            the server keeps no such change set, so `change_set_apply` applies none, \
+            and the one kept before it stays. Mend what failed, and preview again. \
             `follows_a_change` is true where an apply would probe the atom after a change \
             of an earlier epoch. The answer is then a prediction, which that change may alter. \
             `pulled_in` is true where no name of `select` names the atom, \
@@ -2814,7 +2865,7 @@ impl<V: DevVms> Server<V> {
             its `resource_type`, the `kind` of the change and the `change` as lusid shows it. \
             Where the change set holds one, every atom's `follows_a_change` is true. \
             The list holds each such removal, in the order of the keys, \
-            then each atom that would change or is unknown, in the order of the keys, \
+            then each atom that would change, is unknown or has a probe that failed, in the order of the keys, \
             then each handler, in the order of the items' paths, \
             then each atom that would not change. \
             `digest` names the change set, as `sha256:` and 64 hex digits: \
@@ -2822,7 +2873,7 @@ impl<V: DevVms> Server<V> {
             with `--dev` where `dev` is true. \
             `selection` holds the names the change set covers, and is empty for the whole plan. \
             `counts` holds how many `atoms` the change set answers for, how many `would_change`, \
-            how many are `unknown`, how many `handlers` would fire, \
+            how many are `unknown`, how many `failed` their probe, how many `handlers` would fire, \
             and how many `removals` an apply would make. \
             The digest and the counts are of the whole change set, whatever was cut \
             from the list, and `covers` says so in a sentence, with what the change set covers. \
@@ -2882,9 +2933,9 @@ impl<V: DevVms> Server<V> {
             "No change set is kept of a call whose VM was not up. \
             A file's diff holds the text the file has on the machine and the text the plan \
             would write. A file whose contents are a secret is shown by its length alone. \
-            A run that failed is a tool error that holds the message: a plan error with its \
-            place in the plan file, and a failed probe with its atom's key. \
-            A text that is over 4 KiB as a JSON string, a `change` or an `operations`, \
+            A run that failed any other way is a tool error that holds the message, \
+            as a plan error with its place in the plan file. \
+            A text that is over 4 KiB as a JSON string, a `change`, an `error` or an `operations`, \
             is cut to its first 4 KiB, \
             and the entry's `shortened` then holds its `field` and its whole length in `bytes`. \
             A list over 24 KiB is cut at a whole entry: `cut` is then `returned` and `total`, \
@@ -2919,7 +2970,13 @@ impl<V: DevVms> Server<V> {
         if let Some(vm) = result.as_ref().err().and_then(not_up) {
             return Ok(not_up_result(vm, PREVIEW_KEYS));
         }
-        if let Err(ending) = succeeded(&events, result) {
+        // A preview that went on past a failed probe ended as failed, and
+        // sent its change set all the same: the tool returns it.
+        // Both say so, the final event and the worker's exit, as for a run
+        // that succeeded.
+        let exited_1 = matches!(&result, Err(error) if error.exit_code() == 1);
+        let probes_failed = went_on_past_failed_probes(&events) && exited_1;
+        if !probes_failed && let Err(ending) = succeeded(&events, result) {
             return Ok(tool_error("plan_preview", ending));
         }
         let another = events.iter().find_map(|event| match event {
@@ -2962,7 +3019,11 @@ impl<V: DevVms> Server<V> {
             Err(error) => return Ok(tool_error("plan_preview", error)),
         };
         // What `change_set_apply` may apply to this machine from here on.
-        self.previewed().keep(&machine, dev, change_set.clone());
+        // A change set that holds a failed probe approves no run, so the
+        // one kept before it stays.
+        if !probes_failed {
+            self.previewed().keep(&machine, dev, change_set.clone());
+        }
         let counts = counts(&change_set);
         let entries = preview_entries(&change_set);
         Ok(
@@ -4041,6 +4102,53 @@ mod tests {
         );
     }
 
+    /// A failed probe's entry holds the probe's message, and an unknown
+    /// atom's the keys it waits on. Both stand before what would not
+    /// change, and the failed one is counted apart. A run that ended as
+    /// a preview's that went on is told from every other failure.
+    #[test]
+    fn an_entry_holds_a_failed_probe_s_message_and_what_an_unknown_atom_waits_on() {
+        let change_set = ChangeSet::new(
+            vec![
+                AtomAnswer::failed(&absent("/srv/a", "a"), false, "sudo: no".to_owned()),
+                AtomAnswer::unknown(
+                    &absent("/srv/b", "b"),
+                    false,
+                    vec![AtomKey::new("file", "/srv/a")],
+                ),
+            ],
+            vec![],
+        );
+
+        let entries = serde_json::to_value(preview_entries(&change_set)).expect("entries");
+
+        assert_eq!(entries[0]["answer"], "Failed");
+        assert_eq!(entries[0]["error"], "sudo: no");
+        assert_eq!(entries[0]["waits_on"], json!([]));
+        assert_eq!(entries[1]["answer"], "Unknown");
+        assert_eq!(entries[1]["error"], json!(null));
+        assert_eq!(entries[1]["waits_on"], json!(["file:/srv/a"]));
+        let counts = counts(&change_set);
+        assert_eq!((counts.failed, counts.unknown), (1, 1));
+
+        let ended = |kind| {
+            AppUpdate::RunEnded(RunEnding::Failed {
+                error: RunError {
+                    kind,
+                    message: "failed".to_owned(),
+                },
+            })
+        };
+        let probes = RunErrorKind::Probes {
+            atoms: vec![AtomKey::new("file", "/srv/a")],
+        };
+        let probe = RunErrorKind::Probe {
+            atom: AtomKey::new("file", "/srv/a"),
+        };
+        assert!(went_on_past_failed_probes(&[ended(probes)]));
+        assert!(!went_on_past_failed_probes(&[ended(probe)]));
+    }
+
     #[test]
     fn the_entries_are_what_may_change_then_the_handlers_then_what_would_not_change() {
         // In the order of the keys: `/srv/a` as the plan wants it, `/srv/b`
@@ -4049,7 +4157,7 @@ mod tests {
             vec![
                 AtomAnswer::new(&absent("/srv/a", "a"), false, None),
                 AtomAnswer::new(&absent("/srv/b", "web/b"), false, Some(remove("/srv/b"))),
-                AtomAnswer::unknown(&absent("/srv/c", "c"), true),
+                AtomAnswer::unknown(&absent("/srv/c", "c"), true, Vec::new()),
                 AtomAnswer::new(&absent("/srv/d", "d"), true, None),
             ],
             vec![FiredHandler {
@@ -4072,6 +4180,8 @@ mod tests {
                     follows_a_change,
                     pulled_in: false,
                     answer,
+                    waits_on: Vec::new(),
+                    error: None,
                     kind,
                     change: change.map(str::to_owned),
                     left_offline: None,
@@ -4108,6 +4218,7 @@ mod tests {
                 atoms: 4,
                 would_change: 1,
                 unknown: 1,
+                failed: 0,
                 handlers: 1,
                 removals: 0,
             }
@@ -4262,7 +4373,7 @@ mod tests {
                     if at < would_change {
                         AtomAnswer::new(&atom, false, Some(remove(&path)))
                     } else if at < would_change + unknown {
-                        AtomAnswer::unknown(&atom, true)
+                        AtomAnswer::unknown(&atom, true, Vec::new())
                     } else {
                         AtomAnswer::new(&atom, false, None)
                     }

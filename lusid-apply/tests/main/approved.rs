@@ -674,7 +674,16 @@ impl ProgramThenCommand {
         let preview = scratch.preview(&plan);
         let change_set = change_set(&preview);
         let check = answer(change_set, "command:check");
-        assert_eq!(check["answer"], json!({ "Unknown": {} }), "{preview}");
+        // The command waits on the program's file, by both its atoms.
+        let tool = target.join("tool").display().to_string();
+        assert_eq!(
+            check["answer"],
+            json!({ "Unknown": { "waits_on": [
+                format!("file:{tool}"),
+                format!("file.mode:{tool}"),
+            ] } }),
+            "{preview}"
+        );
         assert_eq!(change_set["handlers"], json!([]), "{preview}");
         let approved = scratch.keep(change_set);
         Self {

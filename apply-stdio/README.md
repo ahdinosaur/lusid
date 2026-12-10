@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. Version 47 has, in that event, the keys another set of the machine holds, `held_by_others`: a reader of 46 would show a run that dropped such a key as one that said nothing of it. Version 48 has a removal: `removing` in that event, the event `Removal`, the ask `Removals`, the phase `Removal` and the error kind `Removal`. A reader of 47 refuses the event, the phase and the kind, and would show the removals' ask as an epoch's. Version 49 has a change set that holds a removal, under `removals`, which its digest covers, and the three differences of a removal in a `NotAsApproved`: a reader of 48 skips the field, works out another digest than the one the change set states and refuses it, and refuses the differences. Version 52 has a removal that left its thing, `Left` in a `Removal`, which a preview sends too: a reader of 51 refuses the event. Version 53 has an ask that gives up ten minutes after it is written, whoever is watching, and no beat: a producer of 53 reads the beat a front end of 52 writes as a no. Version 54 has the `version` of a git clone's change: a reader of 53 skips the field, works out another digest for a change set that holds such a change than the one it states, and refuses it. The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. Version 47 has, in that event, the keys another set of the machine holds, `held_by_others`: a reader of 46 would show a run that dropped such a key as one that said nothing of it. Version 48 has a removal: `removing` in that event, the event `Removal`, the ask `Removals`, the phase `Removal` and the error kind `Removal`. A reader of 47 refuses the event, the phase and the kind, and would show the removals' ask as an epoch's. Version 49 has a change set that holds a removal, under `removals`, which its digest covers, and the three differences of a removal in a `NotAsApproved`: a reader of 48 skips the field, works out another digest than the one the change set states and refuses it, and refuses the differences. Version 52 has a removal that left its thing, `Left` in a `Removal`, which a preview sends too: a reader of 51 refuses the event. Version 53 has an ask that gives up ten minutes after it is written, whoever is watching, and no beat: a producer of 53 reads the beat a front end of 52 writes as a no. Version 54 has the `version` of a git clone's change: a reader of 53 skips the field, works out another digest for a change set that holds such a change than the one it states, and refuses it. Version 55 has a preview that goes on past a probe that fails: the answer `Failed`, the kind `Probes` of the ending, and `waits_on` in an `Unknown` answer. A reader of 54 knows neither the answer nor the kind, and reads another digest for a change set whose unknown answer names what it waits on. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -360,10 +360,17 @@ Outline:
       `ResourceStatesNodeComplete { atom, state: ResourceState }`. Atoms in
       the same epoch probe in parallel, so their events interleave.
 
-      A probe that fails ends the run, and no event marks its atom: the
+      A probe that fails ends an apply, and no event marks its atom: the
       final event's error names it (5). No atom of that epoch is sent
       `ResourceStatesNodeComplete`, so every atom of it that was sent
       `ResourceStatesNodeStart` has a probe with no answer.
+
+      A preview goes on past a probe that fails. The atom has no event
+      more, and the change set answers `Failed` for it. An atom that
+      requires it, directly or through other atoms, is not probed: it is
+      sent no `ResourceStatesNodeStart`, and the change set answers
+      `Unknown` for it. The run ends as failed with the kind `Probes`,
+      after its change set.
 
    b. **Diff**: per-atom
       `ResourceChangesNode { atom, change: Option<ResourceChange> }`.
@@ -450,9 +457,11 @@ Outline:
    operation run, so every atom is probed before any change is made. After the
    last epoch comes one `ChangeSet` event, see
    [The change set](#the-change-set), and then the final event (5). A
-   preview that fails sends no `ChangeSet`.
+   preview that fails sends no `ChangeSet`, unless what failed is an atom's probe:
+   its change set then answers `Failed` for each. A removal's probe that
+   fails ends a preview with none.
 
-   A preview's atom that cannot be probed yet is sent `ResourceStatesNodeStart` and no event more: it has no state, so (a) has no answer for it, and (b) and (c) nothing to say. The change set answers `Unknown` for it.
+   A preview's atom that cannot be probed yet is sent `ResourceStatesNodeStart` and no event more: it has no state, so (a) has no answer for it, and (b) and (c) nothing to say. The change set answers `Unknown` for it. So is an atom whose probe failed, which the change set answers `Failed` for.
 
    At any point of a run that steps its epochs, after its second line, `RunStarted`, comes `{"RunToldToStop":{"by":"Cancel"}}`: the run was told to stop, and `by` says by what, `"Cancel"`, a cancel that named the run, or `"Signal"`, `SIGTERM` or `SIGINT` to the producer's process.
 
@@ -496,7 +505,8 @@ Outline:
    | `Dependencies` | `requires` and `required_by` make no order: a cycle, a duplicate id, or an entry of `requires` or `required_by` that names an id no item beside it has, or a key no atom has. The message names such an entry as the plan writes it and the item that holds it, by its path and its plan file, and for a key whose type no atom has, the types the plan holds. A cycle may come of items that agree on a key being one atom, and the message then names each such key and its items. |
    | `Secrets` | The secrets could not be loaded or decrypted. |
    | `HostPath` | A host-path source is missing or of the wrong type, or is one the run cannot link to: the source of a `linked` item, in a run that was staged a copy of the project. The message says which. `file` and `span` beside `kind` say where the plan writes the source, see below. |
-   | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. |
+   | `Probe` | An atom's state could not be probed. `atom` beside `kind` holds the key of that atom, as in `{"kind":"Probe","atom":"command:web/migrate","message":"..."}`. It was sent `ResourceStatesNodeStart`, and no event after. An apply ends so, at its first probe that fails. |
+   | `Probes` | A preview went on past each probe that failed, and its change set, sent before this event, is not whole. `atoms` beside `kind` holds the key of each atom whose probe failed, in the order of the keys, as in `{"kind":"Probes","atoms":["command:web/migrate"],"message":"..."}`. The change set answers `Failed` for each. The message names the first eight with their messages. |
    | `Operation` | An operation failed. `atoms` beside `kind` holds the keys of the atoms it ran for, in the tree's order: the ones sent `ResourceApplyFailed`, and each atom that a handler the run carried in ran for with no change of its own. |
    | `Removal` | The removal of a thing lusid made failed: the read of what is there, or an operation that removes it. `key` beside `kind` holds the thing's key, which is of no atom of the tree, as in `{"kind":"Removal","key":"file:/etc/motd","message":"..."}`. Its entry stays in the run's set, removals that ended before it stay done, and no epoch was probed. |
    | `ChangeSet` | The change set the run was to apply cannot be applied: its file cannot be read, it does not read as a change set whose digest is its content's, or it is of another plan. Nothing was probed. The message says which. |
@@ -630,10 +640,11 @@ empty:
 - `atom` is the atom's key and `paths` its paths, as the tree holds them.
 - `resource_type` is the type of the key, as a plan names it after
   `@resource/`.
-- `answer` is one of three:
+- `answer` is one of four:
   - `{"NoChange":{}}` for an atom that is as the plan wants it.
   - `{"Change":{"kind":...,"change":...}}` for one that would change. `kind` is `Added`, `Removed` or `Modified`. `change` is the change itself, as `ResourceChangesNode` (4b) holds it for the atom. A secret's content is redacted in it, to its length alone: `{"Redacted":{"len":7}}`, with nothing worked out from its bytes, so two secrets of one length are written alike.
-  - `{"Unknown":{}}` for one the preview could not probe, with no kind and no change. The atom's probe needs something that is not on the machine yet, such as a program it starts, and something the atom requires is still to be applied: an atom it requires would change or is unknown itself, or requires one that is. An apply probes the atom once that is applied. The [resources reference](../docs/reference/resources.md#probes-a-preview-cannot-make-yet) says when each type's atom can be unknown.
+  - `{"Unknown":{"waits_on":["apt:podman"]}}` for one the preview could not probe, with no kind and no change. `waits_on` holds the key of each atom it waits on, in the order of the keys, never empty: the nearest atoms it requires that would change, are unknown themselves or have a probe that failed. An atom that would not change is passed through and not named. An atom that is named says what it waits on itself, so a reader follows a chain an answer at a time. The atom's probe needs something that is not on the machine yet, such as a program it starts, and something the atom requires is still to be applied: an atom it requires would change or is unknown itself, or requires one that is. An apply probes the atom once that is applied. The [resources reference](../docs/reference/resources.md#probes-a-preview-cannot-make-yet) says when each type's atom can be unknown. An atom that requires one whose probe failed is unknown too, and was not probed.
+  - `{"Failed":{"error":"..."}}` for one whose probe failed, with no kind and no change. `error` is the failure's message, with each secret the run holds redacted. The preview went on past it and ended as failed with the kind `Probes`. No apply is held to a change set that holds one: the worker refuses it before any probe.
 - `follows_a_change` says whether an apply would probe this atom
   after it has made a change: the atom is in a later resource epoch than an
   atom that would change. The preview probed it before that change, so its
@@ -808,7 +819,7 @@ it is folded. Both of these are terminal and only reachable from `Probing`:
   ended: the worker's README, "A failed probe", says what a worker does
   with one.
 
-A preview's `ChangeSet` ends a probe too. An atom it answers `Unknown` for goes from `Probing` to `Unknown`, which is terminal: no state was read. A change set that answers `Unknown` for an atom in any other state is an invalid transition.
+A preview's `ChangeSet` ends a probe too. An atom it answers `Unknown` for goes from `Probing` to `Unknown`, which is terminal: no state was read. An atom it answers `Failed` for goes from `Probing` to `ProbeFailed`, with the answer's message. In a change set that holds a failed probe, an atom answered `Unknown` may be `Planned`, since an atom behind a failed probe is not probed, and goes to `Unknown` from there. A change set that answers `Unknown` or `Failed` for an atom in any other state is an invalid transition.
 
 `RunCovers` marks what a run of a part of the plan leaves out. Every atom it does not name goes from `Planned` to `LeftOut`, which is terminal: the run neither probes nor changes it, so it waits for nothing.
 

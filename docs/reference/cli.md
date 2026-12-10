@@ -311,7 +311,7 @@ sudo: 1 incorrect password attempt
 
 A run whose `sudo` asked nothing as it started holds no password. Where a later `sudo` of such a run asks, as on a machine that grants `true` with no password and asks for another command, the helper says `a run of lusid has none to give`, and `sudo` says `sudo: a password is required`.
 
-A probe that fails so ends the run as failed in that atom's probe, and a change at its operation, whose error names the command and whose output holds those lines.
+A probe that fails so is a [failed probe](#a-probe-that-fails): an apply ends there, and a preview marks the atom and goes on. A change fails at its operation, whose error names the command and whose output holds those lines.
 
 #### What a run in a dev VM or over SSH is staged
 
@@ -620,9 +620,9 @@ A preview reaches its machine as an `apply` of it does, and starts the worker th
 
 For a person on a terminal, a preview draws the terminal UI. Once the change set is in, the screen holds the whole preview:
 
-- **The header** says that a preview ended and what it found, as `preview ended: 2 of 5 atom(s) would change, 1 unknown`. It never reads `complete`, which is what an apply that made a change ends on.
+- **The header** says that a preview ended and what it found, as `preview ended: 2 of 5 atom(s) would change, 1 unknown`. It never reads `complete`, which is what an apply that made a change ends on. After a preview that went on past [a probe that failed](#a-probe-that-fails) it reads `failed (probes)` and the start of the run's message, and the rows show the change set all the same.
 - **The pane above the pages** holds the digest, then the counts and that nothing was changed, as `2 of 5 atom(s) would change, 1 unknown, 1 handler(s) would fire, and nothing was changed`. For a preview of a selection it also says what the selection covers, in the words of the plain log's `[selection]` line.
-- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, or `unknown`. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`, from before the first probe on. The atom's detail shows the change with its diff.
+- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, `unknown` with the keys it waits on, or `probe failed` with the first line of the probe's message. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`, from before the first probe on. The atom's detail shows the change with its diff.
 - **The row of each plan item whose handlers would fire** says so, with its operations, as `would fire: Command(echo reloaded)`. The item's detail names the atoms whose change fires them.
 - **A handler [left owed](#canceling-a-run)** fires though no atom changes, and the screen says so: its item's row reads `would fire: Command(echo reloaded), left owed by the run <run>`, its detail `Would fire, left owed by the run <run>, for` and the atoms it would run for, and the header counts it, as `preview ended: 0 of 2 atom(s) would change, 1 handler(s) owed`.
 - The selection starts at the top of the tree. `n` and `N` step through the changes, and `q` or Ctrl-C ends the UI.
@@ -649,11 +649,31 @@ run succeeded: 2 atom(s) would change
 
 ```
 [change set] sha256:2f9a8b69...: 3 of 4 atom(s) would change, 1 unknown, 0 handler(s) would fire
-[unknown] command:check Command::Install(is_installed = "/scratch/target/tool", install = Some("touch /scratch/target/installed"), uninstall = None): cannot be probed until what it requires is applied
+[unknown] command:check Command::Install(is_installed = "/scratch/target/tool", install = Some("touch /scratch/target/installed"), uninstall = None): cannot be answered for until what it requires is applied or probed: waits on file:/scratch/target/tool, file.mode:/scratch/target/tool
 run succeeded: 3 atom(s) would change, 1 unknown
 ```
 
-An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine, such as the program it runs. Nothing says whether it would change: an apply probes it once what it requires has been applied. [Probes a preview cannot make yet](./resources.md#probes-a-preview-cannot-make-yet) says when each resource's atom can be unknown.
+An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine, such as the program it runs. Nothing says whether it would change: an apply probes it once what it requires has been applied. [Probes a preview cannot make yet](./resources.md#probes-a-preview-cannot-make-yet) says when each resource's atom can be unknown. The line ends with what the atom waits on, here the two atoms of the program's file: the key of each of the nearest atoms it requires that would change, are unknown themselves or have a probe that failed. An atom that would not change is passed through, and an atom that is named says what it waits on itself.
+
+### A probe that fails
+
+A preview goes on past a probe that fails. It marks that atom as failed, answers for the rest, and exits `1`, so that a script knows the report is not whole.
+
+- **The atom** has a `[failed]` line at its key's place, with the probe's message, and its answer in the change set is `Failed`, which holds that message under `error`. A secret the run holds is redacted in it, as in every message.
+- **An atom that requires it**, directly or through other atoms, is unknown and is not probed: what it requires is not known to be there. Its `[unknown]` line names what it waits on: the failed atom, or the unknown atom between them.
+- **Every other atom** is probed and answered as in any preview.
+- **The run ends as failed**, after its change set, with the kind `Probes`, which the plain log writes `probes`. The final event holds the key of each atom whose probe failed under `atoms`, and its message names the first eight with their messages.
+- **No apply takes that change set.** Nothing says what an apply would do to an atom no probe answered for. The worker refuses a change set that holds a failed probe before any probe, by the atom's key, as failed with the kind `ChangeSet`, and exits `3`. `apply <machine>` [on a terminal](#on-a-terminal) starts no apply after such a preview, and `plan_preview` keeps no such change set for `change_set_apply`.
+- **A `sudo` that ran nothing** is such a failed probe: each probe that was made under `sudo: true` is then marked, and the rest of the plan is answered for.
+
+```
+[change set] sha256:5be0c1d4...: 1 of 3 atom(s) would change, 1 unknown, 1 with a failed probe, 0 handler(s) would fire
+[failed] command:not-found Command::Install(...): command state error: failed to spawn command: no-such-program: No such file or directory (os error 2)
+[unknown] directory:/scratch/target/after DirectoryPresent(/scratch/target/after): cannot be answered for until what it requires is applied or probed: waits on command:not-found
+run failed (probes): the probe of 1 atom(s) failed, and the preview went on past each: command:not-found: ...
+```
+
+An apply is not so: it stops at the first probe or operation that fails, as failed with the kind `Probe` or `Operation`, since each change it makes rests on the ones before it. A removal's probe that fails ends a preview too, before its first epoch: a change set has no answer for a thing the plan stopped naming.
 
 Under [`--json`](#--json) stdout is the worker's stream, and the change set is the event `ChangeSet`, on the line before the final event, unless the preview was [told to stop](#canceling-a-run) as it ended. The last two lines of the stream of another plan's preview, the digest cut short here:
 
@@ -663,14 +683,14 @@ Under [`--json`](#--json) stdout is the worker's stream, and the change set is t
 ```
 
 - `selection` holds the names `--select` gave, each once, the keys before the paths, and is empty for a preview of the whole plan.
-- `answers` holds one entry for every atom the preview covers, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, `pulled_in`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, or `Unknown`, which holds neither. `pulled_in` is `true` for an atom that no name of the selection names, which the preview covers because a selected atom requires it.
+- `answers` holds one entry for every atom the preview covers, in the order of the keys: its key under `atom`, the `paths` of the plan items that declare it, its `resource_type`, `follows_a_change`, `pulled_in`, and its `answer`. An `answer` is `NoChange`, a `Change` with its `kind` and the `change` itself, `Unknown`, which holds the keys the atom waits on as `waits_on`, as `{"Unknown":{"waits_on":["apt:podman"]}}`, or `Failed`, which holds the message of [a probe that failed](#a-probe-that-fails) as `error`. `pulled_in` is `true` for an atom that no name of the selection names, which the preview covers because a selected atom requires it.
 - `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`. A handler [left owed](#canceling-a-run) has `owed` too, the run that left it, and fires whether or not an atom changes: where none does, its `atoms` are those of its item the preview covers.
 - An answer's `left_offline` and a handler's `left_offline` say what an apply would leave on a machine that is [not booted](./resources.md#offline): `null` and `[]` on a machine that is. [`lusid-apply-stdio`](../../apply-stdio/README.md#the-change-set) has both.
 - The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
-- A preview that fails sends no change set.
+- A preview that fails sends no change set, unless what failed is [an atom's probe](#a-probe-that-fails): its change set then marks each. A removal's probe that fails ends a preview with none.
 - [`apply-stdio`](../../apply-stdio/README.md) says what the digest is computed over.
 
-A preview that succeeded exits `0` whether or not it found a change: the change set says which. A preview that fails exits as an apply that fails the same way does, see [Exit codes](#exit-codes).
+A preview that succeeded exits `0` whether or not it found a change: the change set says which. A preview that went on past a failed probe exits `1`. A preview that fails any other way exits as an apply that fails the same way does, see [Exit codes](#exit-codes).
 
 ## Selecting a part of a plan
 
@@ -1024,7 +1044,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 
 ```json
 {
-  "counts": { "atoms": 3, "handlers": 1, "removals": 0, "unknown": 0, "would_change": 2 },
+  "counts": { "atoms": 3, "failed": 0, "handlers": 1, "removals": 0, "unknown": 0, "would_change": 2 },
   "covers": "The whole plan: an answer for each of its 3 atom(s). 2 atom(s) would change. The digest and the counts are of the whole change set, whatever was cut from the list.",
   "cut": null,
   "digest": "sha256:7c1f93b2...",
@@ -1087,9 +1107,9 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 ```
 
 - `entries` holds the change set as one list. An entry's `entry` says which it is: `atom`, what the preview found for one atom, or `handler`, a plan item whose `on_change` handlers would fire. The preview answers for every atom it covers, so each has an entry: every atom of the plan, or with `select` each atom the names name and each that was pulled in.
-- The list holds each atom that would change or is unknown, in the order of the keys, then each handler, in the order of the items' paths, then each atom that would not change, in the order of the keys. So a list that was cut has lost the atoms that would not change first.
+- The list holds each atom that would change, is unknown or has a probe that failed, in the order of the keys, then each handler, in the order of the items' paths, then each atom that would not change, in the order of the keys. So a list that was cut has lost the atoms that would not change first.
 - An atom's `key` and `paths` name it, as `plan_tree` gives them, and `resource_type` is the type its key holds.
-- `answer` is `Change`, `NoChange` or `Unknown`, as the change set names its three answers. An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine: see [`preview`](#preview).
+- `answer` is `Change`, `NoChange`, `Unknown` or `Failed`, as the change set names its four answers. An atom is unknown where its probe needs something an earlier item of the plan is still to put on the machine, or where it requires an atom whose probe failed: see [`preview`](#preview). `waits_on` then holds the keys of the atoms it waits on, and is empty for any other answer. `Failed` is an atom whose [probe failed](#a-probe-that-fails), and `error` holds the probe's message, cut as a `change` is, and is `null` for any other answer.
 - `kind` is `Added`, `Removed` or `Modified`, and `change` is the change as lusid shows it to a person. The write of a file is a diff of the text the file has on the machine and the text the plan would write, so the result can hold both. A file whose contents are a secret is shown by its length alone, as `<redacted: 7 bytes>`, and a file that is no text by its length. Both are `null` unless the answer is `Change`.
 - `follows_a_change` is `true` where the atom is in a later epoch than an atom that would change. Its answer is then a prediction: an apply would probe it again after that change, and may find another answer.
 - `pulled_in` is `true` where no name of `select` names the atom: the preview covers it because a selected atom requires it. It is `false` for every atom of a preview of the whole plan.
@@ -1097,10 +1117,10 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
 - A handler's `owed` names the run that [left it owed](#canceling-a-run), as `20261206-023643-123-apply`, and is `null` where no run did. An apply of the change set fires an owed handler whether or not an atom of its item changes. Where none would change, its `atoms` are those of its item the preview covers.
 - An entry whose `entry` is `removed` is a thing lusid made that the description [stopped naming](#what-the-description-stopped-naming), which an apply of the change set removes before anything else: its `key`, which is of no atom of `plan_tree`, the `paths` that declared it, its `resource_type`, the `kind` of the change and the `change`. Such entries come first in the list, `counts` holds how many under `removals`, and every atom's `follows_a_change` is then `true`.
 - `left_offline` says what an apply would leave on a machine that is [not booted](./resources.md#offline). An atom's is what it wants and would not get, as lusid says it to a person, and `null` for an atom with nothing left. Such an atom is listed with those that would change, whatever its `answer`. A handler's holds those of its `operations` that are nothing to do there, written as `operations` is, and is empty on a machine that is booted.
-- `shortened` says whether the entry's text was cut, an atom's `change` or a handler's `operations` or `left_offline`: see [A bounded result](#a-bounded-result).
+- `shortened` says whether the entry's text was cut, an atom's `change` or `error`, or a handler's `operations` or `left_offline`: see [A bounded result](#a-bounded-result).
 - `digest` names the change set, written `sha256:` and 64 hex digits. It is the digest the [`preview`](#preview) command gives for the same plan and the same machine, in its `[change set]` line and in its `ChangeSet` event.
 - `selection` holds the names the change set covers, as the change set holds them, and is empty for the whole plan.
-- `counts` holds how many `atoms` the change set answers for, how many of them `would_change`, how many are `unknown`, how many plan items' `handlers` would fire, and how many `removals` an apply would make.
+- `counts` holds how many `atoms` the change set answers for, how many of them `would_change`, how many are `unknown`, how many `failed` their probe, how many plan items' `handlers` would fire, and how many `removals` an apply would make.
 - The digest and the counts are of the whole change set, whatever `cut` says of the list. `covers` says so in a sentence, with what the change set covers and what the preview found. For a selection it opens `The part of the plan that web/nginx selects`, and counts the atoms that were pulled in.
 - `set_names_another_plan` is `null`, but where the machine's [managed set](./lusid-toml.md#set) was last written by another plan file than the preview's: it then holds the `set`, the plan file it `named` and the preview's own `plan`, as the plain log's [`[set]` line](#output) says them. Two descriptions were given one set's name, or the plan file moved. Nothing is refused for it.
 - `set_holds_unnamed` is `null`, but where the machine has no set of the entry's name yet, or its set holds keys that no part of the plan names any more, under the selection where `select` was given, as the plain log's [`[set]` lines](#output) say. It then holds `no_set`, and six lists of such keys, each key with the `paths` of the items that declared it:
@@ -1114,7 +1134,7 @@ It sets `readOnlyHint` to `false`, since reaching a machine writes lusid's own f
   - With `select`, only the keys recorded at a path under the selection are listed.
 - `would_be_left` holds each thing of `removing` that is there and is not what lusid wrote, which an apply leaves as it is and stops tracking: its `key`, its `paths` and `why`, which is `not-as-written`, or `nothing-recorded` where the set holds nothing to tell by, as of a file an older lusid recorded. It is empty where there is none. It is cut as those lists are, with `would_be_left_cut`, and what it takes comes out of the room `entries` has too.
 
-Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown`, `handlers` and `removals`, and `covers` says `Nothing would change.` Where no atom would change and a handler left owed would fire, `covers` says `No atom would change, and 1 handler(s) left owed would fire.`, and the change set is one to apply. So is one that holds a removal alone: `covers` then says `No atom would change, and an apply would remove 1 thing(s) lusid made.`
+Where nothing would change, every atom's `answer` is `NoChange`, `counts` holds `0` for `would_change`, `unknown`, `failed`, `handlers` and `removals`, and `covers` says `Nothing would change.` Where no atom would change and a handler left owed would fire, `covers` says `No atom would change, and 1 handler(s) left owed would fire.`, and the change set is one to apply. So is one that holds a removal alone: `covers` then says `No atom would change, and an apply would remove 1 thing(s) lusid made.`
 
 The result is the change set for a reader, and not the one an apply takes. It gives each change and each handler's operations as text, where the change set holds the values. So the digest cannot be computed from the result, and [`--change-set`](#--change-set-file) takes the stream of a `preview --json`. The digest is the one `preview <machine>` gives for the same plan, the same machine and the same names.
 
@@ -1124,10 +1144,10 @@ A probe reads the machine, with one exception a preview cannot rule out: the pro
 
 Reaching the machine does what the table above says for each way in, and the tool's description says it too.
 
-The tool reads how the run ended from the stream's final event and from how the worker exited, as `plan_tree` does, and returns the change set only where both say the run succeeded. Any other ending is a tool error, with the text `plan_tree` gives it. A preview that fails sends no change set, so no part of one is returned. A failed probe names its atom by its key:
+The tool reads how the run ended from the stream's final event and from how the worker exited, as `plan_tree` does, and returns the change set where both say the run succeeded. It returns it too for a preview that went on past [a probe that failed](#a-probe-that-fails): `counts` then holds how many `failed`, `covers` says that the change set is not whole, and the server keeps no such change set, so `change_set_apply` applies none and the one kept before it stays. Any other ending is a tool error, with the text `plan_tree` gives it, and no part of a change set is returned. A plan error names its place:
 
 ```
-the run failed (probe): atom command:web/migrate: <message> (lusid-apply exited with code 1)
+the run failed (plan): plans/web.lusid:4:7: <message> (lusid-apply exited with code 1)
 ```
 
 #### A preview that asks for the sudo password
@@ -1181,7 +1201,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
 - `began` is when the run began, in UTC. `plan` is the plan file it was given, by its name. `selection` holds the names of the part of the plan it covered, and is empty for the whole plan. `change_set` is the digest of the change set an apply was held to, and `null` for every other run.
 - `ended` is `null` for a run that has not ended. Else its `at` is when the run ended, and its `how` is `succeeded`, `failed`, `aborted` or `needs-approval`.
   - A run that succeeded has `had_changes`: whether it changed anything, which is `false` for every preview and parse.
-  - A run that failed has the `kind` of its error, in the word the plain log gives it, as `plan`, `probe`, `operation` or `not-as-approved`.
+  - A run that failed has the `kind` of its error, in the word the plain log gives it, as `plan`, `probe`, `probes`, `operation` or `not-as-approved`.
   - A run that was aborted, needs approval or is not as approved has the `epoch` it stopped at, counted from `1`, as the plain log's last line counts one.
   - A run that was aborted has `stood`, where it stood: `before its probes`, `at its ask` or `before its operation 1.0` of its epoch, with the operation named as an entry of `run_events` names one, or, for a run stopped before its first epoch, whose `epoch` is then `1`, `before its probes, at the ask for the sudo password` or `before its probes, in the removals of what the description stopped naming`.
   - A run that was aborted has `by` too, what stopped it, in a word to branch on:
@@ -1939,9 +1959,9 @@ For a program that reads it:
 | Code | When |
 | --- | --- |
 | `0` | The apply or the preview succeeded. An apply that changed nothing counts, and so does a preview that found changes: its change set says what it found, and its exit code does not. An apply [on a terminal](#on-a-terminal) whose preview found nothing to change counts too. |
-| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, a plan that names [none of the things lusid made](#output) on the machine, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a probe or an operation that failed, or a [removal](#what-the-description-stopped-naming) that failed. |
+| `1` | The plan, or what it targets, is wrong: a plan that does not load or validate, a plan that names [none of the things lusid made](#output) on the machine, two items that want different things for one key, a dependency cycle, a missing secret, a bad host path, a probe or an operation that failed, a preview that went on past [a probe that failed](#a-probe-that-fails), or a [removal](#what-the-description-stopped-naming) that failed. |
 | `2` | The environment is wrong: `sudo` did not grant a run that has [a step that needs root](#a-step-that-needs-root), as where each password it was given is wrong, lusid's own directories or its HTTP client cannot be set up, [the run's record](#the-record-of-a-run) cannot be kept, the system cannot be inspected, the params are not valid, an operation's output cannot be read, or the worker's own output cannot be written. Or the run was asked for what the plan does not hold: a name of `--select` selects no atom. Or an apply is [in flight](#a-run-goes-on-without-lusid) on the machine: the final event's kind is then `ApplyInFlight`, which names that run. |
-| `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. Or what the run would [remove](#what-the-description-stopped-naming) is not what the change set holds: nothing was removed. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
+| `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, as it does one of another plan and one that holds [a failed probe](#a-probe-that-fails), or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. Or what the run would [remove](#what-the-description-stopped-naming) is not what the change set holds: nothing was removed. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer, or nobody answered within the question's [ten minutes](#a-run-goes-on-without-lusid). An apply of a change set asks about a change the preview could not know, an apply under `--step` before each epoch, and an apply with no change set about what it would [remove](#what-the-description-stopped-naming), before its first epoch. A run with [a step that needs root](#a-step-that-needs-root) asks for the password `sudo` wants, as it starts, before anything is probed, and ends so once it has waited ten minutes for a person to give it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |
 | `130` | The run was aborted. At an ask, a per-epoch one, the one about a change the preview could not know or the one for the password `sudo` wants, the operator said no. Or the run was [canceled](#canceling-a-run), by `runs <machine> <run> --cancel`, by `x` in [the TUI of that command](#a-run-on-a-terminal), or by `SIGTERM` or `SIGINT` to its worker, and stopped before the next thing it would have started. The final event says which, and where the run stood. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. |
 | `6` | lusid left a run before the run had ended, by any way in but [the one into a root](#--root-dir): a signal ended lusid, the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with neither an exit status nor a signal of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |

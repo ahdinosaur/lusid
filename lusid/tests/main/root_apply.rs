@@ -1198,7 +1198,7 @@ fn a_build_into_a_root_held_to_a_change_set_applies_a_change_its_preview_could_n
             _ => None,
         })
         .flatten()
-        .filter(|answer| matches!(answer.answer, Answer::Unknown {}))
+        .filter(|answer| matches!(answer.answer, Answer::Unknown { .. }))
         .map(|answer| answer.atom.to_string())
         .collect();
     assert_eq!(unknown, ["command:check"], "{preview}");

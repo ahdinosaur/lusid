@@ -99,11 +99,19 @@ impl Approved {
     /// `change_set` as the approval of a run of `tree`, where it is of
     /// that plan. `cover` is the part of `tree` that the change set's
     /// selection covers, and `None` for a change set of the whole plan.
+    ///
+    /// The change set holds no failed probe: one that does approves no
+    /// run, and is refused before this (`approved_by`).
     pub(crate) fn of(
         change_set: &ChangeSet,
         tree: &PlanTree<Atom>,
         cover: Option<&Selected>,
     ) -> Result<Self, OtherPlan> {
+        debug_assert_eq!(
+            change_set.count_failed(),
+            0,
+            "a change set that holds a failed probe approves no run",
+        );
         let leaves = item_leaves(tree);
         let held: BTreeSet<&AtomKey> = leaves.iter().map(|leaf| &leaf.node.key).collect();
         let atoms: BTreeMap<&AtomKey, &Vec<PlanPath>> = leaves
@@ -219,11 +227,14 @@ impl Approved {
             .expect("a change set of the run's plan answers for each of its atoms");
         let predicted = approved.follows_a_change;
         match (&approved.answer, found) {
-            (Answer::NoChange {} | Answer::Unknown {}, None) => None,
+            (Answer::Failed { .. }, _) => {
+                unreachable!("a change set that holds a failed probe approves no run")
+            }
+            (Answer::NoChange {} | Answer::Unknown { .. }, None) => None,
             (Answer::Change { .. }, None) if predicted => None,
             (Answer::Change { change, .. }, Some(found)) if written_alike(change, found) => None,
             (Answer::NoChange {}, Some(_)) => Some(Difference::Change { predicted }),
-            (Answer::Unknown {}, Some(_)) => Some(Difference::WasUnknown {}),
+            (Answer::Unknown { .. }, Some(_)) => Some(Difference::WasUnknown {}),
             (Answer::Change { .. }, None) => Some(Difference::NoChange {}),
             (Answer::Change { .. }, Some(_)) => Some(Difference::OtherChange { predicted }),
         }

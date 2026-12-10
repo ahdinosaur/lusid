@@ -1227,6 +1227,8 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
                 "answer": "Change",
                 "kind": "Added",
                 "left_offline": null,
+                "waits_on": [],
+                "error": null,
                 "change": format!("Directory::Create(path = {target})"),
                 "shortened": [],
             },
@@ -1240,6 +1242,8 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
                 "answer": "Change",
                 "kind": "Added",
                 "left_offline": null,
+                "waits_on": [],
+                "error": null,
                 "change": format!("Directory::Create(path = {target}/child)"),
                 "shortened": [],
             },
@@ -1258,7 +1262,7 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
     assert_eq!(value["cut"], Value::Null, "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 1, "removals": 0 }),
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "failed": 0, "handlers": 1, "removals": 0 }),
         "{run}"
     );
     let digest = value["digest"].as_str().expect("the digest is a string");
@@ -1316,6 +1320,7 @@ fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unkn
     });
 
     assert_eq!(run.code, Some(0), "{run}");
+    let target = project.target().display().to_string();
     let value = value(&result);
     let entries = value["entries"].as_array().expect("entries is an array");
     let unknown: Vec<&Value> = entries
@@ -1334,6 +1339,11 @@ fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unkn
             "answer": "Unknown",
             "kind": null,
             "left_offline": null,
+            "waits_on": [
+                format!("file:{target}/tool"),
+                format!("file.mode:{target}/tool"),
+            ],
+            "error": null,
             "change": null,
             "shortened": [],
         })],
@@ -1341,7 +1351,7 @@ fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unkn
     );
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 4, "would_change": 3, "unknown": 1, "handlers": 0, "removals": 0 }),
+        json!({ "atoms": 4, "would_change": 3, "unknown": 1, "failed": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     assert_eq!(
@@ -1394,7 +1404,7 @@ fn the_preview_tool_lists_an_atom_that_would_not_change_after_those_that_would()
     assert_eq!(entries[2]["change"], Value::Null, "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "handlers": 1, "removals": 0 }),
+        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "failed": 0, "handlers": 1, "removals": 0 }),
         "{run}"
     );
     assert!(
@@ -1501,7 +1511,7 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
     );
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "handlers": 0, "removals": 0 }),
+        json!({ "atoms": 1, "would_change": 0, "unknown": 0, "failed": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     // The plan's one atom is listed all the same, with its answer.
@@ -1517,6 +1527,8 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
             "answer": "NoChange",
             "kind": null,
             "left_offline": null,
+            "waits_on": [],
+            "error": null,
             "change": null,
             "shortened": [],
         }]),
@@ -1569,46 +1581,39 @@ fn the_preview_tool_and_the_plain_log_each_say_that_the_set_names_another_plan_f
     );
 }
 
+/// A preview goes on past a probe that fails, and the tool returns its
+/// change set: the atom's entry is `Failed` with the probe's message, and
+/// `counts` says how many failed. The server keeps no such change set,
+/// so the apply tool is handed none.
 #[test]
-fn a_failed_probe_is_a_preview_tool_error_that_names_the_atom() {
+fn the_preview_tool_returns_the_change_set_of_a_preview_that_went_on_past_a_failed_probe_and_the_server_keeps_none()
+ {
     let project = ScratchProject::new();
     project.write_plan(FAILING_PROBE_PLAN);
 
-    let ((preview, tree), run) = project.mcp(&["mcp"], async |client| {
-        (
-            plan_preview(client, "scratch").await,
-            plan_tree(client, "scratch").await,
-        )
+    let person = Person::who_answers(yes());
+    let ((preview, applied), run) = project.mcp_asking(&person, &[], async |client| {
+        let preview = plan_preview(client, MACHINE).await;
+        let digest = value(&preview)["digest"].as_str().expect("a digest");
+        let applied = apply(client, digest).await;
+        (preview, applied)
     });
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(preview.is_error, Some(true), "{preview:?}");
-    assert_eq!(preview.structured_content, None, "{preview:?}");
-    // The plan's second atom, by its key in the plan tree.
-    let nodes = value(&tree)["nodes"].as_array().expect("nodes is an array");
-    let atoms: Vec<&Value> = nodes
-        .iter()
-        .filter(|node| !node["atom"].is_null())
-        .collect();
-    assert_eq!(atoms.len(), 2, "{run}");
-    let message = text(&preview);
-    assert!(
-        message.starts_with(&format!(
-            "the run failed (probe): atom {}: ",
-            atoms[1]["atom"]["key"]
-                .as_str()
-                .expect("an atom's key is a string")
-        )),
-        "the error names the atom whose probe failed: {message:?}"
-    );
-    assert!(
-        message.contains(NO_SUCH_PROGRAM),
-        "the error holds the probe's own message: {message:?}"
-    );
-    assert!(
-        message.contains("lusid-apply exited with code 1"),
-        "the error says how the worker exited: {message:?}"
-    );
+    let preview = value(&preview);
+    assert_eq!(preview["counts"]["failed"], 1, "{run}");
+    assert_eq!(preview["counts"]["atoms"], 2, "{run}");
+    let failed = &preview["entries"][0];
+    assert_eq!(failed["answer"], "Failed", "{run}");
+    let error = failed["error"].as_str().expect("the probe's message");
+    assert!(error.contains(NO_SUCH_PROGRAM), "{run}");
+    assert_eq!(preview["entries"][1]["answer"], "NoChange", "{run}");
+    let covers = preview["covers"].as_str().expect("what it covers");
+    assert!(covers.contains("The probe of 1 atom(s) failed"), "{run}");
+    // No run starts for a digest the server does not keep, and nobody
+    // is asked.
+    assert_eq!(applied.is_error, Some(true), "{applied:?}");
+    assert!(person.asked().is_empty(), "{:?}", person.asked());
 }
 
 #[test]
@@ -1684,7 +1689,7 @@ fn a_preview_cut_to_its_bound_says_so_and_still_carries_the_digest_of_the_whole_
     assert_eq!(value["digest"], whole.digest(), "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": items, "would_change": items, "unknown": 0, "handlers": 0, "removals": 0 }),
+        json!({ "atoms": items, "would_change": items, "unknown": 0, "failed": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     assert!(!project.target().exists(), "nothing was made: {run}");
@@ -1754,7 +1759,7 @@ fn the_preview_tool_with_a_selection_returns_the_change_set_of_that_part_with_wh
     assert_eq!(part["selection"], json!(["conf"]), "{run}");
     assert_eq!(
         part["counts"],
-        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "handlers": 0, "removals": 0 }),
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "failed": 0, "handlers": 0, "removals": 0 }),
         "{run}"
     );
     assert_eq!(
@@ -1999,7 +2004,7 @@ fn no_tool_that_starts_or_reads_a_run_writes_a_secret_s_plaintext_in_a_result_or
 /// the program it could not start. A result holds the plan's own text as
 /// the plan writes it, so this reads the errors alone.
 #[test]
-fn an_error_s_message_in_a_tool_s_result_and_in_a_tool_error_holds_redacted_in_the_place_of_a_staged_secret()
+fn an_error_s_message_in_a_result_of_run_events_and_of_plan_preview_holds_redacted_in_the_place_of_a_staged_secret()
  {
     let project = ScratchProject::new();
     let identity = project.seal_secrets(&[("token", SEALED_SECRET)]);
@@ -2060,8 +2065,7 @@ setup: (params, system) =>
     for said in &said {
         assert!(said.contains("test <redacted> = other"), "{said:?}");
     }
-    // The preview's tool error.
-    assert_eq!(preview.is_error, Some(true), "{preview:?}");
+    // The message of the preview's failed probe, in the tool's result.
     said.push(text(&preview));
     assert!(
         said[3].contains("no-such-program-<redacted>"),

@@ -223,7 +223,7 @@ fn runs_of_one_run_ends_with_the_line_the_live_run_s_plain_log_ended_with() {
     );
     assert_eq!(final_line(&apply), "run succeeded: 1 change(s)", "{apply}");
     assert!(
-        final_line(&preview).starts_with("run failed (probe): "),
+        final_line(&preview).starts_with("run failed (probes): "),
         "{preview}"
     );
 }

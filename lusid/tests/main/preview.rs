@@ -283,7 +283,7 @@ fn a_preview_marks_a_command_unknown_whose_probe_runs_a_program_the_plan_is_stil
     // The third answer holds the atom's key, its paths and its resource
     // type, and no kind.
     let check = answer_for(&change_set, "command:check");
-    assert!(matches!(check.answer, Answer::Unknown {}), "{run}");
+    assert!(matches!(check.answer, Answer::Unknown { .. }), "{run}");
     assert_eq!(check.paths.len(), 1, "{run}");
     assert_eq!(check.paths[0].to_string(), "check", "{run}");
     assert_eq!(check.resource_type, "command", "{run}");
@@ -406,7 +406,7 @@ fn a_preview_predicts_the_change_of_an_atom_that_rests_on_an_earlier_change_and_
 /// directory alone, which is there already. Another item would change in
 /// the epoch before it, and `check` does not require that one.
 #[test]
-fn a_preview_fails_on_an_atom_whose_probe_cannot_run_with_nothing_it_requires_still_to_be_applied_and_names_it()
+fn a_preview_marks_as_failed_an_atom_whose_probe_cannot_run_with_nothing_it_requires_still_to_be_applied_and_names_it()
  {
     let project = ScratchProject::new();
     let target = project.target();
@@ -444,15 +444,21 @@ setup: (params, system) =>
     let RunEnding::Failed { error } = ending(&run) else {
         panic!("the preview failed: {run}");
     };
-    let RunErrorKind::Probe { atom } = &error.kind else {
-        panic!("the preview failed on a probe: {run}");
+    let RunErrorKind::Probes { atoms } = &error.kind else {
+        panic!("the preview went on past a failed probe: {run}");
     };
-    assert_eq!(atom.to_string(), "command:check", "{run}");
+    assert_eq!(atoms.len(), 1, "{run}");
+    assert_eq!(atoms[0].to_string(), "command:check", "{run}");
+    // The preview went on, and answers for every other atom.
+    let change_set = change_set(&run);
     assert!(
-        !events(&run)
-            .iter()
-            .any(|event| matches!(event, AppUpdate::ChangeSet(_))),
-        "a failed preview sent a change set: {run}"
+        answer_for(&change_set, "command:check").is_failed(),
+        "{run}"
+    );
+    assert_eq!(
+        (change_set.count_changes(), change_set.count_unknown()),
+        (1, 0),
+        "{run}"
     );
     let holds = std::fs::read_dir(project.target()).expect("read the target");
     assert_eq!(holds.count(), 0, "a preview wrote into the target: {run}");
@@ -503,4 +509,120 @@ fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_ex
         "{run}"
     );
     assert!(!installed.exists(), "a preview ran the command: {run}");
+}
+
+/// A plan of three items. The probe of `not-found` names a program that
+/// is on no machine, and the item requires nothing, so its probe fails.
+/// `after` requires it, and `beside` stands apart.
+fn plan_with_a_probe_that_fails(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/command"
+    id: "not-found"
+    params:
+      status: "install"
+      is_installed: "lusid-test-no-such-program"
+      install: "true"
+  - module: "@resource/directory"
+    id: "after"
+    params:
+      state: "present"
+      path: "{target}/after"
+    requires: ["not-found"]
+  - module: "@resource/directory"
+    id: "beside"
+    params:
+      state: "present"
+      path: "{target}/beside"
+"#
+    )
+}
+
+/// A preview goes on past a probe that fails, and `lusid` exits 1. The
+/// plain log shows the change set: a `[failed]` line for the atom, an
+/// `[unknown]` line for the atom behind it, which names what it waits
+/// on, and the change of the atom that stands apart. Under `--json` the
+/// stream holds the same change set, and an apply handed it is refused
+/// by the atom's key before any probe, with 3.
+#[test]
+fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_and_an_apply_handed_that_change_set_is_refused()
+ {
+    let project = ScratchProject::new();
+    std::fs::create_dir(project.target()).expect("make the scratch target");
+    project.write_plan(&plan_with_a_probe_that_fails(&project.target()));
+    let after = format!("directory:{}/after", project.target().display());
+
+    let run = project.lusid(&["preview", MACHINE]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        change_set_line(&run).ends_with(
+            ": 1 of 3 atom(s) would change, 1 unknown, 1 with a failed probe, \
+             0 handler(s) would fire"
+        ),
+        "{run}"
+    );
+    let line = |tag: &str| {
+        let mut lines = run.stderr.lines().filter(|line| line.starts_with(tag));
+        let line = lines
+            .next()
+            .unwrap_or_else(|| panic!("no {tag} line: {run}"));
+        assert_eq!(lines.next(), None, "one {tag} line: {run}");
+        line
+    };
+    let failed = line("[failed] ");
+    assert!(
+        failed.starts_with("[failed] command:not-found ")
+            && failed.contains("lusid-test-no-such-program"),
+        "{run}"
+    );
+    let unknown = line("[unknown] ");
+    assert!(
+        unknown.starts_with(&format!("[unknown] {after} "))
+            && unknown.ends_with(": waits on command:not-found"),
+        "{run}"
+    );
+    assert_eq!(would_change(&run).len(), 1, "{run}");
+    assert!(
+        final_line(&run).starts_with("run failed (probes): the probe of 1 atom(s) failed"),
+        "{run}"
+    );
+
+    let json = project.lusid(&["preview", MACHINE, "--json"]);
+    assert_eq!(json.code, Some(1), "{json}");
+    let change_set = change_set(&json);
+    assert!(
+        answer_for(&change_set, "command:not-found").is_failed(),
+        "{json}"
+    );
+    let Answer::Unknown { waits_on } = &answer_for(&change_set, &after).answer else {
+        panic!("{json}");
+    };
+    assert_eq!(waits_on.len(), 1, "{json}");
+    assert_eq!(waits_on[0].to_string(), "command:not-found", "{json}");
+    assert!(matches!(
+        ending(&json),
+        RunEnding::Failed { error } if matches!(&error.kind, RunErrorKind::Probes { atoms } if atoms.len() == 1)
+    ));
+
+    let kept = project.keep("preview.jsonl", &json.stdout);
+    let kept = kept.display().to_string();
+    let apply = project.lusid(&["apply", MACHINE, "--change-set", &kept]);
+    assert_eq!(apply.code, Some(3), "{apply}");
+    let refused = final_line(&apply);
+    assert!(
+        refused.starts_with("run failed (change-set): ")
+            && refused.contains("command:not-found")
+            && refused.contains("whose probe failed"),
+        "{apply}"
+    );
+    assert!(!apply.stderr.contains("[probe] "), "{apply}");
+    let held: Vec<_> = std::fs::read_dir(project.target())
+        .expect("read the target")
+        .collect();
+    assert!(held.is_empty(), "{apply}");
 }

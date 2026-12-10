@@ -425,6 +425,21 @@ pub enum ChangeSetRefusal {
     /// after the preview. Preview the plan as it is now.
     #[error("it is of another plan: {0}")]
     OtherPlan(#[source] OtherPlan),
+
+    /// Its preview went on past a probe that failed: it answers failed
+    /// for `atom`, the first such in the order of the keys, and for
+    /// `more` others. Nothing says what an apply would do to such an
+    /// atom, so the change set approves no run.
+    #[error(
+        "it answers failed for the atom {atom}, whose probe failed in the preview{}: a \
+         change set approves a run only where every probe answered. Mend what failed, and \
+         preview again",
+        match more {
+            0 => String::new(),
+            more => format!(", and for {more} more"),
+        }
+    )]
+    FailedProbe { atom: AtomKey, more: usize },
 }
 
 #[derive(Error, Debug)]
@@ -531,6 +546,12 @@ pub enum ApplyError {
         error: ResourceStateError,
         atom: AtomKey,
     },
+
+    /// A preview went on past each probe that failed: `failed`, never
+    /// empty, each atom's key with its probe's message. The change set
+    /// was sent, and answers failed for each.
+    #[error("{}", format_probes_failed(failed))]
+    ProbesFailed { failed: Vec<(AtomKey, String)> },
 
     /// An operation failed. `atoms` are the keys of the atoms it was run
     /// for, each already sent a `ResourceApplyFailed`.
@@ -1359,6 +1380,9 @@ fn error_ending(
             names: nothing_named.names.clone(),
         },
         ApplyError::ResourceState { atom, .. } => RunErrorKind::Probe { atom: atom.clone() },
+        ApplyError::ProbesFailed { failed } => RunErrorKind::Probes {
+            atoms: failed.iter().map(|(atom, _)| atom.clone()).collect(),
+        },
         ApplyError::OperationApply { atoms, .. } => RunErrorKind::Operation {
             atoms: atoms.clone(),
         },
@@ -1378,6 +1402,37 @@ fn error_ending(
             message: message_for_stream(error, redactor),
         },
     }
+}
+
+/// The most failed probes the message of a preview's ending names. The
+/// change set holds each.
+const MOST_PROBES_NAMED: usize = 8;
+
+/// The message of a preview that went on past the probes of `failed`:
+/// how many failed, the first [`MOST_PROBES_NAMED`] with their messages,
+/// what the change set holds of them, and the way through.
+fn format_probes_failed(failed: &[(AtomKey, String)]) -> String {
+    debug_assert!(
+        !failed.is_empty(),
+        "a preview ends so for a probe that failed"
+    );
+    let named: Vec<String> = failed
+        .iter()
+        .take(MOST_PROBES_NAMED)
+        .map(|(atom, error)| format!("{atom}: {error}"))
+        .collect();
+    let more = match failed.len().saturating_sub(MOST_PROBES_NAMED) {
+        0 => String::new(),
+        more => format!("; and {more} more"),
+    };
+    format!(
+        "the probe of {} atom(s) failed, and the preview went on past each: {}{more}. The \
+         change set answers failed for each, unknown for each atom that requires one, and for \
+         every other atom what its probe found. Nothing was changed, and no apply is held to \
+         this change set. Mend what failed, and preview again.",
+        failed.len(),
+        named.join("; "),
+    )
 }
 
 /// The message of a run refused because its plan names none of the keys
@@ -1946,6 +2001,13 @@ async fn run(
             })
         }
         Ending::ProbeFailed { atom, error } => Err(ApplyError::ResourceState { error, atom }),
+        Ending::ProbesFailed { failed } => {
+            info!(
+                probes = failed.len(),
+                "the preview went on past each probe that failed, and its change set is not whole"
+            );
+            Err(ApplyError::ProbesFailed { failed })
+        }
         Ending::OperationFailed { atoms, failure } => Err(match failure {
             OperationFailure::Operation(error) => ApplyError::OperationApply { error, atoms },
             OperationFailure::Output(error) => error,
@@ -2275,7 +2337,8 @@ async fn read_change_set(path: &Path) -> Result<ChangeSet, ChangeSetRefusal> {
 }
 
 /// What `change_set` approves of a run of `atoms`, whose edges `requires`
-/// holds. A change set approves only the plan it was made of. The approval
+/// holds. A change set approves only the plan it was made of, and none
+/// where its preview went on past a probe that failed. The approval
 /// is returned with the part of the plan it covers: what the change set's
 /// selection covers in `atoms`, and `None` for a change set of the whole
 /// plan.
@@ -2284,6 +2347,16 @@ fn approved_by(
     atoms: &PlanTree<Atom>,
     requires: &HashMap<usize, BTreeSet<usize>>,
 ) -> Result<(Approved, Option<Selected>), ChangeSetRefusal> {
+    let mut failed = change_set
+        .answers()
+        .iter()
+        .filter(|answer| answer.is_failed());
+    if let Some(first) = failed.next() {
+        return Err(ChangeSetRefusal::FailedProbe {
+            atom: first.atom.clone(),
+            more: failed.count(),
+        });
+    }
     let cover = covered(atoms, requires, change_set.selection()).map_err(|nothing_named| {
         ChangeSetRefusal::OtherPlan(OtherPlan::NothingNamed(nothing_named))
     })?;
@@ -2886,13 +2959,13 @@ async fn held_against_secrets(
 /// probe that is dropped leaves its command running, past the worker's
 /// exit, and ending it takes a signal that does not reach what a command
 /// under `sudo` started. So the join returns as late as its slowest probe.
-/// Where a probe failed, the core is fed that failure, the first in the
-/// epoch's order where several did, and hears of no other probe, whatever
-/// it answered.
+/// Where a probe of an apply failed, the core is fed that failure, the
+/// first in the epoch's order where several did, and hears of no other
+/// probe, whatever it answered.
 ///
-/// One failure is an answer, fed back with the rest: that of a probe the
-/// core marked [`Probe::may_be_unknown`], where the atom's type says the
-/// atom cannot be probed yet. The core makes the atom unknown.
+/// A preview's failure is an answer, fed back with the rest: that of a
+/// probe the core marked [`Probe::goes_on_past_a_failure`]. The core
+/// makes the atom unknown or marks its probe as failed, and goes on.
 ///
 /// Where the run `records`, each atom that writes a secret's file gives
 /// what lusid wrote of it beside its answer, by the file's key
@@ -2923,7 +2996,7 @@ async fn probe_together<F>(
             let Probe {
                 atom,
                 resource,
-                may_be_unknown,
+                goes_on_past_a_failure,
                 started,
             } = probe;
             if let Some(started) = started {
@@ -2936,12 +3009,8 @@ async fn probe_together<F>(
                     Ok((atom, Ok(state), wrote))
                 }
                 Ok(state) => Ok((atom, Ok(state), None)),
-                Err(error) if may_be_unknown && error.cannot_probe_yet() => {
-                    debug!(
-                        %resource,
-                        %error,
-                        "an atom cannot be probed until what it requires is applied"
-                    );
+                Err(error) if goes_on_past_a_failure => {
+                    debug!(%resource, %error, "a preview goes on past a probe that failed");
                     Ok((atom, Err(error), None))
                 }
                 Err(error) => Err(failed(error)),

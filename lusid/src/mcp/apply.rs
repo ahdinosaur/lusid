@@ -297,7 +297,7 @@ pub fn asking(
             Answer::Change { kind, .. } => {
                 Some(format!("{} {}", kind_of_change(*kind), answer.atom))
             }
-            Answer::NoChange {} | Answer::Unknown {} => None,
+            Answer::NoChange {} | Answer::Unknown { .. } | Answer::Failed { .. } => None,
         })
         .collect();
     let mut lines = vec![
@@ -461,7 +461,7 @@ mod tests {
                         sudo: false,
                     })),
                 ),
-                AtomAnswer::unknown(&absent("/srv/c"), true),
+                AtomAnswer::unknown(&absent("/srv/c"), true, Vec::new()),
             ],
             vec![FiredHandler {
                 item: "www".parse().expect("a path"),

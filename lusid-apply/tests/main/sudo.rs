@@ -180,6 +180,9 @@ const GROUP_PRESENT: &str = r#"  - module: "@resource/group"
       name: "lusid-test-no-such-group"
 "#;
 
+/// The key of the one atom of [`FIRST`].
+const FIRST_KEY: &str = "command:first";
+
 /// An item that will change, so that an atom which requires it has
 /// something still to be applied in a preview.
 const FIRST: &str = r#"name: "scratch"
@@ -241,15 +244,17 @@ fn preview_after_a_change(item: &str, programs: &[(&str, &str)]) -> Run {
     run_worker_with_programs(scratch.dir.path(), &plan, &["--preview"], programs)
 }
 
-/// The run failed in the probe of the atom `key`, and sent no change set:
-/// the probe gave no state to read a change from.
+/// The probe of the atom `key` failed, and gave no state to read a
+/// change from: the preview's change set answers failed for it, and the
+/// run ended as failed, naming it.
 fn assert_probe_failed(run: &Run, key: &str) {
     assert_eq!(run.code, Some(1), "{run}");
-    assert_eq!(run.events_named("ChangeSet").len(), 0, "{run}");
+    let failed = &answer(change_set(run), key)["answer"]["Failed"];
+    assert!(failed["error"].is_string(), "{run}");
     let ended = run.events.last().expect("a final event");
     let error = &ended["RunEnded"]["Failed"]["error"];
-    assert_eq!(error["kind"], "Probe", "{run}");
-    assert_eq!(error["atom"], key, "{run}");
+    assert_eq!(error["kind"], "Probes", "{run}");
+    assert_eq!(error["atoms"], json!([key]), "{run}");
 }
 
 /// The atom `key` cannot be probed yet: it is unknown where something it
@@ -259,7 +264,11 @@ fn assert_cannot_be_probed_yet(item: &str, key: &str, programs: &[(&str, &str)])
     let run = preview_after_a_change(item, programs);
     assert_eq!(run.code, Some(0), "{run}");
     let unknown = answer(change_set(&run), key);
-    assert_eq!(unknown["answer"], json!({"Unknown": {}}), "{run}");
+    assert_eq!(
+        unknown["answer"],
+        json!({ "Unknown": { "waits_on": [FIRST_KEY] } }),
+        "{run}"
+    );
 
     assert_probe_failed(&preview(item, programs), key);
 }
@@ -1645,7 +1654,10 @@ fn a_wrong_password_at_the_start_is_asked_again_and_the_password_sudo_refused_is
         &[],
         &[password(PASSWORD)],
     );
-    assert_probe_failed(&run, COMMAND);
+    // An apply ends at the probe, and names its atom.
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(ending_error(&run)["kind"], "Probe", "{run}");
+    assert_eq!(ending_error(&run)["atom"], COMMAND, "{run}");
     assert_eq!(run.events_named(ASKS).len(), 1, "{run}");
     assert_eq!(
         asked,

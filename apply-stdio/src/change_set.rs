@@ -158,10 +158,6 @@ pub struct AtomAnswer {
 
 /// Whether an atom would change, or that a preview could not know.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[expect(
-    clippy::large_enum_variant,
-    reason = "a change set holds one answer for each atom of a plan, made once and read, so a box around each change would save little"
-)]
 pub enum Answer {
     /// The atom is as the plan wants it.
     NoChange {},
@@ -174,19 +170,34 @@ pub enum Answer {
         change: ResourceChange,
     },
 
-    /// The atom cannot be probed until something it requires is there,
-    /// such as a program its probe starts, and what it requires is still
-    /// to be applied: an atom it requires would change or is unknown
-    /// itself, or requires one that is. So nothing says whether the atom
-    /// would change. It has no kind and no change, and an apply probes
-    /// the atom in its epoch, once what it requires has been applied.
+    /// Nothing says whether the atom would change, and what it requires
+    /// is still to be applied or could not be probed. It is one of two
+    /// things. The atom cannot be probed until something it requires is
+    /// there, such as a program its probe starts, and what it requires
+    /// is still to be applied. Or an atom it requires, directly or
+    /// through other atoms, has a probe that failed, and the atom was
+    /// not probed. It has no kind and no change, and an apply probes the
+    /// atom in its epoch, once what it requires has been applied.
     ///
-    /// An atom whose probe can answer is never unknown: its change is
-    /// predicted, and marked `follows_a_change` where it rests on an
-    /// earlier one. An atom that cannot be probed, with nothing it
-    /// requires still to be applied, is a failed probe, and the preview
-    /// sends no change set.
-    Unknown {},
+    /// `waits_on` names what the atom waits on, in the order of the
+    /// keys: the nearest atoms it requires that would change, are
+    /// unknown themselves or have a probe that failed. An atom that
+    /// would not change is passed through and not named, and an atom
+    /// that is named says what it waits on itself. A preview makes none
+    /// that is empty.
+    ///
+    /// An atom whose probe can answer, behind no failed probe, is never
+    /// unknown: its change is predicted, and marked `follows_a_change`
+    /// where it rests on an earlier one.
+    Unknown { waits_on: Vec<AtomKey> },
+
+    /// The atom's probe failed, so nothing says whether the atom would
+    /// change. `error` is the failure's message, as the stream gives a
+    /// failed probe's, with every secret the run holds redacted. The
+    /// preview went on past it, and ended as failed with the kind
+    /// `Probes`. No apply is held to a change set that holds one: the
+    /// worker refuses it before any probe.
+    Failed { error: String },
 }
 
 /// A plan item's `on_change` handlers that would fire: an atom the item
@@ -422,6 +433,12 @@ impl ChangeSet {
         let answers = self.answers.iter();
         answers.filter(|answer| answer.is_unknown()).count()
     }
+
+    /// How many atoms the change set holds a failed probe for.
+    pub fn count_failed(&self) -> usize {
+        let answers = self.answers.iter();
+        answers.filter(|answer| answer.is_failed()).count()
+    }
 }
 
 impl AtomAnswer {
@@ -446,10 +463,20 @@ impl AtomAnswer {
         }
     }
 
-    /// The answer for `atom` where it cannot be probed yet: unknown.
-    pub fn unknown(atom: &Atom, follows_a_change: bool) -> Self {
+    /// The answer for `atom` where nothing says whether it would change
+    /// until `waits_on` are applied or probed: unknown.
+    pub fn unknown(atom: &Atom, follows_a_change: bool, waits_on: Vec<AtomKey>) -> Self {
         Self {
-            answer: Answer::Unknown {},
+            answer: Answer::Unknown { waits_on },
+            ..Self::new(atom, follows_a_change, None)
+        }
+    }
+
+    /// The answer for `atom` where its probe failed with `error`, the
+    /// failure's message as the stream gives it.
+    pub fn failed(atom: &Atom, follows_a_change: bool, error: String) -> Self {
+        Self {
+            answer: Answer::Failed { error },
             ..Self::new(atom, follows_a_change, None)
         }
     }
@@ -463,6 +490,11 @@ impl AtomAnswer {
     pub fn is_unknown(&self) -> bool {
         matches!(self.answer, Answer::Unknown { .. })
     }
+
+    /// Whether the atom's probe failed.
+    pub fn is_failed(&self) -> bool {
+        matches!(self.answer, Answer::Failed { .. })
+    }
 }
 
 /// What differs between two change sets, the first and the second: each
@@ -474,10 +506,11 @@ impl AtomAnswer {
 /// the fresh change set, read against the one that was approved.
 ///
 /// - Two answers are the same where their `answer` is
-///   [written alike](written_alike): no change, unknown, or the same
-///   change to the last field, as an apply held to a change set compares
-///   them, and where the same is left offline, which such an apply does
-///   not compare: what is left of an atom makes no operation.
+///   [written alike](written_alike): no change, unknown and waiting on
+///   the same atoms, a probe that failed with the same message, or the
+///   same change to the last field, as an apply held to a change set
+///   compares them, and where the same is left offline, which such an
+///   apply does not compare: what is left of an atom makes no operation.
 /// - Two entries of handlers are the same where they are written alike:
 ///   the same operations, run or left offline, for the changes of the
 ///   same atoms.
@@ -974,7 +1007,8 @@ mod tests {
     /// type, as every answer does, and no kind.
     #[test]
     fn an_unknown_answer_goes_on_the_wire_with_its_atom_s_names_and_no_kind() {
-        let unknown = AtomAnswer::unknown(&atom("/etc/b", "web/b"), true);
+        let waits_on = vec!["apt:podman".parse().expect("a key")];
+        let unknown = AtomAnswer::unknown(&atom("/etc/b", "web/b"), true, waits_on);
         assert!(unknown.is_unknown() && !unknown.is_change());
         let change_set = ChangeSet::new(vec![unknown], vec![]);
 
@@ -988,13 +1022,36 @@ mod tests {
                 "resource_type": "file",
                 "follows_a_change": true,
                 "pulled_in": false,
-                "answer": { "Unknown": {} },
+                "answer": { "Unknown": { "waits_on": ["apt:podman"] } },
                 "left_offline": null,
             }])
         );
         let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
         assert_eq!(read.digest(), change_set.digest());
         assert!(read.answers()[0].is_unknown());
+    }
+
+    /// The fourth answer holds the failure's message and no kind, and is
+    /// counted apart from an unknown one.
+    #[test]
+    fn a_failed_answer_goes_on_the_wire_with_its_probe_s_message_and_is_counted_apart() {
+        let failed = AtomAnswer::failed(&atom("/etc/b", "web/b"), false, "sudo: no".to_owned());
+        assert!(failed.is_failed() && !failed.is_unknown() && !failed.is_change());
+        let change_set = ChangeSet::new(vec![failed, stands("/etc/a", "a")], vec![]);
+        assert_eq!(
+            (change_set.count_failed(), change_set.count_unknown()),
+            (1, 0)
+        );
+
+        let wire = serde_json::to_value(&change_set).expect("a change set encodes");
+
+        assert_eq!(
+            wire["answers"][1]["answer"],
+            json!({ "Failed": { "error": "sudo: no" } })
+        );
+        let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
+        assert_eq!(read.digest(), change_set.digest());
+        assert!(read.answers()[1].is_failed());
     }
 
     #[test]
@@ -1027,7 +1084,7 @@ mod tests {
                 ChangeSet::new(
                     vec![
                         stands("/etc/a", "a"),
-                        AtomAnswer::unknown(&atom("/etc/b", "b"), true),
+                        AtomAnswer::unknown(&atom("/etc/b", "b"), true, Vec::new()),
                     ],
                     vec![reload("b", &["file:/etc/b"])],
                 ),
@@ -1156,7 +1213,7 @@ mod tests {
                 changes("/etc/applied", "applied", b"new"),
                 changes("/etc/other", "other", b"new"),
                 stands("/etc/now", "now"),
-                AtomAnswer::unknown(&atom("/etc/unknown", "unknown"), true),
+                AtomAnswer::unknown(&atom("/etc/unknown", "unknown"), true, Vec::new()),
                 changes("/etc/same", "same", b"new"),
                 stands("/etc/stands", "stands"),
                 stands("/etc/first", "first"),
@@ -1314,7 +1371,7 @@ mod tests {
                 vec![
                     stands("/etc/a", "a"),
                     changes("/etc/b", "b", b"new"),
-                    AtomAnswer::unknown(&atom("/etc/c", "c"), true),
+                    AtomAnswer::unknown(&atom("/etc/c", "c"), true, Vec::new()),
                 ],
                 vec![reload("b", &["file:/etc/b"])],
             )

@@ -166,7 +166,12 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 54 on a git clone's change holds the item's `version`, which the
 /// clone is checked out at in the same change.
-pub const STREAM_VERSION: u32 = 54;
+///
+/// From 55 on a preview goes on past a probe that fails. Its change set
+/// answers `Failed` for that atom, with the failure's message, and the
+/// run ends as failed with the kind `Probes`. An `Unknown` answer names
+/// the atoms it waits on, as `waits_on`.
+pub const STREAM_VERSION: u32 = 55;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -766,6 +771,7 @@ impl RunEnding {
                 | RunErrorKind::Secrets
                 | RunErrorKind::HostPath { .. }
                 | RunErrorKind::Probe { .. }
+                | RunErrorKind::Probes { .. }
                 | RunErrorKind::Operation { .. }
                 | RunErrorKind::Removal { .. } => 1,
 
@@ -848,7 +854,19 @@ pub enum RunErrorKind {
     /// The state of an atom could not be probed. `atom` is the key of that
     /// atom, which was sent [`AppUpdate::ResourceStatesNodeStart`] and no
     /// event after it: this error is the only word of its failure.
+    ///
+    /// An apply ends so at its first failed probe. A preview never does:
+    /// it goes on, and ends as [`Self::Probes`].
     Probe { atom: AtomKey },
+
+    /// A preview went on past each probe that failed, and its report is
+    /// not whole. `atoms` are the keys of the atoms whose probes failed,
+    /// in the order of the keys, never empty. The run sent its change
+    /// set before this event: it answers `Failed` for each of them, with
+    /// that probe's message, `Unknown` for each atom that requires one,
+    /// and for every other atom what its probe found. The message names
+    /// the first eight with their messages. Nothing was changed.
+    Probes { atoms: Vec<AtomKey> },
 
     /// An operation failed. `atoms` are the keys of the atoms it was run
     /// for, in the tree's order: the atom of a change operation, the atoms
@@ -1802,6 +1820,7 @@ impl OperationView {
 ///       |          |-> Unknown       (terminal)
 ///       |          |-> ProbeFailed   (terminal)
 ///       |          \-> ProbeCut      (terminal)
+///       |-> Unknown   (terminal)
 ///       \-> LeftOut   (terminal)
 /// ```
 ///
@@ -1812,13 +1831,16 @@ impl OperationView {
 ///
 /// An atom that cannot be probed yet has no event of its own either. A
 /// preview's [`AppUpdate::ChangeSet`] answers unknown for it, and that
-/// event moves it from `Probing` to `Unknown`.
+/// event moves it from `Probing` to `Unknown`. An atom behind a probe
+/// that failed is not probed, and the same answer moves it there from
+/// `Planned`.
 ///
-/// A probe has no event for its failure. The final event,
-/// [`AppUpdate::RunEnded`], ends every probe still out: the atom its error
-/// names, where the run failed on a probe, goes to `ProbeFailed`, and every
-/// other atom in `Probing` goes to `ProbeCut`. So no atom is `Probing` once
-/// the final event is folded.
+/// A probe has no event for its failure. In a preview the change set
+/// answers failed for its atom, and moves it from `Probing` to
+/// `ProbeFailed`. The final event, [`AppUpdate::RunEnded`], ends every
+/// probe still out: the atom its error names, where the run failed on a
+/// probe, goes to `ProbeFailed`, and every other atom in `Probing` goes to
+/// `ProbeCut`. So no atom is `Probing` once the final event is folded.
 ///
 /// The lifecycle is per-leaf; events for different leaves interleave because
 /// the apply loop probes each epoch's atoms in parallel.
@@ -1859,9 +1881,10 @@ pub enum LeafState {
         ops: (PlanTree<Operation>, u64),
         error: String,
     },
-    /// The atom's probe failed, which ended the run: `error` is the final
-    /// event's message. No state was read, so there is no change and no
-    /// operation to show.
+    /// The atom's probe failed: `error` is its message, the final event's
+    /// where the failure ended the run and the change set's answer's in a
+    /// preview, which goes on. No state was read, so there is no change
+    /// and no operation to show.
     ProbeFailed {
         resource: Resource,
         error: String,
@@ -1872,8 +1895,9 @@ pub enum LeafState {
     ProbeCut {
         resource: Resource,
     },
-    /// The atom cannot be probed until something it requires is there, and
-    /// a preview's change set answers unknown for it. No state was read,
+    /// The atom cannot be probed until something it requires is there, or
+    /// stands behind a probe that failed, and a preview's change set
+    /// answers unknown for it. No state was read,
     /// so there is no change and no operation to show.
     Unknown {
         resource: Resource,
@@ -2593,14 +2617,37 @@ impl AppView {
                         });
                     }
                 }
-                // An unknown answer is how the probe of its atom ended.
-                for answer in change_set.answers().iter().filter(|a| a.is_unknown()) {
-                    self.transition_leaf("ChangeSet", &answer.atom, |prev| match prev {
-                        LeafState::Probing { resource } => Ok(LeafState::Unknown {
-                            resource: resource.clone(),
-                        }),
-                        other => Err(other.name()),
-                    })?;
+                // An unknown answer is how the probe of its atom ended,
+                // or stands for the probe that was not made, behind one
+                // that failed. A failed answer is how its probe ended.
+                // Only behind a failed probe is an atom not probed.
+                let holds_a_failed_probe = change_set.count_failed() > 0;
+                for answer in change_set.answers() {
+                    match &answer.answer {
+                        Answer::NoChange {} | Answer::Change { .. } => {}
+                        Answer::Unknown { .. } => {
+                            self.transition_leaf("ChangeSet", &answer.atom, |prev| match prev {
+                                LeafState::Probing { resource } => Ok(LeafState::Unknown {
+                                    resource: resource.clone(),
+                                }),
+                                LeafState::Planned { resource } if holds_a_failed_probe => {
+                                    Ok(LeafState::Unknown {
+                                        resource: resource.clone(),
+                                    })
+                                }
+                                other => Err(other.name()),
+                            })?;
+                        }
+                        Answer::Failed { error } => {
+                            self.transition_leaf("ChangeSet", &answer.atom, |prev| match prev {
+                                LeafState::Probing { resource } => Ok(LeafState::ProbeFailed {
+                                    resource: resource.clone(),
+                                    error: error.clone(),
+                                }),
+                                other => Err(other.name()),
+                            })?;
+                        }
+                    }
                 }
                 // Its removals are of things the plan stopped naming, so
                 // none is looked up in the tree: the view keeps them in
@@ -4203,7 +4250,7 @@ mod tests {
     #[test]
     fn a_view_fed_a_removal_holds_what_an_apply_removes_and_what_came_of_each_beside_the_tree_and_the_stream_s_version_rose()
      {
-        assert_eq!(STREAM_VERSION, 54);
+        const { assert!(STREAM_VERSION >= 54) };
         let motd = UnnamedKey {
             key: key("/etc/motd"),
             paths: vec!["web/motd".parse().unwrap()],
@@ -5216,7 +5263,7 @@ mod tests {
     /// The answer of a preview for the atom [`resource_leaf`] makes for
     /// `path`, which cannot be probed yet.
     fn unknown(path: &str) -> AtomAnswer {
-        AtomAnswer::unknown(&atom_of(path), true)
+        AtomAnswer::unknown(&atom_of(path), true, Vec::new())
     }
 
     /// An atom that cannot be probed yet has no event of its own: its
@@ -5259,6 +5306,49 @@ mod tests {
             ),
             "got {err:?}"
         );
+    }
+
+    /// A preview goes on past a probe that fails, and its change set is
+    /// the one word of that failure before the final event: the atom's
+    /// leaf holds the answer's message. An atom behind it was not
+    /// probed, and its unknown answer names what it waits on. The stream's version
+    /// rose with both answers.
+    #[test]
+    fn a_change_set_ends_the_probe_of_an_atom_it_answers_failed_for_and_makes_an_atom_behind_it_unknown_with_no_probe()
+     {
+        assert_eq!(STREAM_VERSION, 55);
+        let failed = AtomAnswer::failed(&atom_of("/a"), false, "no such program".to_owned());
+        let behind = AtomAnswer::unknown(&atom_of("/b"), false, vec![key("/a")]);
+        let change_set = ChangeSet::new(vec![failed, behind], vec![]);
+        assert_eq!(
+            serde_json::to_value(&change_set.answers()[1].answer).unwrap(),
+            serde_json::json!({ "Unknown": { "waits_on": ["file:/a"] } }),
+        );
+
+        let v = app_view_with_two_leaves()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
+            .unwrap()
+            .update(AppUpdate::ChangeSet(change_set))
+            .unwrap();
+        match leaf_state(&v, 1) {
+            LeafState::ProbeFailed { error, .. } => assert_eq!(error, "no such program"),
+            other => panic!("expected ProbeFailed, got {other:?}"),
+        }
+        assert!(matches!(leaf_state(&v, 2), LeafState::Unknown { .. }));
+
+        // The final event names every failed probe, and moves no leaf.
+        let ending = RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Probes {
+                    atoms: vec![key("/a")],
+                },
+                message: "1 probe failed".to_owned(),
+            },
+        };
+        assert_eq!(ending.exit_code(), 1);
+        let v = v.update(AppUpdate::RunEnded(ending)).unwrap();
+        assert!(matches!(leaf_state(&v, 1), LeafState::ProbeFailed { .. }));
+        assert!(matches!(leaf_state(&v, 2), LeafState::Unknown { .. }));
     }
 
     /// A removed thing's key is of no atom of the tree: the fold looks

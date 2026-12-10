@@ -119,6 +119,7 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::Secrets => "secrets",
         RunErrorKind::HostPath { .. } => "host-path",
         RunErrorKind::Probe { .. } => "probe",
+        RunErrorKind::Probes { .. } => "probes",
         RunErrorKind::Operation { .. } => "operation",
         RunErrorKind::Removal { .. } => "removal",
         RunErrorKind::ChangeSet => "change-set",
@@ -3100,13 +3101,15 @@ fn ask_text(
 }
 
 /// Whether `change_set` holds nothing to change: no atom would change,
-/// none is unknown, which may turn out to be a change, no handler would
-/// fire and nothing would be removed. With no change, a handler that
+/// none is unknown, which may turn out to be a change, none has a probe
+/// that failed, which says nothing of its atom, no handler would fire and
+/// nothing would be removed. With no change, a handler that
 /// would fire is one the apply before left owed, and an apply of the
 /// change set fires it.
 fn nothing_to_change(change_set: &ChangeSet) -> bool {
     change_set.count_changes() == 0
         && change_set.count_unknown() == 0
+        && change_set.count_failed() == 0
         && change_set.handlers().is_empty()
         && change_set.removals().is_empty()
 }
@@ -3181,7 +3184,14 @@ impl<'a> Found<'a> {
                 };
                 format!("would change: {}{follows}", plain::kind_of_change(*kind))
             }
-            Answer::Unknown {} => "unknown".to_string(),
+            Answer::Unknown { waits_on } => {
+                format!("unknown{}", plain::waits_on_words(waits_on))
+            }
+            Answer::Failed { error } => {
+                // A row is one line: the detail holds the whole message.
+                let first = error.lines().next().unwrap_or_default();
+                format!("probe failed: {first}")
+            }
         };
         if answer.pulled_in {
             words.push_str(", pulled in");
@@ -4438,7 +4448,7 @@ fn detail_for_leaf(
         LeafState::Unknown { .. } => {
             lines.push(blank_line());
             lines.push(status_line(
-                "Unknown (cannot be probed until what it requires is applied)",
+                "Unknown (cannot be answered for until what it requires is applied or probed)",
             ));
         }
     }
@@ -9557,7 +9567,7 @@ mod tests {
             vec![
                 AtomAnswer::new(&atom_of("/a"), false, Some(write_of("/a"))),
                 AtomAnswer::new(&atom_of("/b"), false, None),
-                AtomAnswer::unknown(&atom_of("/c"), true),
+                AtomAnswer::unknown(&atom_of("/c"), true, Vec::new()),
             ],
             vec![FiredHandler {
                 item: "web".parse().expect("a path"),
@@ -9829,6 +9839,19 @@ mod tests {
                 Some(Found::LeftOut)
             ));
         }
+    }
+
+    /// A row is one line: a failed probe's holds the first line of its
+    /// message, and an unknown atom's what it waits on.
+    #[test]
+    fn a_preview_s_words_for_an_atom_say_that_its_probe_failed_and_what_an_unknown_atom_waits_on() {
+        let failed = AtomAnswer::failed(&atom_of("/a"), false, "sudo: no\nmore".to_owned());
+        assert_eq!(Found::Answered(&failed).words(), "probe failed: sudo: no");
+        let unknown = AtomAnswer::unknown(&atom_of("/b"), false, vec![key("/a")]);
+        assert_eq!(
+            Found::Answered(&unknown).words(),
+            "unknown: waits on file:/a"
+        );
     }
 
     #[test]
@@ -10525,7 +10548,7 @@ mod tests {
     /// apply's run, and a yes there is the answer its worker reads.
     #[tokio::test]
     async fn an_ask_in_the_apply_for_an_unknown_that_changes_is_shown_and_answered_on_its_screen() {
-        let b = AtomAnswer::unknown(&atom_of("/b"), true);
+        let b = AtomAnswer::unknown(&atom_of("/b"), true, Vec::new());
         let change_set = web_change_set(Some(write_of("/a")), b);
         let digest = change_set.digest().to_string();
         let mut started = Vec::new();

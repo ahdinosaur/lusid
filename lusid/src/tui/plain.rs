@@ -639,7 +639,9 @@ fn left_owed_line(app: &AppView) -> Option<String> {
 /// atom as every line names one, the kind of the change, `follows a change`
 /// where the atom would be probed again after a change of this plan's, and
 /// the change as its `[change]` line gave it. An atom that is unknown has
-/// an `[unknown]` line among them, at its key's place. Then each plan item
+/// an `[unknown]` line among them, at its key's place, which names what
+/// the atom waits on. An atom whose probe failed has a `[failed]` line
+/// there, with the probe's message. Then each plan item
 /// whose `on_change` handlers would fire has a `[would fire]` line: the
 /// item's path, its operations as the plan declares them, and the atoms
 /// whose change fires them, each named as every line names one. Handlers
@@ -680,10 +682,19 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
                 continue;
             }
             Answer::Change { kind, change } => (kind, change),
-            Answer::Unknown {} => {
+            Answer::Unknown { waits_on } => {
                 let pulled_in = if answer.pulled_in { "pulled in, " } else { "" };
                 lines.push(format!(
-                    "[unknown] {}: {pulled_in}cannot be probed until what it requires is applied",
+                    "[unknown] {}: {pulled_in}cannot be answered for until what it requires is applied or probed{}",
+                    atom_name(app, &answer.atom),
+                    waits_on_words(waits_on),
+                ));
+                continue;
+            }
+            Answer::Failed { error } => {
+                let pulled_in = if answer.pulled_in { "pulled in, " } else { "" };
+                lines.push(format!(
+                    "[failed] {}: {pulled_in}{error}",
                     atom_name(app, &answer.atom),
                 ));
                 continue;
@@ -733,6 +744,17 @@ fn change_set_lines(change_set: &ChangeSet, app: &AppView) -> String {
     lines.join("\n")
 }
 
+/// What an unknown atom waits on, as its `[unknown]` line and its row of
+/// the terminal UI end: the keys of `waits_on`, and nothing where there
+/// is none.
+pub(super) fn waits_on_words(waits_on: &[AtomKey]) -> String {
+    if waits_on.is_empty() {
+        return String::new();
+    }
+    let keys: Vec<String> = waits_on.iter().map(AtomKey::to_string).collect();
+    format!(": waits on {}", keys.join(", "))
+}
+
 /// The paths of the plan items that declared a thing, as a line lists
 /// them.
 pub(super) fn paths_of(paths: &[PlanPath]) -> String {
@@ -743,12 +765,15 @@ pub(super) fn paths_of(paths: &[PlanPath]) -> String {
 /// What a change set found, as its `[change set]` line counts it after the
 /// digest, and as the terminal UI and the ask of the MCP server's apply
 /// tool do: how many of the atoms it covers would change, how many are
-/// unknown where one is, how many plan items would run their handlers,
-/// and how many things lusid made would be removed where one would.
+/// unknown where one is, how many have a probe that failed where one
+/// has, how many plan items would run their handlers, and how many things
+/// lusid made would be removed where one would.
 pub(crate) fn counts(change_set: &ChangeSet) -> String {
-    let unknown = match change_set.count_unknown() {
-        0 => String::new(),
-        n => format!(" {n} unknown,"),
+    let unknown = match (change_set.count_unknown(), change_set.count_failed()) {
+        (0, 0) => String::new(),
+        (n, 0) => format!(" {n} unknown,"),
+        (0, failed) => format!(" {failed} with a failed probe,"),
+        (n, failed) => format!(" {n} unknown, {failed} with a failed probe,"),
     };
     let removed = match change_set.removals().len() {
         0 => String::new(),
@@ -2070,6 +2095,63 @@ mod tests {
         );
     }
 
+    /// An atom whose probe failed has a `[failed]` line with the probe's
+    /// message, at its key's place, and is counted apart. The atom behind
+    /// it is unknown, and its line names what it waits on. The final
+    /// line says the run failed, by the kind of a preview that went on.
+    #[test]
+    fn digest_change_set_gives_a_failed_probe_its_line_and_an_unknown_atom_what_it_waits_on() {
+        let atom_of = |path| match resource_leaf(path) {
+            PlanTree::Leaf { node, .. } => node,
+            PlanTree::Branch { .. } => unreachable!("`resource_leaf` makes a leaf"),
+        };
+        let change_set = ChangeSet::new(
+            vec![
+                AtomAnswer::failed(&atom_of("/a"), false, "sudo ran nothing".to_owned()),
+                AtomAnswer::unknown(&atom_of("/b"), false, vec![key("/a")]),
+                answer("/c", false, Some(install_nginx())),
+            ],
+            vec![],
+        );
+        let digest_of_set = change_set.digest().to_string();
+        let app = three_leaf_view()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a") })
+            .expect("the probe of `/a` starts");
+
+        let lines = digest(&AppUpdate::ChangeSet(change_set.clone()), &app).unwrap();
+
+        assert_eq!(
+            lines.lines().collect::<Vec<_>>(),
+            [
+                format!(
+                    "[change set] {digest_of_set}: 1 of 3 atom(s) would change, 1 unknown, \
+                     1 with a failed probe, 0 handler(s) would fire"
+                )
+                .as_str(),
+                "[failed] file:/a FilePresent(/a): sudo ran nothing",
+                "[unknown] file:/b FilePresent(/b): cannot be answered for until what it requires is \
+                 applied or probed: waits on file:/a",
+                "[would change] file:/c FilePresent(/c): added: Apt::Install(nginx)",
+            ]
+        );
+
+        let app = app
+            .update(AppUpdate::ChangeSet(change_set))
+            .expect("the view takes the change set");
+        let ending = RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::Probes {
+                    atoms: vec![key("/a")],
+                },
+                message: "the probe of 1 atom(s) failed".to_owned(),
+            },
+        };
+        assert_eq!(
+            digest(&AppUpdate::RunEnded(ending), &app).unwrap(),
+            "run failed (probes): the probe of 1 atom(s) failed"
+        );
+    }
+
     /// An atom that is unknown is counted apart from those that would
     /// change, and has a line of its own at its key's place.
     #[test]
@@ -2080,7 +2162,7 @@ mod tests {
         let change_set = ChangeSet::new(
             vec![
                 answer("/a", false, Some(install_nginx())),
-                AtomAnswer::unknown(&atom, true),
+                AtomAnswer::unknown(&atom, true, Vec::new()),
                 answer("/c", true, Some(install_nginx())),
             ],
             vec![],
@@ -2100,7 +2182,7 @@ mod tests {
                 )
                 .as_str(),
                 "[would change] file:/a FilePresent(/a): added: Apt::Install(nginx)",
-                "[unknown] file:/b FilePresent(/b): cannot be probed until what it requires is applied",
+                "[unknown] file:/b FilePresent(/b): cannot be answered for until what it requires is applied or probed",
                 "[would change] file:/c FilePresent(/c): added, follows a change: Apt::Install(nginx)",
             ]
         );

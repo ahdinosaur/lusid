@@ -120,8 +120,9 @@ Such an atom is **unknown** in the preview's change set, where both of these hol
 
 So give the item its order: an item whose probe runs a program that another item installs `requires` that item.
 
-- An atom whose probe can answer is never unknown. Its change is predicted from what is on the machine now, and marked `follows_a_change`.
-- Where nothing the atom requires is still to be applied, nothing in the plan can put the missing thing there. The probe has failed, and the preview fails as an apply does.
+- An atom whose probe can answer, behind no probe that failed, is never unknown. Its change is predicted from what is on the machine now, and marked `follows_a_change`.
+- Where nothing the atom requires is still to be applied, nothing in the plan can put the missing thing there. The probe has failed. An apply ends there. A preview marks the atom as failed and goes on: see [A probe that fails](./cli.md#a-probe-that-fails).
+- An atom that requires one whose probe failed, directly or through other atoms, is unknown too, whatever its own probe could say: a preview does not probe it.
 - A probe that fails any other way has failed, whatever its atom requires. A program that started and then failed is never read for why: its message is never read, and its exit is an answer only where the table below says so.
 - Under `sudo: true` the program that starts is `sudo`, which exits 1 where it refused and where the program it was to run is not there, and 1 is a program's own exit too. So a probe that reads its answer from an exit asks through `sh`: `sudo -A sh -c <script> <program> <arguments>`. The script looks for the program, runs it, and exits with a code of its own for each ending, none of them 1. The probe then answers only where the program ran:
   - A `sudo` that ran nothing has failed the probe, whatever the reason: it asked for a password, its policy said no, or it may not run `sh`. Its message is in the error and is never read.

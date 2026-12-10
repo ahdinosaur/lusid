@@ -33,9 +33,10 @@ pub enum ChangeSetFileError {
     Stream(#[source] StreamError),
 
     /// The stream is whole and holds no change set: it is no preview's, or
-    /// its preview failed. A `preview --json` that succeeds writes one.
+    /// its preview failed before its last probe. A `preview --json` that
+    /// succeeds writes one an apply takes.
     #[error(
-        "it holds no change set, which only a preview that succeeded writes; preview again \
+        "it holds no change set, which a preview that succeeded writes; preview again \
          with --json and hand the apply what that wrote"
     )]
     NoChangeSet,

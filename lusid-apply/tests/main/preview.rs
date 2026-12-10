@@ -236,14 +236,13 @@ fn a_preview_covers_the_handler_an_item_s_change_would_fire_and_runs_none() {
     assert_eq!(change_set(&run)["handlers"], json!([]), "{run}");
 }
 
-/// A probe that fails fails a preview as it fails any run. The run names
-/// the atom, and sends no change set.
-#[test]
-fn a_preview_whose_probe_fails_is_a_failed_run_that_names_the_atom_and_sends_no_change_set() {
-    let scratch = Scratch::new();
-    // The probe names a program that is on no machine, so it cannot be
-    // started at all.
-    let plan = r#"name: "scratch"
+/// A plan of three items. The probe of `not-found` names a program that
+/// is on no machine, and the item requires nothing, so its probe fails.
+/// `after` requires it, and `beside` stands apart.
+fn plan_with_a_probe_that_fails(target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"name: "scratch"
 version: "0.1.0"
 
 setup: (params, system) =>
@@ -253,9 +252,89 @@ setup: (params, system) =>
       status: "install"
       is_installed: "lusid-test-no-such-program"
       install: "true"
-"#;
+  - module: "@resource/file"
+    id: "after"
+    params:
+      state: "present"
+      path: "{target}/after"
+    requires: ["not-found"]
+  - module: "@resource/file"
+    id: "beside"
+    params:
+      state: "present"
+      path: "{target}/beside"
+"#
+    )
+}
 
-    let run = scratch.run(plan, &["--preview"]);
+/// A preview goes on past a probe that fails. Its change set marks that
+/// atom as failed, with the probe's message, answers unknown for the
+/// atom that requires it, which names what it waits on and is not
+/// probed, and answers for every other atom. The run then ends as
+/// failed, naming the atom, and the worker exits 1: the report is not
+/// whole.
+#[test]
+fn a_preview_goes_on_past_a_probe_that_fails_and_its_change_set_marks_that_atom_failed_what_requires_it_unknown_and_answers_for_the_rest()
+ {
+    let scratch = Scratch::new();
+    let plan = plan_with_a_probe_that_fails(&scratch.target());
+    let after = format!("file:{}/after", scratch.target().display());
+    let beside = format!("file:{}/beside", scratch.target().display());
+
+    let run = scratch.run(&plan, &["--preview"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    let change_set = change_set(&run);
+    let failed = &answer(change_set, "command:not-found")["answer"]["Failed"];
+    let message = failed["error"].as_str().expect("the probe's message");
+    assert!(message.contains("lusid-test-no-such-program"), "{run}");
+    assert_eq!(
+        answer(change_set, &after)["answer"],
+        json!({ "Unknown": { "waits_on": ["command:not-found"] } }),
+        "{run}"
+    );
+    assert_eq!(
+        answer(change_set, &beside)["answer"]["Change"]["kind"],
+        "Added",
+        "{run}"
+    );
+    // The atom behind the failed probe was not probed.
+    let probed: Vec<&Value> = run
+        .events_named("ResourceStatesNodeStart")
+        .into_iter()
+        .map(|event| &event["ResourceStatesNodeStart"]["atom"])
+        .collect();
+    assert!(!probed.contains(&&json!(after)), "{run}");
+    assert_eq!(probed.len(), 2, "{run}");
+    let ended = run.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Probes", "{run}");
+    assert_eq!(error["atoms"], json!(["command:not-found"]), "{run}");
+    let said = error["message"].as_str().expect("a message");
+    assert!(
+        said.starts_with(
+            "the probe of 1 atom(s) failed, and the preview went on past each: command:not-found: "
+        ) && said.ends_with(
+            ". The change set answers failed for each, unknown for each atom that requires \
+             one, and for every other atom what its probe found. Nothing was changed, and no \
+             apply is held to this change set. Mend what failed, and preview again."
+        ),
+        "{run}"
+    );
+    assert!(scratch.target_holds().is_empty(), "{run}");
+    // The change set reads back, digest and all.
+    let read: ChangeSet = serde_json::from_value(change_set.clone()).expect("a change set");
+    assert_eq!((read.count_failed(), read.count_unknown()), (1, 1), "{run}");
+}
+
+/// An apply of the same plan is as it was: it ends at the probe that
+/// fails, as failed with that atom, and sends no change set.
+#[test]
+fn an_apply_ends_at_the_first_probe_that_fails_and_names_the_atom() {
+    let scratch = Scratch::new();
+    let plan = plan_with_a_probe_that_fails(&scratch.target());
+
+    let run = scratch.run(&plan, &["--yes"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     assert_eq!(run.events_named("ChangeSet").len(), 0, "{run}");
@@ -263,6 +342,39 @@ setup: (params, system) =>
     let error = &ended["RunEnded"]["Failed"]["error"];
     assert_eq!(error["kind"], "Probe", "{run}");
     assert_eq!(error["atom"], "command:not-found", "{run}");
+    assert!(scratch.target_holds().is_empty(), "{run}");
+}
+
+/// A change set that holds a failed probe approves no run: nothing says
+/// what an apply would do to that atom. An apply handed one is refused
+/// by the atom's key, before any probe, and the worker exits 3.
+#[test]
+fn an_apply_handed_a_change_set_that_holds_a_failed_probe_is_refused_by_the_atom_s_key_before_any_probe()
+ {
+    let scratch = Scratch::new();
+    let plan = plan_with_a_probe_that_fails(&scratch.target());
+    let preview = scratch.run(&plan, &["--preview"]);
+    let approved = scratch.dir.path().join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+
+    let approved = approved.to_str().expect("a scratch path is UTF-8");
+    let held = scratch.run(&plan, &["--change-set", approved]);
+
+    assert_eq!(held.code, Some(3), "{held}");
+    assert_eq!(
+        held.events_named("ResourceStatesNodeStart").len(),
+        0,
+        "{held}"
+    );
+    let ended = held.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "ChangeSet", "{held}");
+    let message = error["message"].as_str().expect("a message");
+    assert!(
+        message.contains("command:not-found") && message.contains("whose probe failed"),
+        "{held}"
+    );
+    assert!(scratch.target_holds().is_empty(), "{held}");
 }
 
 /// A preview asks nothing, so `--yes` beside it has nothing to answer,
