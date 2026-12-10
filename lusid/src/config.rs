@@ -411,13 +411,15 @@ impl Config {
     /// An absolute `plan` names none either, though it may lie in the
     /// project here: it reads in one checkout, and in this one only by the
     /// spelling of the project's path that `--config` or the working
-    /// directory gave.
+    /// directory gave. Nor does one that leaves the project and comes back,
+    /// as `../desk/plan.lusid` in a checkout named `desk`: the name it comes
+    /// back by is another in the next clone ([`PlanId::as_written`]).
     fn plan_name(config_path: &Path, plan: &Path) -> Result<PlanId, PlanNameError> {
         if plan.is_absolute() {
             return Err(PlanNameError::Absolute);
         }
         let root = config_path.parent().unwrap_or(config_path);
-        PlanId::within(root, &root.join(plan))
+        PlanId::as_written(root, &root.join(plan))
     }
 }
 
@@ -462,6 +464,10 @@ mod tests {
         let outside = Err(PlanNameError::OutsideProject);
         assert_eq!(named("../shared/web.lusid"), outside);
         assert_eq!(named("plans/../../project-2/web.lusid"), outside);
+        // It leaves though it comes back: the name it comes back by is
+        // this checkout's directory, and another in the next clone.
+        assert_eq!(named("../project/web.lusid"), outside);
+        assert_eq!(named("plans/../../project/web.lusid"), outside);
     }
 
     #[test]

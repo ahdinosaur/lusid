@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use url::Url;
 
-use lusid_params::{DotDotAfterSymlink, resolve_by_text};
+use lusid_params::{DotDotAfterSymlink, leaves_project, resolve_by_text};
 use lusid_resource::AtomKey;
 
 use crate::path::PlanPath;
@@ -33,8 +33,9 @@ use crate::path::PlanPath;
 /// [`location`](Self::location)).
 ///
 /// Note(cc): `Path` is public and read off the wire, so nothing holds a
-/// value to the rule above but the functions that make one, `within` and
-/// `join`. Make the field private once a caller builds one from input.
+/// value to the rule above but the functions that make one, `within`,
+/// `as_written` and `join`. Make the field private once a caller builds
+/// one from input.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PlanId {
     Path(PathBuf),
@@ -75,6 +76,10 @@ impl PlanId {
     ///
     /// A location outside the project has no name, and neither has one
     /// whose `..` follows a symlink, nor the project's directory itself.
+    ///
+    /// A path a plan or `lusid.toml` writes is named by
+    /// [`as_written`](Self::as_written), which also refuses one that leaves
+    /// the project and comes back: here the `..` is taken out first.
     pub fn within(root: &Path, location: &Path) -> Result<Self, PlanNameError> {
         let location =
             resolve_by_text(location).map_err(|error| PlanNameError::dot_dot(root, error))?;
@@ -85,6 +90,19 @@ impl PlanId {
         }
     }
 
+    /// The name of the plan file a plan or `lusid.toml` writes, as
+    /// `written`: a path joined under `root`, with its `.` and `..` still
+    /// in it. As [`within`](Self::within), and a path whose text leaves
+    /// the project is outside it though it comes back
+    /// ([`leaves_project`]): the name it comes back by is the project's
+    /// directory on one machine and another on the next.
+    pub fn as_written(root: &Path, written: &Path) -> Result<Self, PlanNameError> {
+        if leaves_project(root, written) {
+            return Err(PlanNameError::OutsideProject);
+        }
+        Self::within(root, written)
+    }
+
     /// The plan file a `module` string of this plan names: `module`
     /// resolved against this file's directory, by its text.
     ///
@@ -93,13 +111,16 @@ impl PlanId {
     ///
     /// An absolute `module` is refused, though it may lie in the project
     /// here: the project is another directory on another machine, so the
-    /// path would name the file by one way in and nothing by the next.
+    /// path would name the file by one way in and nothing by the next. So
+    /// is one that leaves the project and comes back, as
+    /// `"../desk/tools.lusid"` from `plan.lusid` in a project named `desk`
+    /// ([`as_written`](Self::as_written)).
     pub fn join(&self, root: &Path, module: &str) -> Result<PlanId, PlanNameError> {
         if Path::new(module).is_absolute() {
             return Err(PlanNameError::Absolute);
         }
         match self {
-            PlanId::Path(_) => Self::within(root, &relative(&self.location(root), module)),
+            PlanId::Path(_) => Self::as_written(root, &relative(&self.location(root), module)),
             PlanId::Git(url, current_path) => {
                 Ok(PlanId::Git(url.clone(), relative(current_path, module)))
             }
@@ -300,42 +321,27 @@ mod tests {
         );
     }
 
-    // A `module` is judged after it is resolved, where a host path is
-    // judged as it is written (`leaves_project`). So one that leaves the
-    // project and comes back by a directory's name is taken under a root
-    // of that name, and refused under any other.
+    // A `module` is judged as it is written, as a host path is: the name
+    // it comes back by is the project's directory on one machine and
+    // another on the next, as a staged copy's `project`.
     #[test]
-    fn a_module_that_leaves_the_project_and_comes_back_is_taken_only_under_a_root_of_the_name_it_comes_back_by()
-     {
-        let caller = PlanId::Path(PathBuf::from("plan.lusid"));
-        let joined =
-            |root: &str, module: &str| caller.join(Path::new(root), module).map(|id| id.name());
+    fn a_module_that_leaves_the_project_and_comes_back_is_outside_the_project_under_every_root() {
         let outside = Err(PlanNameError::OutsideProject);
-
-        // By the project's own directory name, as a plan in `/home/me/desk`
-        // would write it: taken where the project is, and refused in a
-        // staged copy, whose directory is named `project`.
-        assert_eq!(
-            joined("/home/me/desk", "../desk/tools.lusid"),
-            Ok("tools.lusid".into())
-        );
-        assert_eq!(
-            joined(
-                "/var/lib/lusid/stage/me/runs/t/project",
-                "../desk/tools.lusid"
-            ),
-            outside
-        );
-
-        // By the staged copy's name it is the other way around.
-        assert_eq!(joined("/home/me/desk", "../project/tools.lusid"), outside);
-        assert_eq!(
-            joined(
-                "/var/lib/lusid/stage/me/runs/t/project",
-                "../project/tools.lusid"
-            ),
-            Ok("tools.lusid".into())
-        );
+        // Each caller, and the climb from its directory to the project's.
+        for (caller, climb) in [("plan.lusid", ".."), ("plans/web.lusid", "../..")] {
+            let caller = PlanId::Path(PathBuf::from(caller));
+            for root in ["/home/me/desk", "/var/lib/lusid/stage/me/runs/t/project"] {
+                for back_by in ["desk", "project"] {
+                    let module = format!("{climb}/{back_by}/tools.lusid");
+                    assert_eq!(
+                        caller.join(Path::new(root), &module),
+                        outside,
+                        "{module} from {} under {root}",
+                        caller.name()
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -298,7 +298,7 @@ The worker names a plan file by its location within `--root`, as `plans/web.lusi
 
 - A nested plan is named the same way: its `module` string resolved against the name of the file that calls it, by its text. `PlanId::join` in `plan/src/id.rs` does it.
 - Each `.` is dropped and each `..` taken out with the part before it, by the text alone (`resolve_by_text` in `params/src/spelling.rs`). A `..` that follows a symlink is refused, since the text and the disk part ways there: a plan error at the `module`.
-- A `module` that leads outside the root is a plan error at the `module` too, and so is one that names the root itself, or is an absolute path.
+- A `module` that leads outside the root is a plan error at the `module` too, and so is one that names the root itself, or is an absolute path. So is one whose text leaves the root and comes back, whatever the root is named, as a host path is: it is asked of the text before the `..` is taken out (`PlanId::as_written`, by `leaves_project` in `params/src/spelling.rs`).
 - The worker sees a symlink only where its machine holds one, and a run that is staged the project reads a copy with every symlink left out: a run over SSH, and one in the dev VM of an entry with a `remote`. A run in a dev VM that mounts the project reads the symlinks of this machine, and refuses such a path itself. So `lusid` reads the plan on its own machine before such a run, and starts none for a plan whose `..` follows a symlink there ([`lusid`](../lusid/README.md#reaching-a-machine)).
 - A relative `host-path` is spelled the same way, against the directory of the plan file that writes it. One that leads outside the root is a plan error at the path, and so is an absolute one (`leaves_project` in `params/src/spelling.rs`).
 

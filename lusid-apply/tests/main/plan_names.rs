@@ -250,88 +250,77 @@ setup: (params, system) =>
     )
 }
 
-/// A `module` is judged after it is resolved against the worker's root,
-/// so one that leaves the project and comes back by the project's own
-/// directory name is read where the root has that name, and is a plan
-/// error where it has another. A check and a local run read the project
-/// where it is. A staged run reads a copy in a directory named `project`,
-/// after `lusid` read the plan on the operator's machine and took it. So a
-/// plan may check clean and then fail on its machine.
+/// A `module` that leaves the project and comes back is judged as it is
+/// written, so it is outside the project by every way in, whatever the
+/// root is named: by the project's own directory name, `desk`, where a
+/// check and a local run read it, and by a staged copy's, `project`, where
+/// the remote and the dev way read it. Each says one plan error at the
+/// module's string.
 #[test]
-fn a_module_that_leaves_the_project_and_comes_back_by_its_directory_s_name_is_taken_by_a_check_and_a_local_run_and_refused_by_a_staged_run()
+fn a_module_that_leaves_the_project_and_comes_back_is_refused_by_a_check_a_local_run_and_a_staged_run_alike()
  {
-    let module = "../desk/tools.lusid";
-    // The project as `at` holds it in a new temp dir: a plan that calls
-    // `module`, and the sound plan it names.
-    let project_at = |at: &str| {
-        let dir = TempDir::new().expect("create the temp dir");
-        let root = dir.path().join(at);
-        fs::create_dir_all(&root).expect("create the project");
-        fs::write(root.join("plan.lusid"), calling(module)).expect("write the plan file");
-        fs::write(
-            root.join("tools.lusid"),
-            MISTAKEN_PLAN.replace("presnt", "present"),
-        )
-        .expect("write the nested plan file");
-        (dir, root)
-    };
-
-    // A check, as `lusid check` runs one: in its own process, with the
-    // project where it is.
-    let (_dir, root) = project_at("desk");
-    let options = lusid_apply::CheckOptions {
-        root_path: root,
-        project: lusid_apply::Project::Stays,
-        plan_id: lusid_plan::PlanId::Path("plan.lusid".into()),
-        params_json: None,
-        secrets_dir: None,
-        system: serde_json::from_str(&declared()).expect("the declared system is one"),
-    };
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("build a runtime");
-    let sound = runtime
-        .block_on(lusid_apply::check(options))
-        .expect("the check takes the module");
-    assert_eq!(sound.atoms, 1);
-
-    // The local way starts the worker with the project where it is.
-    let (dir, root) = project_at("desk");
-    let run = run_worker_at(
-        dir.path(),
-        &root,
-        &root.join("plan.lusid"),
-        &["--parse-only"],
-    );
-    assert_eq!(run.code, Some(0), "the local way: {run}");
-
-    // The remote and the dev way start it over a copy, in the directory of
-    // one start of a run.
-    for staged in &PROJECTS[1..] {
-        let (dir, root) = project_at(staged);
-        let run = run_worker_at(
-            dir.path(),
-            &root,
-            &root.join("plan.lusid"),
-            &["--parse-only"],
+    for module in ["../desk/tools.lusid", "../project/tools.lusid"] {
+        // The project as `at` holds it in a new temp dir: a plan that calls
+        // `module`, and the sound plan it would name.
+        let project_at = |at: &str| {
+            let dir = TempDir::new().expect("create the temp dir");
+            let root = dir.path().join(at);
+            fs::create_dir_all(&root).expect("create the project");
+            fs::write(root.join("plan.lusid"), calling(module)).expect("write the plan file");
+            fs::write(
+                root.join("tools.lusid"),
+                MISTAKEN_PLAN.replace("presnt", "present"),
+            )
+            .expect("write the nested plan file");
+            (dir, root)
+        };
+        let refusal = format!(
+            r#"module "{module}" names no plan file of the project: it is outside the project"#
         );
-        assert_eq!(run.code, Some(1), "{staged}: {run}");
-        let ended = run.events.last().expect("a final event");
-        let error = &ended["RunEnded"]["Failed"]["error"];
-        assert_eq!(error["kind"], "Plan", "{staged}: {run}");
-        assert_eq!(error["file"], "plan.lusid", "{staged}: {run}");
-        assert_eq!(
-            error["span"]["start"],
-            json!({ "line": 5, "column": 13 }),
-            "{staged}: {run}"
-        );
-        let message = error["message"].as_str().expect("a message");
-        assert!(
-            message.contains(
-                r#"module "../desk/tools.lusid" names no plan file of the project: it is outside the project"#
-            ),
-            "{staged}: {message}"
-        );
+
+        // A check, as `lusid check` runs one: in its own process, with the
+        // project where it is.
+        let (_dir, root) = project_at("desk");
+        let options = lusid_apply::CheckOptions {
+            root_path: root,
+            project: lusid_apply::Project::Stays,
+            plan_id: lusid_plan::PlanId::Path("plan.lusid".into()),
+            params_json: None,
+            secrets_dir: None,
+            system: serde_json::from_str(&declared()).expect("the declared system is one"),
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("build a runtime");
+        let mistake = runtime
+            .block_on(lusid_apply::check(options))
+            .expect_err("the check refuses the module");
+        assert!(mistake.message.contains(&refusal), "{}", mistake.message);
+        let checked = serde_json::to_value(&mistake).expect("a mistake is written as JSON");
+        assert_eq!(checked["span"]["start"], json!({ "line": 5, "column": 13 }));
+
+        // The local way starts the worker with the project where it is, and
+        // the remote and the dev way over a copy, in the directory of one
+        // start of a run.
+        for at in std::iter::once("desk").chain(PROJECTS[1..].iter().copied()) {
+            let (dir, root) = project_at(at);
+            let run = run_worker_at(
+                dir.path(),
+                &root,
+                &root.join("plan.lusid"),
+                &["--parse-only"],
+            );
+            assert_eq!(run.code, Some(1), "{module} at {at}: {run}");
+            let ended = run.events.last().expect("a final event");
+            let error = &ended["RunEnded"]["Failed"]["error"];
+            assert_eq!(error["kind"], "Plan", "{module} at {at}: {run}");
+            assert_eq!(error["file"], "plan.lusid", "{module} at {at}: {run}");
+            assert_eq!(
+                error["span"]["start"], checked["span"]["start"],
+                "{module} at {at}: {run}"
+            );
+            assert_eq!(error["message"], mistake.message, "{module} at {at}: {run}");
+        }
     }
 }
 

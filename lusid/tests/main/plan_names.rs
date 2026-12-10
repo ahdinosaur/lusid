@@ -467,6 +467,34 @@ fn a_plan_outside_the_project_is_refused_by_name() {
     );
 }
 
+/// A machine's `plan` that leaves the project and comes back, by the name
+/// of the project's directory here, is refused as `lusid.toml` loads: that
+/// name is another in the next clone.
+#[test]
+fn a_plan_that_leaves_the_project_and_comes_back_is_refused_by_a_check_as_an_error_of_lusid_toml_that_names_the_machine()
+ {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let dir_name = project
+        .project_dir()
+        .file_name()
+        .expect("the project's directory has a name")
+        .to_string_lossy()
+        .into_owned();
+    let plan = format!("../{dir_name}/{PLAN_NAME}");
+    project.plan_at(&plan);
+
+    let run = project.lusid(&["check", MACHINE]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(run.stdout, "", "{run}");
+    let refusal = format!(
+        r#"machine "{MACHINE}": the plan "{plan}" is no plan file of the project at {:?}: it is outside the project"#,
+        project.project_dir()
+    );
+    assert!(run.stderr.contains(&refusal), "{run}");
+}
+
 /// Hold that the plan of `project` is a plan error that says `refusal`, on
 /// line 9 at `column`, in a check, a preview and an apply on this machine,
 /// and that the apply made nothing. With `names_no_location`, the message

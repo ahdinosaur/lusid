@@ -76,7 +76,7 @@ An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and
 A plan file is named by its place in the project: its location relative to the directory that holds `lusid.toml`, as `plans/web.lusid`. That name is what an error and the tree of a run call the file, and it is the same on every machine.
 
 - `plan` is resolved by its text alone: each `.` is dropped, and each `..` is taken out with the part before it. `./plans/../web.lusid` is `web.lusid`.
-- A `plan` that leads outside the project is refused, and the error names the machine: `plan = "../shared/web.lusid"` names no plan file.
+- A `plan` that leads outside the project is refused, and the error names the machine: `plan = "../shared/web.lusid"` names no plan file. So is one that leaves the project and comes back, as `plan = "../<the project's directory>/web.lusid"`: the project's directory has another name in the next clone. Write it as `plan = "./web.lusid"`.
 - A `plan` that names the project's own directory, as `plan = "."`, is refused too: it names no file.
 - **A `plan` is relative.** An absolute path is refused too, wherever it leads, a file of the project among them: it names the file in one checkout, and through a symlink to the project it reads by how the project was reached.
 - A `..` that follows a symlink is refused, since the text and the disk lead to different files there.
