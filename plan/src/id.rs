@@ -300,6 +300,44 @@ mod tests {
         );
     }
 
+    // A `module` is judged after it is resolved, where a host path is
+    // judged as it is written (`leaves_project`). So one that leaves the
+    // project and comes back by a directory's name is taken under a root
+    // of that name, and refused under any other.
+    #[test]
+    fn a_module_that_leaves_the_project_and_comes_back_is_taken_only_under_a_root_of_the_name_it_comes_back_by()
+     {
+        let caller = PlanId::Path(PathBuf::from("plan.lusid"));
+        let joined =
+            |root: &str, module: &str| caller.join(Path::new(root), module).map(|id| id.name());
+        let outside = Err(PlanNameError::OutsideProject);
+
+        // By the project's own directory name, as a plan in `/home/me/desk`
+        // would write it: taken where the project is, and refused in a
+        // staged copy, whose directory is named `project`.
+        assert_eq!(
+            joined("/home/me/desk", "../desk/tools.lusid"),
+            Ok("tools.lusid".into())
+        );
+        assert_eq!(
+            joined(
+                "/var/lib/lusid/stage/me/runs/t/project",
+                "../desk/tools.lusid"
+            ),
+            outside
+        );
+
+        // By the staged copy's name it is the other way around.
+        assert_eq!(joined("/home/me/desk", "../project/tools.lusid"), outside);
+        assert_eq!(
+            joined(
+                "/var/lib/lusid/stage/me/runs/t/project",
+                "../project/tools.lusid"
+            ),
+            Ok("tools.lusid".into())
+        );
+    }
+
     #[test]
     fn a_source_id_is_the_location_and_reads_back_as_the_name() {
         let root = Path::new("/var/lib/lusid/stage/project");

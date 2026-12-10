@@ -236,6 +236,105 @@ fn a_relative_host_path_among_a_machine_s_params_that_leads_outside_the_project_
     assert_eq!(mistake["span"]["start"], said[0].0);
 }
 
+/// A plan of one item, a call of the plan file `module` names, a string
+/// that starts on line 5 at column 13.
+fn calling(module: &str) -> String {
+    format!(
+        r#"name: "caller"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "{module}"
+    id: "tools"
+"#
+    )
+}
+
+/// A `module` is judged after it is resolved against the worker's root,
+/// so one that leaves the project and comes back by the project's own
+/// directory name is read where the root has that name, and is a plan
+/// error where it has another. A check and a local run read the project
+/// where it is. A staged run reads a copy in a directory named `project`,
+/// after `lusid` read the plan on the operator's machine and took it. So a
+/// plan may check clean and then fail on its machine.
+#[test]
+fn a_module_that_leaves_the_project_and_comes_back_by_its_directory_s_name_is_taken_by_a_check_and_a_local_run_and_refused_by_a_staged_run()
+ {
+    let module = "../desk/tools.lusid";
+    // The project as `at` holds it in a new temp dir: a plan that calls
+    // `module`, and the sound plan it names.
+    let project_at = |at: &str| {
+        let dir = TempDir::new().expect("create the temp dir");
+        let root = dir.path().join(at);
+        fs::create_dir_all(&root).expect("create the project");
+        fs::write(root.join("plan.lusid"), calling(module)).expect("write the plan file");
+        fs::write(
+            root.join("tools.lusid"),
+            MISTAKEN_PLAN.replace("presnt", "present"),
+        )
+        .expect("write the nested plan file");
+        (dir, root)
+    };
+
+    // A check, as `lusid check` runs one: in its own process, with the
+    // project where it is.
+    let (_dir, root) = project_at("desk");
+    let options = lusid_apply::CheckOptions {
+        root_path: root,
+        project: lusid_apply::Project::Stays,
+        plan_id: lusid_plan::PlanId::Path("plan.lusid".into()),
+        params_json: None,
+        secrets_dir: None,
+        system: serde_json::from_str(&declared()).expect("the declared system is one"),
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("build a runtime");
+    let sound = runtime
+        .block_on(lusid_apply::check(options))
+        .expect("the check takes the module");
+    assert_eq!(sound.atoms, 1);
+
+    // The local way starts the worker with the project where it is.
+    let (dir, root) = project_at("desk");
+    let run = run_worker_at(
+        dir.path(),
+        &root,
+        &root.join("plan.lusid"),
+        &["--parse-only"],
+    );
+    assert_eq!(run.code, Some(0), "the local way: {run}");
+
+    // The remote and the dev way start it over a copy, in the directory of
+    // one start of a run.
+    for staged in &PROJECTS[1..] {
+        let (dir, root) = project_at(staged);
+        let run = run_worker_at(
+            dir.path(),
+            &root,
+            &root.join("plan.lusid"),
+            &["--parse-only"],
+        );
+        assert_eq!(run.code, Some(1), "{staged}: {run}");
+        let ended = run.events.last().expect("a final event");
+        let error = &ended["RunEnded"]["Failed"]["error"];
+        assert_eq!(error["kind"], "Plan", "{staged}: {run}");
+        assert_eq!(error["file"], "plan.lusid", "{staged}: {run}");
+        assert_eq!(
+            error["span"]["start"],
+            json!({ "line": 5, "column": 13 }),
+            "{staged}: {run}"
+        );
+        let message = error["message"].as_str().expect("a message");
+        assert!(
+            message.contains(
+                r#"module "../desk/tools.lusid" names no plan file of the project: it is outside the project"#
+            ),
+            "{staged}: {message}"
+        );
+    }
+}
+
 /// A `..` that climbs out of a project reached through a symlink follows
 /// that symlink. It leads outside the project all the same, and is
 /// refused as that, as it is in a project reached by its real location.
