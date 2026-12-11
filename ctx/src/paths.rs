@@ -1,8 +1,12 @@
 //! Platform-specific directories (data/cache/runtime/state) for lusid.
 //!
-//! On Linux follows the XDG Base Directory spec; on macOS uses `~/Library` conventions;
-//! on Windows uses `%LOCALAPPDATA%` / `%TEMP%`. Each directory is suffixed with the
-//! project name.
+//! On Linux follows the XDG Base Directory spec; on macOS uses the `Library`
+//! directories Apple's File System Programming Guide names; on Windows uses
+//! `%LOCALAPPDATA%` / `%TEMP%`. Each directory is suffixed with the project name.
+//!
+//! Each system's case is a function of the environment and the uid
+//! ([`Paths::linux`], [`Paths::macos`]), built and tested on every system.
+//! [`Paths::create`] picks the one this build is for.
 //
 // Inspiration: https://github.com/cubic-vm/cubic/blob/68566f79d72e2037bce1b75246d92e6da7b999e5/src/env/environment_factory.rs
 
@@ -25,10 +29,20 @@ pub struct Paths {
     state_dir: PathBuf,
 }
 
-/// Where root keeps state that belongs to the machine, and no login
+/// Where root keeps state that belongs to a Linux machine, and no login
 /// session: lusid's is `/var/lib/lusid`.
-#[cfg(target_os = "linux")]
-const SYSTEM_STATE_DIR: &str = "/var/lib";
+const LINUX_SYSTEM_STATE_DIR: &str = "/var/lib";
+
+/// Where root keeps state that belongs to a Mac, and no user of it:
+/// lusid's is `/Library/Application Support/lusid`. It is the `Library`
+/// of the local domain, which Apple's File System Programming Guide
+/// ("File System Basics") gives to what is "shared among all users" of a
+/// computer. That page lists `/var` among the directories "inherited
+/// from traditional UNIX installations", as one that "Contains log files
+/// and other files whose content is variable", and names no `/var/lib`
+/// and no place under `/var` for a program's files. So `/var/lib` is not
+/// taken to stand on a Mac.
+const MACOS_SYSTEM_STATE_DIR: &str = "/Library/Application Support";
 
 /// Why a directory of lusid's cannot be read from the environment. Each
 /// names the variable it is about.
@@ -79,13 +93,19 @@ fn read_var(
 
 /// `value`, the value of the variable `name`, as a directory: refused where
 /// it is no absolute path.
-#[cfg(target_os = "linux")]
 fn absolute(name: &'static str, value: String) -> Result<PathBuf, PathsError> {
     if Path::new(&value).is_absolute() {
         Ok(value.into())
     } else {
         Err(PathsError::NotAbsolute { name, value })
     }
+}
+
+/// The directory `HOME` names, as `var` reads it: refused where it is not
+/// set, and where it is no absolute path.
+fn home(var: impl Fn(&str) -> Result<String, VarError>) -> Result<PathBuf, PathsError> {
+    let value = read_var(var, "HOME")?.ok_or(PathsError::NotSet { name: "HOME" })?;
+    absolute("HOME", value)
 }
 
 impl Paths {
@@ -127,8 +147,7 @@ impl Paths {
     /// refused, where the specification has it ignored: a directory that
     /// cannot be taken is named, never passed over. `HOME` is read only
     /// where a directory needs it, and is held to the same rule.
-    #[cfg(target_os = "linux")]
-    fn linux(
+    pub fn linux(
         var: impl Fn(&str) -> Result<String, VarError>,
         uid: u32,
     ) -> Result<Paths, PathsError> {
@@ -139,18 +158,15 @@ impl Paths {
                 Some(value) => absolute(name, value).map(Some),
             }
         };
-        let home = || -> Result<PathBuf, PathsError> {
-            let value = read_var(&var, "HOME")?.ok_or(PathsError::NotSet { name: "HOME" })?;
-            absolute("HOME", value)
-        };
+        let home_dir = || home(&var);
 
         let data_dirs = match xdg("XDG_DATA_HOME")? {
             Some(dir) => dir,
-            None => home()?.join(".local/share"),
+            None => home_dir()?.join(".local/share"),
         };
         let cache_dirs = match xdg("XDG_CACHE_HOME")? {
             Some(dir) => dir,
-            None => home()?.join(".cache"),
+            None => home_dir()?.join(".cache"),
         };
         let runtime_dirs = match xdg("XDG_RUNTIME_DIR")? {
             Some(dir) => dir,
@@ -162,8 +178,8 @@ impl Paths {
         };
         let state_dirs = match xdg("XDG_STATE_HOME")? {
             Some(dir) => dir,
-            None if uid == 0 => SYSTEM_STATE_DIR.into(),
-            None => home()?.join(".local/state"),
+            None if uid == 0 => LINUX_SYSTEM_STATE_DIR.into(),
+            None => home_dir()?.join(".local/state"),
         };
 
         Ok(Paths::new(
@@ -176,13 +192,43 @@ impl Paths {
 
     #[cfg(target_os = "macos")]
     pub fn create() -> Result<Paths, PathsError> {
-        let home_dir: PathBuf = Self::var("HOME").map(From::from)?;
-        Ok(Paths::new(
-            home_dir.join("Library").join(PROJECT_NAME),
-            home_dir.join("Library").join("Caches").join(PROJECT_NAME),
-            home_dir.join("Library").join("Caches").join(PROJECT_NAME),
-            home_dir.join("Library").join(PROJECT_NAME).join("state"),
-        ))
+        Self::macos(|name| env::var(name), nix::unistd::getuid().as_raw())
+    }
+
+    /// The macOS paths, from the environment `var` reads and the process's
+    /// real `uid`. Each is a place Apple's File System Programming Guide
+    /// ("File System Basics", "The Library Directory Stores App-Specific
+    /// Files") gives a program's own files, under `Library`:
+    /// `Application Support` for the files it manages and `Caches` for
+    /// what it can make again. The page names no directory for a socket
+    /// or a pid file, so the runtime directory is the cache's. It asks
+    /// for a subdirectory named for the program's bundle identifier or
+    /// its company: lusid is no bundle and has no identifier, so each is
+    /// named `lusid`, as on Linux.
+    ///
+    /// The state directory is `Application Support/lusid/state` in the
+    /// user's `Library`, beside lusid's data there. Root's is the
+    /// machine's own, `/Library/Application Support/lusid`, whatever
+    /// `HOME` its process was started with, for the reason
+    /// [`Paths::linux`] gives.
+    ///
+    /// `HOME` is the one variable read, and no XDG variable is: Apple's
+    /// page has none. A `HOME` that is not set or is no absolute path is
+    /// refused by its name.
+    pub fn macos(
+        var: impl Fn(&str) -> Result<String, VarError>,
+        uid: u32,
+    ) -> Result<Paths, PathsError> {
+        let library = home(&var)?.join("Library");
+        let support = library.join("Application Support").join(PROJECT_NAME);
+        let caches = library.join("Caches").join(PROJECT_NAME);
+        let state_dir = if uid == 0 {
+            Path::new(MACOS_SYSTEM_STATE_DIR).join(PROJECT_NAME)
+        } else {
+            support.join("state")
+        };
+
+        Ok(Paths::new(support, caches.clone(), caches, state_dir))
     }
 
     #[cfg(target_os = "windows")]
@@ -212,13 +258,13 @@ impl Paths {
         &self.state_dir
     }
 
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
     fn var(name: &'static str) -> Result<String, PathsError> {
         read_var(|name| env::var(name), name)?.ok_or(PathsError::NotSet { name })
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::collections::HashMap;
 
@@ -386,5 +432,81 @@ mod tests {
     fn the_uid_variable_is_not_read() {
         let paths = Paths::linux(env(&[("HOME", "/home/alice"), ("UID", "1234")]), 1000).unwrap();
         assert_eq!(paths.runtime_dir(), Path::new("/run/user/1000/lusid"));
+    }
+
+    #[test]
+    fn macos_gives_a_user_four_directories_under_their_library_and_root_the_machine_s_state_directory()
+     {
+        let user = Paths::macos(env(&[("HOME", "/Users/alice")]), 501).unwrap();
+        assert_eq!(
+            user.data_dir(),
+            Path::new("/Users/alice/Library/Application Support/lusid")
+        );
+        assert_eq!(
+            user.cache_dir(),
+            Path::new("/Users/alice/Library/Caches/lusid")
+        );
+        assert_eq!(
+            user.runtime_dir(),
+            Path::new("/Users/alice/Library/Caches/lusid")
+        );
+        assert_eq!(
+            user.state_dir(),
+            Path::new("/Users/alice/Library/Application Support/lusid/state")
+        );
+
+        // Root's state directory does not follow `HOME`, which `sudo` may
+        // leave as the home of the user who called it. The other three do.
+        for home in ["/var/root", "/Users/alice"] {
+            let root = Paths::macos(env(&[("HOME", home)]), 0).unwrap();
+            let library = Path::new(home).join("Library");
+            assert_eq!(root.data_dir(), library.join("Application Support/lusid"));
+            assert_eq!(root.cache_dir(), library.join("Caches/lusid"));
+            assert_eq!(root.runtime_dir(), library.join("Caches/lusid"));
+            assert_eq!(
+                root.state_dir(),
+                Path::new("/Library/Application Support/lusid")
+            );
+        }
+    }
+
+    #[test]
+    fn macos_refuses_a_home_that_is_not_set_or_is_no_absolute_path_by_its_name() {
+        for uid in [0, 501] {
+            let error = Paths::macos(env(&[]), uid).unwrap_err();
+            assert!(
+                matches!(error, PathsError::NotSet { name: "HOME" }),
+                "uid {uid}: {error:?}"
+            );
+            assert!(error.to_string().contains("HOME"), "{error}");
+
+            for value in ["", "Users/alice", "~"] {
+                let error = Paths::macos(env(&[("HOME", value)]), uid).unwrap_err();
+                assert!(
+                    matches!(&error, PathsError::NotAbsolute { name: "HOME", value: held } if held == value),
+                    "uid {uid}, HOME={value}: {error:?}"
+                );
+                let message = error.to_string();
+                assert!(message.contains("HOME"), "{message}");
+            }
+        }
+    }
+
+    #[test]
+    fn macos_reads_no_xdg_variable() {
+        let set = [
+            ("HOME", "/Users/alice"),
+            ("XDG_DATA_HOME", "/tmp/data"),
+            ("XDG_CACHE_HOME", "/tmp/cache"),
+            ("XDG_RUNTIME_DIR", "/tmp/rt"),
+            ("XDG_STATE_HOME", "state"),
+        ];
+        for uid in [0, 501] {
+            let with = Paths::macos(env(&set), uid).unwrap();
+            let without = Paths::macos(env(&[("HOME", "/Users/alice")]), uid).unwrap();
+            for (name, dir) in XDG {
+                assert_eq!(dir(&with), dir(&without), "{name}, uid {uid}");
+            }
+        }
     }
 }

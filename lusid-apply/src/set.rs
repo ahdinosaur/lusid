@@ -7,8 +7,9 @@
 //! machine's to keep unique, as a package's name is.
 //!
 //! A set is one file of the machine's own, `/var/lib/lusid/sets/<name>.json`
-//! ([`SETS_DIR`]), whoever the worker runs as and wherever its state
-//! directory is: every worker of one description reads one file, and a
+//! on Linux and `/Library/Application Support/lusid/sets/<name>.json` on a
+//! Mac ([`SETS_DIR`], [`machines_sets_dir`]), whoever the worker runs as
+//! and wherever its state directory is: every worker of one description reads one file, and a
 //! worker in a root writes it on the root's disk. It is root's, and a set
 //! says what a removal may delete, so one that anyone but root could have
 //! written is refused, and never read as no set.
@@ -98,6 +99,7 @@ use lusid_cmd::{Command, CommandError, CommandOutput};
 use lusid_plan::{ItemId, ItemIdError, PlanPath};
 use lusid_resource::apt_repo::AptRepo;
 use lusid_resource::{AtomKey, Did, First, ResourceType, Wrote};
+use lusid_system::OsKind;
 
 use crate::side::Side;
 
@@ -105,7 +107,30 @@ use crate::side::Side;
 /// constant, and never read from the worker's state directory or from the
 /// environment: a way into a root hands the worker a state directory on
 /// the builder's disk, and the set has to stay in the root.
-pub const SETS_DIR: &str = "/var/lib/lusid/sets";
+///
+/// It is [`machines_sets_dir`] of the system this worker was built for
+/// ([`BUILT_FOR`]), the one system it runs on.
+pub const SETS_DIR: &str = machines_sets_dir(BUILT_FOR);
+
+/// The system this build is for, by its target. A build that is no Mac's
+/// counts as Linux's: the worker is built for those two alone.
+const BUILT_FOR: OsKind = if cfg!(target_os = "macos") {
+    OsKind::Macos
+} else {
+    OsKind::Linux
+};
+
+/// Where a machine of the system `os` keeps its sets: `sets` in the
+/// directory that is root's state directory there (`Paths` in
+/// `lusid-ctx`), which is the machine's own and no user's. A user's own
+/// sets lie in `sets` under that user's state directory on every system
+/// ([`Sets::of_a_user`]).
+pub const fn machines_sets_dir(os: OsKind) -> &'static str {
+    match os {
+        OsKind::Linux => "/var/lib/lusid/sets",
+        OsKind::Macos => "/Library/Application Support/lusid/sets",
+    }
+}
 
 /// The version a set opens with. A set of a later one is refused: what it
 /// holds may mean something this worker does not know.
@@ -1064,7 +1089,7 @@ impl Sets {
     /// left. The directory and the one above it are made where they are
     /// missing, at `0755`, and the set at `0644`. Any directory missing
     /// above those two is made as the umask has it: it is none of
-    /// lusid's, and on a machine `/var/lib` is there.
+    /// lusid's, and on a machine it is there: `/var/lib` on Linux.
     ///
     /// A set that is there is read first, and refused as [`Sets::read`]
     /// refuses it. Its entries stay as they were. Refused too where
@@ -1900,6 +1925,55 @@ mod tests {
 
     fn name(name: &str) -> SetName {
         name.parse().expect("a set's name")
+    }
+
+    #[test]
+    fn the_machine_s_sets_and_a_standard_user_s_have_a_place_on_linux_and_on_macos() {
+        use lusid_ctx::Paths;
+        use std::env::VarError;
+
+        let home = |home: &'static str| {
+            move |name: &str| match name {
+                "HOME" => Ok(home.to_owned()),
+                _ => Err(VarError::NotPresent),
+            }
+        };
+        let linux = |uid| Paths::linux(home("/home/alice"), uid).expect("Linux's paths");
+        let macos = |uid| Paths::macos(home("/Users/alice"), uid).expect("macOS's paths");
+        let cases = [
+            (
+                OsKind::Linux,
+                linux(0),
+                linux(1000),
+                "/var/lib/lusid/sets",
+                "/home/alice/.local/state/lusid/sets",
+            ),
+            (
+                OsKind::Macos,
+                macos(0),
+                macos(501),
+                "/Library/Application Support/lusid/sets",
+                "/Users/alice/Library/Application Support/lusid/state/sets",
+            ),
+        ];
+        for (os, roots, users, machines, a_users) in cases {
+            assert_eq!(machines_sets_dir(os), machines, "{os}");
+            // The machine's sets lie in root's state directory there, so
+            // one directory of the machine's holds its sets and root's
+            // records.
+            assert_eq!(
+                Path::new(machines_sets_dir(os)),
+                roots.state_dir().join("sets"),
+                "{os}"
+            );
+            let of_a_user = Sets::of_a_user(users.state_dir(), Sets::of_the_machine());
+            assert_eq!(of_a_user.dir, Path::new(a_users), "{os}");
+            assert_eq!(of_a_user.owner, Owner::ThisUser, "{os}");
+        }
+
+        // This build's constant is its own system's case.
+        assert_eq!(SETS_DIR, machines_sets_dir(BUILT_FOR));
+        assert_eq!(Sets::of_the_machine().dir, Path::new(SETS_DIR));
     }
 
     /// Where a run's set lies rests on the side it was told and on

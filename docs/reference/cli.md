@@ -1992,6 +1992,7 @@ The worker keeps the stream of every `apply` and `preview`, and of every parse a
 | The dev VM | `/var/lib/lusid/runs` in the VM where [the worker there is root](#--dev), and else `~/.local/state/lusid/runs` of the VM's login |
 | [Into a root](#--root-dir) | On this machine, never in the root: [The record of a build](#the-record-of-a-build) |
 
+- On a Mac the first is `~/Library/Application Support/lusid/state/runs`, or `/Library/Application Support/lusid/runs` where lusid runs as root, and no `XDG_STATE_HOME` is read there.
 - A set `XDG_STATE_HOME` moves the first, and the third where the worker there is the VM's login, to `$XDG_STATE_HOME/lusid/runs`. An empty one counts as not set, and one that is no absolute path fails the run, naming the variable.
 - A record is named for its run: `20261206-023643-123-apply.jsonl` is an apply that began at 02:36:43 UTC on 6 December 2026. The names sort as the runs began. A record named ahead of the machine's clock holds every later name ahead of it until the clock passes it: remove every record named ahead to mend it sooner.
 - The newest 100 applies are kept, the newest 100 previews and the newest 100 parses. A run drops the oldest of its own kind beyond that, so no preview drops an apply's record. The record of a run in flight is never dropped.
