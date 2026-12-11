@@ -31,16 +31,9 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::harness::{Run, Scratch, run_worker_with_programs, sets_dir};
+use crate::pinned::GRANTS;
 use crate::preview::change_set;
 use crate::set::set_file;
-
-/// A `sudo` that grants: it runs the command it is handed, which may
-/// open with variables for its environment, as apt's does.
-pub(crate) const GRANTS: &str = "#!/bin/sh
-[ \"$1\" = -A ] || { echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }
-shift
-exec env \"$@\"
-";
 
 /// Where this machine holds `program`, by its `PATH`.
 fn real(program: &str) -> PathBuf {

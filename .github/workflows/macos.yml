@@ -1,0 +1,76 @@
+name: macOS
+
+# Started by hand and by no push: lusid's CI on a push is `ci.yml`, which
+# is Linux alone. `docs/contributing.md` says how to start this and what a
+# green run proves.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUSTFLAGS: -Dwarnings
+
+jobs:
+  build-and-test:
+    name: Build and test
+    # GitHub's hosted runner for macOS 15, which is arm64. The label names
+    # the version, so the machine changes only when this line does.
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      # What the worker reads its machine's OS from (`Os::get`), and the
+      # arch, so a run's log says which machine it was.
+      - name: Show the machine
+        run: |
+          /usr/bin/sw_vers -productVersion
+          uname -m
+
+      - name: Cache Rust toolchain
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: |
+            ~/.rustup/toolchains
+            ~/.rustup/update-hashes
+            ~/.rustup/settings.toml
+          key: rustup-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}
+
+      - name: Install Rust toolchain (from rust-toolchain.toml)
+        run: rustup show active-toolchain || rustup toolchain install
+
+      - name: Cache cargo + target
+        uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2.9.1
+        with:
+          shared-key: macos
+
+      - name: Install just
+        run: brew install just
+
+      # The release's own binary, held to the sha256 its release page
+      # publishes beside it. One archive holds both of a Mac's arches.
+      - name: Install cargo-nextest
+        env:
+          NEXTEST_VERSION: 0.9.151
+          NEXTEST_SHA256: d1d7d025d4bfc9fb154cd76aea3949bd78534829a0589abefa6e5dd4edb135dd
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$RUNNER_TEMP/cargo-nextest.tar.gz" \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-$NEXTEST_VERSION/cargo-nextest-$NEXTEST_VERSION-universal-apple-darwin.tar.gz"
+          echo "$NEXTEST_SHA256  $RUNNER_TEMP/cargo-nextest.tar.gz" | shasum --algorithm 256 --check
+          tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
+          cargo nextest --version
+
+      # The two recipes a person on a Mac runs.
+      - name: just build-here
+        run: just build-here
+
+      - name: just test
+        run: just test

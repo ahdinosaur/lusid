@@ -1994,6 +1994,9 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         (socket, qemu)
     }
 
+    // Rests on `/proc`, where `share::running_daemon` finds the daemon,
+    // which Linux alone has.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn stop_ends_the_daemon_of_the_vm_s_share() {
         let (_scratch, ctx, places) = a_vm_made_with_the_share(Some(SHARE)).await;

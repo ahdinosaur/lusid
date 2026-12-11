@@ -1063,6 +1063,8 @@ fn each_tool_that_reaches_a_machine_takes_the_machine_and_dev_and_refuses_via() 
 /// where lusid looks for it, before any VM, and nothing runs here. The
 /// same machine with no `dev` starts its worker here, which fails with no
 /// home to run in.
+// Rests on a build for Linux, which alone holds the dev VM.
+#[cfg(target_os = "linux")]
 #[test]
 fn dev_takes_the_way_of_the_dev_vm_in_place_of_the_machine() {
     let project = ScratchProject::new();

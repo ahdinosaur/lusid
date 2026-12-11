@@ -8,7 +8,12 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 
-use crate::harness::{SET, Say, Scratch, ScratchVarLib, Who, grants_root, sets_dir};
+use crate::harness::{Say, Scratch, sets_dir};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::{SET, ScratchVarLib, Who, grants_root};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 use crate::offline::run_with_a_unit;
 use crate::preview::{change_set, two_epoch_plan};
 use crate::set::set_file;
@@ -251,12 +256,16 @@ fn an_apply_held_to_a_change_set_and_one_that_asks_each_record_the_epochs_they_a
     );
 }
 
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const UNIT: &str = "systemd:nginx.service";
 
 /// The stand-in `systemctl` answers for a unit that is disabled and
 /// stopped. On a live machine lusid made its enabling and its starting.
 /// In a root nothing is started, and the probe does not read whether the
 /// unit runs, so no starting is recorded.
+// Rests on systemd, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_unit_disabled_and_stopped_before_the_run_has_both_aspects_recorded_as_made_and_offline_only_its_enabling()
  {
@@ -283,6 +292,9 @@ fn a_unit_disabled_and_stopped_before_the_run_has_both_aspects_recorded_as_made_
 /// At the seam of a worker that is not root: its entries go to the start
 /// of itself that keeps the set as root, an epoch at a time, and the set
 /// root's own directory holds has an entry for each atom of both epochs.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_apply_by_a_worker_that_is_not_root_leaves_an_entry_for_each_atom() {
     let machine = ScratchVarLib::new();

@@ -16,13 +16,15 @@ use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::{
     harness::{
-        RUNS_AS_ROOT, Run, Say, Scratch, ScratchVarLib, Who, Worker, built_worker, password,
-        password_line, path_with_programs, read_as_far_as, read_with, records,
-        run_worker_with_programs, run_worker_with_programs_answering, start_read, start_worker,
-        wait_for, within_budget,
+        Run, Say, Scratch, Worker, built_worker, password, password_line, path_with_programs,
+        read_as_far_as, read_with, records, run_worker_with_programs,
+        run_worker_with_programs_answering, start_read, start_worker, wait_for, within_budget,
     },
     preview::{answer, change_set},
 };
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::{RUNS_AS_ROOT, ScratchVarLib, Who};
 
 /// A `sudo` that grants the command a run authenticates with, `true`, and
 /// refuses every other: it starts nothing and exits 1, as `sudo` does
@@ -46,6 +48,8 @@ exec \"$@\"
 
 /// A `sudo` that grants on a machine where root's `PATH` holds `sh` and
 /// `true` and nothing else, so no `podman`, whatever this machine holds.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const GRANTS_WHERE_ROOT_HAS_ONLY_SH: &str = "#!/bin/sh
 shift
 [ \"$1\" = true ] && exit 0
@@ -59,6 +63,8 @@ exec \"$sh\" \"$@\"
 
 /// A `podman` on a machine that holds nothing: `exists` answers 1, and
 /// every other command fails as podman does for a thing that is not there.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const NOTHING_THERE: &str = "#!/bin/sh
 case \"$2\" in
   exists) exit 1 ;;
@@ -173,6 +179,8 @@ const COMMAND_INSTALL: &str = r#"  - module: "@resource/command"
 
 /// A group that is not on this machine. Its probe reads the group
 /// database with no `sudo`, and its one operation is `sudo groupadd`.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const GROUP_PRESENT: &str = r#"  - module: "@resource/group"
     id: "made"
     params:
@@ -219,6 +227,8 @@ fn command_uninstall(is_installed: &str) -> String {
 }
 
 /// Root's container, wanted gone.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const CONTAINER_ABSENT: &str = r#"  - module: "@resource/podman"
     id: "redis"
     params:
@@ -228,6 +238,8 @@ const CONTAINER_ABSENT: &str = r#"  - module: "@resource/podman"
 "#;
 
 const COMMAND: &str = "command:tool";
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const CONTAINER: &str = "podman:redis";
 
 /// Preview a plan of the one `item`, on a machine that holds `programs`.
@@ -296,6 +308,8 @@ fn a_command_probe_under_sudo_that_sudo_refuses_fails_and_gives_no_state() {
     assert_sudo_refused(&command_uninstall("true"), COMMAND, &[("sudo", REFUSES)]);
 }
 
+// Rests on podman, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_podman_probe_under_sudo_that_sudo_refuses_fails_and_gives_no_state() {
     let programs = [("sudo", REFUSES), ("podman", NOTHING_THERE)];
@@ -308,6 +322,8 @@ fn a_command_whose_program_is_not_there_under_sudo_cannot_be_probed_yet_and_give
     assert_cannot_be_probed_yet(&item, COMMAND, &[("sudo", GRANTS)]);
 }
 
+// Rests on podman, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_podman_container_whose_podman_is_not_there_under_sudo_cannot_be_probed_yet_and_gives_no_state()
 {
@@ -331,6 +347,8 @@ fn an_is_installed_that_ran_under_sudo_and_exited_non_zero_is_an_answer() {
     assert_eq!(installed["answer"]["Change"]["kind"], "Removed", "{run}");
 }
 
+// Rests on podman, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_podman_container_that_podman_said_under_sudo_is_not_there_is_an_answer() {
     let programs = [("sudo", GRANTS), ("podman", NOTHING_THERE)];
@@ -419,6 +437,8 @@ fn where_sudo_asked_nothing_at_the_run_s_start_and_asks_later_the_helper_answers
     assert!(message.contains(&helper_said(PROMPT)), "{run}");
 }
 
+// Rests on group, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn where_sudo_asked_nothing_at_the_run_s_start_and_asks_later_a_preview_fails_in_the_probe_and_an_apply_at_the_operation_each_with_what_sudo_said()
  {
@@ -733,6 +753,9 @@ fn a_password_is_in_no_event_no_record_and_no_log_at_debug_for_a_good_answer_a_m
 /// an apply of a plan with no step under `sudo` asks for the password
 /// once, before any probe, and the start that keeps its set as root is
 /// asked for none. A preview there keeps no set, and starts no `sudo`.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_apply_by_a_worker_that_is_not_root_asks_for_the_password_once_though_its_plan_has_no_step_under_sudo_and_keeps_its_set_as_root()
  {
@@ -774,6 +797,8 @@ fn an_apply_by_a_worker_that_is_not_root_asks_for_the_password_once_though_its_p
     assert_eq!(machine.var_lib_holds(), crate::set::the_set_as_root_s());
 }
 
+// Rests on group, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_with_no_privileged_step_starts_no_sudo() {
     // A `sudo` that says it was started, and grants nothing.
@@ -1501,6 +1526,8 @@ fn a_run_whose_sudo_wants_a_password_again_at_each_later_step_goes_to_its_end_on
 }
 
 /// A package the AUR has, wanted on the machine.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const AUR_PACKAGE: &str = r#"  - module: "@resource/aur"
     id: "package"
     params:
@@ -1509,6 +1536,8 @@ const AUR_PACKAGE: &str = r#"  - module: "@resource/aur"
 
 /// A `pacman` on a machine where a package is installed once `installed`
 /// is there: `-Q` answers as pacman does, and any other call installs.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn pacman_over(installed: &Path) -> String {
     format!(
         "#!/bin/sh
@@ -1527,6 +1556,8 @@ fi
 /// loop, and once to install what it built. The loop's `sudo` is handed
 /// what `--sudoloop=` gives, and `-v` where the flag gives nothing, as
 /// paru 2.2.1 has it (`src/command_line.rs`).
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const PARU: &str = "#!/bin/sh
 flags=
 loop=
@@ -1548,6 +1579,8 @@ sudo $flags pacman -U built.pkg.tar.zst
 /// holds no password, and `-v` is given none. It appends a line to
 /// `started` for each call: the program that started it, and its
 /// arguments after `-A`.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn grants_and_asks_at_v(started: &Path) -> String {
     format!(
         "#!/bin/sh
@@ -1565,6 +1598,8 @@ exec \"$@\"
     )
 }
 
+// Rests on aur, a resource type for Linux alone, and on `/proc`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_paru_installs_where_sudo_grants_a_command_with_nothing_asked_and_asks_at_v() {
     let scratch = Scratch::where_a_program_runs();
@@ -1593,6 +1628,8 @@ fn a_paru_installs_where_sudo_grants_a_command_with_nothing_asked_and_asks_at_v(
     );
 }
 
+// Rests on aur, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_paru_whose_own_sudo_wants_a_password_is_given_the_one_the_run_holds_and_installs_with_one_ask_in_the_run_s_stream()
  {

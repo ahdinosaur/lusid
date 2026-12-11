@@ -1469,6 +1469,9 @@ mod tests {
 
     /// With these bits copied, a caller who is root would turn a source
     /// that any user staged into a program that runs as root.
+    // Rests on a user who is not root setting the sticky bit on a file,
+    // which Linux lets and macOS keeps for the super user (chmod(2) there).
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn copy_file_atomic_never_gives_the_copy_its_source_s_set_id_or_sticky_bits() {
         let dir = tempdir().unwrap();
@@ -1575,6 +1578,21 @@ mod tests {
         (metadata.uid(), metadata.gid())
     }
 
+    /// The ids of the groups the test's process is in, by POSIX `id -G`:
+    /// `nix` gives getgroups(2) on no Apple target.
+    fn groups_of_this_process() -> Vec<u32> {
+        let out = std::process::Command::new("id")
+            .arg("-G")
+            .output()
+            .expect("run id");
+        assert!(out.status.success(), "id -G");
+        String::from_utf8(out.stdout)
+            .expect("ids are UTF-8")
+            .split_whitespace()
+            .map(|gid| gid.parse().expect("a group id is a number"))
+            .collect()
+    }
+
     /// A process that is not root may give its file a group it is in, with
     /// its own user or with one it may not give. The group is one of the
     /// test's that a file it makes is not given, where it is in more than
@@ -1585,10 +1603,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let uid = nix::unistd::geteuid();
         let made = std::fs::metadata(dir.path()).unwrap().gid();
-        let groups = nix::unistd::getgroups().unwrap();
-        let gid = groups
-            .iter()
-            .map(|gid| gid.as_raw())
+        let gid = groups_of_this_process()
+            .into_iter()
             .find(|&gid| gid != made && Group::from_gid(gid.into()).ok().flatten().is_some())
             .unwrap_or(made);
         let user = User::from_uid(uid)

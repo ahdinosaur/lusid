@@ -576,7 +576,7 @@ What a plan may write for a `@resource/<id>` is data lusid holds: the catalog (`
 - What a way needs from the operator's machine, it is handed: the worker's bytes, and the secrets as a future it awaits where it stages them. So a test runs a way with no embedded worker and no key.
 - A build for macOS holds the local mode alone, and `lusid/src/holds.rs` says what each system's build holds: `other_ways` is a function of the system, with a test of each system's case, and `OsKind::BUILT_FOR` (`lusid-system`) is the system a build takes. `lusid/README.md`, "What a build holds", has the whole of it. Keep these so:
   - The condition is the build's target, `cfg(not(target_os = "macos"))`, and never a cargo feature: `just test` builds with `--all-features`. `lusid/Cargo.toml` puts `lusid-ssh` and `lusid-vm` under it. An item that names either crate is under it too, and so is `lusid/src/root.rs`, which rests on Linux.
-  - Nothing else is under it. The dev and the remote way are code over a `Session` and compile on every system, so the gate on Linux compiles every line a Mac's build does but the arms named below. A new piece that differs by system is a function of `OsKind` built on every system, never code under `cfg(target_os = "macos")`: no gate here compiles for a Mac, and no workflow builds for one yet, so nothing checks such code. The few arms under that condition hold no logic: each gives the refusal, or picks the Mac's case of such a function (`Paths::create_cache_dir`, the server's `NoVms`).
+  - Nothing else is under it. The dev and the remote way are code over a `Session` and compile on every system, so the gate on Linux compiles every line a Mac's build does but the arms named below. A new piece that differs by system is a function of `OsKind` built on every system, never code under `cfg(target_os = "macos")`: the gate here compiles for no Mac, and the one workflow that builds for one is started by hand (`.github/workflows/macos.yml`), so no push checks such code. The few arms under that condition hold no logic: each gives the refusal, or picks the Mac's case of such a function (`Paths::create_cache_dir`, the server's `NoVms`).
   - A way is refused where it is picked, by `holds::refuses`, before anything is reached. `way_in` calls it, with the build's system from `way_in_to`, for every command and tool that names a machine. A road that picks a way by no `way_in_to` calls it itself, as `Reached::read` does for a root and `plan_rehearse` for the dev VM.
   - Every command, flag and MCP tool is listed on every system and read one way, so what a build does not hold is never read as something else. `holds::command_line` adds the last line of a Mac's `--help`, to `lusid` and to each command.
   - The worker is embedded for a system and an architecture (`lusid/src/embedded.rs`), and staged by the name `lusid-apply-<os>-<arch>`, which `lusid/build.rs`, the `justfile` and `.github/workflows/release.yml` each spell. A name that changes changes in all three.
@@ -658,6 +658,8 @@ The core asks for no operation that no approval covers: every road to `begin_pha
   - `cargo clippy --workspace --all-targets -- -D warnings`
 - Format:
   - `cargo fmt --all`
+- Build and test on a Mac:
+  - `just build-here`, then `just test`: the two recipes the workflow `.github/workflows/macos.yml` runs on GitHub's hosted macOS runner. Beside them it sets the runner up and prints the machine's version and arch. The workflow is started by hand and by no push, so lusid's CI on a push stays Linux alone. `docs/contributing.md`, "On a Mac", says how it is started and what a green run proves. A new step for a Mac is a recipe of the `justfile`, never logic in the workflow, so a person on a Mac runs what the runner runs.
 
 ## Coding style expectations (match existing code)
 
@@ -692,6 +694,13 @@ This project runs privileged operations (`sudo apt-get`, `sudo pacman`, filesyst
 - Never change a test just to make it pass - fix the cause.
 - Add tests for specific edge cases, not for the sake of count.
 - Remove redundant tests.
+- A test that rests on what Linux alone has is marked for Linux, and is then not built on a Mac:
+  - The mark is `#[cfg(target_os = "linux")]` above the test, under a comment that starts `// Rests on` and names the Linux thing: a user namespace, `/proc`, a tool of util-linux, a flag GNU's tool alone has, a resource type for Linux alone, an answer only a build for Linux gives. A file whose every test rests on one thing is marked once, on its `mod` line or by `#![cfg(target_os = "linux")]`.
+  - A test that names an item a Mac's build leaves out takes that item's own condition, `#[cfg(not(target_os = "macos"))]`, under the same comment, as "Reaching a machine" says of the item. So does a module a Mac's build leaves out, with its tests: `lusid/src/root.rs`.
+  - No test is skipped at run time: no `#[ignore]`, and no early return on a system. A test either is built and runs, or is not built.
+  - A test that needs no Linux thing stays in, so the run on a Mac proves it there. Where a harness reads back what a run wrote, it reads the place this system's build writes, picked in one small function.
+  - A helper only marked tests use is marked too, so a Mac's build under `-D warnings` has no unused code.
+  - `git grep -n -B2 -e 'cfg(target_os = "linux")' -e 'cfg(not(target_os = "macos"))'` lists every condition with the lines above it: a test left out has its reason there.
 
 ## Tracing
 

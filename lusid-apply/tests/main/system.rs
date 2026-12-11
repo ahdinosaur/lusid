@@ -8,6 +8,8 @@ use tempfile::TempDir;
 use crate::harness::{Run, SET, Scratch, read_with, run_handed, this_os};
 
 /// A plan whose one directory is named for every fact a plan reads.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const FACTS_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 
@@ -89,6 +91,9 @@ fn run(dir: &TempDir, plan: &str, system: &Value, args: &[&str]) -> Run {
 /// against this machine's. A run that only parses holds the OS against
 /// nothing, so it reads one that is not its machine's. A preview does, so
 /// it is handed this machine's OS, and reads the other three as handed.
+// Rests on this machine being a Linux, whose OS the plan reads as
+// `system.os.linux`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plan_reads_the_hostname_the_architecture_the_os_and_the_user_it_was_handed_where_each_differs_from_the_machine_s_own()
  {
@@ -118,6 +123,9 @@ fn a_plan_reads_the_hostname_the_architecture_the_os_and_the_user_it_was_handed_
 
 /// A system that declares no user gives the plan no `system.user`: the
 /// read of it is a plan error placed at the read, and nothing stands in.
+// Rests on this machine being a Linux: the plan reads `system.os.linux`,
+// which a Mac's OS does not hold, before `system.user`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_plan_that_reads_the_user_of_a_system_handed_with_none_is_a_mistake_at_the_read() {
     let dir = TempDir::new().expect("create the temp dir");

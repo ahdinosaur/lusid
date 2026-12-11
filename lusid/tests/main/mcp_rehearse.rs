@@ -8,7 +8,10 @@
 
 use serde_json::json;
 
-use crate::harness::{MACHINE, PLAN_NAME, ScratchProject, directory_plan};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::PLAN_NAME;
+use crate::harness::{MACHINE, ScratchProject, directory_plan};
 use crate::mcp::{call_with, text};
 
 /// Every tool error the tool makes itself ends so.
@@ -122,6 +125,8 @@ fn the_rehearsal_tool_refuses_a_machine_lusid_toml_does_not_hold_by_its_name() {
 /// kept under, the call stops where lusid looks for it, before any VM, and
 /// nothing runs on this machine, which the entry names. A boot that failed
 /// is the error of the call that found it, and the next call boots anew.
+// Rests on a build for Linux, which alone holds the dev VM.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_rehearsal_tool_goes_by_the_dev_vm_for_a_machine_that_is_this_one() {
     let project = ScratchProject::new();
@@ -152,6 +157,9 @@ fn the_rehearsal_tool_goes_by_the_dev_vm_for_a_machine_that_is_this_one() {
 
 /// The tool picks no way by the entry, so its refusal of a Mac is made
 /// where the dev VM would be: by name, before any VM and any worker.
+// Rests on a build for Linux, which alone holds the dev VM, and so refuses
+// it for a Mac by the Mac's words.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_rehearsal_tool_refuses_a_macos_entry_by_name_before_any_vm() {
     let project = ScratchProject::with_config(&format!(

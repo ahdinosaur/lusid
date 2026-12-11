@@ -5,10 +5,10 @@
 
 use std::fs;
 
-use crate::{
-    harness::{Run, Scratch, records, run_worker_with_programs},
-    preview::{answer, change_set},
-};
+use crate::harness::{Run, Scratch, records, run_worker_with_programs};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::preview::{answer, change_set};
 
 /// A `sudo` that refuses: it starts nothing and exits 1, as `sudo` does
 /// where it wants a password and is given none.
@@ -43,6 +43,8 @@ setup: (params, system) =>
 }
 
 /// A secret, which no key of a root can decrypt.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const SECRET: &str = r#"  - module: "@resource/secret"
     id: "token"
     params:
@@ -51,6 +53,8 @@ const SECRET: &str = r#"  - module: "@resource/secret"
 "#;
 
 /// A container, wanted gone.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const CONTAINER: &str = r#"  - module: "@resource/podman"
     id: "redis"
     params:
@@ -89,6 +93,8 @@ fn assert_refused_before_any_probe(scratch: &Scratch, run: &Run, named: &str) {
     assert_eq!(scratch.target_holds(), [] as [&str; 0], "{run}");
 }
 
+// Rests on podman, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_offline_run_whose_plan_holds_a_secret_or_a_podman_item_ends_as_a_plan_error_that_names_the_item_with_no_probe_started_and_nothing_written()
  {
@@ -110,6 +116,8 @@ fn an_offline_run_whose_plan_holds_a_secret_or_a_podman_item_ends_as_a_plan_erro
     }
 }
 
+// Rests on podman, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_same_offline_plan_with_a_selection_that_leaves_the_item_out_runs() {
     for item in [SECRET, CONTAINER] {
@@ -223,6 +231,8 @@ fn a_child_of_an_offline_worker_is_given_neither_directory_variable_and_the_work
 
 /// A handler on the file's own item, which restarts nginx, and a unit
 /// wanted enabled and running.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const RESTARTS_AND_A_UNIT: &str = r#"    on_change:
       - module: "@operation/systemd"
         params:
@@ -238,6 +248,8 @@ const RESTARTS_AND_A_UNIT: &str = r#"    on_change:
 /// `log`, and answers for a unit that is there, disabled and stopped:
 /// `is-enabled` as systemd 257 does, with the word and exit 1, and `show`
 /// with the three properties the live probe reads.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn systemctl_that_logs(log: &std::path::Path) -> String {
     format!(
         "#!/bin/sh
@@ -253,10 +265,14 @@ exit 0
 }
 
 /// A `sudo` that grants: it drops its `-A` and runs the command.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const GRANTS: &str = "#!/bin/sh\nshift\nexec \"$@\"\n";
 
 /// Run the worker over [`RESTARTS_AND_A_UNIT`] with `args`, and give the
 /// run with each command `systemctl` was asked for, in order.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn run_with_a_unit(scratch: &Scratch, args: &[&str]) -> (Run, Vec<String>) {
     let log = scratch.dir.path().join("systemctl.log");
     let _ = fs::remove_file(&log);
@@ -268,11 +284,15 @@ pub(crate) fn run_with_a_unit(scratch: &Scratch, args: &[&str]) -> (Run, Vec<Str
     (run, asked.lines().map(str::to_owned).collect())
 }
 
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const NOT_BOOTED_UNIT: &str = "systemd:nginx.service";
 
 /// Offline the unit is asked `is-enabled` and enabled, and nothing is
 /// started: not the unit, which the run says it left, and not the
 /// handler's restart, which the run says is nothing to do.
+// Rests on systemd, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_offline_worker_reads_a_unit_s_enabling_and_sets_it_and_starts_and_restarts_nothing() {
     let scratch = Scratch::where_a_program_runs();
@@ -311,6 +331,8 @@ fn an_offline_worker_reads_a_unit_s_enabling_and_sets_it_and_starts_and_restarts
     );
 }
 
+// Rests on systemd, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_offline_preview_s_change_set_says_what_is_left_and_an_offline_apply_held_to_it_is_as_approved()
  {
@@ -354,6 +376,8 @@ fn an_offline_preview_s_change_set_says_what_is_left_and_an_offline_apply_held_t
     assert!(held.events_named("EpochReady").is_empty(), "{held}");
 }
 
+// Rests on systemd, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_unit_with_user_true_is_a_plan_error_offline_that_names_the_item() {
     let scratch = Scratch::where_a_program_runs();
@@ -377,6 +401,8 @@ fn a_unit_with_user_true_is_a_plan_error_offline_that_names_the_item() {
 /// With no `--offline` the unit is probed with `show`, enabled and
 /// started, and the handler restarts it: no event says that anything was
 /// left.
+// Rests on systemd, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_not_told_it_is_offline_probes_a_unit_with_show_and_starts_and_restarts_it() {
     let scratch = Scratch::where_a_program_runs();
@@ -408,6 +434,8 @@ fn a_worker_not_told_it_is_offline_probes_a_unit_with_show_and_starts_and_restar
 
 /// With no `--offline` the worker refuses nothing of the plans above, sets
 /// neither variable, and wraps a `sudo: true` item in `sudo`.
+// Rests on podman, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_not_told_it_is_offline_behaves_as_before_for_the_same_plans() {
     // The container is probed, found gone, and is no change.

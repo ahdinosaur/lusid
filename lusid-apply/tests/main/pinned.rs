@@ -11,10 +11,17 @@
 use std::{fs, path::Path};
 
 use crate::{
-    apt::GRANTS,
     git::{git, repository},
     harness::{Run, Scratch, run_worker_with_programs},
 };
+
+/// A `sudo` that grants: it runs the command it is handed, which may
+/// open with variables for its environment, as apt's does.
+pub(crate) const GRANTS: &str = "#!/bin/sh
+[ \"$1\" = -A ] || { echo \"the stub sudo was not called with -A: $*\" >&2; exit 97; }
+shift
+exec env \"$@\"
+";
 
 /// The one source the scratch machine holds, in its one-line file.
 const MACHINE_S: (&str, &str) = ("http://deb.debian.org/debian", "trixie");
@@ -88,6 +95,8 @@ fn checkout(repo: &Path, scratch: &Scratch, version: &str) -> String {
 }
 
 /// An apt repository whose key is trusted as its URL serves it.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const REPO_WITH_NO_FINGERPRINTS: &str = r#"  - module: "@resource/apt-repo"
     id: "tools"
     params:
@@ -99,6 +108,8 @@ const REPO_WITH_NO_FINGERPRINTS: &str = r#"  - module: "@resource/apt-repo"
 "#;
 
 /// A pacman package, which no lock holds.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const PACMAN_PACKAGE: &str = r#"  - module: "@resource/pacman"
     id: "editor"
     params:
@@ -137,6 +148,8 @@ fn assert_no_probe(run: &Run) {
 
 /// The run was refused nothing as it began: it went on to its probes,
 /// and its end says nothing of a lock.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn assert_refused_nothing(run: &Run) {
     assert!(
         !run.events_named("ResourceStatesNodeStart").is_empty(),
@@ -175,6 +188,8 @@ fn on_a_locked_machine_a_git_item_that_follows_a_branch_is_refused_by_its_name_a
     assert_eq!(git(&made, &["rev-parse", "HEAD"]), commit, "{run}");
 }
 
+// Rests on apt_repo and pacman, resource types for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn on_a_locked_machine_an_apt_repo_item_whose_key_has_no_fingerprints_and_a_pacman_item_are_each_refused()
  {
@@ -238,6 +253,8 @@ fn on_a_locked_machine_an_apt_source_the_lock_does_not_hold_is_refused_by_the_so
     assert_eq!(run.code, Some(0), "{run}");
 }
 
+// Rests on apt_repo and pacman, resource types for Linux alone.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_same_plans_on_a_machine_with_no_lock_are_refused_nothing() {
     // A machine that holds a source no lock holds, and has no lock.

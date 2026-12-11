@@ -12,9 +12,11 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Run, SET, Scratch, ScratchVarLib, Who, declared, grants_root, read_with, run_handed,
-    run_keeping_sets_in, sets_dir,
+    Run, SET, Scratch, declared, read_with, run_handed, run_keeping_sets_in, sets_dir,
 };
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::{ScratchVarLib, Who, grants_root};
 
 /// The event a probe starts with: a run that sent none probed nothing.
 pub(crate) const A_PROBE_STARTS: &str = "ResourceStatesNodeStart";
@@ -459,6 +461,8 @@ fn a_run_that_ends_as_a_plan_error_makes_no_set() {
 /// What a machine's `/var/lib` holds once an apply has kept the set every
 /// run here is handed: the two directories and the set, each root's, for
 /// root to write and everyone to read ([`ScratchVarLib::var_lib_holds`]).
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn the_set_as_root_s() -> Vec<String> {
     vec![
         "lusid 0:0 755".to_owned(),
@@ -468,11 +472,15 @@ pub(crate) fn the_set_as_root_s() -> Vec<String> {
 }
 
 /// The set every run here is handed, on a machine: what a refusal names.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn the_machine_s_set() -> String {
     format!("{}/{SET}.json", lusid_apply::SETS_DIR)
 }
 
 /// The message a run failed with.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn failed_with(run: &Run) -> &str {
     run.events_named("RunEnded")[0]["Failed"]["error"]["message"]
         .as_str()
@@ -484,6 +492,9 @@ pub(crate) fn failed_with(run: &Run) -> &str {
 /// root under `sudo` to make the directories and write the set, whatever
 /// its own umask, and changes what its plan names as itself. It reads
 /// the set a first apply left itself, and has it written as root again.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_apply_by_a_worker_that_is_not_root_leaves_a_set_that_is_root_s_at_0644_in_directories_at_0755()
  {
@@ -528,6 +539,8 @@ fn an_apply_by_a_worker_that_is_not_root_leaves_a_set_that_is_root_s_at_0644_in_
 
 /// A `sudo` that grants nobody anything, as where the user may not use
 /// it at all.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const REFUSES_EVERY_COMMAND: &str = "#!/bin/sh
 echo 'lusid-test-user is not in the sudoers file.' >&2
 exit 1
@@ -536,6 +549,8 @@ exit 1
 /// A `sudo` that grants the command a run authenticates with, `true`, and
 /// refuses every other, as where the machine's sudoers grants the user a
 /// list of commands.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const REFUSES_ALL_BUT_TRUE: &str = "#!/bin/sh
 [ \"$2\" = true ] && exit 0
 echo 'Sorry, user lusid-test-user is not allowed to execute that as root.' >&2
@@ -548,6 +563,9 @@ exit 1
 /// sets' directory and holds what `sudo` said, and makes nothing. A
 /// preview there needs no root: it reads the set, where there is none and
 /// where root's apply left one, and runs.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn where_sudo_is_refused_an_apply_by_a_worker_that_is_not_root_ends_before_any_probe_and_names_the_directory_and_a_preview_there_runs()
  {
@@ -607,6 +625,9 @@ fn where_sudo_is_refused_an_apply_by_a_worker_that_is_not_root_ends_before_any_p
 /// `sudo` grants nothing ends before any probe by the words of the
 /// password's ask, which say what `sudo` was given: the set is not all
 /// the run wanted root for, so the refusal is not the set's.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_apply_by_a_worker_that_is_not_root_whose_plan_has_a_step_under_sudo_is_refused_by_the_words_of_the_password_s_ask()
  {

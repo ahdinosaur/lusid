@@ -8,10 +8,17 @@ use std::{fs, os::unix::fs::PermissionsExt, path::Path};
 
 use serde_json::{Value, json};
 
-use crate::entries::{file, readings, readings_in, three_files};
-use crate::harness::{Run, SET, Scratch, ScratchVarLib, Who, grants_root, sets_dir};
+use crate::entries::{file, readings, three_files};
+use crate::harness::{Run, Scratch, sets_dir};
 use crate::set::{assert_refused_before_any_probe, files_in, names_in};
-use crate::unnamed::{UNNAMED, and_stays, kept_and_dropped, less, listed, unnamed};
+use crate::unnamed::{UNNAMED, and_stays, less, listed, unnamed};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use {
+    crate::entries::readings_in,
+    crate::harness::{SET, ScratchVarLib, Who, grants_root},
+    crate::unnamed::kept_and_dropped,
+};
 
 /// The name of the other set a test here puts beside the run's own.
 const OTHER: &str = "another";
@@ -256,6 +263,9 @@ fn another_set_that_cannot_be_read_refuses_the_run_by_name_before_any_probe() {
 /// At the seam of a worker that is not root: it reads the machine's
 /// other sets itself, which are root's and for everyone to read, and
 /// drops the key through the start of itself that keeps its set as root.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_that_is_not_root_reads_the_machine_s_other_sets_itself_and_drops_a_key_one_of_them_holds()
  {

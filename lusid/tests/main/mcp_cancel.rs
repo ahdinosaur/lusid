@@ -11,10 +11,10 @@
 
 use std::fs;
 
-use rmcp::{
-    ServiceError,
-    model::{CallToolRequestParams, CallToolResponse, CallToolResult, ErrorCode, InputResponses},
-};
+use rmcp::model::{CallToolRequestParams, CallToolResponse, CallToolResult, InputResponses};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use rmcp::{ServiceError, model::ErrorCode};
 use serde_json::{Value, json};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
@@ -266,6 +266,8 @@ fn a_cancel_whose_ask_is_answered_with_a_no_or_not_answered_is_refused_and_the_h
     );
 }
 
+// Rests on a build for Linux, which alone holds the dev VM.
+#[cfg(target_os = "linux")]
 #[test]
 fn each_cancel_tool_takes_the_machine_and_the_run_and_which_tool_it_is_says_whether_the_run_is_in_the_dev_vm()
  {

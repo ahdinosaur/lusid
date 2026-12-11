@@ -4,6 +4,8 @@
 //! place of it.
 
 use lusid_apply_stdio::{RunEnding, STREAM_VERSION};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 use lusid_system::Hostname;
 
 use crate::harness::{
@@ -175,6 +177,8 @@ fn a_machine_with_no_remote_and_another_hostname_is_refused_with_why_and_the_roa
 /// over SSH all the same, so the run gets as far as the operator's SSH
 /// key, which the scratch home does not hold: no connection is tried, and
 /// no worker runs here.
+// Rests on a build for Linux, which alone reaches a machine over SSH.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_machine_with_a_remote_is_reached_over_ssh_when_it_is_named_on_the_machine_it_declares() {
     let project = ScratchProject::new();
@@ -213,6 +217,8 @@ fn a_machine_with_a_remote_is_reached_over_ssh_when_it_is_named_on_the_machine_i
 /// `--dev` takes the dev VM's way for an entry of either kind, in place of
 /// the machine. The run stops where lusid looks for the directory a VM is
 /// kept under, before any VM, and nothing is applied to this machine.
+// Rests on a build for Linux, which alone holds the dev VM.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_dev_flag_takes_the_way_of_the_dev_vm_in_place_of_the_machine() {
     let project = ScratchProject::new();
@@ -319,6 +325,8 @@ fn a_command_that_leads_with_how_a_machine_is_reached_is_no_command() {
 /// the same function as `preview` and `apply`, and `--dev` takes its dev
 /// VM in place of it. Each run stops before a connection: no SSH key in
 /// the scratch home, and no directory a VM is kept under.
+// Rests on a build for Linux, which alone holds `lusid ssh`.
+#[cfg(target_os = "linux")]
 #[test]
 fn ssh_of_a_machine_takes_the_way_its_entry_gives_and_opens_no_shell_on_this_one() {
     let project = ScratchProject::new();

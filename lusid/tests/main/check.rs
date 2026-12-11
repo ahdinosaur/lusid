@@ -10,9 +10,11 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use lusid_system::{Arch, Hostname};
+use lusid_system::{Arch, Hostname, Linux, Os};
 
-use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, this_os_toml};
+use crate::harness::{
+    MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, this_os, this_os_toml,
+};
 
 /// The id of the machine of [`elsewhere`].
 const ELSEWHERE: &str = "elsewhere";
@@ -45,11 +47,7 @@ struct AnotherOs {
 }
 
 fn another_os() -> AnotherOs {
-    let release = fs::read_to_string("/etc/os-release").expect("read this machine's os-release");
-    let is_arch = release
-        .lines()
-        .any(|line| matches!(line.trim(), "ID=arch" | "ID=\"arch\""));
-    if is_arch {
+    if matches!(this_os(), Os::Linux(Linux::Arch)) {
         AnotherOs {
             toml: r#"{ type = "linux", linux = "debian", debian = 13 }"#,
             linux: "debian",
@@ -834,6 +832,9 @@ setup: (params, system) =>
 
 /// A Mac's description is applied on that Mac alone, so each other way to
 /// one is refused by a message that names the way, with nothing started.
+// Rests on a build for Linux, which alone holds the dev VM, a root and the
+// way over SSH, and so refuses each for a Mac by the Mac's words.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_macos_entry_with_a_remote_and_one_under_dev_or_root_is_refused_by_name_before_any_worker_starts()
  {

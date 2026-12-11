@@ -4,16 +4,22 @@
 //! as it was. The run ends as failed, and its message names the keys
 //! and the roads out.
 
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 use std::fs;
 
 use serde_json::Value;
 
 use crate::entries::three_files;
-use crate::harness::{
-    Run, SET, Scratch, ScratchVarLib, Who, grants_root, run_keeping_sets_in, sets_dir,
-};
+use crate::harness::{Run, Scratch, run_keeping_sets_in, sets_dir};
 use crate::set::{A_PROBE_STARTS, ANOTHER_PLAN, files_in};
-use crate::unnamed::{UNNAMED, kept_and_dropped, less};
+use crate::unnamed::{UNNAMED, less};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::{
+    harness::{SET, ScratchVarLib, Who, grants_root},
+    unnamed::kept_and_dropped,
+};
 
 /// Assert that `run` was refused for the made file at `key`, which its
 /// plan stopped naming: it ended as failed, as a plan's error with the
@@ -96,6 +102,9 @@ fn a_run_that_would_remove_every_key_lusid_made_ends_as_failed_by_a_message_that
 /// worker's. The set names another plan file here, as one another plan
 /// file last wrote, so a writer's first write would show: it puts the
 /// run's own plan file's name over that one.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_refused_run_of_a_worker_that_is_not_root_starts_nothing_that_writes_its_set() {
     for (name, who) in [("worker", Who::NotRoot), ("root", Who::Root)] {

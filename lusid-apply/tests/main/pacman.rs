@@ -20,8 +20,8 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::apt::GRANTS;
 use crate::harness::{Run, Scratch, run_worker_with_programs, sets_dir};
+use crate::pinned::GRANTS;
 use crate::preview::{answer, change_set};
 use crate::set::set_file;
 

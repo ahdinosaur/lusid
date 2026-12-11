@@ -257,7 +257,7 @@ impl Qemu {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use std::time::Duration;
 
@@ -272,6 +272,8 @@ mod tests {
     /// QEMU is started before the worker, by a `lusid` whose stdout may be
     /// a stream a program reads (`lusid apply <machine> --dev --json`). So
     /// nothing QEMU prints may land there.
+    // Rests on `/proc`, which Linux alone has.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn spawned_qemu_is_not_given_our_stdout() {
         // A shell stands in for QEMU, and exits 0 only when its stdout is

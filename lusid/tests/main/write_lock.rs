@@ -11,14 +11,21 @@
 //! scratch archive (`lusid-apply/tests/main/apt.rs`).
 
 use std::fs;
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 
 use rmcp::model::CallToolRequestParams;
 use serde_json::json;
 
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 use lusid_apply::Lock;
 
-use crate::harness::{MACHINE, ScratchProject, ScratchRoot};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::ScratchRoot;
+use crate::harness::{MACHINE, ScratchProject};
 
 /// The lock's place in the project, as the entry names it.
 const PLACE: &str = "locks/scratch.lock";
@@ -46,6 +53,8 @@ fn locked_project() -> ScratchProject {
 }
 
 /// Where apt keeps its lists, in a root.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const LISTS: &str = "/var/lib/apt/lists";
 
 /// Give `root` two sources of apt's, one its entry pins to an instant
@@ -53,6 +62,8 @@ const LISTS: &str = "/var/lib/apt/lists";
 /// for each program the worker asks. The stand-in `apt-get` writes a
 /// file under [`LISTS`] for an update, as a fetch does, and says that an
 /// upgrade with `app` would bring `curl` up and add `app`.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn with_apt(root: &ScratchRoot) {
     fs::create_dir_all(root.at("etc/apt")).expect("make apt's directory");
     fs::create_dir_all(root.at(LISTS)).expect("make apt's lists");
@@ -95,6 +106,9 @@ deb https://apt.example.com/tools stable main
     }
 }
 
+// Rests on a build for Linux, which alone builds a root, and on a user
+// namespace, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn writing_a_lock_into_a_root_needs_no_yes_and_leaves_a_lock_at_the_path_the_entry_names_that_the_lock_s_own_parse_reads_back()
  {
@@ -169,6 +183,9 @@ fn writing_a_lock_into_a_root_needs_no_yes_and_leaves_a_lock_at_the_path_the_ent
     assert_eq!(changed, [format!("added: {LISTS}/fetched")], "{run}");
 }
 
+// Rests on a build for Linux, which alone builds a root, and on a user
+// namespace, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_source_that_can_be_pinned_to_no_instant_is_named_in_the_preview_s_output_and_one_at_an_instant_is_not()
  {

@@ -12,6 +12,7 @@
 //! name, see [`ScratchProject::new`].
 
 use std::{
+    env::VarError,
     fmt, fs,
     path::{Path, PathBuf},
     process::Stdio,
@@ -34,7 +35,8 @@ use tokio::{
 };
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
-use lusid_system::{Arch, Hostname, Os};
+use lusid_ctx::Paths;
+use lusid_system::{Arch, Hostname, Os, OsKind};
 
 /// How long one run of `lusid` may take before the harness ends it and
 /// fails the test. A run here takes under a second, so only a run that
@@ -120,6 +122,10 @@ set = "lusid-test"
             os = this_os_toml(),
         );
         let project = Self { dir };
+        // A test may read the directory lusid's cache is made in before
+        // any run: for a build for macOS it is in the home, and is made
+        // here as `cache` above is for one for Linux.
+        fs::create_dir_all(project.cache()).expect("create the directory lusid's cache is in");
         fs::write(project.config_file(), config).expect("write lusid.toml");
         project
     }
@@ -260,6 +266,8 @@ set = "lusid-test"
     /// Put the project's machine behind SSH: give its entry a `remote`,
     /// which says the box is strict where `strict` is set. No machine is
     /// at the address: a run of it is handed a [`StandInBox`].
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     pub fn behind_ssh(&self, strict: bool) {
         let config = fs::read_to_string(self.config_file()).expect("read lusid.toml");
         let strict = if strict { ", strict = true" } else { "" };
@@ -274,6 +282,8 @@ set = "lusid-test"
     /// The worker keeps its sets and its sessions' files in the temp
     /// dir, and its records where a local worker here keeps them, so
     /// [`records`](Self::records) reads them.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     pub fn strict_box(&self) -> StandInBox {
         use std::os::unix::fs::DirBuilderExt;
 
@@ -295,6 +305,8 @@ set = "lusid-test"
 
     /// As [`strict_box`](Self::strict_box), where the box's forced
     /// command is the shell script `script`.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     pub fn box_that_runs(&self, script: &str) -> StandInBox {
         let starts = self.dir.path().join("box-starts");
         let forced = self.dir.path().join("forced-command.sh");
@@ -312,6 +324,8 @@ set = "lusid-test"
     }
 
     /// As [`lusid`](Self::lusid), with `env` added to the environment.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     pub fn lusid_in(&self, env: &[(&str, String)], args: &[&str]) -> Run {
         let mut command = self.command(args);
         command.envs(env.iter().map(|(name, value)| (name, value)));
@@ -346,6 +360,9 @@ set = "lusid-test"
     /// what this returns is dropped, so that the temp dir can be removed.
     /// Panics, by name, where the machine gives the test no root, as
     /// `lusid_as_root` does.
+    // Rests on a user namespace and on GNU's `chown --recursive`, which Linux
+    // alone has.
+    #[cfg(target_os = "linux")]
     #[must_use = "the path is given back as soon as this is dropped"]
     pub fn give_to_another_user(&self, name: &str) -> GivenAway {
         let path = self.root().join(name);
@@ -362,10 +379,12 @@ set = "lusid-test"
         path
     }
 
-    /// The directory a run of `lusid` here has as its cache, where a local
-    /// run stages lusid's own files.
+    /// The directory a run of `lusid` here makes lusid's cache in, where a
+    /// local run stages lusid's own files: the one above that cache.
     pub fn cache(&self) -> PathBuf {
-        self.dir.path().join("cache")
+        let paths = self.paths();
+        let cache = paths.cache_dir().parent();
+        cache.expect("lusid's cache is in a directory").to_owned()
     }
 
     /// The records of the runs of a local worker here, oldest first: each
@@ -377,12 +396,16 @@ set = "lusid-test"
 
     /// The directory a `lusid` here keeps the state of the builds of the
     /// entry `machine` in, under the state directory it is handed.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     pub fn builds_of(&self, machine: &str) -> PathBuf {
-        self.dir.path().join("state/lusid/builds").join(machine)
+        self.paths().state_dir().join("builds").join(machine)
     }
 
     /// The records of the builds of the entry `machine` into a root, as
     /// [`records`](Self::records) gives a local worker's.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     pub fn build_records(&self, machine: &str) -> Vec<(String, String)> {
         records_in(&self.builds_of(machine).join("lusid/runs"))
     }
@@ -404,24 +427,58 @@ set = "lusid-test"
     /// The directory a local run's worker here is handed for its sets,
     /// through `lusid`'s own door for a test (`LUSID_LOCAL_SETS`): inside
     /// the temp dir, so no run on the local way reads or writes the
-    /// machine's own `/var/lib/lusid/sets`. A run into a root is handed
-    /// none, and keeps its set in the root.
+    /// machine's own sets, `/var/lib/lusid/sets` on Linux and
+    /// `/Library/Application Support/lusid/sets` on macOS. A run into a
+    /// root is handed none, and keeps its set in the root.
     pub fn sets_dir(&self) -> PathBuf {
         self.dir.path().join("sets")
     }
 
     fn records_dir(&self) -> PathBuf {
-        self.dir.path().join("state").join("lusid").join("runs")
+        self.paths().state_dir().join("runs")
+    }
+
+    /// The variables of the directories a `lusid` here is handed, each
+    /// inside the temp dir: the home, and the four a build for Linux
+    /// reads beside it. A build for macOS reads the home alone.
+    fn directories(&self) -> [(&'static str, PathBuf); 5] {
+        let dir = self.dir.path();
+        [
+            ("HOME", dir.join("home")),
+            ("XDG_CACHE_HOME", dir.join("cache")),
+            ("XDG_DATA_HOME", dir.join("data")),
+            ("XDG_RUNTIME_DIR", dir.join("runtime")),
+            ("XDG_STATE_HOME", dir.join("state")),
+        ]
+    }
+
+    /// lusid's own directories, as a `lusid` here and its worker name them
+    /// from [`directories`](Self::directories): by the rules of the system
+    /// they and this test were built for.
+    fn paths(&self) -> Paths {
+        let directories = self.directories();
+        let var = |name: &str| {
+            let found = directories.iter().find(|(named, _)| *named == name);
+            found
+                .map(|(_, dir)| path_text(dir))
+                .ok_or(VarError::NotPresent)
+        };
+        let uid = nix::unistd::getuid().as_raw();
+        let paths = match OsKind::BUILT_FOR {
+            OsKind::Macos => Paths::macos(var, uid),
+            OsKind::Linux => Paths::linux(var, uid),
+        };
+        paths.expect("name lusid's directories")
     }
 
     /// Run the `lusid` binary over this project with `args`, to its end.
     ///
-    /// The environment is this one's `PATH` and `USER` alone, plus the five
+    /// The environment is this one's `PATH` and `USER` alone, plus the
     /// directories lusid and its worker write under, each inside the temp
-    /// dir, and the directory a local run's worker keeps its sets in
-    /// ([`sets_dir`](Self::sets_dir)). So a local run's worker keeps its
-    /// record and its set there too. Stdin is
-    /// closed, so a run that asks for an answer stops. A run that has not
+    /// dir ([`directories`](Self::directories)), and the directory a local
+    /// run's worker keeps its sets in ([`sets_dir`](Self::sets_dir)). So a
+    /// local run's worker keeps its record and its set there too. Stdin
+    /// is closed, so a run that asks for an answer stops. A run that has not
     /// ended within [`RUN_BUDGET`] is killed, and the test fails.
     ///
     /// For a plain `#[test]`: it blocks on a runtime of its own, which
@@ -435,6 +492,8 @@ set = "lusid-test"
     /// else as root in a user namespace ([`AS_ROOT`]). Panics, by name,
     /// on a machine that gives the test neither: a test that enters a
     /// root fails there, and is never skipped.
+    // Rests on a user namespace, which Linux alone has.
+    #[cfg(target_os = "linux")]
     pub fn lusid_as_root(&self, args: &[&str]) -> Run {
         let wrapper = as_root();
         self.run_to_its_end(self.command_under(wrapper, args), args)
@@ -443,6 +502,8 @@ set = "lusid-test"
     /// As [`lusid`](Self::lusid), with `lusid` run as a user that is not
     /// root, wherever the test runs: as it is where the test is no root,
     /// and else as another user in a user namespace.
+    // Rests on a user namespace, which Linux alone has, where the test is root.
+    #[cfg(target_os = "linux")]
     pub fn lusid_as_no_root(&self, args: &[&str]) -> Run {
         let wrapper: &[&str] = if this_user_id() == 0 {
             &["unshare", "--user", "--map-user=65534", "--"]
@@ -676,6 +737,8 @@ set = "lusid-test"
 
     /// As [`start`](Self::start), with `lusid` run as root, as
     /// [`lusid_as_root`](Self::lusid_as_root) runs it.
+    // Rests on a user namespace, which Linux alone has.
+    #[cfg(target_os = "linux")]
     pub fn start_as_root(&self, args: &[&str]) -> std::process::Child {
         self.start_under(as_root(), args)
     }
@@ -685,6 +748,9 @@ set = "lusid-test"
     /// `place`, an empty directory of the test's machine: a mount of the
     /// machine `lusid` runs on, which the test takes out of every space by
     /// removing `place` (`mount_namespaces(7)`).
+    // Rests on a user namespace, a mount namespace and util-linux's `mount`,
+    // which Linux alone has.
+    #[cfg(target_os = "linux")]
     pub fn start_as_root_with_a_mount_on(
         &self,
         place: &Path,
@@ -703,6 +769,8 @@ set = "lusid-test"
 
     /// Start `lusid` with `args` under `wrapper`, as
     /// [`start`](Self::start) does.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
     fn start_under(&self, wrapper: &[&str], args: &[&str]) -> std::process::Child {
         use std::os::unix::process::CommandExt;
 
@@ -798,11 +866,7 @@ set = "lusid-test"
             .arg(config)
             .args(args)
             .env_clear()
-            .env("HOME", self.dir.path().join("home"))
-            .env("XDG_CACHE_HOME", self.dir.path().join("cache"))
-            .env("XDG_DATA_HOME", self.dir.path().join("data"))
-            .env("XDG_RUNTIME_DIR", self.dir.path().join("runtime"))
-            .env("XDG_STATE_HOME", self.dir.path().join("state"))
+            .envs(self.directories())
             .env("LUSID_LOCAL_SETS", self.sets_dir())
             .kill_on_drop(true);
         for name in ["PATH", "USER"] {
@@ -820,6 +884,8 @@ set = "lusid-test"
 
 /// The worker built for these tests, which `just test` builds first and
 /// the `lusid` under test embeds: the file beside that `lusid`.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub fn built_worker() -> PathBuf {
     let lusid = std::env::var_os("CARGO_BIN_EXE_lusid")
         .expect("CARGO_BIN_EXE_lusid is set: cargo and nextest name the binary to a test");
@@ -839,12 +905,16 @@ fn path_text(path: &Path) -> String {
 /// A stand-in for a box behind SSH ([`ScratchProject::strict_box`]): the
 /// environment that has a `lusid` start the box's forced command on this
 /// machine, and what the box kept.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub struct StandInBox {
     env: Vec<(&'static str, String)>,
     starts: PathBuf,
     sessions: PathBuf,
 }
 
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 impl StandInBox {
     fn with(mut self, variable: (&'static str, String)) -> Self {
         self.env.push(variable);
@@ -906,11 +976,15 @@ fn records_in(dir: &Path) -> Vec<(String, String)> {
 /// the user's range of other ids mapped in (`unshare(1)`, util-linux): the
 /// privilege a test that enters a root has, on a machine where it is no
 /// root.
+// Rests on util-linux's `unshare`, which Linux alone has.
+#[cfg(target_os = "linux")]
 const AS_ROOT: [&str; 5] = ["unshare", "--user", "--map-root-user", "--map-auto", "--"];
 
 /// The words that start a program as root: none where the test is root,
 /// and else [`AS_ROOT`]. Panics, by name, on a machine that gives the
 /// test neither ([`assert_root_in_a_user_namespace`]).
+// Rests on a user namespace, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn as_root() -> &'static [&'static str] {
     if this_user_id() == 0 {
         return &[];
@@ -922,9 +996,14 @@ fn as_root() -> &'static [&'static str] {
 /// A user other than root, as a program started by [`as_root`] names it:
 /// in a user namespace the first of the user's range of other ids, and
 /// where the test is root the machine's own user 1.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const ANOTHER_USER: &str = "1:1";
 
 /// Give `path`, and all it holds, to `owner`, as root.
+// Rests on GNU's `chown --recursive`, and on a user namespace, which Linux
+// alone has.
+#[cfg(target_os = "linux")]
 fn change_owner_as_root(owner: &str, path: &Path) -> Result<(), String> {
     let words = [as_root(), &["chown", "--recursive", owner]].concat();
     let mut chown = std::process::Command::new(words[0]);
@@ -941,10 +1020,14 @@ fn change_owner_as_root(owner: &str, path: &Path) -> Result<(), String> {
 /// A path of a scratch project that another user owns
 /// ([`ScratchProject::give_to_another_user`]), given back to the user a
 /// program started as root is when this is dropped.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub struct GivenAway {
     path: PathBuf,
 }
 
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 impl Drop for GivenAway {
     fn drop(&mut self) {
         let given_back = change_owner_as_root("0:0", &self.path);
@@ -957,20 +1040,25 @@ impl Drop for GivenAway {
 }
 
 /// The ids of the user and the group the test runs as.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub fn this_user_and_group() -> (u32, u32) {
-    use std::os::unix::fs::MetadataExt;
-
-    let own = fs::metadata("/proc/self").expect("read this process's own entry in /proc");
-    (own.uid(), own.gid())
+    let user = nix::unistd::geteuid().as_raw();
+    let group = nix::unistd::getegid().as_raw();
+    (user, group)
 }
 
 /// The id of the user the test runs as.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn this_user_id() -> u32 {
     this_user_and_group().0
 }
 
 /// Panics, by name, unless this machine gives the test root in a user
 /// namespace: what a test that enters a root runs `lusid` as.
+// Rests on a user namespace, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn assert_root_in_a_user_namespace() {
     static GIVEN: OnceLock<Result<(), String>> = OnceLock::new();
     let given = GIVEN.get_or_init(|| {
@@ -994,6 +1082,8 @@ fn assert_root_in_a_user_namespace() {
 }
 
 /// What a [`ScratchRoot`] holds, by its place.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub type Listing = std::collections::BTreeMap<String, String>;
 
 /// A root in a temp dir for a run to enter: a root file system no machine
@@ -1008,10 +1098,14 @@ pub type Listing = std::collections::BTreeMap<String, String>;
 /// directories a run mounts over, and an `/etc/resolv.conf` that is a
 /// link into `/run`, as in Debian's image. No package manager and no
 /// `systemctl` is in it.
+// Rests on `/etc/os-release` and `ldd`, which Linux alone has.
+#[cfg(target_os = "linux")]
 pub struct ScratchRoot {
     dir: TempDir,
 }
 
+// Rests on `/etc/os-release` and `ldd`, which Linux alone has.
+#[cfg(target_os = "linux")]
 impl ScratchRoot {
     /// Root's home in the root's user database, which is no home on the
     /// test's machine.
@@ -1331,6 +1425,8 @@ pub fn wait_for(lusid: std::process::Child) -> Run {
 /// that is entered, opened to read: a read to its end returns once the
 /// holder has gone, whatever ended `lusid`, with no wait on a clock. The
 /// holder is the one child of the `unshare` that `lusid` started.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 pub fn the_holder_s_stderr(lusid: &std::process::Child) -> fs::File {
     let children = |pid: u32| -> Vec<u32> {
         let tasks = fs::read_dir(format!("/proc/{pid}/task")).expect("list a process's threads");

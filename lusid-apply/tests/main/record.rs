@@ -11,7 +11,9 @@ use tempfile::TempDir;
 use lusid_apply::RECORDS_KEPT;
 use lusid_apply_stdio::{AppView, RunEnding, RunKind, RunName, StreamReader};
 
-use crate::harness::{Run, Scratch, records, records_dir, run_with_stdout_unread, run_worker};
+use crate::harness::{
+    Run, Scratch, records, records_dir, run_with_stdout_unread, run_worker, state_dir,
+};
 use crate::preview::change_set;
 
 /// A plan that holds the directory `dir` under `target` present, and the
@@ -184,10 +186,12 @@ fn one_run_more_than_the_bound_leaves_the_bound_s_count_of_records_and_the_oldes
 fn a_record_directory_the_worker_cannot_write_fails_the_run_before_any_probe_and_is_named() {
     let dir = TempDir::new().expect("create the temp dir");
     let target = dir.path().join("target");
-    // A file stands where a directory above the records' would be, so
+    // A file stands where the directory above the records' would be, so
     // the directory cannot be made, by root either.
-    fs::create_dir(dir.path().join("state")).expect("create the state directory");
-    fs::write(dir.path().join("state").join("lusid"), "").expect("write the file in the way");
+    let state = state_dir(dir.path());
+    let above = state.parent().expect("the state directory is in another");
+    fs::create_dir_all(above).expect("create the directory above the state directory");
+    fs::write(&state, "").expect("write the file in the way");
     let plan = two_item_plan(&target);
 
     let run = run_worker(dir.path(), &plan, &["--yes"], &[]);

@@ -527,6 +527,8 @@ mod tests {
 
     /// The read the probe and the operation make, made for real: this
     /// machine's `/proc` holds the test's own process under its own uid.
+    // Rests on `/proc`, which Linux alone has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn this_machine_s_proc_holds_the_test_s_own_process() {
         let found = processes_of(nix::unistd::getuid().as_raw()).expect("/proc reads");

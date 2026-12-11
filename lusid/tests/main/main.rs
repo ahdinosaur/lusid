@@ -4,6 +4,8 @@
 mod approved_apply;
 mod atom_names;
 mod check;
+// Rests on a build for Linux, which alone holds the dev VM.
+#[cfg(target_os = "linux")]
 mod dev_apply;
 mod event_names;
 mod final_event;
@@ -27,12 +29,20 @@ mod plan_names;
 mod preview;
 mod record;
 mod requires_key;
+// Rests on a build for Linux, which alone builds a root, and on a user
+// namespace, which Linux alone has.
+#[cfg(target_os = "linux")]
 mod root_apply;
 mod runs;
 mod secret_change;
 mod selection;
 mod skill;
+// Rests on a user namespace and on GNU's `chown --recursive`, which Linux
+// alone has.
+#[cfg(target_os = "linux")]
 mod sourced_owner;
+// Rests on a build for Linux, which alone reaches a box over SSH.
+#[cfg(target_os = "linux")]
 mod strict;
 mod verbs;
 mod write_lock;

@@ -19,9 +19,12 @@ use serde_json::{Value, json};
 use lusid_apply_stdio::STREAM_VERSION;
 
 use crate::harness::{
-    Gate, Listed, Opening, Scratch, Session, answer_line, asks_for, read_as_far_as, recorded,
-    records, records_dir, send, session, sessions_dir, sessions_in, start_session, wait_for,
+    Gate, Opening, Scratch, Session, answer_line, asks_for, read_as_far_as, recorded, records,
+    records_dir, send, session, sessions_dir, sessions_in, start_session, state_dir, wait_for,
 };
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::Listed;
 
 /// A plan of one file under `target`, `made`.
 fn one_file(target: &Path) -> String {
@@ -152,6 +155,9 @@ fn a_session_that_says_its_run_is_offline_is_refused() {
     assert_nothing_changed(&scratch, &ended);
 }
 
+// Rests on a Listed: a user namespace and a mount namespace with an
+// overlay over `/etc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_run_sent_over_a_session_to_a_target_with_a_list_is_refused_where_its_change_set_holds_a_change_off_the_list()
  {
@@ -226,7 +232,7 @@ fn a_session_whose_request_holds_a_key_the_worker_does_not_know_or_a_file_s_name
             dir.join("escaped"),
             sessions_dir(dir).join("escaped"),
             sessions_dir(dir).join("sessions").join("escaped"),
-            dir.join("state/lusid/escaped"),
+            state_dir(dir).join("escaped"),
             Path::new("/tmp/lusid-test-escaped").to_path_buf(),
         ] {
             assert!(

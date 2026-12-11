@@ -23,11 +23,16 @@ use std::{
     process::{Child, ChildStderr, ChildStdout},
 };
 
+// Rests on `prctl` and `waitid`, which `nix` gives on no Apple target.
+#[cfg(target_os = "linux")]
+use nix::sys::{
+    prctl::set_child_subreaper,
+    wait::{Id, waitid},
+};
 use nix::{
     sys::{
-        prctl::set_child_subreaper,
         signal::{Signal, kill, killpg},
-        wait::{Id, WaitPidFlag, WaitStatus, waitid, waitpid},
+        wait::{WaitPidFlag, WaitStatus, waitpid},
     },
     unistd::Pid,
 };
@@ -138,6 +143,8 @@ fn a_run_held_at_an_event_finishes_after_the_lusid_that_watched_it_is_killed_the
 /// (Linux man-pages 6.9.1, `PR_SET_CHILD_SUBREAPER(2const)`), and waits on
 /// the reading worker as on a child, with no wait on a clock. The mark is
 /// the process's, which is this test's alone under nextest.
+// Rests on `PR_SET_CHILD_SUBREAPER` and on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn the_reading_worker_of_a_lusid_that_started_a_held_run_and_is_killed_outright_ends_while_the_run_is_held()
  {
@@ -451,12 +458,16 @@ fn read_stat(line: &str) -> Option<Stat> {
 
 /// The text of `/proc/<pid>/stat`, or `None` where the process `pid` has
 /// no such file: it is gone.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn stat_line(pid: &str) -> Option<String> {
     fs::read_to_string(format!("/proc/{pid}/stat")).ok()
 }
 
 /// What `/proc/<pid>/stat` says of a process the test names, or `None`
 /// where it is gone. A line of its that does not read fails the test.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn stat_of(pid: u32, name: &str) -> Option<Stat> {
     let line = stat_line(&pid.to_string())?;
     let stat = read_stat(&line);
@@ -466,6 +477,8 @@ fn stat_of(pid: u32, name: &str) -> Option<Stat> {
 /// The process ids of the children of the process `parent`. The search
 /// reads every process on the machine, so a process whose line does not
 /// read is skipped, like a process that is gone: it is none of the test's.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn children_of(parent: u32) -> Vec<u32> {
     fs::read_dir("/proc")
         .expect("read /proc")
@@ -480,6 +493,8 @@ fn children_of(parent: u32) -> Vec<u32> {
 }
 
 /// The process id of the one child of the process `parent`.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn only_child_of(parent: u32) -> u32 {
     let children = children_of(parent);
     assert_eq!(children.len(), 1, "one child of {parent}: {children:?}");
@@ -488,6 +503,8 @@ fn only_child_of(parent: u32) -> u32 {
 
 /// Whether the command line of the process `pid` holds the word `flag`.
 /// A process that is gone holds none.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn told(pid: u32, flag: &str) -> bool {
     let line = fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
     line.split(|byte| *byte == 0)
@@ -496,6 +513,8 @@ fn told(pid: u32, flag: &str) -> bool {
 
 /// The process id of the one child of the process `parent` whose command
 /// line holds the word `flag`.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn child_told(parent: u32, flag: &str) -> u32 {
     let children = children_of(parent);
     let workers: Vec<&u32> = children.iter().filter(|pid| told(**pid, flag)).collect();
@@ -506,12 +525,16 @@ fn child_told(parent: u32, flag: &str) -> u32 {
 /// The process id of the worker of the run that the `lusid` at `parent`
 /// started: its one child that was told to carry on. Its other child
 /// follows the run through its record.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn run_s_worker_of(parent: u32) -> u32 {
     child_told(parent, "--carry-on")
 }
 
 /// The process id of the reading worker of the `lusid` at `parent`, which
 /// started a run: its one child that was told to follow.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn reading_worker_of(parent: u32) -> u32 {
     child_told(parent, "--follow")
 }
@@ -538,6 +561,8 @@ fn a_stat_line_with_a_field_that_is_no_number_or_is_missing_does_not_read_and_is
 
 /// The worker of a run leads a session of its own, with no terminal, so
 /// no signal a terminal sends to `lusid`'s session reaches the run.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_held_run_s_worker_leads_a_session_of_its_own_which_is_not_lusid_s_and_has_no_terminal() {
     let project = one_directory_project();
@@ -773,6 +798,8 @@ fn a_second_sigint_while_the_run_is_stopping_leaves_the_run_with_exit_6_and_the_
 
 /// What `lusid` says on stderr where a second signal waits on the cancel
 /// the first one sent.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const LEAVES_ONCE_SENT: &str = "lusid leaves the run once the cancel on its way is written";
 
 /// A Ctrl-C that comes while the first one's cancel is on its way waits for
@@ -783,6 +810,8 @@ const LEAVES_ONCE_SENT: &str = "lusid leaves the run once the cancel on its way 
 /// The test holds the cancel on its way: it takes the lock no run begins
 /// under while a listing reads, which a cancel waits on to read whether its
 /// run is in flight (`lusid-apply/src/record.rs`).
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn two_sigints_to_an_apply_with_the_plain_log_the_second_before_the_run_was_told_end_the_run_as_aborted_once_it_is_let_go()
  {
@@ -844,6 +873,8 @@ fn two_sigints_to_an_apply_with_the_plain_log_the_second_before_the_run_was_told
 /// The process id of the worker the `lusid` at `parent` started to write a
 /// cancel, once it has started it. Nothing says when it starts, so the
 /// test looks again until it is there, with no wait on a clock.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn cancel_worker_of(parent: u32) -> u32 {
     within_budget(
         "lusid to start the worker that writes its cancel",
@@ -878,6 +909,8 @@ fn sigint_to_a_preview_with_the_plain_log_stops_it_and_lusid_exits_130() {
     assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
 }
 
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lusid_that_leaves_a_run_in_flight_prints_the_run_s_name_and_its_worker_s_process_and_the_listing_says_the_run_is_in_flight()
  {
@@ -970,6 +1003,8 @@ fn a_lusid_whose_stderr_has_gone_still_ends_on_a_signal_with_its_own_code_and_le
 /// shell reads for an end by that signal: 128 and the signal's number.
 /// `lusid mcp` outlives the run of a preview, which is over by the time
 /// the tool gives its result.
+// Rests on `/proc`, and on `waitid`, which `nix` gives on no Apple target.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_lusid_mcp_ended_by_a_signal_once_its_run_is_over_exits_128_and_the_signal_s_number() {
     for (signal, code) in [(Signal::SIGINT, 130), (Signal::SIGTERM, 143)] {
@@ -1672,6 +1707,8 @@ fn a_follower_sent_sigint_in_its_process_group_exits_6_and_says_which_run_it_sto
 
 /// A signal to the follower alone does not reach the worker that reads
 /// the record for it, which the follower ends as it leaves.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_follower_sent_sigterm_alone_exits_6_and_its_reading_worker_is_gone_by_the_time_it_has_exited()
 {
@@ -1698,6 +1735,8 @@ fn a_follower_sent_sigterm_alone_exits_6_and_its_reading_worker_is_gone_by_the_t
     assert_finished(project);
 }
 
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_follower_under_json_whose_reader_goes_away_exits_6_and_says_which_run_it_stopped_following_and_its_reading_worker_is_gone()
  {

@@ -16,15 +16,22 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::entries::{file, readings, readings_in, three_files};
+use crate::entries::{file, readings, three_files};
 use crate::harness::{
-    Gate, Run, SET, Say, Scratch, ScratchVarLib, Who, grants_root, run_keeping_sets_in,
-    run_worker_with_programs, sets_dir, start_worker, wait_for,
+    Gate, Run, SET, Say, Scratch, run_keeping_sets_in, run_worker_with_programs, sets_dir,
+    start_worker, wait_for,
 };
 use crate::preview::change_set;
 use crate::set::{A_PROBE_STARTS, ANOTHER_PLAN, files_in, set_file};
 use crate::sudo::GRANTS;
-use crate::unnamed::{UNNAMED, and_stays, kept_and_dropped, less, listed, unnamed};
+use crate::unnamed::{UNNAMED, and_stays, less, listed, unnamed};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use {
+    crate::entries::readings_in,
+    crate::harness::{ScratchVarLib, Who, grants_root},
+    crate::unnamed::kept_and_dropped,
+};
 
 /// The event that says what came of one removal.
 const REMOVAL: &str = "Removal";
@@ -1039,6 +1046,9 @@ fn a_link_put_at_the_path_of_a_file_lusid_wrote_is_left() {
 /// removes the file, and drops the entry through that start. The set in
 /// root's own directory then holds the entry no more. A worker that is
 /// root does both by itself, and the set comes to the same.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_that_is_not_root_removes_a_dropped_file_once_its_start_as_root_holds_the_lock_and_drops_the_entry_through_it()
  {
@@ -1087,6 +1097,9 @@ fn a_worker_that_is_not_root_removes_a_dropped_file_once_its_start_as_root_holds
 /// itself. So its removal of a dropped secret's file reads that under
 /// `sudo`, a preview too, and a `sudo` that grants nothing refuses the
 /// run by the file's name before anything is probed.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_that_is_not_root_keeps_what_lusid_wrote_of_a_secret_s_file_as_root_s_alone_and_reads_it_under_sudo_to_delete_the_file()
  {

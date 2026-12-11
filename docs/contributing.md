@@ -150,6 +150,28 @@ cargo fmt --all
 
 The tests under `lusid/tests/main/` are one test program, a module per file. They run the built `lusid` binary over a scratch project in a temp dir, so they need that worker. Run outside `just test` they fail and say so, since a worker staged in `./embed/` may be older than the code.
 
+### On a Mac
+
+A Mac's build of `lusid` holds the local mode alone, and two recipes build and test it:
+
+```sh
+just build-here
+just test
+```
+
+`just build-here` builds `lusid` in release with the one worker of this machine embedded, and needs no cross compiler. `just test` is the same recipe as on Linux.
+
+A test that rests on what Linux alone has, such as a user namespace or `/proc`, is not built on a Mac: it carries `#[cfg(target_os = "linux")]`, under a comment that says what it rests on. A test of code a Mac's build leaves out carries that code's condition, `#[cfg(not(target_os = "macos"))]`. `git grep -n -B2 -e 'cfg(target_os = "linux")' -e 'cfg(not(target_os = "macos"))'` lists both. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
+
+No push runs anything on a Mac: CI on a push is Linux alone. The workflow [`macos.yml`](../.github/workflows/macos.yml) runs those two recipes on GitHub's hosted runner for macOS 15, which is arm64, and is started by hand:
+
+- On GitHub: the repository's Actions tab, the workflow "macOS", "Run workflow", on the branch to test.
+- With the `gh` CLI: `gh workflow run macos.yml --ref <branch>`, then `gh run watch`.
+
+GitHub starts a workflow by hand only once its file is on the default branch, so `macos.yml` is on `main` before its first run.
+
+A green run proves that `lusid` and its worker build for a Mac with no warning of the compiler's, and that every test built there passes on that runner. It applies no plan to the runner.
+
 The `justfile` has shortcuts for the examples - e.g. `just nginx-cluster-apply-a` chains the worker build, CLI build, and apply.
 
 ## Before submitting changes

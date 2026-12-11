@@ -7,7 +7,7 @@
 //! `/var/lib` is a scratch directory, its state directory is the test's,
 //! and its `sudo` is a script.
 
-// Each test here rests on a `ScratchVarLib`: a user namespace and a
+// Rests on a `ScratchVarLib`, each test here: a user namespace and a
 // mount namespace of Linux's, with a scratch directory at `/var/lib`.
 #![cfg(target_os = "linux")]
 

@@ -8,10 +8,16 @@ use std::fs;
 
 use serde_json::{Value, json};
 
-use crate::entries::{file, readings, readings_in, three_files};
-use crate::harness::{Run, SET, Scratch, ScratchVarLib, Who, grants_root, sets_dir};
+use crate::entries::{file, readings, three_files};
+use crate::harness::{Run, SET, Scratch, sets_dir};
 use crate::preview::change_set;
 use crate::set::{A_PROBE_STARTS, set_file};
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use {
+    crate::entries::readings_in,
+    crate::harness::{ScratchVarLib, Who, grants_root},
+};
 
 pub(crate) const UNNAMED: &str = "SetHoldsUnnamed";
 
@@ -238,6 +244,8 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
 /// A plan of the files `kept` and `dropped` under `target`, or of `kept`
 /// alone. A test makes `dropped` before the first apply, so lusid finds
 /// it.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn kept_and_dropped(target: &std::path::Path, dropped: bool) -> String {
     let item = |name: &str| {
         format!(
@@ -265,6 +273,9 @@ pub(crate) fn kept_and_dropped(target: &std::path::Path, dropped: bool) -> Strin
 /// start of itself that keeps the set as root, as one line, and the set
 /// in root's own directory then holds the entry no more. A worker that
 /// is root forgets by its own write, and the set comes to the same.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_that_is_not_root_forgets_an_entry_through_the_start_that_keeps_its_set_as_root() {
     for (name, who) in [("worker", Who::NotRoot), ("root", Who::Root)] {

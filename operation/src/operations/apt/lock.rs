@@ -495,6 +495,8 @@ mod tests {
     }
 
     /// `/proc/locks` names a device in hex, where `stat` gives a number.
+    // Rests on `/proc/locks`, which Linux alone has.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_look_names_the_process_that_holds_a_lock_on_a_file_by_fcntl_and_nobody_where_none_does() {
         use nix::fcntl::{FcntlArg, fcntl};

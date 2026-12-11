@@ -35,11 +35,13 @@ use lusid_apply_stdio::{AppView, Sequenced};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Reading, Run, Say, Scratch, ScratchVarLib, Who, Worker, answer_line,
-    grants_root, guessed_yes, read_with, records, records_dir, run_leading_a_session,
-    run_on_a_terminal, start_read, start_worker, start_worker_under, wait_for, wait_until_over,
+    Gate, Machine, Reading, Run, Say, Scratch, Worker, answer_line, guessed_yes, read_with,
+    records, records_dir, start_read, start_worker, start_worker_under, wait_for, wait_until_over,
     within_budget,
 };
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::{ScratchVarLib, Who, grants_root, run_leading_a_session, run_on_a_terminal};
 use crate::staged::{holds, one_directory_plan};
 
 /// The event the tests here hold a run at: an apply has found its change
@@ -241,6 +243,8 @@ fn a_run_told_to_carry_on_writes_its_stream_on_stdout_as_far_as_the_line_that_na
 /// Whether a write to the descriptor `fd` of the process `pid` never
 /// waits: the `flags` of `/proc/<pid>/fdinfo/<fd>`, which are octal, hold
 /// `O_NONBLOCK` (Linux man-pages 6.9.1, `proc_pid_fdinfo(5)`).
+// Rests on `/proc/<pid>/fdinfo`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn never_waits(pid: u32, fd: u32) -> bool {
     let info = fs::read_to_string(format!("/proc/{pid}/fdinfo/{fd}")).expect("read the fdinfo");
     let flags = info
@@ -255,6 +259,8 @@ fn never_waits(pid: u32, fd: u32) -> bool {
 /// carries on waits on no write to the pipes its starter gave it. A run
 /// that was not told to carry on is its starter's, and its pipes are left
 /// as they were made.
+// Rests on `/proc/<pid>/fdinfo`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_held_worker_told_to_carry_on_waits_on_no_write_to_its_stdout_or_its_stderr_and_one_not_told_has_them_as_it_was_started()
  {
@@ -401,6 +407,8 @@ fn an_apply_started_while_an_apply_is_held_is_refused_by_that_run_s_name_and_a_p
 /// The session and the terminal of the process `pid`, as the fields
 /// `session` and `tty_nr` of `/proc/<pid>/stat` hold them: a terminal of 0
 /// is none (Linux man-pages 6.9.1, `proc_pid_stat(5)`).
+// Rests on `/proc/<pid>/stat`, which Linux alone has.
+#[cfg(target_os = "linux")]
 fn session_and_terminal(pid: u32) -> (u32, u32) {
     let stat = fs::read_to_string(format!("/proc/{pid}/stat")).expect("read the process's stat");
     // The second field, the command's name, is in parentheses and may hold
@@ -412,6 +420,8 @@ fn session_and_terminal(pid: u32) -> (u32, u32) {
     (field(3), field(4))
 }
 
+// Rests on `/proc/<pid>/stat`, which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_told_to_carry_on_leads_a_session_of_its_own_with_no_terminal_and_one_not_told_stays_in_the_session_it_was_started_in()
  {
@@ -447,6 +457,9 @@ fn a_worker_told_to_carry_on_leads_a_session_of_its_own_with_no_terminal_and_one
     }
 }
 
+// Rests on `script --quiet --return --command` of util-linux, which a
+// Mac's `script` does not take.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_told_to_carry_on_that_leads_a_process_group_and_has_a_terminal_is_refused_by_name_and_begins_no_record()
  {
@@ -475,6 +488,8 @@ fn a_worker_told_to_carry_on_that_leads_a_process_group_and_has_a_terminal_is_re
 /// The system refuses a new session to a worker that leads its process
 /// group, as one an SSH session's shell starts may. With no terminal it
 /// has none to leave, so it runs to its end.
+// Rests on `setsid` of util-linux, which a Mac does not have.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_told_to_carry_on_that_leads_a_session_with_no_terminal_runs_to_its_end() {
     let scratch = Scratch::new();
@@ -2715,6 +2730,9 @@ fn an_apply_held_to_a_change_set_whose_own_change_fires_an_owed_handler_settles_
 /// root is refused by the set's name before any probe, and a preview runs
 /// beside. Once root's apply has ended, the other's is the writer, and
 /// root's is refused the same way, until that one has ended too.
+// Rests on a ScratchVarLib: a user namespace and a mount namespace,
+// which Linux alone has.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_worker_that_is_not_root_is_refused_by_name_while_a_worker_that_is_root_writes_the_same_set_and_so_is_root_s_while_the_other_s_does()
  {

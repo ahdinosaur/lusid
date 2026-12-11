@@ -2019,7 +2019,7 @@ mod tests {
         a_name_that_is_taken_is_refused_on(OsKind::Macos);
     }
 
-    // Linux's case is `mkfifoat`, which `nix` has on no Apple target.
+    // Rests on Linux's case, `mkfifoat`, which `nix` has on no Apple target.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_worker_for_linux_makes_its_road_through_the_directory_it_holds_and_refuses_a_name_already_there()
@@ -2294,9 +2294,8 @@ mod tests {
     /// A run makes its road in the directory it began its record
     /// through, which it holds: a swap between the two leaves the road
     /// where the record is, and nothing at the path.
-    ///
-    /// Rests on Linux's case, `mkfifoat`: a worker for macOS is refused
-    /// there, as its own test of the swap holds.
+    // Rests on Linux's case, `mkfifoat`: a worker for macOS is refused
+    // there, as its own test of the swap holds.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_run_whose_records_directory_is_swapped_before_its_road_is_made_makes_the_road_in_the_directory_it_opened()

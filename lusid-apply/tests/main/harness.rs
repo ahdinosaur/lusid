@@ -1,6 +1,7 @@
 //! The worker's binary, run over a scratch plan file.
 
 use std::{
+    env::VarError,
     fmt, fs,
     io::{PipeReader, PipeWriter, Read, Write},
     os::fd::AsFd,
@@ -25,7 +26,8 @@ use tokio::{
 };
 
 use lusid_apply_stdio::STREAM_VERSION;
-use lusid_system::Os;
+use lusid_ctx::Paths;
+use lusid_system::{Os, OsKind};
 
 /// How long the worker may take before the test ends it and fails. A run
 /// here takes under a second, so only a run that hangs meets it.
@@ -208,9 +210,35 @@ impl Scratch {
 }
 
 /// The directory the records of the runs in `dir` are kept in: under the
-/// state directory a run there is handed, which is inside `dir`.
+/// state directory of a run there, which is inside `dir`.
 pub(crate) fn records_dir(dir: &Path) -> PathBuf {
-    dir.join("state").join("lusid").join("runs")
+    state_dir(dir).join("runs")
+}
+
+/// The state directory of a run in `dir`, as the worker reads it from
+/// what [`in_scratch`] hands it.
+pub(crate) fn state_dir(dir: &Path) -> PathBuf {
+    paths_in(dir).state_dir().to_owned()
+}
+
+/// The directories of a worker in `dir`, as the build for this system
+/// reads them from what [`in_scratch`] hands it: Linux's from the XDG
+/// variables, and a Mac's from `HOME` alone.
+fn paths_in(dir: &Path) -> Paths {
+    let variables = scratch_variables(dir);
+    let var = |name: &str| {
+        let (_, value) = variables
+            .iter()
+            .find(|(named, _)| *named == name)
+            .ok_or(VarError::NotPresent)?;
+        Ok(value.to_string_lossy().into_owned())
+    };
+    let uid = nix::unistd::getuid().as_raw();
+    let paths = match OsKind::BUILT_FOR {
+        OsKind::Macos => Paths::macos(var, uid),
+        OsKind::Linux => Paths::linux(var, uid),
+    };
+    paths.expect("the scratch directories are absolute paths")
 }
 
 /// The records of the runs in `dir`, oldest first: each run's name, and
@@ -353,6 +381,9 @@ pub(crate) fn run_keeping_sets_in(
 /// [`NOT_ROOT`] there, and root is the first of the user's range of other
 /// ids. So a file root writes there is no file of the user's, as on a
 /// machine.
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 const IN_A_NAMESPACE: [&str; 11] = [
     "unshare",
     "--user",
@@ -369,6 +400,9 @@ const IN_A_NAMESPACE: [&str; 11] = [
 
 /// The user and the group a worker that is not root runs as in
 /// [`IN_A_NAMESPACE`]: the test's own, by another number.
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 const NOT_ROOT: &str = "1000";
 
 /// What becomes the user [`NOT_ROOT`] and then the program after it
@@ -380,6 +414,9 @@ const NOT_ROOT: &str = "1000";
 /// a file that is root's as the user it is. With them it could make
 /// itself root, which nothing in the worker does: no test here would
 /// catch a worker that did.
+// Rests on `setpriv` of util-linux in a user namespace, which Linux
+// alone has.
+#[cfg(target_os = "linux")]
 const AS_NOT_ROOT: [&str; 11] = [
     "setpriv",
     "--reuid",
@@ -410,6 +447,9 @@ pub(crate) fn built_worker() -> std::ffi::OsString {
 /// as the worker names its own binary. The command is handed the
 /// script's own environment whole, as `sudo` hands it where the machine's
 /// sudoers keeps it.
+// Rests on `setpriv` of util-linux in a user namespace, which Linux
+// alone has.
+#[cfg(target_os = "linux")]
 pub(crate) const RUNS_AS_ROOT: &str =
     "exec setpriv --reuid 0 --regid 0 --clear-groups -- env -- \"$@\"";
 
@@ -418,6 +458,9 @@ pub(crate) const RUNS_AS_ROOT: &str =
 /// and runs the command as root, whose exit is then its own, and runs no
 /// helper ([`RUNS_AS_ROOT`]). A first argument that is not `-A` is no
 /// call of the worker's.
+// Rests on `setpriv` of util-linux in a user namespace, which Linux
+// alone has.
+#[cfg(target_os = "linux")]
 pub(crate) fn grants_root() -> String {
     format!(
         "#!/bin/sh
@@ -429,6 +472,9 @@ shift
 }
 
 /// Who a worker on a [`ScratchVarLib`] runs as.
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Who {
     /// Root, which writes the machine's sets itself.
@@ -449,12 +495,18 @@ pub(crate) enum Who {
 /// another user, so what a set's mode comes to is the worker's doing.
 ///
 /// Panics, by name, on a machine that gives the test no such namespace.
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 pub(crate) struct ScratchVarLib {
     /// Holds `var-lib`, and each directory a worker here keeps its own
     /// things in. A program can be run from it.
     dir: TempDir,
 }
 
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 impl ScratchVarLib {
     pub(crate) fn new() -> Self {
         assert_a_namespace_with_root_and_a_user();
@@ -620,6 +672,9 @@ impl ScratchVarLib {
     }
 }
 
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 impl Drop for ScratchVarLib {
     /// Give everything root wrote here back to the test's user, which
     /// could not remove it otherwise.
@@ -652,6 +707,9 @@ impl Drop for ScratchVarLib {
 /// is read by a test that writes none.
 ///
 /// Panics, by name, on a machine that gives the test no such namespace.
+// Rests on a user namespace and a mount namespace with an overlay over
+// `/etc` (`unshare`), which Linux alone has.
+#[cfg(target_os = "linux")]
 pub(crate) struct Listed {
     /// The scratch directory and the target a plan manages things under.
     pub(crate) scratch: Scratch,
@@ -660,6 +718,9 @@ pub(crate) struct Listed {
 /// What starts a program as root in a user namespace and a mount
 /// namespace of its own, with the overlay's upper directory as `$0` and
 /// its work directory as `$1` mounted over `/etc`.
+// Rests on a user namespace and a mount namespace with an overlay over
+// `/etc` (`unshare`), which Linux alone has.
+#[cfg(target_os = "linux")]
 const OVER_ETC: [&str; 8] = [
     "unshare",
     "--user",
@@ -671,6 +732,9 @@ const OVER_ETC: [&str; 8] = [
     "mount -t overlay overlay -o \"lowerdir=/etc,upperdir=$0,workdir=$1\" /etc && shift && exec \"$@\"",
 ];
 
+// Rests on a user namespace and a mount namespace with an overlay over
+// `/etc` (`unshare`), which Linux alone has.
+#[cfg(target_os = "linux")]
 impl Listed {
     /// A machine with no list of the test's own.
     pub(crate) fn new() -> Self {
@@ -812,6 +876,9 @@ impl Listed {
 /// Panics, by name, unless this machine gives the test a user namespace
 /// with root and a user that is not root in it: what a
 /// [`ScratchVarLib`] runs each worker in.
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
 fn assert_a_namespace_with_root_and_a_user() {
     // A mount there too, as each worker is started behind one. With its
     // submounts, since a namespace of a user may not bind `/var/lib`
@@ -968,6 +1035,9 @@ fn worker_under(dir: &Path, stdout: Stdio, umask: Option<&str>) -> Command {
 /// own, in a session the worker leads: so the worker leads its process
 /// group and has a terminal, as one a shell starts as a job does. No test
 /// can give a process a terminal without `script` or `unsafe`.
+// Rests on `script --quiet --return --command` of util-linux, which a
+// Mac's `script` does not take.
+#[cfg(target_os = "linux")]
 pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Option<i32>, String) {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
@@ -1015,6 +1085,8 @@ pub(crate) fn run_on_a_terminal(dir: &Path, plan: &str, args: &[&str]) -> (Optio
 /// the worker leads its session and its process group and has no
 /// terminal, as one an SSH session's shell starts may. No test can make a
 /// process lead a session with no terminal without `setsid` or `unsafe`.
+// Rests on `setsid` of util-linux, which a Mac does not have.
+#[cfg(target_os = "linux")]
 pub(crate) fn run_leading_a_session(dir: &Path, plan: &str, args: &[&str]) -> Run {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
@@ -1034,6 +1106,8 @@ pub(crate) fn run_leading_a_session(dir: &Path, plan: &str, args: &[&str]) -> Ru
 }
 
 /// `word` as one word of a shell's command line, whatever it holds.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 fn quoted(word: &str) -> String {
     format!("'{}'", word.replace('\'', r"'\''"))
 }
@@ -1042,16 +1116,12 @@ fn quoted(word: &str) -> String {
 /// everything it reads and writes of its own inside `dir`, and `stdout` as
 /// its stdout.
 fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
-    for name in ["home", "cache", "data", "runtime", "state"] {
-        fs::create_dir_all(dir.join(name)).expect("create a scratch directory");
+    command.env_clear();
+    for (name, value) in scratch_variables(dir) {
+        fs::create_dir_all(&value).expect("create a scratch directory");
+        command.env(name, value);
     }
     command
-        .env_clear()
-        .env("HOME", dir.join("home"))
-        .env("XDG_CACHE_HOME", dir.join("cache"))
-        .env("XDG_DATA_HOME", dir.join("data"))
-        .env("XDG_RUNTIME_DIR", dir.join("runtime"))
-        .env("XDG_STATE_HOME", dir.join("state"))
         .stdin(Stdio::piped())
         .stdout(stdout)
         .stderr(Stdio::piped())
@@ -1061,6 +1131,18 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
             command.env(name, value);
         }
     }
+}
+
+/// The variables [`in_scratch`] hands a worker in `dir`, each a scratch
+/// directory inside `dir`, which a worker reads its own directories from.
+fn scratch_variables(dir: &Path) -> [(&'static str, PathBuf); 5] {
+    [
+        ("HOME", dir.join("home")),
+        ("XDG_CACHE_HOME", dir.join("cache")),
+        ("XDG_DATA_HOME", dir.join("data")),
+        ("XDG_RUNTIME_DIR", dir.join("runtime")),
+        ("XDG_STATE_HOME", dir.join("state")),
+    ]
 }
 
 /// A machine a way in staged a run on, as one user: the built worker as a
@@ -1846,6 +1928,8 @@ pub(crate) fn run_worker(dir: &Path, plan: &str, args: &[&str], answers: &[Say])
 /// Run the built worker as [`run_worker`] does, on a machine whose `podman`
 /// is the `sh` script `podman`, and its stdin closed, to its end. As
 /// [`run_worker_with_programs`].
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn run_worker_with_podman(dir: &Path, plan: &str, args: &[&str], podman: &str) -> Run {
     run_worker_with_programs(dir, plan, args, &[("podman", podman)])
 }

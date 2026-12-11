@@ -226,6 +226,9 @@ fn a_dot_dot_that_follows_a_symlink_is_a_plan_error_that_names_the_symlink() {
 /// mounts the project would end on the mistake, as a run here does.
 /// `lusid` reads the plan here first, and starts neither: no VM is brought
 /// up and no connection is tried, and the error is the one a check gives.
+// Rests on a build for Linux, which alone holds the dev VM and the way
+// over SSH.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_dot_dot_that_follows_a_symlink_starts_no_run_in_a_dev_vm_or_over_ssh() {
     let project = ScratchProject::new();
@@ -284,6 +287,8 @@ fn a_dot_dot_that_follows_a_symlink_starts_no_run_in_a_dev_vm_or_over_ssh() {
 /// starts no such run: it names the source and where it leads, and no VM
 /// is brought up. A check calls the plan sound, as it reads on this
 /// machine.
+// Rests on a build for Linux, which alone holds the dev VM.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_source_that_a_symlink_leads_to_outside_the_project_starts_no_run_in_the_dev_vm_of_an_entry_with_no_remote()
  {

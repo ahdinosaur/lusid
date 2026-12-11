@@ -661,6 +661,8 @@ fn an_unknown_that_turns_out_to_change_ends_the_tool_s_run_as_needing_approval_a
 /// A yes is to what its ask showed, once: an answer that names another
 /// machine, or comes when the machine's entry has changed or does not
 /// read, starts nothing, and has closed its ask all the same.
+// Rests on a build for Linux, which alone reaches a machine over SSH.
+#[cfg(target_os = "linux")]
 #[test]
 fn an_answer_that_names_another_machine_or_comes_once_lusid_toml_has_changed_is_refused_and_its_ask_is_closed()
  {

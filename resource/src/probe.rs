@@ -1029,6 +1029,9 @@ mod tests {
         ));
     }
 
+    // Rests on a file system that takes a name that is not UTF-8, as
+    // Linux's do: macOS's APFS refuses one.
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn list_dir_refuses_a_non_utf8_entry_by_name() {
         use std::ffi::OsStr;
