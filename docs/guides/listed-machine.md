@@ -2,7 +2,7 @@
 
 Hold a machine to the kinds of change you mean it to take: write its list into its image, say in its entry that it is listed, and know what a refusal names. [The list's reference](../reference/list.md) has the format and every rule.
 
-A list stops a mistake. It does not stop whoever starts the run: see [What a list is not](#what-a-list-is-not).
+A list stops a mistake. It does not stop whoever starts the run, unless the machine is [a strict box](#a-strict-box): see [What a list is not](#what-a-list-is-not).
 
 ## The steps, for an image
 
@@ -123,9 +123,55 @@ Whatever the list holds, a listed machine refuses:
 
 So keep a listed machine's live changes to plain things: a file, a package, a unit. Everything else goes into its image.
 
+## A strict box
+
+A listed machine holds a run of lusid's own worker. Whoever holds the machine's SSH key can still start anything else there. A strict box closes that: its sshd allows the key one command, the box's own worker, and that worker takes the plan over the session and holds it to the box's list.
+
+```sh
+# 1. In the box's image: the worker, the list, and the key's one command.
+#    /usr/local/bin/lusid-apply          the worker, of your lusid's version
+#    /etc/lusid/list.toml                the list
+#    /root/.ssh/authorized_keys:
+#      command="/usr/local/bin/lusid-apply --session",restrict ssh-ed25519 AAAA... you
+
+# 2. In the machine's entry in lusid.toml:
+#      listed = true
+#      remote = { host = "web-a.example.com", strict = true }
+
+# 3. Preview and apply as for any machine.
+lusid --config ./lusid.toml preview web
+```
+
+**What the box's image holds:**
+
+- **The worker**, `lusid-apply`, at a path only root can write. It must be of your lusid's version of the stream: the box's worker says its version first, and lusid refuses a box of another, with both numbers, and sends it nothing. So a box made from an image is reached by the lusid that made the image, or by one of the same version.
+- **The list**, at `/etc/lusid/list.toml`, as for any [listed machine](#the-steps-for-an-image).
+- **The forced command, for the key that reaches the box.** In the login's `authorized_keys`, before the key: `command="/usr/local/bin/lusid-apply --session",restrict`. sshd then starts that command whatever the key's holder asks for, a shell, another command or SFTP, and `restrict` turns off forwarding and the terminal (`sshd(8)`, "AUTHORIZED_KEYS FILE FORMAT"). A `ForceCommand` under a `Match` in `sshd_config` does the same for every key the `Match` takes.
+  - Write nothing after `--session`. The command line is the box's own, and no word of a sender's reaches it.
+  - Every key that reaches the box must be held so. A second key with no `command` opens a shell.
+- **Who the worker runs as** is the box's to say, in its forced command: the login the key is under, where the command is the worker alone, as above. The worker needs root for what a plan changes and to read the host key that opens the secrets, so the login is root, with `PermitRootLogin prohibit-password` or `forced-commands-only`.
+- **`/run/lusid`** is where a session's files land, in memory. Root's worker makes it. For a worker that is not root the image makes it at each boot, as that user's alone, with the mode 0700.
+- **No variable for the worker from a sender.** The worker reads `LUSID_SESSIONS_DIR` and `LUSID_APPLY_HOLD` from its environment, which are doors for tests, and where its records lie from `XDG_STATE_HOME`. sshd hands on a variable only where `AcceptEnv` names it, and Debian's names `LANG`, `LC_*`, `COLORTERM` and `NO_COLOR` alone. Name no `LUSID_*` and no `XDG_*` there.
+
+**What the entry says:** `strict = true` in its [`remote`](../reference/lusid-toml.md#remote). lusid then stages nothing on the box and opens no shell there: `preview`, `apply`, `runs` and the MCP tools each go through the one command, and `lusid ssh` is refused. An entry that leaves the key out is refused by the box, by name, and the refusal says to add it.
+
+**What a strict box costs:**
+
+- A run's files are held in the box's memory until the run ends. A project larger than the box's `/run` is not applied.
+- A `linked` item is refused, as over SSH.
+- Nothing but lusid reaches the box by that key: no shell, and no copy of a file. Keep another road to it for repairs, such as a console.
+- Updating lusid means a new image, since the two versions must match.
+
+**What a strict box does not stop:**
+
+- A strict box with no list takes every change. Being strict says which worker runs, and the list says what it takes: write `listed = true` in the entry, so that a box whose list went missing is refused.
+- A holder of the key can start runs, each held to the list, and can fill the box's `/run` for as long as its sessions last.
+- A preview runs the plan's probes as the worker's user. A listed box refuses a `command` item, whose probe runs the plan's own words.
+- Nothing here ends a session that goes quiet.
+
 ## What a list is not
 
-- **It is no defense against the sender.** The worker that reads the list is one the sender stages on the machine. A sender who stages another worker gets past the list, and so does one who tells the worker its machine is not booted. The list holds a run of lusid's own worker, started as lusid starts it.
+- **It is no defense against the sender, on a machine that is not strict.** The worker that reads the list is one the sender stages on the machine. A sender who stages another worker gets past the list, and so does one who tells the worker its machine is not booted. The list holds a run of lusid's own worker, started as lusid starts it. [A strict box](#a-strict-box) starts its own worker, and has no word for a machine that is not booted.
 - **The entry's `listed` and `kinds` are the sender's words.** A sender who takes them out of `lusid.toml` is held to the machine's list alone, and to nothing where the list is gone.
 - **Nothing holds the file to an owner or a mode**, and whoever can write `/etc/lusid` can change it.
 

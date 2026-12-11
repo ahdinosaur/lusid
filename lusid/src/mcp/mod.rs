@@ -1819,7 +1819,13 @@ fn reached(way: WayIn, remote: Option<&Remote>) -> Option<String> {
             remote.host,
             remote.port()
         )),
-        (WayIn::Remote, None) => None,
+        (WayIn::Strict, Some(remote)) => Some(format!(
+            "It is a strict box, reached over SSH, at {}@{}:{}.",
+            remote.user(),
+            remote.host,
+            remote.port()
+        )),
+        (WayIn::Remote | WayIn::Strict, None) => None,
     }
 }
 

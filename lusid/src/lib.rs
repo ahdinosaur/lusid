@@ -49,6 +49,7 @@ mod mcp;
 mod reach;
 mod root;
 mod stage;
+mod strict;
 #[cfg(test)]
 mod test_stream;
 mod tui;
@@ -752,6 +753,88 @@ pub enum AppError {
 
     #[error("failed to bootstrap /var/lib/lusid on target (exit {exit:?}): {stderr}")]
     BootstrapRemoteDir { exit: Option<u32>, stderr: String },
+
+    /// The first step of the remote way was answered by the box's own
+    /// worker, which opens every session with its version: the box is
+    /// strict, and its sshd starts that worker whatever is asked of it.
+    /// The worker found no opening and refused the session, so nothing
+    /// was staged and nothing changed. `said` is the worker's refusal.
+    #[error(
+        "the machine answered lusid's first command with its own worker, which refused the \
+         session: it is a strict box, whose sshd allows this key that one command, and its \
+         entry does not say so. Nothing was staged there and nothing was changed. Add `strict \
+         = true` to the entry's `remote`. The box's worker said: {said}"
+    )]
+    StrictBox { said: String },
+
+    /// The entry says its box is strict, and the box did not answer a
+    /// session with a worker's version: its sshd handed the command to a
+    /// shell, which found no `lusid-apply`, or found one that knows no
+    /// `--session`. Nothing of an opening was sent.
+    #[error(
+        "the entry of machine {machine_id:?} says its box is strict, with `strict = true` in \
+         its `remote`, and the box is not: it did not answer `lusid-apply --session` with its \
+         own worker's version (exit {exit:?}), so lusid sent it nothing. A strict box holds \
+         its own worker and starts it as the forced command of the key that reaches it. The \
+         box said: {said}"
+    )]
+    NotAStrictBox {
+        machine_id: String,
+        exit: Option<u32>,
+        said: String,
+    },
+
+    /// A strict box's worker speaks another version of the stream than
+    /// this lusid. A session takes a sender of the worker's own version
+    /// alone, so nothing was sent and nothing changed.
+    #[error(
+        "the worker of the strict box {machine_id:?} speaks version {box_version} of the \
+         stream, and this lusid speaks version {lusid_version}: a strict box takes a sender \
+         of its own worker's version alone, so lusid sent it nothing and nothing was changed. \
+         Reach it with a lusid of version {box_version}, or make the box again from an image \
+         whose worker is of version {lusid_version}"
+    )]
+    BoxOfAnotherVersion {
+        machine_id: String,
+        box_version: u32,
+        lusid_version: u32,
+    },
+
+    /// `ssh` named a machine whose entry says its box is strict: its sshd
+    /// starts the box's own worker whatever is asked of it, and opens no
+    /// shell.
+    #[error(
+        "machine {machine_id:?} is a strict box: its entry's `remote` says `strict = true`, \
+         so its sshd starts the box's own worker and nothing else, and `lusid ssh` opens no \
+         shell on it - use --dev for a shell in its dev VM"
+    )]
+    SshToAStrictBox { machine_id: String },
+
+    /// A file or a directory of the project that a session would send to
+    /// a strict box could not be read. The line that begins was not sent,
+    /// so no run began.
+    #[error("failed to read {} to send it to the box: {source}", path.display())]
+    ReadToSend {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// A file of the project that a session would send to a strict box
+    /// has a name that is not UTF-8, which a session's header cannot
+    /// hold. The line that begins was not sent, so no run began.
+    #[error(
+        "the name of {} is not UTF-8, so no session can send it to a strict box: no run began",
+        path.display()
+    )]
+    NameToSend { path: PathBuf },
+
+    #[error("failed to write a session's request as JSON: {0}")]
+    RequestToJson(#[source] serde_json::Error),
+
+    /// The test's door `LUSID_FORCED_COMMAND` holds no command line.
+    #[error("LUSID_FORCED_COMMAND holds no command line a shell would read: {line:?}")]
+    ForcedCommand { line: String },
 
     /// The directory a run's files are staged in could not be made and
     /// held on the machine, under a name no other run's has. Nothing was
@@ -1861,7 +1944,9 @@ where
             )
             .await
         }
-        WayIn::Remote => {
+        // The remote way and the way to a strict box are told apart
+        // where the entry's `remote` is read.
+        WayIn::Remote | WayIn::Strict => {
             run_remote(
                 config,
                 machine_id,
@@ -2307,7 +2392,7 @@ fn watched_from_its_start(worker: Worker, watched: &Arc<Watched>) -> Worker {
 /// record is there to follow, both of its lines are on the worker's own
 /// stdout, and the worker is handed back as it is. A reading worker that cannot
 /// be started fails the start, with the run in flight.
-async fn followed_through_its_record<Follow>(
+pub(crate) async fn followed_through_its_record<Follow>(
     worker: Worker,
     watched: &Arc<Watched>,
     follow: Follow,
@@ -2647,7 +2732,8 @@ impl HeldStage {
 /// The project's secrets as one run forwards them: a future that
 /// re-encrypts them for the run's machine. The way awaits it where it
 /// stages them, so a run that fails before that step has decrypted nothing.
-type Forwarding<'a, Secrets> = Pin<Box<dyn Future<Output = Result<Secrets, AppError>> + Send + 'a>>;
+pub(crate) type Forwarding<'a, Secrets> =
+    Pin<Box<dyn Future<Output = Result<Secrets, AppError>> + Send + 'a>>;
 
 /// The secrets a run forwards, of what re-encrypting them for its machine
 /// came to. A project with no `lusid-secrets.toml`, and a machine its
@@ -2677,9 +2763,10 @@ fn secrets_to_forward(
 }
 
 /// The run of a machine reached over SSH: connect to the target, then run
-/// the worker there by the [`RemoteWay`]. The secrets are re-encrypted for
-/// the target's existing `/etc/ssh/ssh_host_ed25519_key`, when
-/// `--identity` is supplied.
+/// the worker there by the [`RemoteWay`], or for an entry whose `remote`
+/// says the box is strict, by the [`StrictWay`](strict::StrictWay). The
+/// secrets are re-encrypted for the target's existing
+/// `/etc/ssh/ssh_host_ed25519_key`, when `--identity` is supplied.
 async fn run_remote<Out>(
     config: Config,
     machine_id: String,
@@ -2709,9 +2796,11 @@ where
             machine_id: machine_id.clone(),
         })?;
     validate_ssh_user(remote.user())?;
-    let worker = embedded::embedded_lusid_apply(machine.arch)?;
-
-    let session = connect_remote(remote).await?;
+    // A strict box holds its own worker, and is sent none.
+    let worker = match remote.strict {
+        true => None,
+        false => Some(embedded::embedded_lusid_apply(machine.arch)?),
+    };
 
     let job = Job {
         root: config.root(),
@@ -2726,24 +2815,62 @@ where
         params: params.as_ref(),
         mode,
     };
-    let label = job.label(&machine_id, false);
+    let secrets: Forwarding<'_, Vec<ReencryptedSecret>> = Box::pin(async {
+        match identity_path.as_deref() {
+            Some(host_identity_path) => secrets_to_forward(
+                reencrypt_for_declared_machine(host_identity_path, &secrets_dir, &machine_id).await,
+            ),
+            None => Ok(Vec::new()),
+        }
+    });
+    match strict::Forced::asked_for()? {
+        Some(session) => {
+            run_over_ssh(session, job, &machine_id, remote, worker, secrets, renderer).await
+        }
+        None => {
+            let session = connect_remote(remote).await?;
+            run_over_ssh(session, job, &machine_id, remote, worker, secrets, renderer).await
+        }
+    }
+}
+
+/// Run `job` for the machine `machine_id` names over `session`, which
+/// reaches the machine of `remote`: by the [`RemoteWay`], which puts
+/// `worker` there, and where `worker` is `None`, by the way to a strict
+/// box, which holds its own.
+async fn run_over_ssh<S, Out>(
+    session: S,
+    job: Job<'_>,
+    machine_id: &str,
+    remote: &Remote,
+    worker: Option<&'static [u8]>,
+    secrets: Forwarding<'_, Vec<ReencryptedSecret>>,
+    renderer: Renderer<'_, Out>,
+) -> Result<(), AppError>
+where
+    S: Session,
+    Out: PassedTo,
+{
+    let label = job.label(machine_id, false);
     let reads = job.mode.reads_the_records();
     let follows = job.mode.follows().cloned();
-    let watched = Watched::of(&machine_id);
+    let watched = Watched::of(machine_id);
+    let Some(worker) = worker else {
+        let way = strict::StrictWay {
+            session,
+            job,
+            machine_id,
+            secrets,
+            watched: watched.clone(),
+        };
+        return watched_over_a_session(way, &label, renderer, reads, follows, &watched).await;
+    };
     let way = RemoteWay {
         session,
         job,
         remote,
         worker,
-        secrets: Box::pin(async {
-            match identity_path.as_deref() {
-                Some(host_identity_path) => secrets_to_forward(
-                    reencrypt_for_declared_machine(host_identity_path, &secrets_dir, &machine_id)
-                        .await,
-                ),
-                None => Ok(Vec::new()),
-            }
-        }),
+        secrets,
         tag: start_tag(),
         held: None,
         watched: watched.clone(),
@@ -2945,7 +3072,8 @@ impl<S: Session> RemoteWay<'_, S> {
 
 /// `ssh <machine>`: open an interactive shell on the machine `machine_id`
 /// names, or in its dev VM, by `way`, the way in that [`way_in_to`] read.
-/// A machine that is this one is refused: no shell is opened on it.
+/// A machine that is this one is refused: no shell is opened on it. So
+/// is a strict box, whose sshd opens none.
 async fn cmd_ssh(
     way: WayIn,
     config: Config,
@@ -2956,6 +3084,7 @@ async fn cmd_ssh(
         WayIn::Local => Err(AppError::SshToThisMachine { machine_id }),
         WayIn::Dev => ssh_dev(config, machine_id, identity_path).await,
         WayIn::Remote => ssh_remote(config, machine_id).await,
+        WayIn::Strict => Err(AppError::SshToAStrictBox { machine_id }),
     }
 }
 
@@ -3312,8 +3441,14 @@ async fn bootstrap_remote_dirs<S: Session>(
          && {sudo}chown {user} {own} && {sudo}chmod 00700 {own}",
         user = shell_words::quote(user),
     );
-    let (exit, _stdout, stderr) = session.run(&cmd).await?;
+    let (exit, stdout, stderr) = session.run(&cmd).await?;
     if exit != Some(0) {
+        // No step of this command writes on its stdout. A box that opens
+        // it with a worker's version started its own worker in the
+        // command's place.
+        if let Some(said) = strict::answered_by_a_worker(&stdout) {
+            return Err(AppError::StrictBox { said });
+        }
         return Err(AppError::BootstrapRemoteDir { exit, stderr });
     }
     Ok(())
@@ -4349,6 +4484,7 @@ mod tests {
             port: None,
             user: Some(user.to_owned()),
             ssh_key: None,
+            strict: false,
         }
     }
 

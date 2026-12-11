@@ -67,7 +67,7 @@ An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and
 
 | The entry | How its machine is reached |
 | --- | --- |
-| Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not held against any machine's, so the machine is reached the same way when the command is run on the machine itself. |
+| Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not held against any machine's, so the machine is reached the same way when the command is run on the machine itself. With [`strict = true`](#remote), by sessions of the box's own worker alone. |
 | Has no `remote` | It is the machine lusid runs on, and the worker runs there with no SSH. The entry's `hostname` must be that machine's: an entry of another hostname is refused, and nothing is reached. The refusal says to give the entry a `remote`, to use the machine's dev VM, or to set the entry's `hostname` to this machine's. |
 
 - `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind. `vm` shapes that VM. The dev VM of an entry with no `remote` mounts the project: see [`--dev`](./cli.md#--dev).
@@ -201,6 +201,14 @@ remote = { host = "10.0.0.5", user = "deploy", port = 2222, ssh_key = "~/.ssh/wo
 | `port` | integer | `22` | SSH port. |
 | `user` | string | `"root"` | SSH user. When not root, lusid wraps `lusid-apply` in `sudo -n` - user must have passwordless sudo. |
 | `ssh_key` | string (path) | `~/.ssh/id_ed25519` | Private key to authenticate with. |
+| `strict` | boolean | `false` | The machine is a [strict box](../guides/listed-machine.md#a-strict-box): its sshd allows this key one command, the box's own worker. |
+
+- **`strict = true`** has lusid reach the machine by sessions of that one command and nothing else. It stages no worker and no file there, runs nothing under `sudo`, and sends each run to the box's worker on its stdin.
+  - `user` is then the login alone. Who the worker runs as is the box's to say, in its forced command.
+  - The box's worker and this lusid must speak one version of the stream. A box of another version is refused with both numbers, and is sent nothing.
+  - `lusid ssh` to such an entry is refused: a strict box opens no shell.
+  - `--dev` and `--root` are as for any entry with a `remote`: a dev VM and a root are no strict box.
+- **The key says what the box is, and does not make it so.** A `strict = true` entry of a box that is not strict is refused at its first start, by name, and is sent nothing. An entry without the key of a box that is strict is refused too, and the refusal says to add it.
 
 ### `vm`
 

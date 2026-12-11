@@ -257,6 +257,67 @@ set = "lusid-test"
         identity
     }
 
+    /// Put the project's machine behind SSH: give its entry a `remote`,
+    /// which says the box is strict where `strict` is set. No machine is
+    /// at the address: a run of it is handed a [`StandInBox`].
+    pub fn behind_ssh(&self, strict: bool) {
+        let config = fs::read_to_string(self.config_file()).expect("read lusid.toml");
+        let strict = if strict { ", strict = true" } else { "" };
+        let remote = format!("remote = {{ host = \"box.invalid\"{strict} }}\n");
+        fs::write(self.config_file(), config + &remote).expect("write lusid.toml");
+    }
+
+    /// What stands here where a strict box's sshd stands: whatever a
+    /// `lusid` over this project asks of the machine behind SSH, this
+    /// machine starts the worker built for these tests in its place, as a
+    /// forced command does, with the words a box's image would write.
+    /// The worker keeps its sets and its sessions' files in the temp
+    /// dir, and its records where a local worker here keeps them, so
+    /// [`records`](Self::records) reads them.
+    pub fn strict_box(&self) -> StandInBox {
+        use std::os::unix::fs::DirBuilderExt;
+
+        let sessions = self.dir.path().join("run-lusid");
+        // A worker that is not root finds the directory made, as its own
+        // alone.
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sessions)
+            .expect("make the sessions' directory");
+        let worker = format!(
+            "exec {} --session --sets {}",
+            shell_words::quote(&built_worker().to_string_lossy()),
+            shell_words::quote(&self.sets_dir().to_string_lossy()),
+        );
+        self.box_that_runs(&worker)
+            .with((lusid_apply::SESSIONS_VARIABLE, path_text(&sessions)))
+    }
+
+    /// As [`strict_box`](Self::strict_box), where the box's forced
+    /// command is the shell script `script`.
+    pub fn box_that_runs(&self, script: &str) -> StandInBox {
+        let starts = self.dir.path().join("box-starts");
+        let forced = self.dir.path().join("forced-command.sh");
+        let counted = format!(
+            "echo start >> {}\n{script}\n",
+            shell_words::quote(&starts.to_string_lossy())
+        );
+        fs::write(&forced, counted).expect("write the forced command");
+        let line = format!("sh {}", shell_words::quote(&forced.to_string_lossy()));
+        StandInBox {
+            env: vec![("LUSID_FORCED_COMMAND", line)],
+            starts,
+            sessions: self.dir.path().join("run-lusid/sessions"),
+        }
+    }
+
+    /// As [`lusid`](Self::lusid), with `env` added to the environment.
+    pub fn lusid_in(&self, env: &[(&str, String)], args: &[&str]) -> Run {
+        let mut command = self.command(args);
+        command.envs(env.iter().map(|(name, value)| (name, value)));
+        self.run_to_its_end(command, args)
+    }
+
     /// The project's directory: the one that holds `lusid.toml`.
     pub fn project_dir(&self) -> PathBuf {
         self.root()
@@ -754,6 +815,62 @@ set = "lusid-test"
 
     fn root(&self) -> PathBuf {
         self.dir.path().join("project")
+    }
+}
+
+/// The worker built for these tests, which `just test` builds first and
+/// the `lusid` under test embeds: the file beside that `lusid`.
+pub fn built_worker() -> PathBuf {
+    let lusid = std::env::var_os("CARGO_BIN_EXE_lusid")
+        .expect("CARGO_BIN_EXE_lusid is set: cargo and nextest name the binary to a test");
+    let worker = Path::new(&lusid).with_file_name("lusid-apply");
+    assert!(
+        worker.is_file(),
+        "the worker `just test` builds is at {}",
+        worker.display()
+    );
+    worker
+}
+
+fn path_text(path: &Path) -> String {
+    path.to_str().expect("a scratch path is UTF-8").to_owned()
+}
+
+/// A stand-in for a box behind SSH ([`ScratchProject::strict_box`]): the
+/// environment that has a `lusid` start the box's forced command on this
+/// machine, and what the box kept.
+pub struct StandInBox {
+    env: Vec<(&'static str, String)>,
+    starts: PathBuf,
+    sessions: PathBuf,
+}
+
+impl StandInBox {
+    fn with(mut self, variable: (&'static str, String)) -> Self {
+        self.env.push(variable);
+        self
+    }
+
+    /// The environment a `lusid` reaches this box with.
+    pub fn env(&self) -> Vec<(&'static str, String)> {
+        self.env.clone()
+    }
+
+    /// How many times the box's forced command was started.
+    pub fn starts(&self) -> usize {
+        let starts = fs::read_to_string(&self.starts).unwrap_or_default();
+        starts.lines().count()
+    }
+
+    /// The directories of the sessions the box holds files for now.
+    pub fn sessions(&self) -> Vec<PathBuf> {
+        let Ok(entries) = fs::read_dir(&self.sessions) else {
+            return Vec::new();
+        };
+        entries
+            .map(|entry| entry.expect("read a session's entry").path())
+            .filter(|path| path.is_dir())
+            .collect()
     }
 }
 

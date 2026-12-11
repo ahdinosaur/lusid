@@ -29,7 +29,7 @@ pub const CANCEL: &str = "cancel";
 pub fn asks(way: WayIn) -> bool {
     match way {
         WayIn::Dev => false,
-        WayIn::Local | WayIn::Remote => true,
+        WayIn::Local | WayIn::Remote | WayIn::Strict => true,
     }
 }
 
@@ -214,7 +214,7 @@ mod tests {
     #[test]
     fn a_cancel_that_reaches_a_machine_itself_goes_on_only_with_a_person_s_yes() {
         let yes = PersonSaidYes(());
-        for way in [WayIn::Local, WayIn::Remote] {
+        for way in [WayIn::Local, WayIn::Remote, WayIn::Strict] {
             assert!(!may_go(way, None), "{way:?}");
             assert!(may_go(way, Some(&yes)), "{way:?}");
         }

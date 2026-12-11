@@ -120,6 +120,11 @@ impl From<LoginPassword> for String {
 /// SSH user, since the guest needs root to read
 /// `/etc/ssh/ssh_host_ed25519_key` (the per-target age identity).
 ///
+/// A box whose sshd allows the key one command, its own worker's, is a
+/// strict box, and its entry says so with `strict`. Neither sentence
+/// above holds of it: `user` is the login alone, and who the worker runs
+/// as is the box's to say.
+///
 /// TODO(cc): the target age identity is hardcoded to
 /// `/etc/ssh/ssh_host_ed25519_key` both at the CLI invocation (in
 /// `run_remote`) and implicitly in the operator's `[machines]`
@@ -138,6 +143,13 @@ pub struct Remote {
     /// to `~/.ssh/id_ed25519`. Deliberately distinct from the `--identity`
     /// (age) flag elsewhere - these are unrelated identities.
     pub ssh_key: Option<PathBuf>,
+
+    /// Whether the box is strict: its sshd starts the box's own worker
+    /// for this key whatever is asked of it, a forced command, so lusid
+    /// reaches it by sessions of that command alone, and stages nothing
+    /// there. `false` where the entry does not say.
+    #[serde(default)]
+    pub strict: bool,
 }
 
 impl Remote {
@@ -186,6 +198,13 @@ ssh_key = "/home/mikey/.ssh/custom_key"
         assert_eq!(r.user(), "root");
         assert!(r.is_root());
         assert!(r.ssh_key.is_none());
+        assert!(!r.strict);
+    }
+
+    #[test]
+    fn remote_says_its_box_is_strict() {
+        let r: Remote = toml::from_str("host = \"web-a.lan\"\nstrict = true\n").unwrap();
+        assert!(r.strict);
     }
 
     #[test]

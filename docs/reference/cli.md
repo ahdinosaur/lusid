@@ -154,6 +154,7 @@ How the machine is reached is read from its entry, so the command is the same fo
 | The entry | The run |
 | --- | --- |
 | Has a [`remote`](./lusid-toml.md#remote) | Reaches the machine [over SSH](#over-ssh), and [goes on without lusid](#a-run-goes-on-without-lusid) once it has started. |
+| Has a `remote` that says `strict = true` | Reaches the machine over SSH [as a strict box](#a-strict-box): the run is sent to the box's own worker, and nothing is staged. It goes on without lusid too. |
 | Has no `remote` | Runs on this machine, as a child of lusid, and [goes on without it](#a-run-goes-on-without-lusid). The entry's `hostname` must be this machine's. |
 
 - An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, and lusid exits `1`. The error names both hostnames, says why lusid took the machine to be this one, and what to do: give the entry a [`remote`](./lusid-toml.md#remote), use the machine's dev VM with `--dev`, or set the entry's `hostname` to this machine's where it is this machine. The text names no flag, since the [MCP tools](#mcp) that reach a machine give it too, in their tool error:
@@ -465,6 +466,23 @@ An entry with a `remote = { host = "..." }` block is reached over SSH. When the 
 
 Host-key verification is trust-on-first-use against `~/.ssh/known_hosts`. See [apply modes](../guides/apply-modes.md#host-key-verification).
 
+#### A strict box
+
+An entry whose `remote` says [`strict = true`](./lusid-toml.md#remote) is a strict box: its sshd allows the key one command, the box's own `lusid-apply --session`, and starts it whatever is asked. [The guide](../guides/listed-machine.md#a-strict-box) has how a box is made one.
+
+- **Every command goes through that one command.** `preview`, `apply`, `runs`, its `--cancel`, and each [MCP tool](#mcp) that reaches the machine open a session of it, and nothing else is started. No tool is refused there.
+- **Nothing is staged.** lusid uploads no worker and no file, makes no directory and runs nothing under `sudo`. The run's files go to the box's worker on its stdin: what a run over SSH [is staged](#what-a-run-in-a-dev-vm-or-over-ssh-is-staged), re-encrypted secrets and the change set among them. The worker keeps them in memory, under `/run/lusid`, and removes them at the run's end. So a `linked` item is refused, as in any staged copy, and a project larger than the box's `/run` is not applied.
+- **The versions must match.** The box's worker says its version of the stream first. Where it is not this lusid's, lusid sends nothing, exits `1` and names both:
+
+  ```
+  the worker of the strict box "web" speaks version 65 of the stream, and this lusid speaks version 66: a strict box takes a sender of its own worker's version alone, so lusid sent it nothing and nothing was changed. Reach it with a lusid of version 65, or make the box again from an image whose worker is of version 66
+  ```
+
+- **A box that is not strict is refused by name**, where its entry says it is: it did not answer with a worker's version. lusid sent it nothing, exits `1`, and gives how the command ended and what the box said.
+- **A strict box whose entry does not say so is refused too.** lusid's first command there is answered by the box's worker, which finds no session and refuses. lusid exits `1`, says the box is strict, and says to add `strict = true`. Nothing was staged.
+- **`lusid ssh` opens no shell on it**, and exits `1` before any connection.
+- **`--dev` and `--root` are as for any entry with a `remote`.**
+
 ## `runs <machine>`
 
 List the runs a machine keeps a record of, or follow one of them to its end.
@@ -623,7 +641,7 @@ lusid --config ./lusid.toml ssh my-server --dev
 
 The machine is reached as its entry says, as for [`preview` and `apply`](#preview-machine-and-apply-machine):
 
-- An entry with a `remote` is reached [over SSH](#over-ssh).
+- An entry with a `remote` is reached [over SSH](#over-ssh). One that says `strict = true` is [a strict box](#a-strict-box), which opens no shell: lusid exits `1` and says so.
 - With `--dev` the shell is in the machine's dev VM, for an entry of either kind. The VM is made, booted and left running as under [`--dev`](#--dev). The shell is the VM's login's: the entry's `user` where it has no `remote` and declares one who is not root, and else the user of the cloud image. A VM made with another login is [refused](#--dev) as a run refuses it.
 - An entry with no `remote` is this machine, and lusid opens no shell on it: it exits `1`, and the error says to use `--dev` for a shell in the dev VM. One whose `hostname` is not this machine's is refused as `apply` refuses it.
 

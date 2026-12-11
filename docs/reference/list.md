@@ -114,9 +114,9 @@ A probe that failed ends the run as it does on any machine, ahead of a change of
 
 ## What a list does not hold
 
-- **It is no defense against the sender.** The worker that reads the list is one the sender stages. A sender who stages another worker gets past it. The list holds a run of lusid's own worker to what the machine takes.
+- **It is no defense against the sender**, unless the machine is a [strict box](../guides/listed-machine.md#a-strict-box). On any other machine the worker that reads the list is one the sender stages, and a sender who stages another worker gets past it. The list holds a run of lusid's own worker to what the machine takes. A strict box starts its own worker, from its image, whatever the sender asks for, so there the sender has no other worker to stage.
 - **Deleting the file unlists the machine**, with no word from lusid, unless the run's entry says [`listed = true`](#what-the-machines-entry-says). That word is the sender's: a run of an entry without it takes every change.
-- **The entry's `listed` and `kinds` are the sender's words**, as the worker is the sender's. They stop a mistake, and whoever takes them out of `lusid.toml` is held to the machine's list alone.
+- **The entry's `listed` and `kinds` are the sender's words**, on a strict box too. They stop a mistake, and whoever takes them out of `lusid.toml` is held to the machine's list alone.
 - **Nothing holds the file to an owner or a mode.**
 - **A path is compared as written.** A change that reaches the list's file through a link, or by a path with `..` in it, is not seen as one at the list.
 - **`lusid check` reads no list.** A list that is no list is found by the machine's first run, which is refused.

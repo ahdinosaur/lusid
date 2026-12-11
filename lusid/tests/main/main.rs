@@ -30,5 +30,6 @@ mod secret_change;
 mod selection;
 mod skill;
 mod sourced_owner;
+mod strict;
 mod verbs;
 mod write_lock;

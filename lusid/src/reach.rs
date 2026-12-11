@@ -23,14 +23,14 @@ use std::{
 };
 
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use lusid_apply::{EntryList, Lock, Project, Read, SetName};
 use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
-use lusid_ssh::{ChannelExit, Ssh, SshVolume};
+use lusid_ssh::{Ssh, SshVolume};
 use lusid_system::{Hostname, System, User};
 
 use crate::config::ConfigError;
@@ -51,6 +51,10 @@ pub(crate) enum WayIn {
 
     /// On the machine itself, over SSH.
     Remote,
+
+    /// On a strict box, over SSH: by sessions of the one command its sshd
+    /// allows, the box's own worker ([`strict`](crate::strict)).
+    Strict,
 }
 
 /// The way in a run of `machine` takes, the entry `machine_id` names in
@@ -61,7 +65,8 @@ pub(crate) enum WayIn {
 ///   is not reached.
 /// - An entry with a `remote` is reached over SSH, from any machine. Its
 ///   `hostname` is not read, so the entry is reached one way wherever it
-///   is named, the machine it declares included.
+///   is named, the machine it declares included. One whose `remote` says
+///   `strict = true` is a strict box, reached by sessions alone.
 /// - An entry with none is this machine, and is refused where its
 ///   `hostname` is not this machine's: nothing says how to reach it.
 pub(crate) fn way_in(
@@ -73,8 +78,11 @@ pub(crate) fn way_in(
     if dev {
         return Ok(WayIn::Dev);
     }
-    if machine.remote.is_some() {
-        return Ok(WayIn::Remote);
+    if let Some(remote) = &machine.remote {
+        return Ok(match remote.strict {
+            true => WayIn::Strict,
+            false => WayIn::Remote,
+        });
     }
     if machine.hostname != *this_hostname {
         return Err(ConfigError::NotThisMachine {
@@ -705,6 +713,147 @@ impl Job<'_> {
 }
 
 impl Job<'_> {
+    /// The request of a session that asks a strict box's own worker for
+    /// this job, as the bytes of its file: the twin of
+    /// [`command`](Self::command), which holds each word that hands a
+    /// worker, less every one that names a place on the box. So a new
+    /// word of the worker's that a sender says goes to both, and gets its
+    /// key in `Request::parse` (`lusid-apply/src/opening.rs`), which a
+    /// test here reads each request with.
+    ///
+    /// The plan file, the lock and the project's secrets directory are
+    /// each named by its place in the project, where the session's files
+    /// hold them. The request says nothing of where the secrets lie or of
+    /// the key that opens them, of the change set's file, or of a
+    /// directory staged for the run: the box's worker knows each. And it
+    /// has no word for a run that carries on, which every run of a
+    /// session does.
+    pub fn request(&self) -> Result<Vec<u8>, AppError> {
+        use serde_json::{Value, json};
+
+        let mut request = serde_json::Map::new();
+        let mut say = |key: &str, value: Value| {
+            request.insert(key.to_owned(), value);
+        };
+        say("log", json!(self.log));
+        if let Mode::Runs(read) = &self.mode {
+            match read {
+                Read::List => say("request", json!("list")),
+                Read::Show {
+                    run,
+                    from,
+                    within,
+                    follow,
+                    answers,
+                } => {
+                    say("request", json!("show"));
+                    say("run", json!(run.to_string()));
+                    if *follow {
+                        say("follow", json!(true));
+                    }
+                    if *from > 0 {
+                        say("from", json!(from));
+                    }
+                    if let Some(within) = within {
+                        say("within", json!(within));
+                    }
+                    if *answers {
+                        say("answers", json!(true));
+                    }
+                }
+                Read::Cancel { run } => {
+                    say("request", json!("cancel"));
+                    say("run", json!(run.to_string()));
+                }
+            }
+            return serde_json::to_vec(&request).map_err(AppError::RequestToJson);
+        }
+        let place = |place: &Path| json!(place.to_string_lossy());
+        say("plan", place(&self.plan.location(Path::new(""))));
+        say(
+            "system",
+            serde_json::to_value(&self.system).map_err(AppError::SystemToJson)?,
+        );
+        say("set", json!(self.set.to_string()));
+        if let Some(lock) = &self.lock {
+            say("lock", place(lock));
+        }
+        if self.list.listed {
+            say("listed", json!(true));
+        }
+        if let Some(kinds) = &self.list.kinds {
+            say(
+                "kinds",
+                serde_json::to_value(kinds).map_err(AppError::RequestToJson)?,
+            );
+        }
+        if let Some(secrets) = &self.secrets_place {
+            say("secrets", place(secrets));
+        }
+        let answers = match &self.mode {
+            Mode::Apply { approval } => {
+                say("request", json!("apply"));
+                match approval {
+                    Approval::Asked { .. } => {
+                        say("approval", json!("asked"));
+                        true
+                    }
+                    Approval::Yes { answers, .. } => {
+                        say("approval", json!("yes"));
+                        *answers
+                    }
+                    Approval::ChangeSet { answers, name, .. } => {
+                        say("approval", json!("change-set"));
+                        say("change_set_name", json!(name));
+                        *answers
+                    }
+                }
+            }
+            Mode::Parse => {
+                say("request", json!("parse"));
+                false
+            }
+            Mode::Preview { answers, .. } => {
+                say("request", json!("preview"));
+                *answers
+            }
+            Mode::WriteLock { answers } => {
+                say("request", json!("write-lock"));
+                *answers
+            }
+            Mode::Runs(_) => unreachable!("a read of the records returned above"),
+        };
+        if answers {
+            say("answers", json!(true));
+        }
+        let selection = self.mode.selection();
+        if !selection.is_empty() {
+            let names: Vec<String> = selection.iter().map(ToString::to_string).collect();
+            say("select", json!(names));
+        }
+        if let Some(params) = self.params {
+            say("params", serde_json::to_value(params)?);
+        }
+        serde_json::to_vec(&request).map_err(AppError::RequestToJson)
+    }
+
+    /// This job as a read that follows its run `run` from its start, to
+    /// the run's end, and answers no ask: how a `lusid` that started a
+    /// run reads it.
+    pub fn following_job(&self, run: &RunName) -> Self {
+        let read = Read::Show {
+            run: run.clone(),
+            from: 0,
+            within: None,
+            follow: true,
+            answers: false,
+        };
+        Job {
+            mode: Mode::Runs(read),
+            ..self.clone()
+        }
+    }
+
     /// The command that starts the worker at `worker` in its reading mode,
     /// to follow the run `run` of this job from its start, to the run's
     /// end: how a `lusid` that started a run reads it. It answers no ask:
@@ -715,19 +864,9 @@ impl Job<'_> {
         worker: impl Into<OsString>,
         run: &RunName,
     ) -> Result<WorkerCommand, AppError> {
-        let read = Read::Show {
-            run: run.clone(),
-            from: 0,
-            within: None,
-            follow: true,
-            answers: false,
-        };
-        let job = Job {
-            mode: Mode::Runs(read),
-            ..self.clone()
-        };
         // A read of the records is told nothing of a project.
-        job.command(worker, "", Vec::new(), None, None)
+        self.following_job(run)
+            .command(worker, "", Vec::new(), None, None)
     }
 }
 
@@ -1065,18 +1204,64 @@ pub(crate) trait Session: Send {
     }
 }
 
+/// Run `worker`, a short command that has started, to its end, and give
+/// what it came to. Its stdin is ended first: a short command reads
+/// none, and a strict box, which answers any command with its own worker,
+/// then finds a session with no opening and refuses it, where it would
+/// else wait for one for as long as the connection stands. Both streams
+/// are drained at once, so a full buffer of one cannot hold the other.
+pub(crate) async fn ran(mut worker: Worker) -> Result<Ran, AppError> {
+    end(&mut worker.stdin).await;
+    let mut stdout = String::new();
+    let mut stderr = String::new();
+    let stdout_fut = worker.stdout.read_to_string(&mut stdout);
+    let stderr_fut = worker.stderr.read_to_string(&mut stderr);
+    tokio::try_join!(stdout_fut, stderr_fut).map_err(AppError::ReadSshOutput)?;
+    let end = worker.ended.await?;
+    Ok((exit_of(&end), stdout, stderr))
+}
+
+/// End `stdin`: tell whoever reads it that nothing more comes, and let it
+/// go. An SSH channel's stdin ends as it is shut down, and a pipe to a
+/// child of this process only once it is dropped, so both are done. It
+/// cannot fail its caller, which has nothing more to write.
+pub(crate) async fn end(stdin: &mut Pin<Box<dyn AsyncWrite + Send>>) {
+    if let Err(err) = stdin.shutdown().await {
+        tracing::debug!(?err, "a stdin could not be shut down");
+    }
+    *stdin = Box::pin(tokio::io::sink());
+}
+
+/// The exit status a command ended with, and `None` where a signal ended
+/// it or its machine said nothing.
+pub(crate) fn exit_of(end: &WorkerEnd) -> Option<u32> {
+    match end {
+        WorkerEnd::Channel(exit) => *exit,
+        WorkerEnd::ChannelSignal(_) => None,
+        WorkerEnd::Status(status) => status.code().and_then(|code| u32::try_from(code).ok()),
+    }
+}
+
+/// Start `line`, a line for the machine's shell, as one more channel of
+/// `ssh`. The stdin is taken before the channel moves into the future
+/// that waits for its end, so the renderer keeps a writer for an epoch's
+/// answer while that future owns the channel.
+async fn started_over(ssh: &mut Ssh, line: &str) -> Result<Worker, AppError> {
+    let handle = ssh.command(line).await?;
+    let stdin = Box::pin(handle.channel.stdin());
+    let mut channel = handle.channel;
+    Ok(Worker {
+        stdin,
+        stdout: Box::pin(handle.stdout),
+        stderr: Box::pin(handle.stderr),
+        ended: Box::pin(async move { Ok(WorkerEnd::from(channel.wait().await?)) }),
+        process: None,
+    })
+}
+
 impl Session for Ssh {
-    /// Drains both streams concurrently so a stuck buffer can't deadlock
-    /// waiting on the other.
     async fn run(&mut self, command: &str) -> Result<Ran, AppError> {
-        let mut handle = self.command(command).await?;
-        let mut stdout = String::new();
-        let mut stderr = String::new();
-        let stdout_fut = handle.stdout.read_to_string(&mut stdout);
-        let stderr_fut = handle.stderr.read_to_string(&mut stderr);
-        tokio::try_join!(stdout_fut, stderr_fut).map_err(AppError::ReadSshOutput)?;
-        let exit = handle.channel.wait().await?;
-        Ok((exit.as_ref().and_then(ChannelExit::status), stdout, stderr))
+        ran(started_over(self, command).await?).await
     }
 
     async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
@@ -1084,20 +1269,8 @@ impl Session for Ssh {
         Ok(())
     }
 
-    /// The worker's stdin is taken before the channel moves into the future
-    /// that waits for its end, so the renderer keeps a writer for an
-    /// epoch's answer while that future owns the channel.
     async fn start(&mut self, command: &WorkerCommand) -> Result<Worker, AppError> {
-        let handle = self.command(&command.shell_line()).await?;
-        let stdin = Box::pin(handle.channel.stdin());
-        let mut channel = handle.channel;
-        Ok(Worker {
-            stdin,
-            stdout: Box::pin(handle.stdout),
-            stderr: Box::pin(handle.stderr),
-            ended: Box::pin(async move { Ok(WorkerEnd::from(channel.wait().await?)) }),
-            process: None,
-        })
+        started_over(self, &command.shell_line()).await
     }
 
     /// Started as the worker is: one more channel of the session, whose
@@ -1130,7 +1303,8 @@ pub(crate) mod stand_in {
     /// What a stand-in session was asked for, in order, each step a line:
     /// `run <command>`, `put <what> at <where>`, `put that failed at
     /// <where>`, `hold <command line>`, `the holder let go`, `start
-    /// <command line>`, `the worker ended` and `close`. A test keeps a
+    /// <command line>`, `stdin <what was written>` where the session keeps
+    /// it, `the worker ended` and `close`. A test keeps a
     /// handle to it, since the session moves into the way under test.
     #[derive(Debug, Clone, Default)]
     pub(crate) struct Steps(Arc<Mutex<Vec<String>>>);
@@ -1140,9 +1314,66 @@ pub(crate) mod stand_in {
             self.0.lock().unwrap().push(step);
         }
 
+        /// A step whose text grows as the way writes: the stdin of a
+        /// worker that was started. With it, what tells that the stdin
+        /// holds the line that begins a session, or has ended.
+        fn push_stdin(&self) -> (Stdin, watch::Receiver<()>) {
+            let mut steps = self.0.lock().unwrap();
+            steps.push("stdin ".to_owned());
+            let (began, begins) = watch::channel(());
+            let stdin = Stdin {
+                steps: self.0.clone(),
+                at: steps.len() - 1,
+                began,
+            };
+            (stdin, begins)
+        }
+
         /// The steps taken so far.
         pub fn taken(&self) -> Vec<String> {
             self.0.lock().unwrap().clone()
+        }
+    }
+
+    /// The stdin of a worker a stand-in started. What is written on it
+    /// is recorded, as text, in the step `stdin <what was written>` that
+    /// follows the start.
+    struct Stdin {
+        steps: Arc<Mutex<Vec<String>>>,
+        at: usize,
+
+        /// Told once the stdin holds the line that begins a session, and
+        /// once it has ended. A stdin that is dropped ends the wait too.
+        began: watch::Sender<()>,
+    }
+
+    impl AsyncWrite for Stdin {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            let mut steps = self.steps.lock().unwrap();
+            steps[self.at].push_str(&String::from_utf8_lossy(bytes));
+            if steps[self.at].ends_with("{\"begin\":true}\n") {
+                self.began.send_replace(());
+            }
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            self.began.send_replace(());
+            std::task::Poll::Ready(Ok(()))
         }
     }
 
@@ -1163,6 +1394,7 @@ pub(crate) mod stand_in {
         disk: Option<PathBuf>,
         in_flight_until: Option<watch::Receiver<()>>,
         gone: bool,
+        keeps_what_is_sent: bool,
     }
 
     impl StandIn {
@@ -1176,7 +1408,20 @@ pub(crate) mod stand_in {
                 disk: None,
                 in_flight_until: None,
                 gone: false,
+                keeps_what_is_sent: false,
             }
+        }
+
+        /// The same session, where what a way writes on the stdin of a
+        /// worker it started is recorded as one more step, `stdin <what
+        /// was written>`, after that worker's start: for a way that hands
+        /// its worker a run on its stdin. Such a worker writes the first
+        /// line of its stream as it starts, and the rest once its stdin
+        /// holds the line that begins a session or has ended, as the
+        /// worker of a strict box does.
+        pub fn keeping_what_is_sent(mut self) -> Self {
+            self.keeps_what_is_sent = true;
+            self
         }
 
         /// The same session, whose worker is in flight once it has written
@@ -1283,7 +1528,34 @@ pub(crate) mod stand_in {
             self.steps.push(format!("start {}", command.shell_line()));
             let steps = self.steps.clone();
             let end = self.end.clone();
-            let stream = Cursor::new(self.stream.clone().into_bytes());
+            type Written = Pin<Box<dyn AsyncWrite + Send>>;
+            type Read = Pin<Box<dyn AsyncRead + Send>>;
+            let (stdin, stream): (Written, Read) = match self.keeps_what_is_sent {
+                true => {
+                    // As a box's worker: its first line as it starts,
+                    // and the rest once it has read the line that
+                    // begins, or the end of its stdin.
+                    let (stdin, mut begins) = self.steps.push_stdin();
+                    let first = self.stream.find('\n').map_or(0, |end| end + 1);
+                    let (first, rest) = self.stream.split_at(first);
+                    let (first, rest) = (first.as_bytes().to_vec(), rest.as_bytes().to_vec());
+                    let (after, mut writes) = tokio::io::duplex(rest.len().max(1));
+                    // A stream with no line is a command that wrote
+                    // nothing and ended, whatever it was sent.
+                    let waits = !first.is_empty();
+                    tokio::spawn(async move {
+                        if waits {
+                            let _ = begins.changed().await;
+                        }
+                        let _ = writes.write_all(&rest).await;
+                    });
+                    (Box::pin(stdin), Box::pin(Cursor::new(first).chain(after)))
+                }
+                false => (
+                    Box::pin(tokio::io::sink()),
+                    Box::pin(Cursor::new(self.stream.clone().into_bytes())),
+                ),
+            };
             // A sender that is dropped ends each wait on it.
             let mut let_go = self.in_flight_until.clone();
             let open = let_go.clone().map(|mut let_go| {
@@ -1295,7 +1567,7 @@ pub(crate) mod stand_in {
                 stdout
             });
             Ok(Worker {
-                stdin: Box::pin(tokio::io::sink()),
+                stdin,
                 stdout: match open {
                     Some(open) => Box::pin(stream.chain(open)),
                     None => Box::pin(stream),
@@ -1435,6 +1707,41 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         assert_eq!(way(&elsewhere_with_remote, true).unwrap(), WayIn::Dev);
         assert_eq!(way(&here_with_none, true).unwrap(), WayIn::Dev);
         assert_eq!(way(&entry("web-a", false), true).unwrap(), WayIn::Dev);
+    }
+
+    /// The entry says its box is strict in its `remote`, and the dev VM's
+    /// flag picks the dev VM all the same: a dev VM is no strict box.
+    #[test]
+    fn an_entry_whose_remote_says_strict_is_reached_by_sessions_alone_and_its_dev_vm_as_any_other()
+    {
+        let strict = Machine {
+            remote: Some(
+                toml::from_str(
+                    r#"host = "web-a.lan"
+strict = true"#,
+                )
+                .expect("a remote"),
+            ),
+            ..entry("web-a", false)
+        };
+        let said_plain = Machine {
+            remote: Some(
+                toml::from_str(
+                    r#"host = "web-a.lan"
+strict = false"#,
+                )
+                .expect("a remote"),
+            ),
+            ..entry("web-a", false)
+        };
+
+        assert_eq!(way(&strict, false).unwrap(), WayIn::Strict);
+        assert_eq!(way(&strict, true).unwrap(), WayIn::Dev);
+        assert_eq!(way(&said_plain, false).unwrap(), WayIn::Remote);
+        // Its dev VM's worker is root and is staged a copy, as for any
+        // entry with a `remote`.
+        assert_eq!(dev_worker(&strict), DevWorker::Root);
+        assert_eq!(project_of_a_run(&strict), Project::StagedForOneRun);
     }
 
     /// The user an entry declares under the name `name`.
