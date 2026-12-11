@@ -919,7 +919,8 @@ impl Sets {
             return self.secrets_wrote(name);
         }
         let not_read = |why: String| self.secrets_not_read_as_root(name, keys, why);
-        let mut says = Command::new(crate::askpass::helper(std::process::id()));
+        let helper = crate::askpass::helper().map_err(|error| not_read(error.to_string()))?;
+        let mut says = Command::new(helper);
         says.arg(SECRETS_OF).arg(name.as_str());
         let said = says
             .sudo()
@@ -1188,12 +1189,15 @@ impl Sets {
     /// here. Where it wants a password all the same, its helper gives
     /// none, and this is refused with what `sudo` said.
     ///
-    /// The binary is named by the link the system keeps to this process's
-    /// program, as the helper `sudo` asks is: a newer worker that is
-    /// renamed over this one's path mid-run is another version's.
+    /// The binary is named as the helper `sudo` asks is
+    /// (`askpass::helper`): on Linux by the link the system keeps to this
+    /// process's program, since a newer worker that is renamed over this
+    /// one's path mid-run is another version's, and on macOS by the path
+    /// the worker was started from.
     pub async fn keep_as_root(&self, name: &SetName, plan: &str) -> Result<KeptAsRoot, SetError> {
         let not_kept = |why: String| self.not_kept_as_root(name, why);
-        let mut keeper = Command::new(crate::askpass::helper(std::process::id()));
+        let helper = crate::askpass::helper().map_err(|error| not_kept(error.to_string()))?;
+        let mut keeper = Command::new(helper);
         keeper
             .arg(KEEP_SET)
             .arg(name.as_str())

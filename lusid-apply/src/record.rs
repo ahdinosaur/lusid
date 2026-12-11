@@ -553,7 +553,10 @@ impl Held {
     }
 
     /// The path this directory was opened by, to name it in a message.
-    /// What stands there now may be another.
+    /// What stands there now may be another, so nothing is opened or
+    /// removed by it. One call takes it: a worker for macOS makes its
+    /// road's FIFO by it, and holds what it made to this directory
+    /// (`fifo_by_path` in `answers.rs`).
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }

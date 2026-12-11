@@ -42,8 +42,12 @@
 //! ask. An ask stands from just before its `EpochReady` is written.
 //!
 //! A FIFO does not tell its writers apart. The reading worker writes each
-//! line in one write of `PIPE_BUF` bytes at most, which reaches the road
-//! whole, so the lines of front ends that came by it never mix. A process
+//! line in one write, and a write of `PIPE_BUF` bytes at most reaches the
+//! road whole. On Linux that is every line a line can be, so the lines of
+//! front ends that came by the road never mix. On macOS it is 512 bytes,
+//! which holds every answer and every cancel: there only a password's
+//! line can be longer, and one that is may mix with a line another front
+//! end writes at the same moment, and then reads as no answer. A process
 //! of the run's user that writes the road by hand can write a part of a
 //! line, and that part joins what is written next.
 //!
@@ -64,11 +68,18 @@
 //! as, and root, can open it and nobody else.
 //!
 //! The run reads only the road it made, in the directory it checked. It
-//! holds that directory open ([`Held`]), and makes, opens and removes the
-//! road through what it holds, never by a path: a user who can write a
+//! holds that directory open ([`Held`]), and opens and removes the road
+//! through what it holds, never by a path: a user who can write a
 //! directory above the records' can put a directory of their own at the
 //! path, and a road of their own in it, and the run reads nothing of it.
 //! A reading worker attaches the same way ([`attach`]).
+//!
+//! How the FIFO is made differs by system ([`make_fifo`]). On Linux it is
+//! made through the held directory too. macOS's `mkfifoat` is not in
+//! `nix`, so there it is made by its path, and then opened through the
+//! held directory as on Linux: where the path leads to another directory
+//! by then, the run finds no road in its own and ends before it reads
+//! anything.
 
 use std::{
     fs::{File, Metadata},
@@ -85,11 +96,10 @@ use std::{
 
 use nix::{
     errno::Errno,
-    fcntl::{FcntlArg, OFlag, fcntl, openat},
-    libc,
+    fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat},
     poll::{PollFd, PollFlags, PollTimeout, poll},
-    sys::stat::Mode,
-    unistd::{UnlinkatFlags, geteuid, mkfifoat, unlinkat},
+    sys::stat::{Mode, fstatat},
+    unistd::{UnlinkatFlags, geteuid, mkfifo, unlinkat},
 };
 use secrecy::{
     ExposeSecret,
@@ -103,21 +113,24 @@ use lusid_apply_stdio::{
     ASK_LIMIT, AckAction, AskAnswer, AskToken, CancelRun, RunName, SudoPassword,
 };
 use lusid_secrets::Secret;
+use lusid_system::OsKind;
 
 use crate::record::Held;
 
 /// What a road's file name ends in, after the run's name.
 const ROAD_SUFFIX: &str = ".answers";
 
-/// The most bytes a line holds, its newline among them. A write of no more
-/// reaches a FIFO whole (`PIPE_BUF`, pipe(7)), so two front ends' lines
-/// never mix on the road, and an answer is far shorter. A longer line is no
-/// answer, on the road and on the worker's stdin alike, however it was
-/// read.
-const LINE_MAX: usize = libc::PIPE_BUF;
+/// The most bytes a line holds, its newline among them: the length
+/// `lusid-apply-stdio` names, which a front end holds its lines to. A
+/// longer line is no answer, on the road and on the worker's stdin alike,
+/// however it was read.
+const LINE_MAX: usize = lusid_apply_stdio::LINE_MAX;
 
-// A front end holds its lines to the length `lusid-apply-stdio` names.
-const _: () = assert!(LINE_MAX == lusid_apply_stdio::LINE_MAX);
+// On Linux a write of a whole line reaches a FIFO whole (`PIPE_BUF`,
+// pipe(7)), so two front ends' lines never mix on the road. macOS's
+// `PIPE_BUF` is 512, which the module's page speaks of.
+#[cfg(target_os = "linux")]
+const _: () = assert!(LINE_MAX == nix::libc::PIPE_BUF);
 
 /// The name of the road of the run `run`, in the records' directory. It
 /// is built from a [`RunName`] alone, as a record's is, so it names a file
@@ -835,10 +848,15 @@ impl Road {
     /// First every road in the directory whose run is not in flight is
     /// removed: it was left by a run that was killed.
     pub(crate) fn open(dir: Held, run: &RunName) -> Result<Self, AnswersError> {
+        Self::open_on(OsKind::BUILT_FOR, dir, run)
+    }
+
+    /// As [`Road::open`], with the FIFO made as the system `os` makes it
+    /// ([`make_fifo`]).
+    fn open_on(os: OsKind, dir: Held, run: &RunName) -> Result<Self, AnswersError> {
         clear_left(&dir)?;
         let name = road_name(run);
-        let made = mkfifoat(&dir, name.as_str(), Mode::S_IRUSR | Mode::S_IWUSR)
-            .map_err(io::Error::from)
+        let made = make_fifo(os, &dir, &name)
             .and_then(|()| open_to_read(&dir, &name))
             .and_then(|file| {
                 let found = held_as_a_road(&file, &dir, &name)?;
@@ -916,6 +934,60 @@ impl Drop for Road {
         if let Err(error) = removed {
             debug!(road = %self.path().display(), %error, "the run's road was not removed");
         }
+    }
+}
+
+/// The mode a road is made with: its owner reads and writes it, and
+/// nobody else does either.
+const ROAD_MODE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
+
+/// Make the FIFO of a road under `name` in `dir`, as a worker built for
+/// `os` does. Either way the FIFO is made with [`ROAD_MODE`] in the one
+/// call, so at no moment can another user write it, and a name that is
+/// taken is refused: nothing that was there is taken for a road.
+fn make_fifo(os: OsKind, dir: &Held, name: &str) -> io::Result<()> {
+    match os {
+        OsKind::Linux => fifo_through(dir, name),
+        OsKind::Macos => fifo_by_path(dir, name),
+    }
+}
+
+/// Linux's case: through the directory the run holds (mkfifoat(2)), so
+/// the FIFO is in that directory whatever stands at its path by now.
+#[cfg(target_os = "linux")]
+fn fifo_through(dir: &Held, name: &str) -> io::Result<()> {
+    Ok(nix::unistd::mkfifoat(dir, name, ROAD_MODE)?)
+}
+
+/// `nix` has `mkfifoat` on no Apple target, and no worker built for
+/// another system takes Linux's case.
+#[cfg(not(target_os = "linux"))]
+fn fifo_through(_dir: &Held, _name: &str) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "a FIFO made through an open directory is Linux's case alone",
+    ))
+}
+
+/// macOS's case: by the path of the directory the run holds (mkfifo(2)).
+///
+/// A path can lead to another directory than the one held: a user who
+/// can write a directory above the records' can put one of their own
+/// there, or a link. The FIFO is then made where the path leads, this
+/// user's and with [`ROAD_MODE`], so they cannot write it, and it is no
+/// run's road: the run opens its road through the directory it holds,
+/// and one that is not there is refused here, by name. The stray FIFO is
+/// left: this module removes nothing by a path.
+fn fifo_by_path(dir: &Held, name: &str) -> io::Result<()> {
+    let path = dir.path().join(name);
+    mkfifo(&path, ROAD_MODE)?;
+    match fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(()),
+        Err(Errno::ENOENT) => Err(io::Error::other(format!(
+            "the FIFO was made at {}, and it is not in the records' directory this run holds: another directory stands at that path now",
+            path.display()
+        ))),
+        Err(error) => Err(error.into()),
     }
 }
 
@@ -1338,7 +1410,6 @@ mod tests {
     };
 
     use jiff::Timestamp;
-    use nix::unistd::mkfifo;
     use tempfile::TempDir;
 
     use lusid_apply_stdio::RunKind;
@@ -1874,6 +1945,129 @@ mod tests {
         assert!(attach_at(dir.path(), &run).unwrap().is_none());
     }
 
+    /// macOS's case of how a road is made, by its path, which Linux has
+    /// the calls for too. The road is what Linux's is: a FIFO of this
+    /// user's that only its owner may open, which a front end attaches to
+    /// through the directory, and which is removed with its run.
+    #[test]
+    fn the_road_a_worker_for_macos_makes_by_its_path_is_a_fifo_only_its_owner_may_write_which_a_front_end_answers_by()
+     {
+        let dir = Records::new();
+        let run = run_name();
+        let road = Road::open_on(OsKind::Macos, Held::open(dir.path()).unwrap(), &run).unwrap();
+        let path = road_path(dir.path(), &run);
+        let found = std::fs::symlink_metadata(&path).unwrap();
+        assert!(found.file_type().is_fifo());
+        assert_eq!(found.mode() & 0o7777, 0o600);
+        assert_eq!(found.uid(), nix::unistd::geteuid().as_raw());
+
+        let mut answers = Bounded::of(None, Some(road));
+        let mut front_end = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        front_end.write_all(YES.as_bytes()).unwrap();
+        assert_eq!(answers.next(1), Answered::Yes);
+
+        drop(front_end);
+        drop(answers);
+        assert!(!path.exists());
+    }
+
+    /// Whatever stands under a road's name as the FIFO is made is taken
+    /// for no road, by either system's case: a FIFO, a file, and a link
+    /// that leads to a FIFO or to nothing. What stood there is left as it
+    /// was. [`Road::open`] clears what a killed run left first, so this is
+    /// what is put there after that.
+    fn a_name_that_is_taken_is_refused_on(os: OsKind) {
+        type Plant = fn(&Path);
+        let plant: [(&str, Plant); 4] = [
+            ("a FIFO", |path| mkfifo(path, ROAD_MODE).unwrap()),
+            ("a file", |path| std::fs::write(path, "").unwrap()),
+            ("a link to a FIFO", |path| {
+                let fifo = path.with_extension("theirs");
+                mkfifo(&fifo, ROAD_MODE).unwrap();
+                std::os::unix::fs::symlink(&fifo, path).unwrap();
+            }),
+            ("a link to nothing", |path| {
+                std::os::unix::fs::symlink(path.with_extension("nothing"), path).unwrap();
+            }),
+        ];
+        for (what, plant) in plant {
+            let dir = Records::new();
+            let name = road_name(&run_name());
+            let path = dir.path().join(&name);
+            plant(&path);
+            let before = std::fs::symlink_metadata(&path).unwrap();
+
+            let error = make_fifo(os, &Held::open(dir.path()).unwrap(), &name).expect_err(what);
+            assert_eq!(
+                error.kind(),
+                io::ErrorKind::AlreadyExists,
+                "{what}: {error}"
+            );
+            let after = std::fs::symlink_metadata(&path).unwrap();
+            assert_eq!(
+                (after.ino(), after.file_type()),
+                (before.ino(), before.file_type()),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_worker_for_macos_refuses_a_path_already_there_as_its_road_and_leaves_it() {
+        a_name_that_is_taken_is_refused_on(OsKind::Macos);
+    }
+
+    // Linux's case is `mkfifoat`, which `nix` has on no Apple target.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_worker_for_linux_makes_its_road_through_the_directory_it_holds_and_refuses_a_name_already_there()
+     {
+        let dir = Records::new();
+        let name = road_name(&run_name());
+        make_fifo(OsKind::Linux, &Held::open(dir.path()).unwrap(), &name).unwrap();
+        let found = std::fs::symlink_metadata(dir.path().join(&name)).unwrap();
+        assert!(found.file_type().is_fifo());
+        assert_eq!(found.mode() & 0o7777, 0o600);
+
+        a_name_that_is_taken_is_refused_on(OsKind::Linux);
+    }
+
+    /// A worker for macOS makes its FIFO by the path, so a swap of the
+    /// records' directory between its open and the road's making puts
+    /// the FIFO in the directory that stands at the path. The run finds
+    /// none in the one it holds and is refused: it reads no road there.
+    /// The stray FIFO is this user's, and only its owner may write it.
+    #[test]
+    fn a_worker_for_macos_whose_records_directory_is_swapped_before_its_road_is_made_is_refused_and_has_no_road()
+     {
+        let records = Records::new();
+        let run = run_name();
+        let held = Held::open(records.path()).unwrap();
+        let moved = records.scratch.path().join("moved");
+        std::fs::rename(records.path(), &moved).unwrap();
+        private_dir(records.path());
+
+        let Err(error) = Road::open_on(OsKind::Macos, held, &run) else {
+            panic!("a road was made in a directory the run does not hold");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("it is not in the records' directory this run holds"),
+            "{error}"
+        );
+        assert_eq!(std::fs::read_dir(&moved).unwrap().count(), 0);
+        assert!(attach_at(&moved, &run).unwrap().is_none());
+        let stray = std::fs::symlink_metadata(road_path(records.path(), &run)).unwrap();
+        assert!(stray.file_type().is_fifo());
+        assert_eq!(stray.mode() & 0o7777, 0o600);
+        assert_eq!(stray.uid(), nix::unistd::geteuid().as_raw());
+        // Nobody reads it, so nobody attaches to it.
+        assert!(attach_at(records.path(), &run).unwrap().is_none());
+    }
+
     /// A run that ends removes the road it made, and nothing else that
     /// stands under the road's name by then.
     #[test]
@@ -1894,7 +2088,7 @@ mod tests {
         let dir = Records::new();
         let killed = run_name();
         let left = road_path(dir.path(), &killed);
-        mkfifo(&left, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        mkfifo(&left, ROAD_MODE).unwrap();
         assert!(attach_at(dir.path(), &killed).unwrap().is_none());
         // A file that is no road is left as it is.
         let beside = dir.path().join("notes.answers");
@@ -2051,11 +2245,11 @@ mod tests {
         };
         private_dir(&theirs);
         let planted = road_path(&theirs, run);
-        mkfifo(&planted, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        mkfifo(&planted, ROAD_MODE).unwrap();
         let mut held = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(nix::libc::O_NONBLOCK)
             .open(road_path(records.path(), run))
             .unwrap();
         for ask in 1..=3 {
@@ -2100,6 +2294,10 @@ mod tests {
     /// A run makes its road in the directory it began its record
     /// through, which it holds: a swap between the two leaves the road
     /// where the record is, and nothing at the path.
+    ///
+    /// Rests on Linux's case, `mkfifoat`: a worker for macOS is refused
+    /// there, as its own test of the swap holds.
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_run_whose_records_directory_is_swapped_before_its_road_is_made_makes_the_road_in_the_directory_it_opened()
      {
@@ -2155,11 +2353,11 @@ mod tests {
     /// A FIFO made at `path` with the permission bits `mode`, held open to
     /// read as a run holds its road.
     fn a_fifo_read_at(path: &Path, mode: u32) -> File {
-        mkfifo(path, Mode::S_IRUSR | Mode::S_IWUSR).unwrap();
+        mkfifo(path, ROAD_MODE).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
         OpenOptions::new()
             .read(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(nix::libc::O_NONBLOCK)
             .open(path)
             .unwrap()
     }

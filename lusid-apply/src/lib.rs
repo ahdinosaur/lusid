@@ -3804,7 +3804,8 @@ struct Stream {
 /// concurrently via `tokio::try_join!`, so without a mutex two `emit()`
 /// calls can interleave - one task's JSON can land between another's JSON
 /// and its trailing newline, which the TUI reads as a single line with
-/// trailing characters. Pipe writes are only atomic up to `PIPE_BUF` (4 KiB);
+/// trailing characters. Pipe writes are only atomic up to `PIPE_BUF` (4 KiB
+/// on Linux, 512 bytes on macOS);
 /// AppUpdates with large trees exceed that easily.
 ///
 /// The stream is the process's, as stdout is: one process writes one stream.

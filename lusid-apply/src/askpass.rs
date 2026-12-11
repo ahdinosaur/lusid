@@ -2,8 +2,9 @@
 //! authenticates to `sudo` through it.
 //!
 //! Every command the worker wraps in `sudo` is `sudo -A`, with the
-//! worker's own binary named as `SUDO_ASKPASS`, by the link the system
-//! keeps to a running process's program ([`helper`]), and
+//! worker's own binary named as `SUDO_ASKPASS` ([`helper`]: on Linux by
+//! the link the system keeps to a running process's program, on macOS by
+//! the path it was started from), and
 //! [`ASKPASS_MARK`](lusid_cmd::ASKPASS_MARK) set beside it
 //! (`lusid_cmd::Command::sudo`). `sudo` runs the helper only where it wants
 //! a password, with the prompt as its one argument and the environment
@@ -46,10 +47,17 @@
 //! itself, as `paru` does, has another parent and asks at once. Each was
 //! run, with sudo 1.9.16p2 and 1.9.17p2. So every later `sudo` has the
 //! mark [`ASKPASS_OF_THE_RUN`] and the place the run answers at, a socket
-//! with no file, whose name is made up for the run. Its helper connects,
-//! and the run writes the password there, once for each `sudo`: a `sudo`
-//! whose helper asks a second time did not take it, and is given nothing.
-//! The run asks nobody again.
+//! made for the run: on Linux one with a name and no file, on macOS a
+//! file in a directory of the run's user alone ([`Listening`]). Its
+//! helper connects, and the run writes the password there, once for each
+//! `sudo`: a `sudo` whose helper asks a second time did not take it, and
+//! is given nothing. The run asks nobody again.
+//!
+//! **What differs by system** is four things, each a function with a case
+//! for each system, built and tested on every system where its calls are
+//! there: the road's FIFO (`make_fifo` in `answers.rs`), the helper's path
+//! ([`helper_on`]), the socket ([`Listening::on`], [`address_on`]) and who
+//! a peer is ([`process_on`]). [`OsKind::BUILT_FOR`] picks the case.
 //!
 //! **A run that holds no password** gives every other `sudo` the mark
 //! [`ASKPASS_NOTHING`](lusid_cmd::ASKPASS_NOTHING): one whose `sudo` asked
@@ -65,14 +73,19 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::os::fd::AsFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::net::{
     SocketAddr, UnixListener as StdUnixListener, UnixStream as StdUnixStream,
 };
 use std::path::{Path, PathBuf};
 use std::process::ExitStatus;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
+use nix::fcntl::{AtFlags, OFlag};
 use nix::sys::resource::{Resource, getrlimit, setrlimit};
+use nix::sys::stat::fstatat;
+use nix::unistd::{UnlinkatFlags, unlinkat};
 use secrecy::zeroize::Zeroizing;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -84,49 +97,93 @@ use lusid_apply_stdio::LINE_MAX;
 use lusid_cmd::{
     ASKPASS_MARK, ASKPASS_OF_THE_RUN, ASKPASS_ON_STDIN, Command, CommandError, CommandOutput,
 };
+use lusid_system::OsKind;
 
 /// What the helper's line on stderr opens with, where it asks the run for
 /// the password. `sudo`'s prompt follows, to the line's end.
 const ASKS: &str = "lusid-apply: sudo asks: ";
 
-/// The worker cannot reach its own binary, so it has no helper to name to
-/// `sudo`.
+/// The worker cannot name its own binary to `sudo`, so it has no helper.
 #[derive(Debug, Error)]
-#[error(
-    "the worker cannot reach its own binary at `{path}`, which it names to `sudo` as the helper `sudo` asks for a password: {source}",
-    path = path.display()
-)]
-pub struct NoHelperError {
-    path: PathBuf,
-    #[source]
-    source: std::io::Error,
+pub enum NoHelperError {
+    /// What the system gives as the worker's binary is not there, as the
+    /// link is not on a Linux machine with no `/proc`. Mount `/proc`, or
+    /// on macOS start the worker again from a path that is still there.
+    #[error(
+        "the worker cannot reach its own binary at `{path}`, which it names to `sudo` as the helper `sudo` asks for a password: {source}",
+        path = path.display()
+    )]
+    Unreached {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    /// The system does not say what path the worker was started from.
+    /// The message holds the system's own reason. Start the worker again.
+    #[error(
+        "the worker cannot learn the path it was started from, which it names to `sudo` as the helper `sudo` asks for a password: {0}"
+    )]
+    NoPath(#[source] std::io::Error),
 }
 
 /// Name this binary to every `sudo` the process starts from here on.
-/// Refused where the link to it is not there, as on a machine with no
-/// `/proc`.
+/// Refused where the binary cannot be named or is not there, as on a
+/// Linux machine with no `/proc`.
 pub fn name_helper() -> Result<(), NoHelperError> {
-    let path = helper(std::process::id());
-    reach(&path)?;
-    lusid_cmd::sudo_asks_through(path);
+    lusid_cmd::sudo_asks_through(helper()?);
     Ok(())
 }
 
-/// The binary of the running process `pid`, as the system links to it.
+/// This worker's own binary, as a start of it under `sudo` names it: the
+/// helper `sudo` asks, and the starts that keep a set and say a set's
+/// secrets as root.
+pub(crate) fn helper() -> Result<PathBuf, NoHelperError> {
+    helper_on(OsKind::BUILT_FOR)
+}
+
+/// The binary of this process, as a worker built for `os` names it, held
+/// to be there.
+fn helper_on(os: OsKind) -> Result<PathBuf, NoHelperError> {
+    let path = match os {
+        OsKind::Linux => linked(std::process::id()),
+        OsKind::Macos => started_from().map_err(NoHelperError::NoPath)?,
+    };
+    reach(&path)?;
+    Ok(path)
+}
+
+/// Linux's case: the binary of the running process `pid`, as the system
+/// links to it.
 ///
-/// Not the path the binary was started from, which `current_exe` gives:
-/// a later start renames a newer worker over that path while this run is
-/// in flight, and `sudo` would then run another version's helper, or none.
-/// The link leads to the program this process runs for as long as it
-/// lives, whatever its path holds by then (`proc_pid_exe(5)`).
-pub(crate) fn helper(pid: u32) -> PathBuf {
+/// Not the path the binary was started from: a later start renames a
+/// newer worker over that path while this run is in flight, and `sudo`
+/// would then run another version's helper, or none. The link leads to
+/// the program this process runs for as long as it lives, whatever its
+/// path holds by then (`proc_pid_exe(5)`).
+fn linked(pid: u32) -> PathBuf {
     PathBuf::from(format!("/proc/{pid}/exe"))
+}
+
+/// macOS's case: the path this process was started from, made whole
+/// against the directory the process is in, which a worker never leaves
+/// before it names its helper.
+///
+/// macOS keeps no link to a running program that outlasts its path, so
+/// what Linux's case holds is held here by where `lusid` puts a worker
+/// (`lusid/src/embedded.rs`): the path names lusid's version, and each
+/// start of that version renames the same worker over it. A `sudo`
+/// started after such a rename runs that same worker as its helper. Two
+/// builds of one version number, as from a working tree, are the gap:
+/// there the helper is the newer build's.
+fn started_from() -> std::io::Result<PathBuf> {
+    std::path::absolute(std::env::current_exe()?)
 }
 
 fn reach(path: &Path) -> Result<(), NoHelperError> {
     match std::fs::metadata(path) {
         Ok(_) => Ok(()),
-        Err(source) => Err(NoHelperError {
+        Err(source) => Err(NoHelperError::Unreached {
             path: path.to_owned(),
             source,
         }),
@@ -164,7 +221,7 @@ pub fn asked_by_sudo(mark: Option<OsString>, args: &[OsString]) -> Option<i32> {
         .to_str()
         .and_then(|mark| mark.strip_prefix(ASKPASS_OF_THE_RUN))
     {
-        let (given, why) = match ask_the_run(place) {
+        let (given, why) = match ask_the_run(OsKind::BUILT_FOR, place) {
             Ok(run) => (
                 hand_over(run, std::io::stdout().lock()),
                 "it wrote no password".to_owned(),
@@ -238,8 +295,18 @@ fn hand_over(mut from: impl Read, mut to: impl Write) -> i32 {
 /// Connect to the run that answers at `place`, as the helper of a `sudo`
 /// that run started. The run writes one line there, the password, or
 /// closes with none.
-fn ask_the_run(place: &str) -> std::io::Result<StdUnixStream> {
-    StdUnixStream::connect_addr(&nameless(place)?)
+fn ask_the_run(os: OsKind, place: &str) -> std::io::Result<StdUnixStream> {
+    StdUnixStream::connect_addr(&address_on(os, place)?)
+}
+
+/// The address of the socket a run of a worker built for `os` answers at,
+/// from the `place` its mark names: a name with no file on Linux, and the
+/// socket's path on macOS.
+fn address_on(os: OsKind, place: &str) -> std::io::Result<SocketAddr> {
+    match os {
+        OsKind::Linux => nameless(place),
+        OsKind::Macos => SocketAddr::from_pathname(place),
+    }
 }
 
 /// The address of the socket named `place` that has no file, which Linux
@@ -251,8 +318,8 @@ fn nameless(place: &str) -> std::io::Result<SocketAddr> {
     SocketAddr::from_abstract_name(place)
 }
 
-/// No other system has such a socket, and no worker runs on one: a run
-/// there that `sudo` asks for a password is refused by name.
+/// No other system has such a socket, and no worker built for one takes
+/// Linux's case.
 #[cfg(not(target_os = "linux"))]
 fn nameless(_place: &str) -> std::io::Result<SocketAddr> {
     Err(std::io::Error::new(
@@ -300,10 +367,10 @@ pub(crate) fn no_core_dump() -> Result<(), HoldError> {
 /// The password `sudo` took as the run started, held until the run ends,
 /// and given to the helper of each later `sudo` of the run that asks.
 ///
-/// **Where a helper asks**: a socket with a name and no file (`unix(7)`,
-/// "abstract"), named with what the system's randomness gives, which goes
-/// when the worker's process does. The name is no secret: the run answers
-/// a peer only where the system says it runs as the worker's own user.
+/// **Where a helper asks**: a socket made for the run and named with what
+/// the system's randomness gives ([`Listening`]), of which nothing is
+/// left once the hold ends. The place is no secret: the run answers a
+/// peer only where the system says it runs as the worker's own user.
 ///
 /// **Who is answered**: each `sudo` once. The `sudo` is the parent of the
 /// process that connects, which the system names, and is known by its
@@ -312,13 +379,13 @@ pub(crate) fn no_core_dump() -> Result<(), HoldError> {
 /// `sudo` is given nothing, and `sudo` fails by its own words.
 ///
 /// **Its end**: dropping this is the end of the hold. The password is
-/// taken out and zeroed there, the place is closed, and every `sudo`
-/// started after is told there is nothing to give. So it lives exactly as
-/// long as the value does: `run` holds it over the run's effects, and
-/// every way out of those drops it.
+/// taken out and zeroed there, the place is closed and what it had on
+/// disk removed, and every `sudo` started after is told there is nothing
+/// to give. So it lives exactly as long as the value does: `run` holds it
+/// over the run's effects, and every way out of those drops it.
 pub(crate) struct HeldPassword {
     password: Arc<Mutex<Option<Zeroizing<String>>>>,
-    place: String,
+    place: Place,
     answering: tokio::task::JoinHandle<()>,
 }
 
@@ -329,14 +396,20 @@ impl HeldPassword {
     /// It holds a copy of its own, so that the end of the hold zeroes it
     /// whatever else holds the text, as the run's redactor does.
     pub(crate) fn hold(password: &str) -> Result<Self, HoldError> {
+        Self::hold_on(OsKind::BUILT_FOR, &std::env::temp_dir(), password)
+    }
+
+    /// As [`HeldPassword::hold`], at the place a worker built for `os`
+    /// answers at, with `temp` the directory for temporary files.
+    fn hold_on(os: OsKind, temp: &Path, password: &str) -> Result<Self, HoldError> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(HoldError::NoName)?;
         let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-        let place = format!("lusid-apply-{}-{random}", std::process::id());
-        let listener = listen_at(&place).map_err(HoldError::NoPlace)?;
+        let Listening { listener, place } =
+            Listening::on(os, temp, &random).map_err(HoldError::NoPlace)?;
         let password = Arc::new(Mutex::new(Some(Zeroizing::new(password.to_owned()))));
-        let answering = tokio::spawn(answer(listener, Arc::clone(&password)));
-        lusid_cmd::sudo_s_helper_asks_the_run_at(Some(place.clone()));
+        let answering = tokio::spawn(answer(os, listener, Arc::clone(&password)));
+        lusid_cmd::sudo_s_helper_asks_the_run_at(Some(place.name.clone()));
         Ok(Self {
             password,
             place,
@@ -347,7 +420,7 @@ impl HeldPassword {
     /// Where a helper asks, as [`ASKPASS_OF_THE_RUN`] is followed by.
     #[cfg(test)]
     fn place(&self) -> &str {
-        &self.place
+        &self.place.name
     }
 }
 
@@ -361,23 +434,177 @@ impl Drop for HeldPassword {
             .unwrap_or_else(PoisonError::into_inner)
             .take();
         self.answering.abort();
-        debug!(place = %self.place, "the run holds the sudo password no longer");
+        debug!(place = %self.place.name, "the run holds the sudo password no longer");
     }
 }
 
-fn listen_at(place: &str) -> std::io::Result<UnixListener> {
-    let listener = StdUnixListener::bind_addr(&nameless(place)?)?;
-    listener.set_nonblocking(true)?;
-    UnixListener::from_std(listener)
+/// Where a helper asks a run, and what of it is on disk. Dropping it
+/// removes that.
+struct Place {
+    /// What the run's mark names to the helper ([`address_on`]).
+    name: String,
+
+    /// The directory made for a socket that is a file, which holds that
+    /// socket and nothing else: its path, and the directory held open
+    /// since it was made and checked.
+    dir: Option<(PathBuf, std::fs::File)>,
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        let Some((path, held)) = &self.dir else {
+            return;
+        };
+        // Through the directory this run made, so that nothing is taken
+        // out of another that stands at its path by now. The socket may
+        // not be there: a bind that failed made none.
+        let _ = unlinkat(held, SOCKET, UnlinkatFlags::NoRemoveDir);
+        // By the path, which removes a directory with nothing in it and
+        // no file or link.
+        if let Err(error) = std::fs::remove_dir(path) {
+            debug!(dir = %path.display(), %error, "the directory of the socket sudo's helper asks at was not removed");
+        }
+    }
+}
+
+/// The name of the socket in the directory made for it. One letter: the
+/// socket's whole path has 104 bytes at most on macOS (`unix(4)`).
+const SOCKET: &str = "s";
+
+/// The socket a run answers the helpers of its `sudo`s at.
+struct Listening {
+    listener: UnixListener,
+    place: Place,
+}
+
+impl Listening {
+    /// Make the socket of a run, as a worker built for `os` does. `random`
+    /// is 32 letters the system's randomness gave, and `temp` is the
+    /// directory for temporary files, which macOS's case alone reads.
+    ///
+    /// - **Linux**: a socket with a name and no file (`unix(7)`,
+    ///   "abstract"), which goes when the worker's process does. Any user
+    ///   can connect to it, and a peer of another user is given nothing.
+    /// - **macOS**, which has no such socket: a socket that is a file, in
+    ///   a directory made for it under `temp` with mode `0700`, so only
+    ///   the run's user, and root, can reach the socket at all. The
+    ///   directory is made by one `mkdir`, which refuses a name that is
+    ///   taken, and is held open from then on. Both are removed as the
+    ///   hold ends, the socket through the held directory. A worker that
+    ///   is killed leaves them: they hold no password, and nothing answers
+    ///   there.
+    ///
+    ///   The bind goes by the path. So that guard rests on `temp`: the
+    ///   user's own, as macOS's is, or one where a user renames only what
+    ///   is theirs, as `/tmp` is. Elsewhere another user can put a socket
+    ///   of their own at the path, and a helper then asks them. They are
+    ///   given no password all the same: a helper writes nothing to the
+    ///   socket. What they write reaches `sudo` as a password it refuses,
+    ///   and that step fails.
+    fn on(os: OsKind, temp: &Path, random: &str) -> std::io::Result<Self> {
+        let (listener, place) = match os {
+            OsKind::Linux => {
+                let name = format!("lusid-apply-{}-{random}", std::process::id());
+                let listener = StdUnixListener::bind_addr(&nameless(&name)?)?;
+                (listener, Place { name, dir: None })
+            }
+            OsKind::Macos => in_a_directory_of_its_own(temp, random)?,
+        };
+        listener.set_nonblocking(true)?;
+        Ok(Self {
+            listener: UnixListener::from_std(listener)?,
+            place,
+        })
+    }
+}
+
+/// macOS's case of [`Listening::on`]. An error names the path it is of.
+fn in_a_directory_of_its_own(
+    temp: &Path,
+    random: &str,
+) -> std::io::Result<(StdUnixListener, Place)> {
+    let named = |path: &Path| {
+        let path = path.display().to_string();
+        move |error: std::io::Error| std::io::Error::new(error.kind(), format!("{path}: {error}"))
+    };
+    // Half of the letters: the path has to fit a socket's address.
+    let dir = temp.join(format!("lusid-{}", &random[..random.len() / 2]));
+    let socket = dir.join(SOCKET);
+    let Some(name) = socket.to_str().map(str::to_owned) else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!(
+                "{}: the path is not UTF-8, and the helper is told it in `sudo`'s environment",
+                socket.display()
+            ),
+        ));
+    };
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&dir)
+        .map_err(named(&dir))?;
+    // Held from here on, and checked as it was opened: the directory this
+    // run made, and no link or directory put at its path since.
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC).bits())
+        .open(&dir)
+        .inspect_err(|_| {
+            let _ = std::fs::remove_dir(&dir);
+        })
+        .map_err(named(&dir))?;
+    let bound = bind_in(&held, &dir, &socket);
+    // Made whether or not the bind went well: its drop removes the
+    // directory, and the socket where one was made.
+    let place = Place {
+        name,
+        dir: Some((dir, held)),
+    };
+    Ok((bound?, place))
+}
+
+/// Bind the socket at `socket`, in the directory `dir` that `held` is
+/// the open of, once `held` is seen to be a directory of this user's
+/// alone. The socket is then held to be in `held`.
+fn bind_in(held: &std::fs::File, dir: &Path, socket: &Path) -> std::io::Result<StdUnixListener> {
+    let found = held.metadata().map_err(|error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", dir.display()))
+    })?;
+    let uid = nix::unistd::geteuid().as_raw();
+    if !found.is_dir() || found.uid() != uid || found.mode() & 0o7777 != 0o700 {
+        return Err(std::io::Error::other(format!(
+            "{}: what the run made for its socket is no directory of this user's (uid {uid}) with mode 700: its owner is uid {} and its mode is {:o}",
+            dir.display(),
+            found.uid(),
+            found.mode() & 0o7777
+        )));
+    }
+    let listener = StdUnixListener::bind(socket).map_err(|error| {
+        std::io::Error::new(error.kind(), format!("{}: {error}", socket.display()))
+    })?;
+    // The socket is in the directory the run holds, or another directory
+    // stands at the path by now.
+    if let Err(error) = fstatat(held, SOCKET, AtFlags::AT_SYMLINK_NOFOLLOW) {
+        return Err(std::io::Error::other(format!(
+            "{}: the socket is not in the directory this run made for it, so another stands at that path now: {error}",
+            socket.display()
+        )));
+    }
+    Ok(listener)
 }
 
 /// How long the run waits before it takes the next helper, after the
 /// system refused it one.
-const ACCEPT_AGAIN: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
 /// Answer each helper that connects to `listener` for as long as
-/// `password` holds one, as [`HeldPassword`] says.
-async fn answer(listener: UnixListener, password: Arc<Mutex<Option<Zeroizing<String>>>>) {
+/// `password` holds one, as [`HeldPassword`] says. `os` is the system the
+/// worker was built for, which says how a peer is known.
+async fn answer(
+    os: OsKind,
+    listener: UnixListener,
+    password: Arc<Mutex<Option<Zeroizing<String>>>>,
+) {
     let mut answered = HashSet::new();
     loop {
         let mut helper = match listener.accept().await {
@@ -390,15 +617,16 @@ async fn answer(listener: UnixListener, password: Arc<Mutex<Option<Zeroizing<Str
                 continue;
             }
         };
-        let Some(sudo) = sudo_of(&helper) else {
+        let Some(sudo) = sudo_of(os, &helper).await else {
             debug!(
                 "a peer that is no helper of this user's sudo asked for the password: given nothing"
             );
             continue;
         };
+        let pid = sudo.pid;
         if !answered.insert(sudo) {
             warn!(
-                sudo = sudo.pid,
+                sudo = pid,
                 "sudo asks again for the password the run holds, so it did not take it: given nothing"
             );
             continue;
@@ -412,7 +640,7 @@ async fn answer(listener: UnixListener, password: Arc<Mutex<Option<Zeroizing<Str
             line
         };
         info!(
-            sudo = sudo.pid,
+            sudo = pid,
             "sudo asks for a password after the run's start: given the one the run holds"
         );
         let _ = helper.write_all(&line).await;
@@ -420,37 +648,63 @@ async fn answer(listener: UnixListener, password: Arc<Mutex<Option<Zeroizing<Str
     }
 }
 
-/// A `sudo` that runs a helper: its process id, and when it started in
-/// the system's clock ticks, which tells it from a later process of the
-/// same id. `None` where the system does not show another user's
-/// process, as under `hidepid`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// A `sudo` that runs a helper: its process id, and when it started as
+/// the system writes it, which tells it from a later process of the same
+/// id. `None` where the system does not show another user's process, as
+/// under Linux's `hidepid`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct Sudo {
     pid: i32,
-    started: Option<u64>,
+    started: Option<String>,
 }
 
 /// The `sudo` whose helper `helper` is: the parent of the process at the
 /// other end. `None` for a peer of another user, and where the system
-/// does not say who the peer is.
-fn sudo_of(helper: &UnixStream) -> Option<Sudo> {
+/// does not say who the peer is. `os` says how the system is asked
+/// ([`process_on`]).
+async fn sudo_of(os: OsKind, helper: &UnixStream) -> Option<Sudo> {
     let peer = helper.peer_cred().ok()?;
     if peer.uid() != nix::unistd::Uid::effective().as_raw() {
         return None;
     }
-    let pid = stat_field(&stat_of(peer.pid()?)?, PPID)?.parse().ok()?;
-    let started = stat_of(pid).and_then(|stat| stat_field(&stat, STARTTIME)?.parse().ok());
+    let pid = process_on(os, peer.pid()?).await?.parent;
+    let started = process_on(os, pid).await.map(|sudo| sudo.started);
     Some(Sudo { pid, started })
 }
 
-fn stat_of(pid: i32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+/// What the system says of a process that tells whose helper it is: its
+/// parent, and when it started. The start is text that is the same at
+/// each read of one process, and is compared and never read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Process {
+    parent: i32,
+    started: String,
+}
+
+/// The process `pid`, as a worker built for `os` asks the system:
+/// `/proc/<pid>/stat` on Linux, and `ps` on macOS, which has no `/proc`.
+/// `None` where the system shows no such process.
+async fn process_on(os: OsKind, pid: i32) -> Option<Process> {
+    match os {
+        OsKind::Linux => read_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?),
+        OsKind::Macos => by_ps(pid).await,
+    }
 }
 
 /// The fields of `/proc/<pid>/stat` read here, numbered as
-/// `proc_pid_stat(5)` numbers them.
+/// `proc_pid_stat(5)` numbers them. The start is in the system's clock
+/// ticks since it booted.
 const PPID: usize = 4;
 const STARTTIME: usize = 22;
+
+/// Linux's case of [`process_on`], from the text of a process's `stat`.
+fn read_stat(stat: &str) -> Option<Process> {
+    let started: u64 = stat_field(stat, STARTTIME)?.parse().ok()?;
+    Some(Process {
+        parent: stat_field(stat, PPID)?.parse().ok()?,
+        started: started.to_string(),
+    })
+}
 
 /// Field `number` of a process's `stat`, for a field after the second:
 /// the second is the program's name in brackets, which may hold a space
@@ -460,6 +714,56 @@ fn stat_field(stat: &str, number: usize) -> Option<&str> {
     after_name
         .split_ascii_whitespace()
         .nth(number.checked_sub(3)?)
+}
+
+/// The system's `ps`, by its whole path, so that no `PATH` picks it.
+const PS: &str = "/bin/ps";
+
+/// How long `ps` may take to say one process. It reads the one and ends,
+/// so only a `ps` that hangs meets this. Its peer is given nothing, the
+/// helpers that asked meanwhile have waited behind it, and the `ps` is
+/// left to end by itself.
+const PS_LIMIT: Duration = Duration::from_secs(10);
+
+/// macOS's case of [`process_on`]: `ps -o ppid= -o lstart= -p <pid>`,
+/// which prints the parent's id and the instant the process started, to
+/// the second, with no header (`ps(1)`: `-o`, `-p`, and the keywords
+/// `ppid` and `lstart`). It shows a process of any user, so `sudo`'s own
+/// too. The locale and the time zone are fixed, so one process reads the
+/// same each time.
+///
+/// A `ps` that says nothing of the process is logged with why: its peer
+/// is given no password, and the step under that `sudo` fails.
+async fn by_ps(pid: i32) -> Option<Process> {
+    let mut ps = Command::new(PS);
+    ps.args(["-o", "ppid=", "-o", "lstart=", "-p"])
+        .arg(pid.to_string())
+        .env("LC_ALL", "C")
+        .env("TZ", "UTC");
+    let why = match tokio::time::timeout(PS_LIMIT, ps.run()).await {
+        Ok(Ok(said)) => match read_ps(&String::from_utf8_lossy(&said)) {
+            Some(process) => return Some(process),
+            None => "what it printed is no parent's id and a start".to_owned(),
+        },
+        Ok(Err(error)) => error.to_string(),
+        Err(_) => format!("it did not end within {} seconds", PS_LIMIT.as_secs()),
+    };
+    warn!(pid, %why, "`{PS}` did not say the parent and the start of a process, so the run cannot tell whose helper asks");
+    None
+}
+
+/// What `ps` printed of one process: its parent's id, then when it
+/// started. More than one line is no one process.
+fn read_ps(said: &str) -> Option<Process> {
+    let (parent, started) = said.trim().split_once(char::is_whitespace)?;
+    let started = started.trim_start();
+    if started.is_empty() || started.contains('\n') {
+        return None;
+    }
+    Some(Process {
+        parent: parent.parse().ok()?,
+        started: started.to_owned(),
+    })
 }
 
 /// What a run that authenticates reads next of its `sudo`.
@@ -626,18 +930,29 @@ impl Authenticating {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::FileTypeExt;
+
     use super::*;
 
+    fn own_binary() -> PathBuf {
+        std::fs::canonicalize(std::env::current_exe().expect("this program's path"))
+            .expect("this program is there")
+    }
+
+    // Rests on `/proc`, which Linux alone has.
+    #[cfg(target_os = "linux")]
     #[test]
-    fn the_helper_is_the_link_to_the_running_worker_s_binary_and_one_that_is_not_there_is_refused_by_its_path()
+    fn the_helper_of_a_worker_for_linux_is_the_link_to_the_running_worker_s_binary_and_one_that_is_not_there_is_refused_by_its_path()
      {
-        let own = helper(std::process::id());
+        let own = helper_on(OsKind::Linux).expect("this process is running");
+        assert_eq!(
+            own,
+            PathBuf::from(format!("/proc/{}/exe", std::process::id()))
+        );
         assert_eq!(
             std::fs::canonicalize(&own).expect("the link is there"),
-            std::fs::canonicalize(std::env::current_exe().expect("this program's path"))
-                .expect("this program is there")
+            own_binary()
         );
-        reach(&own).expect("this process is running");
 
         let error = reach(Path::new("/lusid-test-no-such-dir/exe")).expect_err("nothing is there");
         assert!(
@@ -646,19 +961,30 @@ mod tests {
         );
     }
 
-    /// Ask the run at `place` as a helper does: what it would print for
-    /// `sudo`, and its exit code.
-    async fn asked_at(place: &str) -> (String, i32) {
+    #[test]
+    fn the_helper_of_a_worker_for_macos_is_the_whole_path_the_worker_was_started_from() {
+        let own = helper_on(OsKind::Macos).expect("this program was started from a path");
+        assert!(own.is_absolute(), "{}", own.display());
+        assert!(!own.starts_with("/proc"), "{}", own.display());
+        assert_eq!(
+            std::fs::canonicalize(&own).expect("this program is there"),
+            own_binary()
+        );
+    }
+
+    /// Ask the run at `place` as a helper of a worker built for `os` does:
+    /// what it would print for `sudo`, and its exit code.
+    async fn asked_at(os: OsKind, place: &str) -> (String, i32) {
         let place = place.to_owned();
         let asked = tokio::task::spawn_blocking(move || {
             let mut printed = Vec::new();
-            let code = match ask_the_run(&place) {
+            let code = match ask_the_run(os, &place) {
                 Ok(run) => hand_over(run, &mut printed),
                 Err(_) => 1,
             };
             (String::from_utf8(printed).expect("UTF-8"), code)
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), asked)
+        tokio::time::timeout(Duration::from_secs(30), asked)
             .await
             .expect("the run answers or closes at once")
             .expect("the helper's part ran")
@@ -668,13 +994,19 @@ mod tests {
 
     /// Every helper here is this test's own process, so each is a helper
     /// of one `sudo`: this process's parent.
-    #[tokio::test]
-    async fn the_password_a_run_holds_is_given_once_to_each_sudo_and_to_none_once_the_hold_is_dropped_which_takes_it_out_through_its_zeroizing_type()
-     {
-        let held = HeldPassword::hold("hunter2").expect("hold it");
-        assert_eq!(asked_at(held.place()).await, ("hunter2\n".to_owned(), 0));
+    async fn the_password_is_given_once_to_each_sudo_and_to_none_once_the_hold_is_dropped(
+        os: OsKind,
+    ) {
+        let temp = tempfile::tempdir().expect("a scratch directory");
+        let hold = |password: &str| HeldPassword::hold_on(os, temp.path(), password);
+
+        let held = hold("hunter2").expect("hold it");
+        assert_eq!(
+            asked_at(os, held.place()).await,
+            ("hunter2\n".to_owned(), 0)
+        );
         // The same `sudo` asks again: it did not take the password.
-        assert_eq!(asked_at(held.place()).await, (String::new(), 1));
+        assert_eq!(asked_at(os, held.place()).await, (String::new(), 1));
 
         // The hold's end takes the password out of what the answering
         // task shares, and it is zeroed as that drops it.
@@ -683,19 +1015,141 @@ mod tests {
         let place = held.place().to_owned();
         drop(held);
         assert!(password.lock().unwrap().is_none());
-        assert_eq!(asked_at(&place).await, (String::new(), 1));
+        assert_eq!(asked_at(os, &place).await, (String::new(), 1));
 
         // A second hold answers that `sudo` anew, at a place of its own.
-        let held = HeldPassword::hold("hunter3").expect("hold it");
+        let held = hold("hunter3").expect("hold it");
         assert_ne!(held.place(), place);
-        assert_eq!(asked_at(held.place()).await, ("hunter3\n".to_owned(), 0));
+        assert_eq!(
+            asked_at(os, held.place()).await,
+            ("hunter3\n".to_owned(), 0)
+        );
 
         // A hold that ended before any `sudo` asked gives that `sudo`
         // nothing either: nothing is there to reach.
-        let held = HeldPassword::hold("hunter4").expect("hold it");
+        let held = hold("hunter4").expect("hold it");
         let place = held.place().to_owned();
         drop(held);
-        assert_eq!(asked_at(&place).await, (String::new(), 1));
+        assert_eq!(asked_at(os, &place).await, (String::new(), 1));
+    }
+
+    // Rests on a socket with no file and on `/proc`, which Linux alone has.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_password_a_run_for_linux_holds_is_given_once_to_each_sudo_at_a_socket_with_no_file_and_to_none_once_the_hold_is_dropped_which_takes_it_out_through_its_zeroizing_type()
+     {
+        the_password_is_given_once_to_each_sudo_and_to_none_once_the_hold_is_dropped(OsKind::Linux)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn the_password_a_run_for_macos_holds_is_given_once_to_each_sudo_at_a_socket_in_a_directory_and_to_none_once_the_hold_is_dropped_which_takes_it_out_through_its_zeroizing_type()
+     {
+        the_password_is_given_once_to_each_sudo_and_to_none_once_the_hold_is_dropped(OsKind::Macos)
+            .await;
+    }
+
+    fn entries(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .expect("list it")
+            .map(|entry| entry.expect("an entry").path())
+            .collect()
+    }
+
+    /// What a test that runs as one user can read of who reaches the
+    /// socket: it lies in a directory of this user's that no other user
+    /// can enter.
+    #[tokio::test]
+    async fn the_socket_of_a_run_for_macos_is_in_a_directory_only_the_run_s_user_can_enter_and_nothing_of_it_is_left_once_the_hold_is_dropped()
+     {
+        let temp = tempfile::tempdir().expect("a scratch directory");
+        let held = HeldPassword::hold_on(OsKind::Macos, temp.path(), "hunter2").expect("hold it");
+
+        let socket = PathBuf::from(held.place());
+        let dir = socket.parent().expect("the socket is in a directory");
+        assert_eq!(entries(temp.path()), [dir.to_owned()]);
+        assert_eq!(entries(dir), std::slice::from_ref(&socket));
+        let made = std::fs::symlink_metadata(dir).expect("the directory is there");
+        assert!(made.file_type().is_dir());
+        assert_eq!(made.mode() & 0o7777, 0o700);
+        assert_eq!(made.uid(), nix::unistd::geteuid().as_raw());
+        assert!(
+            std::fs::symlink_metadata(&socket)
+                .expect("the socket is there")
+                .file_type()
+                .is_socket()
+        );
+        // Nothing of the password is in the place's name.
+        assert!(!held.place().contains("hunter2"));
+
+        drop(held);
+        assert_eq!(entries(temp.path()), Vec::<PathBuf>::new());
+    }
+
+    /// The hold's end takes its socket out of the directory the run made,
+    /// and nothing out of one put at that path since.
+    #[tokio::test]
+    async fn a_run_for_macos_whose_socket_s_directory_is_swapped_removes_its_own_socket_and_leaves_what_stands_at_the_path()
+     {
+        let temp = tempfile::tempdir().expect("a scratch directory");
+        let held = HeldPassword::hold_on(OsKind::Macos, temp.path(), "hunter2").expect("hold it");
+        let socket = PathBuf::from(held.place());
+        let dir = socket.parent().expect("the socket is in a directory");
+        let moved = temp.path().join("moved");
+        std::fs::rename(dir, &moved).expect("move it away");
+        std::fs::create_dir(dir).expect("put another there");
+        std::fs::write(&socket, "theirs").expect("and a file under the socket's name");
+
+        drop(held);
+        assert_eq!(std::fs::read(&socket).expect("left as it was"), b"theirs");
+        assert_eq!(entries(&moved), Vec::<PathBuf>::new());
+    }
+
+    #[tokio::test]
+    async fn a_run_for_macos_whose_socket_s_path_is_too_long_or_taken_holds_no_password_names_the_path_and_leaves_nothing()
+     {
+        // Longer than a socket's address holds on either system.
+        let temp = tempfile::tempdir().expect("a scratch directory");
+        let long = temp.path().join("x".repeat(120));
+        std::fs::create_dir(&long).expect("make it");
+        let Err(error) = HeldPassword::hold_on(OsKind::Macos, &long, "hunter2") else {
+            panic!("a socket was made at a path no address holds");
+        };
+        assert!(matches!(error, HoldError::NoPlace(_)), "{error}");
+        assert!(error.to_string().contains(&"x".repeat(120)), "{error}");
+        assert_eq!(entries(&long), Vec::<PathBuf>::new());
+
+        // A directory's name that is taken is refused, and what was there
+        // is left: the directory is made, never taken as found.
+        let random = "0123456789abcdef0123456789abcdef";
+        let taken = temp.path().join("lusid-0123456789abcdef");
+        std::fs::create_dir(&taken).expect("make it");
+        let Err(error) = Listening::on(OsKind::Macos, temp.path(), random) else {
+            panic!("a directory that was there was taken for the socket's");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists, "{error}");
+        assert!(
+            error.to_string().contains("lusid-0123456789abcdef"),
+            "{error}"
+        );
+        assert!(taken.is_dir());
+    }
+
+    #[test]
+    fn the_address_a_helper_asks_at_is_a_name_with_no_file_for_linux_and_the_socket_s_path_for_macos()
+     {
+        let at = address_on(OsKind::Macos, "/tmp/lusid-0123/s").expect("a path");
+        assert_eq!(at.as_pathname(), Some(Path::new("/tmp/lusid-0123/s")));
+
+        // Rests on a socket with no file, which Linux alone has.
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::linux::net::SocketAddrExt;
+
+            let at = address_on(OsKind::Linux, "lusid-apply-1-00").expect("a name");
+            assert_eq!(at.as_abstract_name(), Some(b"lusid-apply-1-00".as_slice()));
+            assert_eq!(at.as_pathname(), None);
+        }
     }
 
     #[test]
@@ -716,11 +1170,69 @@ mod tests {
         assert_eq!(stat_field(stat, STARTTIME), Some("987654"));
         assert_eq!(stat_field(stat, 2), None);
         assert_eq!(stat_field("no brackets", PPID), None);
-        // This process's own, as the system gives it.
-        let own = stat_of(std::process::id() as i32).expect("this process runs");
         assert_eq!(
-            stat_field(&own, PPID),
-            Some(std::os::unix::process::parent_id().to_string().as_str())
+            read_stat(stat),
+            Some(Process {
+                parent: 17,
+                started: "987654".to_owned()
+            })
         );
+        assert_eq!(read_stat("4242 (a) S 17"), None);
+    }
+
+    #[test]
+    fn what_ps_prints_of_one_process_is_its_parent_and_its_start_and_anything_else_is_no_process() {
+        assert_eq!(
+            read_ps("  501 Fri Dec 11 23:38:40 2026\n"),
+            Some(Process {
+                parent: 501,
+                started: "Fri Dec 11 23:38:40 2026".to_owned()
+            })
+        );
+        // No such process: `ps` prints nothing.
+        assert_eq!(read_ps(""), None);
+        assert_eq!(read_ps("\n"), None);
+        assert_eq!(read_ps("501\n"), None);
+        assert_eq!(read_ps("PPID STARTED\n"), None);
+        assert_eq!(
+            read_ps("1 Fri Dec 11 23:38:40 2026\n2 Fri Dec 11 23:38:41 2026\n"),
+            None
+        );
+    }
+
+    fn own_pid() -> i32 {
+        std::process::id() as i32
+    }
+
+    fn own_parent() -> i32 {
+        std::os::unix::process::parent_id() as i32
+    }
+
+    /// The largest process id Linux gives is under this (`proc(5)`,
+    /// `pid_max`), and macOS's are smaller still.
+    const NO_PROCESS: i32 = i32::MAX;
+
+    // Rests on `/proc`, which Linux alone has.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_worker_for_linux_reads_a_process_s_parent_and_its_start_from_proc_the_same_each_time_and_nothing_of_a_process_that_is_not_there()
+     {
+        let own = process_on(OsKind::Linux, own_pid())
+            .await
+            .expect("this process runs");
+        assert_eq!(own.parent, own_parent());
+        assert_eq!(process_on(OsKind::Linux, own_pid()).await, Some(own));
+        assert_eq!(process_on(OsKind::Linux, NO_PROCESS).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_worker_for_macos_reads_a_process_s_parent_and_its_start_from_ps_the_same_each_time_and_nothing_of_a_process_that_is_not_there()
+     {
+        let own = process_on(OsKind::Macos, own_pid())
+            .await
+            .expect("this process runs");
+        assert_eq!(own.parent, own_parent());
+        assert_eq!(process_on(OsKind::Macos, own_pid()).await, Some(own));
+        assert_eq!(process_on(OsKind::Macos, NO_PROCESS).await, None);
     }
 }

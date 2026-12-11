@@ -68,7 +68,8 @@ fn has_a_terminal() -> bool {
 /// The flag is `O_NONBLOCK`, which is set on the open file and so for every
 /// process that holds it (Linux man-pages 6.9.1, `fcntl(2)`, "File status
 /// flags"). A pipe's two ends are two open files, so the reader's own end
-/// is not changed. A write of at most `PIPE_BUF` bytes, 4096, to such a
+/// is not changed. A write of at most `PIPE_BUF` bytes, 4096 on Linux and
+/// 512 on macOS, to such a
 /// pipe is whole or fails, and a longer one may be written in part
 /// (`pipe(7)`, "PIPE_BUF"): a line of the log longer than that may be cut.
 /// On a socket a write that does not wait may be cut at any length

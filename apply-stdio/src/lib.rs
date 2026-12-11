@@ -1199,8 +1199,9 @@ impl CancelRun {
 }
 
 /// The most bytes a line back to the worker holds, its newline among them:
-/// an answer, a cancel or a password's line. A write of no more
-/// reaches the run's road whole (`PIPE_BUF`, pipe(7)), and the worker reads
+/// an answer, a cancel or a password's line. On Linux a write of no more
+/// reaches the run's road whole (`PIPE_BUF`, pipe(7)). On macOS that holds
+/// for 512 bytes, which is every answer and every cancel. The worker reads
 /// a longer line as no answer, by either door.
 pub const LINE_MAX: usize = 4096;
 
