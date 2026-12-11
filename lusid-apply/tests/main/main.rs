@@ -12,6 +12,7 @@ mod flatpak;
 mod git;
 mod harness;
 mod held;
+mod list;
 mod offline;
 mod others;
 mod output;

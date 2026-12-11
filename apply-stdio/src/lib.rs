@@ -110,6 +110,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use thiserror::Error;
 
 mod change_set;
+mod off_the_list;
 mod reader;
 mod runs;
 mod started;
@@ -119,6 +120,7 @@ pub use change_set::{
     Answer, AtomAnswer, AtomDiff, ChangeSet, ChangeSetDiff, ChangeSetError, Differs, FiredHandler,
     HandlerDiff, RemovalDiff, RemovedChange, written_alike,
 };
+pub use off_the_list::{ListCheck, OffTheList};
 pub use reader::{StreamError, StreamReader};
 pub use runs::{Ended, ListedRun, Runs};
 pub use started::{NoLaterName, RunKind, RunName, RunNameError, RunStart, RunStartError};
@@ -222,7 +224,10 @@ pub use unapproved::{Difference, Unapproved};
 /// From 64 on a preview that writes its machine's lock sends
 /// `LockWritten`, the lock it read off the machine, and sends no change
 /// set.
-pub const STREAM_VERSION: u32 = 64;
+///
+/// From 65 on a run on a machine that holds a list may end as failed with
+/// the kind `OffTheList`, for which the worker exits 5.
+pub const STREAM_VERSION: u32 = 65;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -812,8 +817,9 @@ impl RunEnding {
     /// `4` for one that needs approval, and for a failed run the code of
     /// its error's kind: `1` where the plan or what it targets is wrong,
     /// `2` where the environment is, a selection names nothing, or an
-    /// apply is in flight, and `3` where the run's change set was not
-    /// applied in full.
+    /// apply is in flight, `3` where the run's change set was not
+    /// applied in full, and `5` where the machine's list does not allow
+    /// the run.
     ///
     /// This is the one table of a run's code: the worker reads its own
     /// exit code off the ending it made for the final event, here. An
@@ -840,6 +846,8 @@ impl RunEnding {
                 | RunErrorKind::ApplyInFlight { .. } => 2,
 
                 RunErrorKind::ChangeSet | RunErrorKind::NotAsApproved { .. } => 3,
+
+                RunErrorKind::OffTheList { .. } => 5,
             },
         }
     }
@@ -994,6 +1002,20 @@ pub enum RunErrorKind {
     /// record. The machine is busy and not broken: a caller waits for
     /// `run` to end, or follows it.
     ApplyInFlight { run: RunName },
+
+    /// The machine holds a list of the kinds of change it takes, and the
+    /// run holds what the list does not allow: `off`, each such thing,
+    /// never empty and never cut. `check` is which check refused the
+    /// run, and so what the run had done by then. The mend is the
+    /// description or the list, and never a fresh preview.
+    ///
+    /// A preview of a listed machine ends so too, after it sent its
+    /// change set. One that covers a `command` atom ends so before any
+    /// probe, with no change set.
+    OffTheList {
+        check: ListCheck,
+        off: Vec<OffTheList>,
+    },
 }
 
 /// One item of a [`RunErrorKind::KeyConflict`]: its path, and the plan

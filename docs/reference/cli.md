@@ -737,7 +737,7 @@ Under [`--json`](#--json) stdout is the worker's stream, and the change set is t
 - `handlers` holds one entry for each plan item whose handlers would fire: its `item`, the `atoms` whose change fires it, and its `operations`. A handler [left owed](#canceling-a-run) has `owed` too, the run that left it, and fires whether or not an atom changes: where none does, its `atoms` are those of its item the preview covers.
 - An answer's `left_offline` and a handler's `left_offline` say what an apply would leave on a machine that is [not booted](./resources.md#offline): `null` and `[]` on a machine that is. [`lusid-apply-stdio`](../../apply-stdio/README.md#the-change-set) has both.
 - The final event of a preview that succeeded says `had_changes` is `false`, since the run changed nothing. What would change is in the change set alone.
-- A preview that fails sends no change set, unless what failed is [an atom's probe](#a-probe-that-fails): its change set then marks each. A removal's probe that fails ends a preview with none.
+- A preview that fails sends no change set, unless what failed is [an atom's probe](#a-probe-that-fails): its change set then marks each. A removal's probe that fails ends a preview with none. A preview of [a listed machine](#a-listed-machine) that holds a change off the list sends its change set and then fails.
 - [`apply-stdio`](../../apply-stdio/README.md) says what the digest is computed over.
 
 A preview that succeeded exits `0` whether or not it found a change: the change set says which. A preview that went on past a failed probe exits `1`. A preview that fails any other way exits as an apply that fails the same way does, see [Exit codes](#exit-codes).
@@ -955,6 +955,25 @@ run needs approval at epoch 4: command:check would change, which the preview cou
 - [`runs <machine> <run>`](#runs-machine) follows a run. Its plain log and its `--json` answer none of the run's asks, and [its TUI](#a-run-on-a-terminal) answers them as the run's own does.
 - An epoch that holds such a change beside an atom that is not as approved stops as [not as approved](#--change-set-file), and asks nothing.
 - A run [inside a root](#--root-dir) asks nothing here: it applies the change, says that no approval covered it, and goes on.
+
+### A listed machine
+
+A machine that holds a [list](./list.md) at `/etc/lusid/list.toml` takes only the kinds of change the list holds. A run that holds one change off the list is refused whole, before its first operation and before any ask about a change:
+
+```
+run failed (off-the-list): this machine holds a list of the kinds of change it takes, /etc/lusid/list.toml, and the run holds 1 thing(s) the list does not allow:
+  - file:/etc/motd would be added
+The whole run is refused: nothing was removed and no operation was run. A fresh preview mends nothing: change the description so that it holds none of these, or the machine's list, which no run of lusid's changes.
+```
+
+- lusid exits `5`. Each thing off the list is named, however many.
+- `--yes` and `--change-set` are held to the list as any apply is. No flag of lusid's and no key of `lusid.toml` names another list, and none but `--root` keeps the machine's unread.
+- A preview of such a machine shows its change set, then ends the same way. On a terminal, `apply` shows that preview and starts no apply.
+- An apply with no change set probes every atom it covers before it asks about the first epoch, so it probes each atom twice.
+- An apply holds each epoch to the list again as it finds it. One found with a change off the list ends the run before that epoch's first operation, and the epochs before it stay applied.
+- A handler that would fire, an item that cannot be probed until an earlier one is applied, a `command` item, and a change at the list's own file or a directory above it each refuse the run, whatever the list holds.
+- A run [into a root](#--root-dir) reads no list.
+- Under [`--json`](#--json) the final event's error has the kind `OffTheList`, with which check refused the run under `check` and each thing under `off`: see [The refusal](./list.md#the-refusal).
 
 ## `secrets <subcommand>`
 
@@ -1254,7 +1273,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
 - `ended` is `null` for a run that has not ended. Else its `at` is when the run ended, and its `how` is `succeeded`, `failed`, `aborted` or `needs-approval`.
   - A run that succeeded has `had_changes`: whether it changed anything, which is `false` for every preview and parse.
   - A run that failed has the `kind` of its error, in the word the plain log gives it, as `plan`, `probe`, `probes`, `operation` or `not-as-approved`.
-  - A run that was aborted, needs approval or is not as approved has the `epoch` it stopped at, counted from `1`, as the plain log's last line counts one.
+  - A run that was aborted, needs approval, is not as approved or was found off [the machine's list](#a-listed-machine) at an epoch has the `epoch` it stopped at, counted from `1`, as the plain log's last line counts one.
   - A run that was aborted has `stood`, where it stood: `before its probes`, `at its ask` or `before its operation 1.0` of its epoch, with the operation named as an entry of `run_events` names one, or, for a run stopped before its first epoch, whose `epoch` is then `1`, `before its probes, at the ask for the sudo password` or `before its probes, in the removals of what the description stopped naming`.
   - A run that was aborted has `by` too, what stopped it, in a word to branch on:
     - `no`: a front end said no to its ask.
@@ -2021,17 +2040,19 @@ For a program that reads it:
 | `3` | The change set of an apply's `--change-set` was not applied in full. The worker refused it before any probe, as it does one of another plan and one that holds [a failed probe](#a-probe-that-fails), or the run stopped before the first operation of an epoch that is not as the change set holds it, as when the machine or the plan has changed since the preview. Epochs applied before it stay applied. Or what the run would [remove](#what-the-description-stopped-naming) is not what the change set holds: nothing was removed. lusid exits `3` itself, before any worker starts, over a file it read and can take no change set from. A fresh preview gives a change set that fits: see [Approving an apply](#approving-an-apply). |
 | `4` | The run needs approval: it asked, and nobody was there to answer, or nobody answered within the question's [ten minutes](#a-run-goes-on-without-lusid). An apply of a change set asks about a change the preview could not know, an apply under `--step` before each epoch, and an apply with no change set about what it would [remove](#what-the-description-stopped-naming), before its first epoch. A run with [a step that needs root](#a-step-that-needs-root) asks for the password `sudo` wants, as it starts, before anything is probed, and ends so once it has waited ten minutes for a person to give it. Nothing failed. Epochs applied before it stay applied, and no operation of that epoch has run. For a change the preview could not know, a fresh preview gives a change set that holds the change: see [A change the preview could not know](#a-change-the-preview-could-not-know). For an epoch of `--step`, apply again and answer. |
 | `130` | The run was aborted. At an ask, a per-epoch one, the one about a change the preview could not know or the one for the password `sudo` wants, the operator said no. Or the run was [canceled](#canceling-a-run), by [Ctrl-C](#a-run-goes-on-without-lusid) on the `apply` or the `preview` that started it, by `runs <machine> <run> --cancel`, by `x` in [the TUI of that command](#a-run-on-a-terminal), or by `SIGTERM` or `SIGINT` to its worker, and stopped before the next thing it would have started. The final event says which, and where the run stood. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. So it does where a [`preview --write-lock`](#--write-lock) got a no at its ask: nothing was started. |
+| `5` | The machine holds a [list](./list.md) of the kinds of change it takes, and the run holds what the list does not allow. The whole run was refused before its first operation, or an apply stopped before the first operation of an epoch it found with a change off the list: epochs applied before it stay applied. The message names each thing. A fresh preview mends nothing: change the description or the machine's list. See [A listed machine](#a-listed-machine). |
 | `6` | lusid left a run before the run had ended, by any way in but [the one into a root](#--root-dir): a signal ended lusid, which the first Ctrl-C of an `apply` or a `preview` [does not](#a-run-goes-on-without-lusid), the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with neither an exit status nor a signal of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |
 | `128 + n` | Signal `n` ended the worker, on this machine, in a dev VM or over SSH, e.g. `137` for `SIGKILL`. The worker of an apply or a preview takes `SIGTERM` and `SIGINT` as a cancel, and exits `130` with its final event written. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
-A front end that drives a preview and then an apply reads three of these to pick its next step:
+A front end that drives a preview and then an apply reads four of these to pick its next step:
 
 | Code | What it says | The next step |
 | --- | --- | --- |
 | `2` | Among its causes, one is the front end's own: a name of `--select` selects nothing. The final event then has the kind `Selection`, and nothing was probed. | Correct the name. Any other `2` is the environment's or the command line's, as the table above has it, and no name mends it. |
 | `3` | The change set was refused, or the run is not as approved. | Preview again, and apply that change set. |
 | `4` | The run needs approval for a change the preview could not know. | Preview again, show that change, and apply that change set. |
+| `5` | The machine's [list](./list.md) does not allow the run. | Stop: no preview and no answer mends it. A person changes the description or the list. |
 
 A dev or a remote worker runs over SSH, where lusid reads how the worker ended from what the server reports: an exit status, or the signal that ended it. The server names the signal and gives no number, so lusid exits `128 + n` with the number Linux gives that name on x86-64 and aarch64: `HUP` 1, `INT` 2, `QUIT` 3, `ILL` 4, `ABRT` 6, `FPE` 8, `KILL` 9, `USR1` 10, `SEGV` 11, `USR2` 12, `PIPE` 13, `ALRM` 14 and `TERM` 15. Any other name exits `1`, and lusid's error holds the name. Where something between the server and the worker, such as a shell, turned the signal into a status of its own, lusid exits with that status. A session that closes with neither says nothing of the worker, so lusid has left that run, and exits `6`: [`runs <machine> <run>`](#runs-machine) says how the run ended. A status above `255`, which no process exits with, exits `1`.
 
@@ -2042,7 +2063,7 @@ A dev or a remote worker runs over SSH, where lusid reads how the worker ended f
 | Code | When |
 | --- | --- |
 | `0` | The listing was printed. Or the run that was named succeeded. |
-| `1`, `2`, `3`, `4`, `130` | The run that was named ended so: failed, with the code of its error's kind in the table above, needing approval, or aborted, as one that `--cancel` stopped is. No worker's exit is read for it: the run's final event holds what the code is read from. |
+| `1`, `2`, `3`, `4`, `5`, `130` | The run that was named ended so: failed, with the code of its error's kind in the table above, needing approval, or aborted, as one that `--cancel` stopped is. No worker's exit is read for it: the run's final event holds what the code is read from. |
 | `1` | The run that was named did not end: its record holds no final event, and no worker holds it. Or the machine keeps no record of that run. Or `--cancel` named a run that is over. Or the record cannot be read as a stream of this lusid's version, as one another version wrote. |
 | `2` | The worker cannot read the records, as where the state directory cannot be found. Or the run's name is no run's name, or `--from` is given with no run or without `--json`, which lusid refuses as a command line it cannot read. Or `--from` names a line past the final event of a run that has ended. |
 | `6` | lusid stopped following the run that was named before it had shown how the run ended: a signal ended lusid, the program that read its `--json` or its plain log went away, the SSH session to the run's machine was lost, or the worker that read the record ended with no word of its own. Its line says which run, and holds the command that follows it. |

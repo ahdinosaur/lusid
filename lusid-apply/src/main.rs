@@ -42,8 +42,11 @@
 //!   or a preview that has a step under `sudo` ends so too where `sudo`
 //!   asks for a password and nobody gave it in the ten minutes the run
 //!   waits for a person to attach, before any probe.
-//! - `5` where `--show-run` or `--cancel-run` names a run this machine
-//!   keeps no record of.
+//! - `5` where the machine holds a list of the kinds of change it takes,
+//!   and the run holds what the list does not allow. A fresh preview
+//!   mends nothing: the description or the list is changed.
+//! - `5` too where `--show-run` or `--cancel-run` names a run this
+//!   machine keeps no record of: a mode that runs no plan.
 //! - `7` where `--cancel-run` names a run that is over.
 //! - `130` where a run was aborted: a front end said no to an ask, or the
 //!   run was canceled, by `--cancel-run` or by `SIGTERM` or `SIGINT` to
@@ -883,6 +886,11 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
 /// keeps no record of and `7` for a cancel of a run that is over, each of
 /// which a caller tells from a read that broke, and `2` for every other,
 /// as the environment's faults of a run have.
+///
+/// A run its machine's list refused ends with `5` too
+/// (`RunEnding::exit_code`). A caller tells the two apart by the mode it
+/// started the worker in: a worker that reads a record runs no plan, and
+/// exits `0` for a record it showed, however that run ended.
 fn read_exit_code(error: &ReadError) -> i32 {
     match error {
         ReadError::NoRecord { .. } => 5,

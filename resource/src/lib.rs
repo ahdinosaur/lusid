@@ -1447,6 +1447,30 @@ fn held_by_pacman(package: &str) -> [AtomKey; 2] {
     ]
 }
 
+/// Whether `found` is the type of a key: the id of a resource type an
+/// atom's key is written under. `secret` is none, since a secret's file
+/// is a `file`. A machine's list is read by it, so a new type joins it,
+/// and a test holds it to the [`catalog`].
+pub fn is_key_type(found: &str) -> bool {
+    [
+        Apt::ID,
+        AptRepo::ID,
+        Aur::ID,
+        File::ID,
+        Directory::ID,
+        Flatpak::ID,
+        FlatpakRemote::ID,
+        Pacman::ID,
+        Podman::ID,
+        Command::ID,
+        Git::ID,
+        Systemd::ID,
+        User::ID,
+        Group::ID,
+    ]
+    .contains(&found)
+}
+
 impl ResourceChange {
     /// The key of every thing the change removes: for the removal of a
     /// package, each package it names and each that goes with them
@@ -1983,6 +2007,22 @@ mod dispatch_tests {
     use crate::resources::file::FileResource;
     use lusid_operation::operations::file::FilePath;
     use rimu::SourceId;
+
+    /// Every type of the catalog is the type of a key, but `secret`,
+    /// whose file is a `file`: so a new type is one a list can name.
+    #[test]
+    fn every_type_of_the_catalog_but_secret_is_the_type_of_a_key() {
+        for entry in catalog() {
+            let is_secret = entry.resource_type == "secret";
+            assert_eq!(
+                is_key_type(entry.resource_type),
+                !is_secret,
+                "{}",
+                entry.resource_type
+            );
+        }
+        assert!(!is_key_type("motd"));
+    }
 
     fn empty_span() -> Span {
         Span::new(SourceId::empty(), 0, 0)

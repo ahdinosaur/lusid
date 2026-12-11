@@ -248,6 +248,19 @@ A machine whose entry names a `lock` runs only against that file. `docs/referenc
   - A source's instant is its own entry's `Snapshot`, read by `sources::of_the_machine`. Lusid picks no instant.
 - Two things are not built, and the lock's page says each under "What a lock does not hold yet": a source put at its `snapshot` by lusid, and a lock that holds a flatpak, a flatpak remote or a container's image. Take a line out of that list in the change that builds it.
 
+### A listed machine is held to its list
+A machine that holds `/etc/lusid/list.toml` takes only the kinds of change that file holds. `docs/reference/list.md` has the format and what a run is held to, and `lusid-apply/README.md`, "A listed machine", has what the worker does. `lusid-apply/src/list.rs` holds the file's type, `List`, and the check.
+
+- The path is a constant of the worker, `LIST_PATH`. Never give the worker, `lusid` or `lusid.toml` a word that names another file or keeps the list unread: the worker reads it whatever the sender says. `--offline` is the one argument that leaves it unread, since a build applies the whole description. A test puts its list in place behind an overlay over `/etc` (`Listed` in `lusid-apply/tests/main/harness.rs`).
+- A list refuses a key it does not know (`deny_unknown_fields`), so a new key raises `LIST_VERSION`. A file that is no list refuses every run (`ApplyError::List`), and is never read as no list.
+- The check is `List::off`, a pure function of a list and a change set, and `List::change_off` for one change. The core calls them, with no IO: `Run::listed`, which the driver calls after `Run::start` and the lock's two calls and before `Run::begin`. Keep the call ahead of the set's read and of `authenticate`: a run refused there reads no set and asks for no password.
+- A run is held whole before its first operation and before any ask about a change, then again at its removals and at each epoch as found (`diff_removals`, `diff_epoch`). Keep each of those checks ahead of every other refusal there, that of an epoch that is not as approved among them.
+- An apply with no change set is held whole by a first pass: a second `Run`, a preview of what the apply covers, which the driver steps with `sends: false` before the apply's own run and before the apply becomes its sets' writer. A change to what a run is started with goes to both (`FirstPass` in `lusid-apply/src/lib.rs`).
+- Never listable: a handler that would fire, an unknown, a `command` atom, and a change at the list's own file or above it (`is_at_the_list`). A new resource type whose probe runs the plan's own words joins `is_a_command`.
+- A list's key is of a resource type by `is_key_type` (`resource/src/lib.rs`), which a new type joins. A test holds it to the catalog.
+- A change's `ResourceChangeTrait::kind` is what a list names. Moving a change from one `ChangeKind` to another breaks every list that holds it, so it is a decision's to make.
+- The refusal is `RunErrorKind::OffTheList`, exit 5, with each entry an `OffTheList`. A new thing a list refuses is a variant there, with its words in its `Display`, and a raise of `STREAM_VERSION`.
+
 ### `state: "sourced"` vs `state: "linked"`
 
 `@resource/file` and `@resource/directory` both expose two ways to materialise a host-path source on the target:

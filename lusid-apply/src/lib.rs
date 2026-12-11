@@ -48,9 +48,9 @@ use std::sync::LazyLock;
 
 use jiff::Timestamp;
 use lusid_apply_stdio::{
-    AbortedAt, AbortedBy, AppUpdate, ChangeSet, ConflictPlace, Difference, EpochAsk, OutputStream,
-    RunEnding, RunError, RunErrorKind, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced,
-    SourcePosition, SourceSpan, ToldBy, Unapproved,
+    AbortedAt, AbortedBy, AppUpdate, Carried, ChangeSet, ConflictPlace, Difference, EpochAsk,
+    ListCheck, OffTheList, OutputStream, RunEnding, RunError, RunErrorKind, RunKind, RunName,
+    RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, ToldBy, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
@@ -89,6 +89,7 @@ pub use crate::approval::OtherPlan;
 use crate::askpass::{Authenticating, HeldPassword, Step, no_core_dump};
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 pub use crate::gone::{Gone, reader_gone};
+pub use crate::list::{LIST_PATH, LIST_VERSION, List, ListError, NotAList};
 pub use crate::lock::{LOCK_VERSION, Lock, LockError, LockedPackage, LockedSource, NotALock};
 use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
@@ -115,6 +116,7 @@ mod approval;
 pub mod askpass;
 mod check;
 mod gone;
+mod list;
 mod lock;
 mod message;
 mod offline;
@@ -531,6 +533,24 @@ pub enum ApplyError {
     /// Raised before any probe.
     #[error("{0}")]
     Lock(#[from] LockError),
+
+    /// The machine's list is there and cannot be used: it cannot be
+    /// read, or is no list. Raised before anything of the plan is read,
+    /// so before any probe, for every run on a machine that is booted.
+    /// It is never read as no list.
+    #[error("{0}")]
+    List(#[from] ListError),
+
+    /// The machine holds a list of the kinds of change it takes, and the
+    /// run holds what the list does not allow: `off`, never empty.
+    /// `check` is the check that refused it, and so what the run had
+    /// done by then.
+    #[error("{}", format_off_the_list(*check, *total, off))]
+    OffTheList {
+        check: ListCheck,
+        total: usize,
+        off: Vec<OffTheList>,
+    },
 
     /// The machine is locked, and packages of it are installed at a later
     /// version than its lock holds: `ahead`, never empty. Lusid never
@@ -1381,6 +1401,7 @@ fn error_ending(
         | ApplyError::Answers(_)
         | ApplyError::Set(_)
         | ApplyError::Lock(_)
+        | ApplyError::List(_)
         | ApplyError::AheadOfLock { .. }
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
@@ -1464,6 +1485,10 @@ fn error_ending(
             atoms: atoms.clone(),
         },
         ApplyError::ChangeSet { .. } => RunErrorKind::ChangeSet,
+        ApplyError::OffTheList { check, off, .. } => RunErrorKind::OffTheList {
+            check: *check,
+            off: off.clone(),
+        },
         ApplyError::NotAsApproved {
             resource_epoch,
             differences,
@@ -1479,6 +1504,41 @@ fn error_ending(
             message: message_for_stream(error, redactor),
         },
     }
+}
+
+/// The message of a run its machine's list refused: which check refused
+/// it and what the run had done by then, each thing off the list, never
+/// cut, and the mend.
+fn format_off_the_list(check: ListCheck, total: usize, off: &[OffTheList]) -> String {
+    let named: Vec<String> = off.iter().map(|off| format!("\n  - {off}")).collect();
+    let (found, done) = match check {
+        ListCheck::Whole {} => (
+            "the run holds".to_owned(),
+            "The whole run is refused: nothing was removed and no operation was run".to_owned(),
+        ),
+        ListCheck::Removals {} => (
+            "the run's removals, as it read them again, hold".to_owned(),
+            "The run is refused: nothing was removed and no operation was run".to_owned(),
+        ),
+        ListCheck::Epoch { resource_epoch } => (
+            format!(
+                "resource epoch {} of {total}, as the run found it, holds",
+                resource_epoch + 1
+            ),
+            format!(
+                "No operation of that epoch was run; {}",
+                prior_epochs_summary(resource_epoch)
+            ),
+        ),
+    };
+    format!(
+        "this machine holds a list of the kinds of change it takes, {LIST_PATH}, and {found} {} \
+         thing(s) the list does not allow:{}\n{done}. A fresh preview mends nothing: change the \
+         description so that it holds none of these, or the machine's list, which no run of \
+         lusid's changes.",
+        off.len(),
+        named.concat(),
+    )
 }
 
 /// The most failed probes the message of a preview's ending names. The
@@ -1803,6 +1863,22 @@ async fn run(
     // read.
     let lock = lock.as_deref().map(Lock::read).transpose()?;
 
+    // A machine that holds a list is held to it, and the worker reads
+    // the one file, whatever it was told: no argument names another. A
+    // file that is there and is no list ends the run here, before
+    // anything of the plan is read, a run that only parses among them.
+    // A build into a root reads none: it applies the whole description.
+    let list = match offline {
+        true => None,
+        false => List::of_the_machine()?,
+    };
+    if let Some(list) = &list {
+        info!(
+            kinds = list.len(),
+            "this machine is listed: the run is held to {LIST_PATH}"
+        );
+    }
+
     // Who this run hears from: whoever answers its asks, and whoever
     // cancels it. The road is made before anything of the plan is read, so
     // a front end that attaches while the plan is read finds it, and a
@@ -1893,6 +1969,24 @@ async fn run(
     // A preview that writes the lock holds every package the plan wants
     // installed, whatever part of the plan a later run covers.
     let wanted_in_the_lock = matches!(mode, Mode::WriteLock).then(|| lock::wanted_in(&atoms));
+    // A listed machine's apply with no change set is held whole by a
+    // first pass, a preview of what it covers, which is handed the plan
+    // as the apply is.
+    let first_pass_of = |cover: &Option<Selected>| {
+        list.as_ref().map(|_| FirstPass {
+            planned: Planned {
+                tree: atoms.clone(),
+                epochs: atom_epochs.clone(),
+                requires: requires.clone(),
+                forget: forget.clone(),
+            },
+            cover: cover.clone(),
+            owed: owed.clone(),
+        })
+    };
+    // The change set an apply was handed, kept for the machine's list.
+    let mut handed: Option<ChangeSet> = None;
+    let mut first_pass: Option<FirstPass> = None;
     // `cover` is the part of the plan the run covers: what its selection
     // covers, or its change set's.
     let (writes, cover) = match mode {
@@ -1902,13 +1996,24 @@ async fn run(
         }
         Mode::Apply {
             approval: Approval::Asked { selection } | Approval::Yes { selection },
-        } => (Writes::Asked, covered(&atoms, &requires, &selection)?),
+        } => {
+            let cover = covered(&atoms, &requires, &selection)?;
+            first_pass = first_pass_of(&cover);
+            (Writes::Asked, cover)
+        }
         Mode::Apply {
             approval: Approval::ChangeSet { path, name },
         } => {
             let read = change_set.expect("an apply held to a change set read it as it began");
-            match read.and_then(|change_set| approved_by(&change_set, &atoms, &requires)) {
-                Ok((approved, cover)) => (Writes::Approved { approved }, cover),
+            let approved = read.and_then(|change_set| {
+                let approved = approved_by(&change_set, &atoms, &requires)?;
+                Ok((approved, change_set))
+            });
+            match approved {
+                Ok(((approved, cover), change_set)) => {
+                    handed = list.is_some().then_some(change_set);
+                    (Writes::Approved { approved }, cover)
+                }
                 Err(reason) => {
                     let name = name.unwrap_or_else(|| path.display().to_string());
                     return Err(ApplyError::ChangeSet { name, reason });
@@ -2031,12 +2136,24 @@ async fn run(
         }
     }
     let refused_by_its_lock = ended_on_its_lock(&opening);
+    // A listed machine's run is held to its list before it begins: the
+    // core refuses a run that covers a `command` atom, and an apply
+    // whose change set holds what the list does not allow, before any
+    // probe. A run refused so reads no set.
+    if let Some(list) = list.as_ref().filter(|_| !refused_as_it_started)
+        && !refused_by_its_lock
+    {
+        opening.extend(run.listed(list.clone(), handed.as_ref()));
+    }
+    let refused_by_its_list = opening
+        .iter()
+        .any(|effect| matches!(effect, Effect::End(Ending::OffTheList { .. })));
     // The run's set is read once the plan is read, and before anyone is
     // asked for a password: what the set holds may refuse the run, and
     // may give it a step under `sudo`, a removal. A read makes nothing,
     // so a run that is refused after it leaves the machine, and a root,
     // as it was. Every run reads the set itself.
-    if !refused_as_it_started && !refused_by_its_lock {
+    if !refused_as_it_started && !refused_by_its_lock && !refused_by_its_list {
         let found = sets.read(&set)?;
         // The core is handed the set's entries before it asks for its
         // first probe, and says what the plan stopped naming. This read
@@ -2075,6 +2192,7 @@ async fn run(
                     | Ending::RemovalsNotAsApproved { .. }
                     | Ending::AheadOfLock { .. }
                     | Ending::NotPinned { .. }
+                    | Ending::OffTheList { .. }
             )
         )
     });
@@ -2148,6 +2266,49 @@ async fn run(
             .map(|password| HeldPassword::hold(password.expose_secret()))
             .transpose()?;
     }
+    // A listed machine's apply with no change set makes its whole change
+    // set first: a preview of what it covers, none of whose events are
+    // sent, which the core holds to the list. Where that run does not end
+    // well its ending is the apply's, which then never becomes its sets'
+    // writer: no set is written, nobody is asked about a change and no
+    // operation is asked for. A run the core has ended already has no
+    // first pass.
+    let has_ended = opening
+        .iter()
+        .any(|effect| matches!(effect, Effect::End(_)));
+    let mut ended_in_its_first_pass = None;
+    if let (Some(first), Some(list), false) = (first_pass, &list, has_ended) {
+        info!("this machine is listed: probing every atom the run covers before its first change");
+        let (mut pass, mut opening) = Run::start(
+            first.planned,
+            first.cover,
+            Writes::Off,
+            first.owed,
+            redactor.clone(),
+            Machine::Live,
+        );
+        opening.extend(pass.listed(list.clone(), None));
+        pass.first_pass();
+        let entries = sets.read(&set)?.map(|found| found.entries);
+        opening.extend(pass.begin(entries, &sets.others(&set)?));
+        let driven = Driven {
+            epochs_count,
+            ctx: &mut ctx,
+            redactor,
+            keeper: None,
+            sets: &sets,
+            set: &set,
+            offline,
+            sends: false,
+        };
+        match drive(pass, opening, driven, &mut stops).await? {
+            Ending::Succeeded { .. } => {
+                info!("the whole change set is on the machine's list: the run goes on")
+            }
+            ending => ended_in_its_first_pass = Some(ending),
+        }
+    }
+    let keeps = keeps && ended_in_its_first_pass.is_none();
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it
     // holds.
@@ -2164,8 +2325,12 @@ async fn run(
         sets: &sets,
         set: &set,
         offline,
+        sends: true,
     };
-    let ending = drive(run, opening, driven, stops).await;
+    let ending = match ended_in_its_first_pass {
+        Some(ending) => Ok(ending),
+        None => drive(run, opening, driven, &mut stops).await,
+    };
     // Whatever ended the run, its set takes a writer again before the
     // final event is written: the start that held it as root has ended.
     if let Some(keeper) = keeper {
@@ -2273,6 +2438,18 @@ async fn run(
                 resource_epoch,
                 total: epochs_count,
                 differences,
+            })
+        }
+        Ending::OffTheList { check, off } => {
+            info!(
+                ?check,
+                off = off.len(),
+                "refused: the run holds what the machine's list does not allow"
+            );
+            Err(ApplyError::OffTheList {
+                check,
+                total: epochs_count,
+                off,
             })
         }
         Ending::NeedsApproval {
@@ -2949,12 +3126,14 @@ fn ended_with_no_password(asked: Option<&Asked>, total: usize, again: Again) -> 
 /// it is told and with no look ([`ToldToStop::through`]).
 ///
 /// A preview's core asks for no approval and no operation, so its driver
-/// makes probes and writes events, and nothing else.
+/// makes probes and writes events, and nothing else. The first pass of a
+/// listed machine's apply is such a run that `sends` nothing: its events
+/// are dropped, and it writes no start event of a probe.
 async fn drive(
     mut run: Run,
     opening: Vec<Effect<OperationFailure>>,
     driven: Driven<'_>,
-    mut stops: Stops<'_>,
+    stops: &mut Stops<'_>,
 ) -> Result<Ending<OperationFailure>, ApplyError> {
     let Driven {
         epochs_count,
@@ -2964,6 +3143,7 @@ async fn drive(
         sets,
         set,
         offline,
+        sends,
     } = driven;
     // What lusid wrote of each secret's file this apply probed and has
     // not recorded yet: made as the atom is probed, and handed to the
@@ -2975,12 +3155,16 @@ async fn drive(
             .pop_front()
             .expect("a run that has not ended has asked for something");
         match effect {
-            Effect::Emit(update) => emit(update).await?,
+            Effect::Emit(update) if sends => emit(update).await?,
+            Effect::Emit(_) => {}
 
             Effect::Probe {
                 resource_epoch,
-                probes,
+                mut probes,
             } => {
+                if !sends {
+                    probes.iter_mut().for_each(|probe| probe.started = None);
+                }
                 if let Some(by) = stops.asked().await {
                     effects.extend(run.step(Input::Canceled { by }));
                     continue;
@@ -3145,6 +3329,20 @@ struct Driven<'a> {
     /// Whether the machine is not booted, where nothing runs under
     /// `sudo`.
     offline: bool,
+    /// Whether the run's events are written to the stream. Not those of
+    /// the first pass of a listed machine's apply, which asks for probes
+    /// alone: the apply's own run sends each atom's events as it probes
+    /// the atom again.
+    sends: bool,
+}
+
+/// What the first pass of a listed machine's apply with no change set
+/// is started with: the plan, what the apply covers, and what it
+/// carries in, each as the apply's own run is handed it.
+struct FirstPass {
+    planned: Planned,
+    cover: Option<Selected>,
+    owed: Vec<Carried>,
 }
 
 /// The probes of a run's removals, each of a secret's file holding the
@@ -5062,6 +5260,39 @@ setup: (params, system) => []
         assert!(msg.contains("resource epoch 2 of 3"));
         assert!(msg.contains("epoch 1 has already been applied"));
         assert!(!msg.contains("through"));
+    }
+
+    /// The message of a refusal says which check refused the run and
+    /// what the run had done by then, and names each thing off the list.
+    #[test]
+    fn format_off_the_list_says_which_check_refused_the_run_and_names_each_thing() {
+        let key = |key: &str| key.parse::<AtomKey>().expect("a key");
+        let off = [
+            OffTheList::Change {
+                key: key("file:/a"),
+                kind: lusid_apply_stdio::ChangeKind::Added,
+            },
+            OffTheList::Command {
+                key: key("command:seed"),
+            },
+        ];
+        let whole = format_off_the_list(ListCheck::Whole {}, 3, &off);
+        assert!(whole.contains("the run holds 2 thing(s)"), "{whole}");
+        assert!(whole.contains("\n  - file:/a would be added"), "{whole}");
+        assert!(whole.contains("\n  - command:seed is a command"), "{whole}");
+        assert!(whole.contains("nothing was removed and no operation was run"));
+
+        let removals = format_off_the_list(ListCheck::Removals {}, 3, &off);
+        assert!(removals.contains("the run's removals, as it read them again, hold 2"));
+        assert!(removals.contains("nothing was removed and no operation was run"));
+
+        let epoch = format_off_the_list(ListCheck::Epoch { resource_epoch: 2 }, 3, &off);
+        assert!(epoch.contains("resource epoch 3 of 3, as the run found it, holds 2"));
+        assert!(
+            epoch.contains("No operation of that epoch was run"),
+            "{epoch}"
+        );
+        assert!(epoch.contains("epochs 1 through 2"), "{epoch}");
     }
 
     #[test]

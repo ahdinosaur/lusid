@@ -38,6 +38,8 @@ command:web/migrate
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it.
 
+A key with an aspect is a key of its own: a preview answers for it apart, and a machine's [list](./list.md) names it apart. A list that takes a file's content and its mode holds `file:<path>` and `file.mode:<path>`, each with the change it takes.
+
 The type and the aspect hold only the letters `a` to `z` and `-`, so the head ends at the first `:` and a key reads one way, whatever its name holds. Every key holds a `:`, which no `id` and no path can, so a key reads as neither.
 
 | Resource | The keys of its atoms |

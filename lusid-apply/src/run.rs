@@ -217,9 +217,9 @@ use std::mem::Discriminant;
 
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, Answer, AppUpdate, AtomAnswer, Carried, ChangeLabel, ChangeSet, Covered,
-    Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, HeldByOthers, Phase,
-    Removal, RemovalCame, RemovedChange, RunName, Unapproved, Unnamed, UnnamedKey, WhyLeft,
-    written_alike,
+    Difference, Dropped, DroppedWhy, EpochAsk, EpochSummary, FiredHandler, HeldByOthers, ListCheck,
+    OffTheList, Phase, Removal, RemovalCame, RemovedChange, RunName, Unapproved, Unnamed,
+    UnnamedKey, WhyLeft, written_alike,
 };
 use lusid_causality::{EpochError, compute_epochs};
 use lusid_operation::Operation;
@@ -236,6 +236,7 @@ use lusid_secrets::Redactor;
 use lusid_tree::Tree;
 
 use crate::approval::Approved;
+use crate::list::{List, handlers_off, is_a_command};
 use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
 use crate::pinned::Unpinned;
@@ -562,6 +563,19 @@ pub(crate) enum Ending<F> {
         ask: EpochAsk,
         differences: Vec<Unapproved>,
     },
+
+    /// The machine holds a list, and the run holds what the list does
+    /// not allow: `off`, never empty and never cut. `check` is the check
+    /// that refused the run ([`Run::listed`]). The whole change set's:
+    /// no removal and no operation was asked for, and a preview sent
+    /// its change set first, but for one that covers a `command` atom,
+    /// which ended before any probe. The removals': none was made. An
+    /// epoch's: the run stopped before that epoch's ask and its first
+    /// operation, and what it did before stays done.
+    OffTheList {
+        check: ListCheck,
+        off: Vec<OffTheList>,
+    },
 }
 
 /// What an operation runs for.
@@ -709,6 +723,12 @@ pub(crate) struct Run {
     /// under their lock. A removal never takes a thing one of them
     /// holds.
     others: Others,
+    /// The machine's list, where it holds one and the run is held to it
+    /// ([`Run::listed`]).
+    list: Option<List>,
+    /// Whether the run is the first pass of an apply with no change set
+    /// on a listed machine ([`Run::first_pass`]).
+    first_pass: bool,
     stage: Stage,
 }
 
@@ -903,6 +923,8 @@ impl Run {
             removed_under_sudo_alone: Vec::new(),
             removed_secrets: Vec::new(),
             others: Others::default(),
+            list: None,
+            first_pass: false,
             stage: Stage::Ended,
         };
         // Read before the first epoch's atoms are taken.
@@ -973,6 +995,67 @@ impl Run {
             true => Vec::new(),
             false => self.end_as_begun(Ending::AheadOfLock { ahead }),
         }
+    }
+
+    /// Hold the run to `list`, its machine's list of the kinds of change
+    /// it takes. The driver of a run on a listed machine calls it once,
+    /// after [`Run::start`] and before [`Run::begin`], and never for a
+    /// run that ended as it started or on its lock. `handed` is the
+    /// change set an apply was handed, and `None` for every other run.
+    ///
+    /// The run ends here, with that as the call's one effect and before
+    /// any probe, where it covers a `command` atom, whose probe runs the
+    /// plan's own words, or where the change set it was handed holds
+    /// what the list does not allow ([`List::off`]). Else it returns
+    /// nothing, and the run goes on, held to the list from here:
+    ///
+    /// - A preview ends as [`Ending::OffTheList`] once it sent its
+    ///   change set, where that holds what the list does not allow.
+    /// - An apply holds its removals to the list as it reads them again,
+    ///   and each epoch as found, each ahead of every other stop and of
+    ///   any ask there: a prediction that missed, or a predicted write
+    ///   of another kind than approved, is refused before its first
+    ///   operation.
+    ///
+    /// An apply with no change set is held whole by a run of its own
+    /// first: [`Run::first_pass`].
+    pub(crate) fn listed<F>(&mut self, list: List, handed: Option<&ChangeSet>) -> Vec<Effect<F>> {
+        debug_assert!(
+            matches!(self.stage, Stage::Started),
+            "a run is held to its machine's list once, after its start and before it begins",
+        );
+        let off: Vec<OffTheList> = match handed {
+            Some(change_set) => list.off(change_set),
+            None => {
+                let covered = self.epochs.iter().flatten();
+                let keys: BTreeSet<AtomKey> = covered.map(|(atom, _)| self.key_of(*atom)).collect();
+                let commands = keys.into_iter().filter(is_a_command);
+                commands.map(|key| OffTheList::Command { key }).collect()
+            }
+        };
+        if !off.is_empty() {
+            return self.end_as_begun(Ending::OffTheList {
+                check: ListCheck::Whole {},
+                off,
+            });
+        }
+        self.list = Some(list);
+        Vec::new()
+    }
+
+    /// Make this preview the first pass of an apply with no change set
+    /// on a listed machine: the run that makes the apply's whole change
+    /// set, which is held to the list before the apply's first ask and
+    /// its first operation. It ends at its first probe that failed, as
+    /// the apply would ([`Ending::ProbeFailed`]), where a preview goes
+    /// on. The driver sends none of its events, and starts the apply's
+    /// own run only where this one ended well.
+    pub(crate) fn first_pass(&mut self) {
+        debug_assert!(
+            matches!(self.writes, Writes::Off) && matches!(self.stage, Stage::Started),
+            "a first pass is a preview, said to be one before it begins",
+        );
+        self.first_pass = true;
     }
 
     /// Begin the run: hand it `held`, the entries of its managed set as
@@ -1133,9 +1216,9 @@ impl Run {
         effects
     }
 
-    /// End the run in [`Run::begin`], [`Run::pinned_to`] or
-    /// [`Run::held_to`], with `ending`
-    /// as that call's one effect.
+    /// End the run in [`Run::begin`], [`Run::pinned_to`],
+    /// [`Run::held_to`] or [`Run::listed`], with `ending` as that call's
+    /// one effect.
     fn end_as_begun<F>(&mut self, ending: Ending<F>) -> Vec<Effect<F>> {
         self.stage = Stage::Ended;
         let effects = vec![Effect::End(ending)];
@@ -1367,6 +1450,9 @@ impl Run {
         // made in: a directory comes after what the run takes from it.
         let mut taken: Vec<AtomKey> = Vec::new();
         let mut takes_kept: Vec<TakenKept> = Vec::new();
+        // What an apply's removals hold that its machine's list does not
+        // allow. A preview's are held with its whole change set.
+        let mut off: Vec<OffTheList> = Vec::new();
         for (place, Removing { entry, undo }) in removing.into_iter().enumerate() {
             let state = states.remove(&place).expect("every removal was probed");
             let state = undo.counted_out(state, &taken);
@@ -1389,6 +1475,11 @@ impl Run {
             };
             taken.push(entry.key.clone());
             takes_kept.extend(self.takes_kept(&entry.key, &change));
+            if let Some(list) = &self.list
+                && !matches!(self.writes, Writes::Off)
+            {
+                list.change_off(&entry.key, &change, true, &mut off);
+            }
             if matches!(self.writes, Writes::Off) {
                 self.removals
                     .push(RemovedChange::new(entry.key, entry.paths, change));
@@ -1407,6 +1498,15 @@ impl Run {
                 }
             };
             removes.push_back(Removes { entry, operations });
+        }
+        // Ahead of every other stop: the list is a ceiling, whatever an
+        // approval holds.
+        if !off.is_empty() {
+            effects.push(Effect::End(Ending::OffTheList {
+                check: ListCheck::Removals {},
+                off,
+            }));
+            return;
         }
         if !unapproved.is_empty() {
             effects.push(Effect::End(Ending::RemovalsNotAsApproved {
@@ -1837,7 +1937,9 @@ impl Run {
                     atom,
                     found: Err(error),
                 },
-            ) if !matches!(self.writes, Writes::Off) => {
+            ) if !matches!(self.writes, Writes::Off)
+                || (self.first_pass && !self.is_unknown(atom, &error)) =>
+            {
                 effects.push(Effect::End(Ending::ProbeFailed {
                     atom: self.key_of(atom),
                     error,
@@ -2242,9 +2344,23 @@ impl Run {
                             _ => None,
                         })
                         .collect();
+                    // The whole change set, held to the machine's list.
+                    let off = match &self.list {
+                        Some(list) => list.off(&change_set),
+                        None => Vec::new(),
+                    };
                     effects.push(Effect::Emit(AppUpdate::ChangeSet(change_set)));
+                    // A probe that failed ends the run as it does on any
+                    // machine, ahead of what is off the list.
                     if !failed.is_empty() {
                         effects.push(Effect::End(Ending::ProbesFailed { failed }));
+                        return;
+                    }
+                    if !off.is_empty() {
+                        effects.push(Effect::End(Ending::OffTheList {
+                            check: ListCheck::Whole {},
+                            off,
+                        }));
                         return;
                     }
                     false
@@ -2320,6 +2436,11 @@ impl Run {
         let mut unapproved: Vec<Unapproved> = Vec::new();
         let mut unknown: BTreeSet<usize> = BTreeSet::new();
         let mut takes_kept: Vec<TakenKept> = Vec::new();
+        // What an apply's epoch holds that its machine's list does not
+        // allow, and the atoms of the epoch that change. A preview's
+        // epochs are held with its whole change set.
+        let mut off: Vec<OffTheList> = Vec::new();
+        let mut changed: BTreeSet<usize> = BTreeSet::new();
         for (atom, resource) in atoms {
             let found = states
                 .remove(&atom)
@@ -2400,6 +2521,12 @@ impl Run {
             if let Some(change) = &change {
                 epoch_changes = true;
                 takes_kept.extend(self.takes_kept(&key, change));
+                changed.insert(atom);
+                if let Some(list) = &self.list
+                    && !matches!(self.writes, Writes::Off)
+                {
+                    list.change_off(&key, change, false, &mut off);
+                }
                 for &branch in self.handler_branches_of.get(&atom).into_iter().flatten() {
                     self.changed_atoms_by_branch
                         .entry(branch)
@@ -2448,18 +2575,41 @@ impl Run {
             }
         }
 
-        // Before anything of the epoch is asked about or recorded: an
-        // item that wants a package gone would take a thing the run
-        // keeps. The removals and the epochs before this one are done.
-        if !takes_kept.is_empty() {
-            effects.push(Effect::End(Ending::TakesKept { taken: takes_kept }));
-            return;
-        }
-
         self.found_changes |= epoch_changes;
         // After every change of the epoch is recorded, so that a handler
         // carried in fires for the atoms that changed where any did.
         self.fire_carried_in(resource_epoch);
+
+        // An apply's epoch as found is held to the machine's list, ahead
+        // of every other stop of the epoch and of its ask: its changes,
+        // the handlers those fire, in whichever epoch each is due, and
+        // the handlers due here. No list allows a handler.
+        if self.list.is_some() && !matches!(self.writes, Writes::Off) {
+            let mut fires = self.fired_by(&changed);
+            for (branch, atoms) in self.due_handlers(resource_epoch) {
+                let fired = self.fired_handler(branch, atoms);
+                if fires.iter().all(|other| other.item != fired.item) {
+                    fires.push(fired);
+                }
+            }
+            off.extend(fires.iter().map(handlers_off));
+            if !off.is_empty() {
+                effects.push(Effect::End(Ending::OffTheList {
+                    check: ListCheck::Epoch { resource_epoch },
+                    off,
+                }));
+                return;
+            }
+        }
+
+        // Before anything of the epoch is asked about or recorded in the
+        // set: an item that wants a package gone would take a thing the
+        // run keeps. The removals and the epochs before this one are
+        // done.
+        if !takes_kept.is_empty() {
+            effects.push(Effect::End(Ending::TakesKept { taken: takes_kept }));
+            return;
+        }
 
         match &self.writes {
             // A preview asks nothing and runs nothing. What this epoch
@@ -3833,6 +3983,15 @@ mod tests {
                 }) => {
                     assert!(differences.is_empty());
                     "-> end: needs approval of the removals".to_string()
+                }
+                Effect::End(Ending::OffTheList { check, off }) => {
+                    let check = match check {
+                        ListCheck::Whole {} => "the whole change set".to_owned(),
+                        ListCheck::Removals {} => "the removals".to_owned(),
+                        ListCheck::Epoch { resource_epoch } => format!("epoch {resource_epoch}"),
+                    };
+                    let off: Vec<String> = off.iter().map(OffTheList::to_string).collect();
+                    format!("-> end: off the list, by {check}: {}", off.join("; "))
                 }
                 Effect::End(Ending::NotAsApproved {
                     resource_epoch,
@@ -11068,5 +11227,365 @@ mod tests {
     fn merge_with_attributions_empty_input_is_empty_output() {
         let merged = merge_with_attributions(Vec::new());
         assert!(merged.is_empty());
+    }
+
+    /// [`two_epochs_started`], held to `list` and then begun over a set
+    /// with no entry: the run, and every effect so far.
+    fn two_epochs_listed(
+        writes: Writes,
+        list: List,
+        handed: Option<&ChangeSet>,
+    ) -> (Run, Vec<Effect<Failure>>) {
+        let mut run = two_epochs_started(writes, &[]);
+        let mut effects: Vec<Effect<Failure>> = run.listed(list, handed);
+        if !matches!(effects.last(), Some(Effect::End(_))) {
+            effects.extend(run.begin(Some(Vec::new()), &Others::default()));
+        }
+        (run, effects)
+    }
+
+    /// `/a` and `/c` are absent and `/b` is there, at every probe.
+    fn a_and_c_absent(atom: usize) -> Input<Failure> {
+        probed(atom, if atom == 4 { present() } else { absent() })
+    }
+
+    const ADDED: ChangeKind = ChangeKind::Added;
+
+    /// An apply handed a change set is held to its machine's list whole,
+    /// as the change set is read: one change off the list ends the run
+    /// in that call, as its one effect, with the change named. No probe,
+    /// no ask and no operation is asked for. A preview of the same
+    /// machine sends its change set and then ends the same way.
+    #[test]
+    fn a_change_set_with_one_change_off_the_list_refuses_the_whole_run_names_that_change_and_starts_no_operation()
+     {
+        let change_set = a_and_c_would_change();
+        let list = List::of(&[("file:/a", ADDED)]);
+        let tree = atoms(plain_branch(vec![
+            item("a", vec![], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![], &["/c"]),
+        ]));
+        let approved = Approved::of(&change_set, &tree, None).expect("of this plan");
+        let (_, effects) = two_epochs_listed(held_to(approved), list.clone(), Some(&change_set));
+        assert_eq!(
+            told(&effects),
+            ["-> end: off the list, by the whole change set: file:/c would be added"],
+            "the refusal is the call's one effect",
+        );
+
+        let preview = two_epochs_listed(Writes::Off, list, None);
+        let effects = stepped_to_its_end(preview, a_and_c_absent);
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+        let said = told(&effects);
+        assert_eq!(
+            &said[said.len() - 2..],
+            [
+                "ChangeSet: file:/a changes; file:/b stands; file:/c changes, after an earlier change",
+                "-> end: off the list, by the whole change set: file:/c would be added",
+            ],
+            "a preview of a listed machine sends its change set, then ends as the apply would",
+        );
+    }
+
+    /// A change set whose every change is on the list runs as on a
+    /// machine with no list: nothing is asked, and each change is made.
+    #[test]
+    fn a_change_set_whose_every_change_is_on_the_list_runs() {
+        let change_set = a_and_c_would_change();
+        let list = List::of(&[("file:/a", ADDED), ("file:/c", ADDED)]);
+        let tree = atoms(plain_branch(vec![
+            item("a", vec![], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![], &["/c"]),
+        ]));
+        let approved = Approved::of(&change_set, &tree, None).expect("of this plan");
+        let apply = two_epochs_listed(held_to(approved), list.clone(), Some(&change_set));
+        let effects = stepped_to_its_end(apply, a_and_c_absent);
+        assert_eq!(operated_for(&effects), [["file:/a"], ["file:/c"]]);
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: succeeded, with changes")
+        );
+
+        // A preview of it ends well too.
+        let preview = two_epochs_listed(Writes::Off, list, None);
+        let effects = stepped_to_its_end(preview, a_and_c_absent);
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: succeeded, with no change")
+        );
+    }
+
+    /// [`conf_then_c`], started and held to `list`, then begun.
+    fn conf_then_c_listed(
+        writes: Writes,
+        list: List,
+        handed: Option<&ChangeSet>,
+        owed: &[&str],
+    ) -> (Run, Vec<Effect<Failure>>) {
+        let (mut run, mut effects) = Run::start(
+            Planned {
+                tree: conf_then_c_tree(),
+                epochs: vec![vec![(2, file("/a"))], vec![(4, file("/c"))]],
+                requires: requires(&[(4, 2)]),
+                forget: BTreeSet::new(),
+            },
+            None,
+            writes,
+            carried(owed),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        effects.extend(run.listed(list, handed));
+        if !matches!(effects.last(), Some(Effect::End(_))) {
+            effects.extend(run.begin(Some(Vec::new()), &Others::default()));
+        }
+        (run, effects)
+    }
+
+    /// A handler that would fire refuses the run, whatever the list
+    /// holds: a list that holds every change of the change set refuses
+    /// it all the same, for the handler alone. So do handlers an apply
+    /// left owed, which fire though nothing changes.
+    #[test]
+    fn a_handler_that_would_fire_refuses_the_run_the_same_way_whatever_the_list_holds() {
+        let every_change = List::of(&[
+            ("file:/a", ADDED),
+            ("file:/c", ADDED),
+            ("file:/a", ChangeKind::Modified),
+            ("file:/a", ChangeKind::Removed),
+        ]);
+        let preview = conf_then_c(Writes::Off, &[]);
+        let change_set = change_set_of(&stepped_to_its_end(preview, |atom| {
+            probed(atom, if atom == 2 { absent() } else { present() })
+        }));
+        let approved = Approved::of(&change_set, &conf_then_c_tree(), None).expect("of this plan");
+        let (_, effects) = conf_then_c_listed(
+            held_to(approved),
+            every_change.clone(),
+            Some(&change_set),
+            &[],
+        );
+        assert_eq!(
+            told(&effects),
+            [
+                "-> end: off the list, by the whole change set: the on_change of conf would fire, \
+                 for file:/a: no list allows a handler"
+            ],
+        );
+
+        // Owed handlers, in a preview that finds nothing to change.
+        let preview = conf_then_c_listed(Writes::Off, every_change, None, &["conf"]);
+        let effects = stepped_to_its_end(preview, |atom| probed(atom, present()));
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some(
+                "-> end: off the list, by the whole change set: the on_change of conf would fire, \
+                 for file:/a: no list allows a handler"
+            ),
+        );
+    }
+
+    /// An atom that cannot be probed is off every list: the run's whole
+    /// change set answers unknown for it, and a list that holds every
+    /// change at its key refuses the run, naming what the atom waits on.
+    #[test]
+    fn an_atom_that_cannot_be_probed_refuses_the_run_whatever_the_list_holds() {
+        let list = List::of(&[
+            ("file:/a", ADDED),
+            ("file:/c", ADDED),
+            ("file:/c", ChangeKind::Modified),
+            ("file:/c", ChangeKind::Removed),
+        ]);
+        let preview = two_epochs_listed(Writes::Off, list, None);
+        let effects = stepped_to_its_end(preview, |atom| match atom {
+            2 => probed(2, absent()),
+            6 => cannot_probe_yet(6),
+            atom => probed(atom, present()),
+        });
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some(
+                "-> end: off the list, by the whole change set: file:/c cannot be probed until \
+                 file:/a is applied: no list allows what cannot be probed"
+            ),
+        );
+    }
+
+    /// A plan of one item, `list`, whose file is the machine's list.
+    fn the_list_s_own_file(writes: Writes, list: List) -> (Run, Vec<Effect<Failure>>) {
+        let tree = atoms(plain_branch(vec![item(
+            "list",
+            vec![],
+            &[crate::LIST_PATH],
+        )]));
+        let (mut run, mut effects) = Run::start(
+            Planned {
+                tree,
+                epochs: vec![vec![(2, file(crate::LIST_PATH))]],
+                requires: HashMap::new(),
+                forget: BTreeSet::new(),
+            },
+            None,
+            writes,
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        effects.extend(run.listed(list, None));
+        effects.extend(run.begin(Some(Vec::new()), &Others::default()));
+        (run, effects)
+    }
+
+    /// A change to the list's own file refuses the run, though the list
+    /// holds that very change: a list never allows its own writing.
+    #[test]
+    fn a_change_to_the_list_s_own_file_refuses_the_run_whatever_the_list_holds() {
+        let key = format!("file:{}", crate::LIST_PATH);
+        let list = List::of(&[
+            (&key, ADDED),
+            (&key, ChangeKind::Modified),
+            (&key, ChangeKind::Removed),
+        ]);
+        let preview = the_list_s_own_file(Writes::Off, list.clone());
+        let effects = stepped_to_its_end(preview, |atom| probed(atom, absent()));
+        let refused = format!(
+            "-> end: off the list, by the whole change set: {key} is the list's own file or a \
+             directory above it: no list allows a change there"
+        );
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some(refused.as_str())
+        );
+        // The file as the plan wants it is no change, and refuses nothing.
+        let preview = the_list_s_own_file(Writes::Off, list);
+        let effects = stepped_to_its_end(preview, |atom| probed(atom, present()));
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: succeeded, with no change")
+        );
+    }
+
+    /// A removal is held to the list as a change is, by its kind: a
+    /// thing the plan stopped naming is removed only where the list
+    /// holds its key as removed. Held with the whole change set, and
+    /// again by an apply as it reads its removals, ahead of their ask.
+    #[test]
+    fn a_removed_change_is_checked_as_an_added_one_is() {
+        let set = vec![held("file:/a", "a", MADE), held("file:/gone", "old", MADE)];
+        let previewed = |list: List| {
+            let mut preview = two_epochs_started(Writes::Off, &[]);
+            let mut effects: Vec<Effect<Failure>> = preview.listed(list, None);
+            effects.extend(preview.begin(Some(set.clone()), &Others::default()));
+            stepped_to_its_end((preview, effects), |atom| probed(atom, present()))
+        };
+        let effects = previewed(List::of(&[("file:/gone", ADDED)]));
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some(
+                "-> end: off the list, by the whole change set: file:/gone, which the plan \
+                 stopped naming, would be removed"
+            ),
+        );
+        let effects = previewed(List::of(&[("file:/gone", ChangeKind::Removed)]));
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: succeeded, with no change")
+        );
+
+        // An apply with no change set, whose first pass held none: the
+        // removal it reads again is off the list, and nobody is asked.
+        let mut apply = two_epochs_started(asks(), &[]);
+        let mut effects: Vec<Effect<Failure>> = apply.listed(List::of(&[]), None);
+        effects.extend(apply.begin(Some(set.clone()), &Others::default()));
+        let effects = stepped_to_its_end((apply, effects), |atom| probed(atom, present()));
+        assert_eq!(operated_for(&effects), Vec::<Vec<String>>::new());
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some(
+                "-> end: off the list, by the removals: file:/gone, which the plan stopped \
+                 naming, would be removed"
+            ),
+        );
+    }
+
+    /// An epoch an apply finds with a change off the list, where the
+    /// whole change set held none, ends the run before that epoch's ask
+    /// and its first operation, and names the change. It comes ahead of
+    /// the stop of an epoch that is not as approved. What the run did
+    /// before stays done.
+    #[test]
+    fn an_epoch_found_with_a_change_off_the_list_where_the_whole_change_set_held_none_refuses_the_run_before_that_epoch_s_first_operation_and_names_the_change()
+     {
+        // The preview found `/c` there, so its change set holds one
+        // change, on the list. The apply finds `/c` absent.
+        let list = List::of(&[("file:/a", ADDED)]);
+        let found = |atom| probed(atom, if atom == 2 { absent() } else { present() });
+        let change_set = change_set_of(&stepped_to_its_end(two_epochs_with(Writes::Off), found));
+        let tree = atoms(plain_branch(vec![
+            item("a", vec![], &["/a"]),
+            item("b", vec![], &["/b"]),
+            item("c", vec![], &["/c"]),
+        ]));
+        let approved = Approved::of(&change_set, &tree, None).expect("of this plan");
+        let apply = two_epochs_listed(held_to(approved), list.clone(), Some(&change_set));
+        let effects = stepped_to_its_end(apply, a_and_c_absent);
+        assert_eq!(operated_for(&effects), [["file:/a"]]);
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: off the list, by epoch 1: file:/c would be added"),
+            "ahead of the stop of an epoch that is not as approved",
+        );
+
+        // An apply with no change set: the first epoch is asked about
+        // and made, and the second is refused with nobody asked.
+        let apply = two_epochs_listed(asks(), list, None);
+        let effects = stepped(apply, a_and_c_absent, There::Yes);
+        assert_eq!(operated_for(&effects), [["file:/a"]]);
+        let asks = effects
+            .iter()
+            .filter(|effect| matches!(effect, Effect::AskApproval { .. }));
+        assert_eq!(asks.count(), 1, "the refused epoch is not asked about");
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: off the list, by epoch 1: file:/c would be added"),
+        );
+    }
+
+    /// The first pass of a listed machine's apply is a preview that
+    /// ends at its first failed probe, as the apply would, where a
+    /// preview goes on: so that ending wins over a change off the list.
+    /// An atom that cannot be probed yet is no failure there, and is
+    /// off the list.
+    #[test]
+    fn the_first_pass_of_a_listed_apply_ends_at_a_failed_probe_as_the_apply_would_and_holds_an_unknown_as_off_the_list()
+     {
+        let first_pass = || {
+            let mut pass = two_epochs_started(Writes::Off, &[]);
+            let mut effects: Vec<Effect<Failure>> = pass.listed(List::of(&[]), None);
+            pass.first_pass();
+            effects.extend(pass.begin(Some(Vec::new()), &Others::default()));
+            (pass, effects)
+        };
+        let effects = stepped_to_its_end(first_pass(), |atom| match atom {
+            4 => failed_probe(4, "token"),
+            atom => probed(atom, absent()),
+        });
+        assert_eq!(
+            told(&effects).last().map(String::as_str),
+            Some("-> end: the probe of file:/b failed"),
+        );
+
+        let effects = stepped_to_its_end(first_pass(), |atom| match atom {
+            6 => cannot_probe_yet(6),
+            atom => probed(atom, absent()),
+        });
+        let ended = told(&effects).pop().expect("the run ended");
+        assert!(
+            ended.starts_with("-> end: off the list, by the whole change set: ")
+                && ended.contains("file:/c cannot be probed until file:/a is applied"),
+            "{ended}"
+        );
     }
 }

@@ -150,6 +150,32 @@ fn an_apply_into_a_root_leaves_the_file_its_plan_names_in_the_root_and_none_on_t
     );
 }
 
+/// A build reads no list: the root's own list, which allows nothing, and
+/// one that is no list at all, each leave the build to apply the whole
+/// description. The list is read by the worker of a machine that is
+/// booted, from that machine's own `/etc`.
+#[test]
+fn a_build_into_a_root_whose_list_allows_nothing_applies_the_whole_description() {
+    for list in ["version = 1\n", "this is no list\n"] {
+        let root = ScratchRoot::new();
+        fs::create_dir_all(root.at("/etc/lusid")).expect("make the root's /etc/lusid");
+        fs::write(root.at("/etc/lusid/list.toml"), list).expect("write the root's list");
+        let project = ScratchProject::new();
+        project.write_plan(&file_plan(MADE));
+
+        let run = apply_into(&project, &root);
+
+        assert_eq!(run.code, Some(0), "{list:?}: {run}");
+        assert!(root.at(MADE).is_file(), "{list:?}: {run}");
+        assert!(
+            run.stderr.contains("run succeeded: 1 change(s)"),
+            "{list:?}: {run}"
+        );
+        let held = fs::read_to_string(root.at("/etc/lusid/list.toml")).expect("the root's list");
+        assert_eq!(held, list, "the build left the list as it was: {run}");
+    }
+}
+
 #[test]
 fn after_a_run_the_root_holds_no_worker_no_staged_plan_and_no_mount_and_no_process_is_left() {
     use std::io::Read;

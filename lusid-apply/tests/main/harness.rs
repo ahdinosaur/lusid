@@ -641,6 +641,164 @@ impl Drop for ScratchVarLib {
     }
 }
 
+/// A machine whose `/etc` a test may write: each worker runs as root in a
+/// user namespace and a mount namespace of its own, with an overlay over
+/// this machine's `/etc` whose writes land in a scratch directory. So a
+/// test puts a list at `/etc/lusid/list.toml`, the one file the worker
+/// reads its list from, with nothing of this machine's written, and the
+/// worker under test is handed no word of where the list lies.
+///
+/// A list this machine holds itself is hidden by one the test writes, and
+/// is read by a test that writes none.
+///
+/// Panics, by name, on a machine that gives the test no such namespace.
+pub(crate) struct Listed {
+    /// The scratch directory and the target a plan manages things under.
+    pub(crate) scratch: Scratch,
+}
+
+/// What starts a program as root in a user namespace and a mount
+/// namespace of its own, with the overlay's upper directory as `$0` and
+/// its work directory as `$1` mounted over `/etc`.
+const OVER_ETC: [&str; 8] = [
+    "unshare",
+    "--user",
+    "--map-root-user",
+    "--mount",
+    "--",
+    "/bin/sh",
+    "-c",
+    "mount -t overlay overlay -o \"lowerdir=/etc,upperdir=$0,workdir=$1\" /etc && shift && exec \"$@\"",
+];
+
+impl Listed {
+    /// A machine with no list of the test's own.
+    pub(crate) fn new() -> Self {
+        // In cargo's own temp dir: an overlay's upper directory may not
+        // lie on every file system a machine keeps its temp dir on.
+        let scratch = Scratch::where_a_program_runs();
+        for name in ["etc-upper", "etc-work"] {
+            fs::create_dir(scratch.dir.path().join(name)).expect("create the overlay's directory");
+        }
+        let listed = Self { scratch };
+        listed.assert_an_overlay_over_etc();
+        listed
+    }
+
+    /// A machine whose list holds `text`.
+    pub(crate) fn with_list(text: &str) -> Self {
+        let listed = Self::new();
+        listed.write_list(text);
+        listed
+    }
+
+    /// Put `text` in place as this machine's list, over any it holds.
+    pub(crate) fn write_list(&self, text: &str) {
+        let dir = self.scratch.dir.path().join("etc-upper").join("lusid");
+        fs::create_dir_all(&dir).expect("create the scratch /etc/lusid");
+        fs::write(dir.join("list.toml"), text).expect("write the list");
+    }
+
+    /// A machine whose list is a directory, which no worker can read as
+    /// a file.
+    pub(crate) fn with_a_list_that_cannot_be_read() -> Self {
+        let listed = Self::new();
+        let upper = listed.scratch.dir.path().join("etc-upper");
+        fs::create_dir_all(upper.join("lusid").join("list.toml")).expect("create the directory");
+        listed
+    }
+
+    pub(crate) fn target(&self) -> PathBuf {
+        self.scratch.target()
+    }
+
+    /// What starts a program behind the overlay: the program and its
+    /// arguments are added after.
+    fn over_etc(&self) -> Command {
+        let dir = self.scratch.dir.path();
+        let mut command = Command::new(OVER_ETC[0]);
+        command
+            .args(&OVER_ETC[1..])
+            .arg(dir.join("etc-upper"))
+            .arg(dir.join("etc-work"));
+        command
+    }
+
+    /// Run the worker over `plan` on this machine, with `args` after the
+    /// root, the plan, the facts and its set, `env` added to its
+    /// environment, and `answers` written to its stdin, one at each ask.
+    pub(crate) fn run_with(
+        &self,
+        plan: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        answers: &[Say],
+    ) -> Run {
+        read_run(self.output_with(plan, args, env, answers))
+    }
+
+    /// Run the worker over `plan` on this machine with `args` it refuses
+    /// before it writes an event: its exit code and its stdout.
+    pub(crate) fn run_refused(&self, plan: &str, args: &[&str]) -> (Option<i32>, String) {
+        let output = self.output_with(plan, args, &[], &[]);
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), stdout)
+    }
+
+    fn output_with(
+        &self,
+        plan: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+        answers: &[Say],
+    ) -> Output {
+        let dir = self.scratch.dir.path();
+        let root = dir.join("project");
+        fs::create_dir_all(&root).expect("create the scratch project");
+        let plan_path = root.join("plan.lusid");
+        fs::write(&plan_path, plan).expect("write the plan file");
+        let mut command = self.over_etc();
+        command
+            .arg(built_worker())
+            .arg("--root")
+            .arg(&root)
+            .arg("--plan")
+            .arg(&plan_path)
+            .args(["--system", &declared(), "--set", SET])
+            .arg("--sets")
+            .arg(sets_dir(dir))
+            .args(args);
+        in_scratch(&mut command, dir, Stdio::piped());
+        command.envs(env.iter().copied());
+        wait_on(command, answers)
+    }
+
+    /// Run the worker over `plan` on this machine, with its stdin closed.
+    pub(crate) fn run(&self, plan: &str, args: &[&str]) -> Run {
+        self.run_with(plan, args, &[], &[])
+    }
+
+    /// Panics, by name, unless this machine lets the test mount an
+    /// overlay over `/etc` in a user namespace.
+    fn assert_an_overlay_over_etc(&self) {
+        let mut probe = self.over_etc().into_std();
+        probe.arg("true").stdin(Stdio::null());
+        let given = within_budget("the probe of an overlay over /etc", move || probe.output());
+        let why = match given {
+            Ok(output) if output.status.success() => return,
+            Ok(output) => String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            Err(error) => error.to_string(),
+        };
+        panic!(
+            "this machine gives the test no mount space of its own with an overlay over /etc, \
+             which a test of a worker on a listed machine needs to put a list at \
+             /etc/lusid/list.toml: `{} <upper> <work> true` failed ({why}). It takes a kernel \
+             that lets a user make a user namespace and mount an overlay in it, 5.11 or later",
+            OVER_ETC.join(" ")
+        );
+    }
+}
+
 /// Panics, by name, unless this machine gives the test a user namespace
 /// with root and a user that is not root in it: what a
 /// [`ScratchVarLib`] runs each worker in.

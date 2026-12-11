@@ -30,8 +30,8 @@ use tokio::io::AsyncWrite;
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
-    ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding, RunErrorKind,
-    RunName, Sequenced, ToldBy, Unapproved, WhyLeft, WrittenLock, fold_owed,
+    ListCheck, ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding,
+    RunErrorKind, RunName, Sequenced, ToldBy, Unapproved, WhyLeft, WrittenLock, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -172,7 +172,11 @@ fn how_ended(at: String, ending: &RunEnding) -> HowEnded {
         RunEnding::Succeeded { had_changes } => (Some(*had_changes), None, None, None, None),
         RunEnding::Failed { error } => {
             let epoch = match &error.kind {
-                RunErrorKind::NotAsApproved { resource_epoch, .. } => Some(resource_epoch + 1),
+                RunErrorKind::NotAsApproved { resource_epoch, .. }
+                | RunErrorKind::OffTheList {
+                    check: ListCheck::Epoch { resource_epoch },
+                    ..
+                } => Some(resource_epoch + 1),
                 _ => None,
             };
             (None, Some(kind_word(&error.kind)), epoch, None, None)
