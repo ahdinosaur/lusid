@@ -1,4 +1,6 @@
-use std::{collections::BTreeSet, fmt::Display, pin::Pin, time::Duration};
+use std::{
+    collections::BTreeSet, fmt::Display, path::PathBuf, pin::Pin, sync::Arc, time::Duration,
+};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -8,13 +10,14 @@ use tokio::sync::Mutex;
 use tracing::{info, warn};
 
 use lusid_cmd::{Command, CommandError};
-use lusid_ctx::Context;
+use lusid_ctx::{Context, Locked};
 
 use self::lock::{Held, LockError, WaitError};
 use crate::spawn::spawn_checked;
 use crate::{Offline, OperationType};
 
 pub mod lock;
+pub mod locked;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptOperation {
@@ -35,11 +38,32 @@ pub enum AptOperation {
         packages: Vec<String>,
         takes: Vec<String>,
     },
+    /// On a locked machine, the first of an install's three operations:
+    /// read apt's lists again, then download the file of each of
+    /// `packages`, each named at the version its lock holds, and of
+    /// each package their install would pull in, at its lock's version
+    /// too. Nothing is installed. `locked` has the three.
+    Download {
+        packages: Vec<String>,
+    },
+    /// On a locked machine, the second: hold each downloaded file to
+    /// the SHA-256 its lock holds. One that differs fails the operation
+    /// by its package's name, so the install never starts.
+    Compare,
+    /// On a locked machine, the third: install the files that were
+    /// compared, each by its path, and fetch nothing. A package the
+    /// install adds that is none of `packages` is marked as
+    /// automatically installed.
+    InstallCompared {
+        packages: Vec<String>,
+    },
 }
 
 impl AptOperation {
-    /// The command the operation runs, before `sudo`.
-    pub fn command(&self) -> Command {
+    /// The command of an operation that runs one, before `sudo`: an
+    /// update, an install and a removal. A locked machine's operations
+    /// each run more than one, and `locked` has them.
+    pub fn command(&self) -> Option<Command> {
         let mut cmd = Command::new("apt-get");
         cmd.env("DEBIAN_FRONTEND", "noninteractive");
         match self {
@@ -59,18 +83,25 @@ impl AptOperation {
                     .args(REMOVES_NO_MORE)
                     .args(packages);
             }
+            AptOperation::Download { .. }
+            | AptOperation::Compare
+            | AptOperation::InstallCompared { .. } => return None,
         }
-        cmd
+        Some(cmd)
     }
 
     /// The locks the operation's command takes, each of which it waits for
     /// another program to let go before it runs (`lock`).
     pub fn locks(&self) -> &'static [&'static str] {
         match self {
-            AptOperation::Update => &[lock::LISTS],
-            AptOperation::Install { .. } | AptOperation::Remove { .. } => {
+            AptOperation::Update | AptOperation::Download { .. } => &[lock::LISTS],
+            AptOperation::Install { .. }
+            | AptOperation::Remove { .. }
+            | AptOperation::InstallCompared { .. } => {
                 &[lock::DPKG_FRONTEND, lock::DPKG, lock::ARCHIVES]
             }
+            // The comparison reads the worker's own files.
+            AptOperation::Compare => &[],
         }
     }
 }
@@ -84,6 +115,17 @@ impl Display for AptOperation {
             }
             AptOperation::Remove { packages, takes: _ } => {
                 write!(f, "Apt::Remove(packages = [{}])", packages.join(", "))
+            }
+            AptOperation::Download { packages } => {
+                write!(f, "Apt::Download(packages = [{}])", packages.join(", "))
+            }
+            AptOperation::Compare => write!(f, "Apt::Compare"),
+            AptOperation::InstallCompared { packages } => {
+                write!(
+                    f,
+                    "Apt::InstallCompared(packages = [{}])",
+                    packages.join(", ")
+                )
             }
         }
     }
@@ -113,6 +155,134 @@ pub enum AptApplyError {
     /// The locks could not be read off the machine, so the command was not run.
     #[error("failed to read who holds apt's locks: {0}")]
     Lock(#[source] LockError),
+
+    /// A locked machine's operation was started by a worker that holds
+    /// no lock.
+    #[error("the operation is a locked machine's, and the worker was handed no lock")]
+    NoLock,
+
+    /// apt's lists do not hold `packages`, each a package and the
+    /// version the lock holds it at. Nothing was downloaded.
+    #[error(
+        "apt's sources no longer hold {} package(s) at the version the machine's lock holds: {}. \
+         Nothing was downloaded and nothing installed. A source with no snapshot service keeps a \
+         version only until its vendor drops it. Write the lock again, so that it holds a version \
+         the source has{}",
+        packages.len(),
+        packages.iter().map(|(package, version)| format!("{package} at {version}")).collect::<Vec<_>>().join(", "),
+        format_apt_said(said)
+    )]
+    Gone {
+        packages: Vec<(String, String)>,
+        /// What `apt-cache` wrote on its stderr as it was asked, which
+        /// says so where it failed for another reason.
+        said: String,
+    },
+
+    /// The install would add `packages`, which the lock does not hold.
+    #[error(
+        "the install would add {} package(s) that the machine's lock does not hold: {}. A locked \
+         machine installs a package only at the version its lock holds, so nothing was downloaded \
+         and nothing installed. Write the lock again, so that it holds them",
+        packages.len(),
+        packages.join(", ")
+    )]
+    NotInLock { packages: Vec<String> },
+
+    /// apt would install `packages` at another version than the lock
+    /// holds, though each was named at the lock's.
+    #[error(
+        "apt would install {} at another version than the machine's lock holds, though each was \
+         named at the lock's: {}. Nothing was downloaded and nothing installed",
+        packages.len(),
+        packages.join(", ")
+    )]
+    NotAtLock { packages: Vec<String> },
+
+    /// A locked install would remove `packages`, which no approval
+    /// covers.
+    #[error(
+        "the install would remove {}, which nothing approved, so nothing was installed. Remove \
+         each with an item's `state: \"absent\"`, or by hand, and apply again",
+        packages.join(", ")
+    )]
+    Removes { packages: Vec<String> },
+
+    /// Downloaded files are not the ones the lock holds. No install
+    /// started.
+    #[error("{}", format_differs(files))]
+    Differs { files: Vec<locked::Differs> },
+
+    /// The install would unpack `packages`, which are no files of the
+    /// comparison's.
+    #[error(
+        "the install would unpack {}, of which no file was compared with the machine's lock, so \
+         nothing was installed",
+        packages.join(", ")
+    )]
+    NotCompared { packages: Vec<String> },
+
+    /// A file among the downloads is not named as apt names one.
+    #[error(
+        "the downloaded file {} is not named as apt names a package's file, so it cannot be held \
+         to the machine's lock, and nothing was installed",
+        path.display()
+    )]
+    Unnamed { path: std::path::PathBuf },
+
+    /// A line of a simulated install that is no step as apt writes one.
+    #[error(
+        "a line of apt's simulated install could not be read, so what it would install cannot be \
+         held to the machine's lock: {line:?}"
+    )]
+    Unread { line: String },
+
+    /// A file or a directory of the downloads could not be read or
+    /// written.
+    #[error("failed to {what} {} for a locked install: {source}", path.display())]
+    Files {
+        what: &'static str,
+        path: std::path::PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+fn format_apt_said(said: &str) -> String {
+    match said.trim() {
+        "" => String::new(),
+        said => format!(". apt-cache said: {said}"),
+    }
+}
+
+fn format_differs(files: &[locked::Differs]) -> String {
+    let named: Vec<String> = files
+        .iter()
+        .map(|differs| {
+            let locked::Downloaded {
+                package,
+                version,
+                arch,
+            } = &differs.file;
+            match &differs.held {
+                Some(held) => format!(
+                    "{package} {version} ({arch}) has the sha256 {}, and the lock holds {held}",
+                    differs.found
+                ),
+                None => format!(
+                    "{package} {version} ({arch}), which the lock does not hold at that version"
+                ),
+            }
+        })
+        .collect();
+    format!(
+        "{} downloaded file(s) are not the files the machine's lock holds, so nothing was \
+         installed: {}. A source that serves another file under a version the lock holds has \
+         changed, or is not the source the lock was written from. Where the new file is the one \
+         you want, write the lock again",
+        files.len(),
+        named.join("; ")
+    )
 }
 
 /// What an `apt-get remove` is told so that it removes no more than it
@@ -233,6 +403,9 @@ impl OperationType for Apt {
         let mut install: BTreeSet<String> = BTreeSet::new();
         let mut remove: BTreeSet<String> = BTreeSet::new();
         let mut taken: BTreeSet<String> = BTreeSet::new();
+        let mut download: BTreeSet<String> = BTreeSet::new();
+        let mut compare = false;
+        let mut install_compared: BTreeSet<String> = BTreeSet::new();
 
         for operation in operations {
             match operation {
@@ -248,6 +421,9 @@ impl OperationType for Apt {
                     remove.extend(packages);
                     taken.extend(takes);
                 }
+                AptOperation::Download { packages } => download.extend(packages),
+                AptOperation::Compare => compare = true,
+                AptOperation::InstallCompared { packages } => install_compared.extend(packages),
             }
         }
 
@@ -267,6 +443,21 @@ impl OperationType for Apt {
                 packages: install.into_iter().collect(),
             })
         }
+        // A locked machine's three, each one operation for its epoch:
+        // one download, one comparison of every file, one install.
+        if !download.is_empty() {
+            operations.push(AptOperation::Download {
+                packages: download.into_iter().collect(),
+            })
+        }
+        if compare {
+            operations.push(AptOperation::Compare);
+        }
+        if !install_compared.is_empty() {
+            operations.push(AptOperation::InstallCompared {
+                packages: install_compared.into_iter().collect(),
+            })
+        }
         operations
     }
 
@@ -276,16 +467,20 @@ impl OperationType for Apt {
     type ApplyStderr = DuplexStream;
 
     async fn apply(
-        _ctx: &mut Context,
+        ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         info!("[apt] {operation}");
         let operation = operation.clone();
+        let machine = Machine {
+            locked: ctx.locked(),
+            files: locked::dir(ctx.paths().cache_dir()),
+        };
         let (stdout, stdout_in) = tokio::io::duplex(PIPE);
         let (stderr, stderr_in) = tokio::io::duplex(PIPE);
         let output = Box::pin(async move {
             let pipes = Mutex::new((stdout_in, stderr_in));
-            let result = run_waiting(&operation, &pipes).await;
+            let result = run_waiting(&operation, &machine, &pipes).await;
             close(pipes).await;
             result
         });
@@ -296,13 +491,25 @@ impl OperationType for Apt {
 /// The write ends of an operation's stdout and stderr.
 type Pipes = Mutex<(DuplexStream, DuplexStream)>;
 
+/// What a locked machine's operation reads of its run.
+struct Machine {
+    /// What the machine's lock holds, and `None` on one that floats.
+    locked: Option<Arc<Locked>>,
+    /// The directory a locked install's files pass through.
+    files: PathBuf,
+}
+
 /// Run the operation's command once none of its locks is held (`lock`).
-async fn run_waiting(operation: &AptOperation, pipes: &Pipes) -> Result<(), AptApplyError> {
+async fn run_waiting(
+    operation: &AptOperation,
+    machine: &Machine,
+    pipes: &Pipes,
+) -> Result<(), AptApplyError> {
     lock::run_when_let_go(
         || lock::look(operation.locks()),
         || async move {
             let (stdout_in, stderr_in) = &mut *pipes.lock().await;
-            run_once(operation, stdout_in, stderr_in).await
+            run_once(operation, machine, stdout_in, stderr_in).await
         },
         |held: Held| async move {
             warn!(%held, "[apt] waiting for a lock");
@@ -336,20 +543,45 @@ async fn close(pipes: Pipes) {
 /// into `stdout` and `stderr`, to its end.
 async fn run_once(
     operation: &AptOperation,
+    machine: &Machine,
     stdout: &mut DuplexStream,
     stderr: &mut DuplexStream,
 ) -> Result<(), AptApplyError> {
-    if let AptOperation::Remove { packages, takes } = operation {
-        let mut simulated = simulation();
-        simulated.args(REMOVES_NO_MORE).arg("remove").args(packages);
-        let said = simulated.run().await?;
-        let said = Simulated::read(&String::from_utf8_lossy(&said));
-        if let Some(more) = does_more(&said, takes) {
-            return Err(more);
+    let locked = || machine.locked.as_deref().ok_or(AptApplyError::NoLock);
+    let files = &machine.files;
+    match operation {
+        AptOperation::Download { packages } => {
+            return locked::download(packages, locked()?, files, stdout, stderr).await;
         }
+        AptOperation::Compare => return locked::compare_downloads(locked()?, files, stdout).await,
+        AptOperation::InstallCompared { packages } => {
+            return locked::install_compared(packages, files, stdout, stderr).await;
+        }
+        AptOperation::Remove { packages, takes } => {
+            let mut simulated = simulation();
+            simulated.args(REMOVES_NO_MORE).arg("remove").args(packages);
+            let said = simulated.run().await?;
+            let said = Simulated::read(&String::from_utf8_lossy(&said));
+            if let Some(more) = does_more(&said, takes) {
+                return Err(more);
+            }
+        }
+        AptOperation::Update | AptOperation::Install { .. } => {}
     }
-    let (status, child_stdout, child_stderr) =
-        spawn_checked::<CommandError>(operation.command().sudo()).await?;
+    let command = operation
+        .command()
+        .expect("an update, an install and a removal each run one command");
+    streamed(command.sudo(), stdout, stderr).await
+}
+
+/// Run `command` to its end, its output passed on into `stdout` and
+/// `stderr`. A command that does not exit successfully is an error.
+async fn streamed(
+    command: Command,
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<(), AptApplyError> {
+    let (status, child_stdout, child_stderr) = spawn_checked::<CommandError>(command).await?;
     let (status, _, _) = tokio::join!(
         status,
         pass_on(child_stdout, stdout),
@@ -432,13 +664,16 @@ mod tests {
     #[test]
     fn each_apt_command_waits_for_every_lock_it_takes() {
         let update = AptOperation::Update;
-        assert_eq!(update.command().to_string(), "apt-get update");
+        assert_eq!(update.command().unwrap().to_string(), "apt-get update");
         assert_eq!(update.locks(), [lock::LISTS]);
 
         let install = AptOperation::Install {
             packages: vec!["curl".into(), "git".into()],
         };
-        assert_eq!(install.command().to_string(), "apt-get install -y curl git");
+        assert_eq!(
+            install.command().unwrap().to_string(),
+            "apt-get install -y curl git"
+        );
         assert_eq!(
             install.locks(),
             [lock::DPKG_FRONTEND, lock::DPKG, lock::ARCHIVES]
@@ -463,10 +698,45 @@ mod tests {
             packages: vec!["curl".into(), "libcurl4t64".into()],
             takes: vec!["curl".into(), "libcurl4t64".into(), "git".into()],
         };
-        let command = remove.command().to_string();
+        let command = remove.command().unwrap().to_string();
         assert_eq!(
             command,
             "apt-get remove -y --no-auto-remove --no-purge curl libcurl4t64"
+        );
+    }
+
+    /// A locked machine's operations of one operation epoch are one of
+    /// each: one download that names every package, so no download
+    /// clears another's files, one comparison and one install.
+    #[test]
+    fn a_locked_machine_s_operations_of_an_operation_epoch_merge_into_one_of_each() {
+        let download = |package: &str| AptOperation::Download {
+            packages: vec![package.into()],
+        };
+        let merged = Apt::merge(vec![download("git=1:2.47-1"), download("curl=8.14.1-2")]);
+        let said: Vec<String> = merged.iter().map(AptOperation::to_string).collect();
+        assert_eq!(
+            said,
+            ["Apt::Download(packages = [curl=8.14.1-2, git=1:2.47-1])"]
+        );
+        assert_eq!(merged[0].locks(), [lock::LISTS]);
+
+        let merged = Apt::merge(vec![AptOperation::Compare, AptOperation::Compare]);
+        assert!(matches!(merged[..], [AptOperation::Compare]));
+        assert!(merged[0].locks().is_empty());
+
+        let install = |package: &str| AptOperation::InstallCompared {
+            packages: vec![package.into()],
+        };
+        let merged = Apt::merge(vec![install("git=1:2.47-1"), install("curl=8.14.1-2")]);
+        let said: Vec<String> = merged.iter().map(AptOperation::to_string).collect();
+        assert_eq!(
+            said,
+            ["Apt::InstallCompared(packages = [curl=8.14.1-2, git=1:2.47-1])"]
+        );
+        assert_eq!(
+            merged[0].locks(),
+            [lock::DPKG_FRONTEND, lock::DPKG, lock::ARCHIVES]
         );
     }
 

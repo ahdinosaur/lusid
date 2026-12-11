@@ -18,6 +18,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use lusid_ctx::{Locked, LockedFile};
 use lusid_plan::{Atom, PlanMeta, PlanTree};
 use lusid_resource::{
     Resource,
@@ -262,6 +263,22 @@ impl Lock {
         })
     }
 
+    /// What the lock holds, as an operation of a locked install reads
+    /// it: each package's file, and whether a source is held at an
+    /// instant.
+    pub fn locked(&self) -> Locked {
+        let file = |held: &LockedPackage| LockedFile {
+            package: held.name.clone(),
+            version: held.version.clone(),
+            arch: held.arch.clone(),
+            sha256: held.sha256.clone(),
+        };
+        Locked {
+            files: self.packages.iter().map(file).collect(),
+            at_an_instant: self.sources.iter().any(|held| held.snapshot.is_some()),
+        }
+    }
+
     /// What the lock holds for the package an item names as `name`, on
     /// a machine whose own architecture dpkg calls `native`: the package
     /// of that architecture, or the one that is the same on every
@@ -476,6 +493,24 @@ arch = "all"
 sha256 = "{DIGEST}"
 "#
         )
+    }
+
+    /// What an operation reads of a lock: each package's file with its
+    /// SHA-256, and that a source is held at an instant where one is.
+    #[test]
+    fn a_lock_hands_an_operation_each_package_s_file_and_whether_a_source_is_at_an_instant() {
+        let locked = Lock::parse(&lock_text()).expect("the lock reads").locked();
+        assert!(locked.at_an_instant);
+        let curl = locked.file("curl", "amd64").expect("the lock holds curl");
+        assert_eq!(
+            (curl.version.as_str(), curl.sha256.as_str()),
+            ("8.14.1-2", DIGEST)
+        );
+        assert_eq!(locked.file("curl", "arm64"), None);
+
+        let floats = lock_text().replace("snapshot = \"20261201T000000Z\"\n", "");
+        let locked = Lock::parse(&floats).expect("the lock reads").locked();
+        assert!(!locked.at_an_instant);
     }
 
     /// A lock file reads back each source's instant, and each package's

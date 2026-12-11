@@ -7,9 +7,15 @@
 //! archive and a scratch root, with no network and as the test's user:
 //! the worker finds an `apt-get` and a `dpkg-query` first on its `PATH`
 //! that point the real ones at the root, by `APT_CONFIG` and
-//! `DPKG_ROOT`. The packages are made here with `dpkg-deb`, and hold no
-//! script. So a test here needs `apt-get`, `dpkg-deb`, `dpkg-query` and
-//! `sha256sum`, and fails by the program's name on a machine with none.
+//! `DPKG_ROOT`, and an `apt-cache` and an `apt-mark` the same way. The
+//! packages are made here with `dpkg-deb`, and hold no script. So a
+//! test here needs `apt-get`, `apt-cache`, `apt-mark`, `dpkg-deb`,
+//! `dpkg-query` and `sha256sum`, and fails by the program's name on a
+//! machine with none.
+//!
+//! The scratch archive stands in for a real one in all but three
+//! things, which only a real archive proves: a download over a network,
+//! a signed `Release` file with its expiry, and a package's own scripts.
 //!
 //! The archive: `app` depends on `lib-a` and `lib-shared` and ships a
 //! configuration file, `other` depends on `lib-shared`, and `plugin`
@@ -143,6 +149,8 @@ impl ScratchApt {
         let programs = vec![
             ("sudo", GRANTS.to_owned()),
             ("apt-get", script("apt-get")),
+            ("apt-cache", script("apt-cache")),
+            ("apt-mark", script("apt-mark")),
             ("dpkg-query", script("dpkg-query")),
         ];
         Self { scratch, programs }
@@ -217,19 +225,75 @@ impl ScratchApt {
     }
 
     /// Write a lock that holds each of `packages`, a name and a version,
-    /// and return its path. No digest is read yet, so each is a made-up
-    /// one.
+    /// and return its path. Each is held to the SHA-256 of the file the
+    /// archive holds for it, and to a made-up one where the archive
+    /// holds none.
     fn lock(&self, packages: &[(&str, &str)]) -> String {
+        let held: Vec<(&str, &str, String)> = packages
+            .iter()
+            .map(|(name, version)| {
+                let digest = self.digest(name, version);
+                (*name, *version, digest.unwrap_or_else(|| "0".repeat(64)))
+            })
+            .collect();
+        self.lock_of(&held)
+    }
+
+    /// Write a lock that holds each of `packages`, a name, a version and
+    /// a SHA-256, and return its path.
+    fn lock_of(&self, packages: &[(&str, &str, String)]) -> String {
         let mut lock = "version = 1\n".to_owned();
-        for (name, version) in packages {
+        for (name, version, sha256) in packages {
             lock.push_str(&format!(
-                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\narch = \"all\"\nsha256 = \"{}\"\n",
-                "0".repeat(64)
+                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\narch = \"all\"\nsha256 = \"{sha256}\"\n",
             ));
         }
         let path = self.scratch.dir.path().join("machine.lock");
         fs::write(&path, lock).expect("write the lock");
         path.to_string_lossy().into_owned()
+    }
+
+    /// The SHA-256 of the file the archive holds for `name` at
+    /// `version`, and `None` where it holds none.
+    fn digest(&self, name: &str, version: &str) -> Option<String> {
+        let archive = self.scratch.dir.path().join("archive");
+        let file = archive.join(format!("{name}_{version}_all.deb"));
+        file.is_file().then(|| {
+            let summed = ran(Command::new(real("sha256sum")).arg(&file));
+            let digest = summed.split_whitespace().next().expect("a digest");
+            digest.to_owned()
+        })
+    }
+
+    /// The packages apt holds as automatically installed in the root.
+    fn auto(&self) -> Vec<String> {
+        let (_, apt_mark) = self
+            .programs
+            .iter()
+            .find(|(name, _)| *name == "apt-mark")
+            .expect("the stand-in");
+        let listed = ran(Command::new("/bin/sh").args(["-c", apt_mark, "apt-mark", "showauto"]));
+        listed.lines().map(str::to_owned).collect()
+    }
+
+    /// Every file under the worker's own cache directory, by its name.
+    fn cached(&self) -> Vec<String> {
+        let mut found = Vec::new();
+        let mut dirs = vec![self.scratch.dir.path().join("cache")];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries {
+                let path = entry.expect("read an entry of the cache").path();
+                match path.is_dir() {
+                    true => dirs.push(path),
+                    false => found.push(path.file_name().unwrap().to_string_lossy().into_owned()),
+                }
+            }
+        }
+        found.sort();
+        found
     }
 
     /// The version dpkg holds `name` installed at.
@@ -715,4 +779,162 @@ fn a_package_ahead_of_the_lock_refuses_the_run_of_the_worker_and_so_does_a_lock_
         message.contains("the lock file /nowhere/machine.lock is not there"),
         "{message}"
     );
+}
+
+/// The operations the run started, each as the stream holds it, in the
+/// order they started.
+fn started(run: &Run) -> Vec<String> {
+    let epochs = run.events_named("OperationsApplyEpochAdded");
+    let operation = |start: &&Value| {
+        let epoch = &start["index"][0];
+        let index = start["index"][1].as_u64().expect("an index");
+        let of_epoch = epochs.iter().find(|added| added["epoch_index"] == *epoch);
+        let of_epoch = of_epoch.expect("the operation's epoch was added");
+        of_epoch["operations"][index as usize].to_string()
+    };
+    let starts = run.events_named("OperationApplyStart");
+    starts.iter().map(operation).collect()
+}
+
+/// A locked apply downloads every file first and holds each to the
+/// SHA-256 its lock holds. Here the lock holds another digest for
+/// `lib-a` than the file the archive serves under that version: the run
+/// is refused by that package's name, no install operation of the run
+/// has started, and no package of the run is installed, `app` and
+/// `lib-shared` among them, whose files were as the lock holds them.
+#[test]
+fn a_package_whose_downloaded_file_differs_from_the_lock_s_sha256_is_refused_by_name_and_no_install_has_started()
+ {
+    let machine = ScratchApt::new();
+    let digest = |name: &str| machine.digest(name, "1.0").expect("the archive's file");
+    let another = "0".repeat(64);
+    let lock = machine.lock_of(&[
+        ("app", "1.0", digest("app")),
+        ("lib-a", "1.0", another.clone()),
+        ("lib-shared", "1.0", digest("lib-shared")),
+    ]);
+    let plan = plan_of(&[("app", "")]);
+
+    let refused = machine.run(&plan, &["--yes", "--lock", &lock]);
+
+    assert_eq!(refused.code, Some(1), "{refused}");
+    let message = failure(&refused);
+    let found = digest("lib-a");
+    assert!(
+        message.contains(&format!(
+            "lib-a 1.0 (all) has the sha256 {found}, and the lock holds {another}"
+        )),
+        "{message}"
+    );
+    assert!(message.contains("so nothing was installed"), "{message}");
+    assert!(
+        !message.contains("app 1.0") && !message.contains("lib-shared 1.0"),
+        "only the file that differs is named: {message}"
+    );
+    let started = started(&refused);
+    assert!(
+        started
+            .iter()
+            .any(|operation| operation.contains("Compare")),
+        "the comparison ran: {refused}"
+    );
+    assert!(
+        !started
+            .iter()
+            .any(|operation| operation.contains("Install")),
+        "no install operation started: {refused}"
+    );
+    assert_eq!(machine.installed(), Vec::<String>::new(), "{refused}");
+}
+
+/// What a locked install pulls in is held to the lock too, and what is
+/// installed is the files that were compared. The archive holds a later
+/// `lib-a` than the lock, which apt would pick: the install brings the
+/// lock's. Each package the install pulled in is marked as apt marks
+/// one, automatically installed, and the package the plan names is not.
+/// The files are gone from the worker's cache once they are installed.
+#[test]
+fn a_locked_install_pulls_in_each_package_at_the_lock_s_version_from_the_files_it_compared() {
+    let machine = ScratchApt::new();
+    machine.publish("lib-a", "2.0");
+    let lock = machine.lock(&[("app", "1.0"), ("lib-a", "1.0"), ("lib-shared", "1.0")]);
+    let plan = plan_of(&[("app", "")]);
+
+    let installed = machine.run(&plan, &["--yes", "--lock", &lock]);
+
+    assert_eq!(installed.code, Some(0), "{installed}");
+    assert_eq!(machine.version("lib-a"), "1.0", "{installed}");
+    assert_eq!(machine.installed(), ["app", "lib-a", "lib-shared"]);
+    assert_eq!(machine.auto(), ["lib-a", "lib-shared"], "{installed}");
+    let started = started(&installed);
+    let places = |word: &str| {
+        let found = started
+            .iter()
+            .position(|operation| operation.contains(word));
+        found.unwrap_or_else(|| panic!("the run started {word}: {installed}"))
+    };
+    assert!(
+        places("Download") < places("Compare") && places("Compare") < places("InstallCompared"),
+        "a download, a comparison and an install, in that order: {installed}"
+    );
+    assert!(
+        !machine.cached().iter().any(|file| file.ends_with(".deb")),
+        "the files are removed once they are installed: {:?}",
+        machine.cached()
+    );
+}
+
+/// A source with no snapshot service keeps a version only until its
+/// vendor drops it. Here the lock holds `lib-a` at a version the archive
+/// does not hold: the run fails by the package's name and that version,
+/// with nothing installed. So does one whose lock holds a package the
+/// install would pull in at such a version.
+#[test]
+fn a_version_its_source_no_longer_holds_fails_the_run_by_the_package_s_name_and_version() {
+    let machine = ScratchApt::new();
+    let plan = plan_of(&[("lib-a", "")]);
+    let lock = machine.lock(&[("lib-a", "0.9")]);
+
+    let failed = machine.run(&plan, &["--yes", "--lock", &lock]);
+
+    assert_eq!(failed.code, Some(1), "{failed}");
+    let message = failure(&failed);
+    assert!(
+        message.contains(
+            "apt's sources no longer hold 1 package(s) at the version the machine's lock holds: \
+             lib-a at 0.9."
+        ),
+        "{message}"
+    );
+    assert_eq!(machine.installed(), Vec::<String>::new(), "{failed}");
+
+    // The package the install would pull in is the one that is gone.
+    let machine = ScratchApt::new();
+    let lock = machine.lock(&[("app", "1.0"), ("lib-a", "0.9"), ("lib-shared", "1.0")]);
+    let failed = machine.run(&plan_of(&[("app", "")]), &["--yes", "--lock", &lock]);
+    assert_eq!(failed.code, Some(1), "{failed}");
+    let message = failure(&failed);
+    assert!(message.contains("lib-a at 0.9."), "{message}");
+    assert_eq!(machine.installed(), Vec::<String>::new(), "{failed}");
+}
+
+/// A package an install would pull in that the lock does not hold
+/// refuses the install by the package's name, with nothing installed.
+#[test]
+fn a_package_an_install_would_pull_in_that_the_lock_does_not_hold_refuses_it_by_name() {
+    let machine = ScratchApt::new();
+    let lock = machine.lock(&[("app", "1.0"), ("lib-a", "1.0")]);
+
+    let refused = machine.run(&plan_of(&[("app", "")]), &["--yes", "--lock", &lock]);
+
+    assert_eq!(refused.code, Some(1), "{refused}");
+    let message = failure(&refused);
+    assert!(
+        message.contains(
+            "the install would add 1 package(s) that the machine's lock does not hold: \
+             lib-shared (all) at 1.0."
+        ),
+        "{message}"
+    );
+    assert_eq!(machine.installed(), Vec::<String>::new(), "{refused}");
 }

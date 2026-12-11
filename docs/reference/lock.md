@@ -77,13 +77,33 @@ Every preview and apply of a locked machine reads what dpkg holds as installed a
 
 A lock file that is not there refuses the run by the file's name, before any worker is started. So does a file that is no lock.
 
+## What a locked install is held to
+
+An apply of a locked machine installs a package, or brings one up to the lock's version, in three steps. Each is an operation of the run, and a step that fails ends the apply before the next starts.
+
+1. **Download.** apt's lists are read again, with `apt-get update`. Then every package file the change needs is downloaded, and nothing is installed.
+2. **Compare.** The SHA-256 of each downloaded file is held to the lock's `sha256`.
+3. **Install.** The files that were compared are installed, each by its path.
+
+What that holds:
+
+- **A file that is not the lock's refuses the install**, by the package's name, with the digest of the file and the one the lock holds. No package is installed whose file was downloaded with it, the ones whose files were right among them.
+- **Each epoch of a run downloads and compares its own files.** The apt changes of one epoch are one download, one comparison and one install. So a file that differs in a later epoch ends the apply there, and what an earlier epoch installed stays installed.
+- **What is installed is the files that were compared.** The install is shown no source of apt's, so it fetches nothing: a package comes from a compared file or not at all.
+- **What an install pulls in is held to the lock too.** A package that comes with the one an item names is downloaded at the lock's version, whatever version apt would pick, and its file is compared as any other. One the lock does not hold refuses the install, by its name, before anything is downloaded.
+- **A version the source no longer has fails the apply**, by the package's name and that version, before anything is downloaded. A source with no snapshot service keeps a version only until its vendor drops it. Write the lock again, so that it holds a version the source has.
+- **An install that would remove a package is refused.** A change to the lock's version removes nothing.
+- **A package that came with another is marked as apt marks one**, as automatically installed, so a later removal reads it as on any machine.
+
+The check of how old a source's index is, apt's `Check-Valid-Until`, is off for the download of a lock that holds a source with a `snapshot`, and on for a lock that holds none. An index read at an instant is as old as the instant, and apt would refuse it as expired. Turning the check off is safe on a locked machine: an old index can bring in no file the lock does not hold. Lusid turns it off with `Acquire::Check-Valid-Until=false` on the command, which is the default of every source (`sources.list(5)` of apt 3.0.4, `Check-Valid-Until`). So it is off for each source of such a lock whose own entry does not set `Check-Valid-Until`, a source with no `snapshot` among them.
+
+The files pass through `apt-lock` in the cache directory of the user lusid runs as on the machine, and are removed once they are installed.
+
 ## What a lock does not hold yet
 
-Each of these waits on a later change to lusid, and lusid writes no lock until the first and the last are built.
+Each of these waits on a later change to lusid, and lusid writes no lock until the last is built.
 
-- **The digest is not checked.** A change to the lock's version is made by apt's own install of that version, as `apt-get install curl:amd64=8.14.1-2`. The file apt downloads is not held to `sha256`.
-- **What an install pulls in is apt's pick.** The package an item names is installed at the lock's version. A package that install adds beside it is at the version apt picks, which may be ahead of the lock. The next run then refuses, and names it. Where a later item of the same apply names that package, the apply ends at that item's probe, as a failed probe, with what it did before left done.
-- **A source is not read at its instant.** `apt-get update` reads each source as the machine's own configuration has it. A `snapshot` is read and held to its form, and nothing more.
+- **Lusid does not put a source at its instant.** `apt-get update` reads each source as the machine's own configuration has it. A source is read at an instant where its own entry says so, with apt's `Snapshot` field. The lock's `snapshot` is read and held to its form, and turns the expiry check off, and nothing more.
 - **A source the lock does not hold is not refused**, and neither is a fetch that is not pinned, as a git item that follows a branch.
 
 ## See also

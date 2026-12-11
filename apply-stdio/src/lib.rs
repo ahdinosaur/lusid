@@ -214,7 +214,11 @@ pub use unapproved::{Difference, Unapproved};
 /// `paths` are empty, in the tree, in a change set's answer and in a
 /// set's entry. An apt state may be `Behind`, and an apt change an
 /// `Upgrade`.
-pub const STREAM_VERSION: u32 = 62;
+///
+/// From 63 on a locked machine's install is the apt change `InstallAt`,
+/// and a locked machine's apt change lowers to three operations of
+/// their own: `Download`, `Compare` and `InstallCompared`.
+pub const STREAM_VERSION: u32 = 63;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -5614,6 +5618,44 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&change).unwrap(),
             serde_json::json!({ "Apt": { "Upgrade": { "packages": ["curl:amd64=8.14.1-2"] } } }),
+        );
+    }
+
+    /// The version rose with a locked machine's install, a change of its
+    /// own, and with the three operations a locked machine's apt change
+    /// lowers to.
+    #[test]
+    fn a_locked_machine_s_install_and_its_three_operations_have_shapes_of_their_own_and_the_version_rose()
+     {
+        use lusid_operation::{Operation, operations::apt::AptOperation};
+        use lusid_resource::apt::AptChange;
+
+        const { assert!(STREAM_VERSION >= 63) };
+        let packages = || vec!["curl:amd64=8.14.1-2".to_owned()];
+        let change = ResourceChange::Apt(AptChange::InstallAt {
+            package: "curl:amd64=8.14.1-2".to_owned(),
+        });
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({ "Apt": { "InstallAt": { "package": "curl:amd64=8.14.1-2" } } }),
+        );
+        let written =
+            |operation: AptOperation| serde_json::to_value(Operation::Apt(operation)).unwrap();
+        assert_eq!(
+            written(AptOperation::Download {
+                packages: packages()
+            }),
+            serde_json::json!({ "Apt": { "Download": { "packages": packages() } } }),
+        );
+        assert_eq!(
+            written(AptOperation::Compare),
+            serde_json::json!({ "Apt": "Compare" }),
+        );
+        assert_eq!(
+            written(AptOperation::InstallCompared {
+                packages: packages()
+            }),
+            serde_json::json!({ "Apt": { "InstallCompared": { "packages": packages() } } }),
         );
     }
 

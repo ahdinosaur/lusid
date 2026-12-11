@@ -2,12 +2,16 @@
 //!
 //! A [`Context`] bundles things every stage needs: the plan root directory (used to
 //! resolve `HostPath` params relative to the source file), platform-specific data/cache
-//! paths ([`Paths`]), and a reusable HTTP client. Construct once per run and hand it
+//! paths ([`Paths`]), a reusable HTTP client, the decrypted secrets, and what the
+//! machine's lock holds ([`Locked`]). Construct once per run and hand it
 //! down; prefer adding fields here over threading new arguments everywhere.
 
 mod paths;
 
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use lusid_http::HttpClient;
 use lusid_secrets::Secrets;
@@ -21,14 +25,52 @@ pub enum ContextError {
     Paths(#[from] PathsError),
 }
 
+/// What a machine's lock holds, for an operation that fetches or
+/// installs a package on a locked machine: `docs/reference/lock.md` has
+/// the lock.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Locked {
+    /// Each package file the lock holds, in the lock's order.
+    pub files: Vec<LockedFile>,
+
+    /// Whether the lock holds a source at an instant. Such a source's
+    /// index is as old as its instant, so a fetch does not hold its age
+    /// against it.
+    pub at_an_instant: bool,
+}
+
+/// One package file a lock holds: the package's name, its version and
+/// its architecture, as dpkg writes each, and the SHA-256 of the file,
+/// in lowercase hex.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LockedFile {
+    /// The package's name.
+    pub package: String,
+    /// The version the lock holds.
+    pub version: String,
+    /// The architecture, as `amd64` or `all`.
+    pub arch: String,
+    /// The SHA-256 of the package's file, in lowercase hex.
+    pub sha256: String,
+}
+
+impl Locked {
+    /// What the lock holds for `package` of the architecture `arch`.
+    pub fn file(&self, package: &str, arch: &str) -> Option<&LockedFile> {
+        let is_it = |file: &&LockedFile| file.package == package && file.arch == arch;
+        self.files.iter().find(is_it)
+    }
+}
+
 /// Runtime context for a lusid invocation - plan root, XDG paths, HTTP client,
-/// decrypted secrets bundle.
+/// decrypted secrets bundle, and what the machine's lock holds.
 #[derive(Debug, Clone)]
 pub struct Context {
     root: PathBuf,
     paths: Paths,
     http: HttpClient,
     secrets: Secrets,
+    locked: Option<Arc<Locked>>,
 }
 
 impl Context {
@@ -44,6 +86,7 @@ impl Context {
             paths,
             http: HttpClient::new(),
             secrets: Secrets::empty(),
+            locked: None,
         }
     }
 
@@ -65,5 +108,16 @@ impl Context {
 
     pub fn set_secrets(&mut self, secrets: Secrets) {
         self.secrets = secrets;
+    }
+
+    /// What the machine's lock holds, and `None` on a machine that
+    /// floats.
+    pub fn locked(&self) -> Option<Arc<Locked>> {
+        self.locked.clone()
+    }
+
+    /// Hand the run what its machine's lock holds.
+    pub fn set_locked(&mut self, locked: Locked) {
+        self.locked = Some(Arc::new(locked));
     }
 }

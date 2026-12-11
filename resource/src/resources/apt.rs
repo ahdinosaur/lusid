@@ -6,7 +6,7 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::apt::{AptOperation, REMOVES_NO_MORE, Simulated, simulation},
+    operations::apt::{AptOperation, REMOVES_NO_MORE, Simulated, locked, simulation},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
 use rimu::{Spanned, Value};
@@ -176,15 +176,9 @@ impl Held {
             version,
             arch,
         } = self;
-        match arch.as_str() {
-            ALL => format!("{package}={version}"),
-            _ => format!("{package}:{arch}={version}"),
-        }
+        locked::word(package, version, arch)
     }
 }
-
-/// The architecture of a package that is the same on every machine.
-const ALL: &str = "all";
 
 /// A package dpkg holds as installed: its name, its version and its
 /// architecture.
@@ -499,6 +493,12 @@ pub enum AptChange {
     Upgrade {
         packages: Vec<String>,
     },
+
+    /// On a locked machine, install `package`, named at the version its
+    /// lock holds as [`Held::word`] writes it.
+    InstallAt {
+        package: String,
+    },
 }
 
 impl AptChange {
@@ -506,7 +506,9 @@ impl AptChange {
     /// takes with them. None for an install.
     pub fn takes(&self) -> impl Iterator<Item = &str> {
         let (packages, takes): (&[String], &[String]) = match self {
-            AptChange::Install { .. } | AptChange::Upgrade { .. } => (&[], &[]),
+            AptChange::Install { .. } | AptChange::Upgrade { .. } | AptChange::InstallAt { .. } => {
+                (&[], &[])
+            }
             AptChange::Remove { packages, takes } => (packages, takes),
         };
         let more = takes.iter().filter(|taken| !packages.contains(taken));
@@ -517,7 +519,9 @@ impl AptChange {
 impl Display for AptChange {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            AptChange::Install { package } => write!(f, "Apt::Install({package})"),
+            AptChange::Install { package } | AptChange::InstallAt { package } => {
+                write!(f, "Apt::Install({package})")
+            }
             AptChange::Remove { packages, takes } => {
                 write!(f, "Apt::Remove({}", packages.join(", "))?;
                 let more: Vec<&str> = takes
@@ -540,7 +544,7 @@ impl Display for AptChange {
 impl ResourceChangeTrait for AptChange {
     fn kind(&self) -> ChangeKind {
         match self {
-            AptChange::Install { .. } => ChangeKind::Added,
+            AptChange::Install { .. } | AptChange::InstallAt { .. } => ChangeKind::Added,
             AptChange::Remove { .. } => ChangeKind::Removed,
             AptChange::Upgrade { .. } => ChangeKind::Modified,
         }
@@ -667,6 +671,35 @@ async fn adds_of(word: &str) -> Vec<String> {
             Vec::new()
         }
     }
+}
+
+/// What a locked machine's change lowers to, for `packages`, each named
+/// at the version its lock holds: a download, a comparison and an
+/// install, each after the one before. The download reads apt's lists
+/// again first, which may be older than the lock. No file is installed
+/// that the comparison did not hold to the lock
+/// (`operation/src/operations/apt/locked.rs`).
+fn held_to_the_lock(packages: Vec<String>) -> Vec<CausalityTree<Operation>> {
+    vec![
+        CausalityTree::Leaf {
+            node: Operation::Apt(AptOperation::Download {
+                packages: packages.clone(),
+            }),
+            meta: CausalityMeta::id("download".into()),
+        },
+        CausalityTree::Leaf {
+            node: Operation::Apt(AptOperation::Compare),
+            meta: CausalityMeta {
+                id: Some("compare".into()),
+                requires: vec!["download".into()],
+                ..CausalityMeta::default()
+            },
+        },
+        CausalityTree::Leaf {
+            node: Operation::Apt(AptOperation::InstallCompared { packages }),
+            meta: CausalityMeta::requires(vec!["compare".into()]),
+        },
+    ]
 }
 
 #[derive(Debug, Clone)]
@@ -853,7 +886,7 @@ impl ResourceType for Apt {
             }
             (AptResource::PresentAt(_) | AptResource::Held { .. }, AptState::Installed) => None,
             (AptResource::PresentAt(held), AptState::NotInstalled { .. }) => {
-                Some(AptChange::Install {
+                Some(AptChange::InstallAt {
                     package: held.word(),
                 })
             }
@@ -890,21 +923,8 @@ impl ResourceType for Apt {
                     },
                 ]
             }
-            // apt's own install of each package at the lock's version.
-            // Its lists may be older than the lock, so they are read
-            // again first, as for an install.
-            AptChange::Upgrade { packages } => {
-                vec![
-                    CausalityTree::Leaf {
-                        node: Operation::Apt(AptOperation::Update),
-                        meta: CausalityMeta::id("update".into()),
-                    },
-                    CausalityTree::Leaf {
-                        node: Operation::Apt(AptOperation::Install { packages }),
-                        meta: CausalityMeta::requires(vec!["update".into()]),
-                    },
-                ]
-            }
+            AptChange::InstallAt { package } => held_to_the_lock(vec![package]),
+            AptChange::Upgrade { packages } => held_to_the_lock(packages),
             // The command names `packages`, and apt takes the rest of
             // `takes` itself. The operation holds what apt does then to
             // `takes`, which is what was approved.
@@ -1402,7 +1422,7 @@ mod lock_tests {
     }
 
     /// A package behind the lock gives a change to the lock's version,
-    /// by apt's own install of that version, and one at it gives none.
+    /// and one at it gives none.
     /// One that is not installed is installed at the lock's version, and
     /// its entry holds what the install adds.
     #[test]
@@ -1425,17 +1445,6 @@ mod lock_tests {
         assert_eq!(change.to_string(), "Apt::Upgrade(tzdata=2025b-4)");
         assert_eq!(change.takes().count(), 0);
         assert_eq!(Apt::first(&atom, &behind), First::Thing(Did::Changed));
-        let operations: Vec<String> = Apt::operations(change)
-            .into_iter()
-            .map(|tree| match tree {
-                CausalityTree::Leaf { node, .. } => node.to_string(),
-                CausalityTree::Branch { .. } => panic!("an apt change gives leaves"),
-            })
-            .collect();
-        assert_eq!(
-            operations,
-            ["Apt::Update", "Apt::Install(packages = [tzdata=2025b-4])"]
-        );
 
         let not_installed = AptState::NotInstalled {
             adds: vec!["tzdata".into(), "tzdata-legacy".into()],
@@ -1447,6 +1456,66 @@ mod lock_tests {
         assert_eq!(
             Apt::added(&atom, &not_installed),
             ["tzdata", "tzdata-legacy"]
+        );
+    }
+
+    /// A locked machine's change, an install and an upgrade alike,
+    /// lowers to three operations: a download, then a comparison, then
+    /// an install, each requiring the one before. No operation of a
+    /// machine that floats is among them, so nothing is installed by
+    /// apt's own fetch.
+    #[test]
+    fn a_locked_change_lowers_to_a_download_a_comparison_and_an_install_in_that_order() {
+        let install = AptChange::InstallAt {
+            package: "tzdata=2025b-4".into(),
+        };
+        let upgrade = AptChange::Upgrade {
+            packages: vec!["tzdata=2025b-4".into()],
+        };
+        for change in [install, upgrade] {
+            let lowered: Vec<(String, Option<String>, Vec<String>)> = Apt::operations(change)
+                .into_iter()
+                .map(|tree| match tree {
+                    CausalityTree::Leaf { node, meta } => {
+                        (node.to_string(), meta.id, meta.requires)
+                    }
+                    CausalityTree::Branch { .. } => panic!("an apt change gives leaves"),
+                })
+                .collect();
+            let id = |id: &str| Some(id.to_owned());
+            assert_eq!(
+                lowered,
+                [
+                    (
+                        "Apt::Download(packages = [tzdata=2025b-4])".to_owned(),
+                        id("download"),
+                        vec![]
+                    ),
+                    (
+                        "Apt::Compare".to_owned(),
+                        id("compare"),
+                        vec!["download".to_owned()]
+                    ),
+                    (
+                        "Apt::InstallCompared(packages = [tzdata=2025b-4])".to_owned(),
+                        None,
+                        vec!["compare".to_owned()]
+                    ),
+                ]
+            );
+        }
+
+        // A machine that floats installs by apt's own fetch.
+        let floats = AptChange::Install {
+            package: "tzdata".into(),
+        };
+        let lowered: Vec<String> = crate::key::leaves(Apt::operations(floats))
+            .iter()
+            .map(Operation::to_string)
+            .collect();
+        assert_eq!(
+            lowered,
+            ["Apt::Update", "Apt::Install(packages = [tzdata])"]
         );
     }
 

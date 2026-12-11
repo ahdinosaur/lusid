@@ -1809,6 +1809,11 @@ async fn run(
     let secrets = Secrets::load(&secrets_dir, identity_path.as_deref(), guest_mode).await?;
     *redactor = secrets.redactor();
     ctx.set_secrets(secrets);
+    // A locked machine's install holds each file it downloads to the
+    // lock, so the operations are handed what the lock holds.
+    if let Some(lock) = &lock {
+        ctx.set_locked(lock.locked());
+    }
 
     let PlanRead {
         atoms,
