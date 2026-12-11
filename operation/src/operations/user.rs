@@ -1,8 +1,25 @@
+//! The operations of a user account, each with a case for Linux and one for
+//! macOS. [`OsKind::BUILT_FOR`] picks the case in [`User::apply`] and in
+//! [`processes_of`], and nowhere else: each case is a plain function of its
+//! inputs, built and tested on every system.
+//!
+//! On Linux an account is changed by shadow's `useradd`, `usermod` and
+//! `userdel`. On macOS it is a record of the local directory node, changed by
+//! Apple's `dscl`, with `dseditgroup` for a group's members and
+//! `createhomedir` for the home ([`macos`]).
+
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
+use lusid_system::OsKind;
 use serde::{Deserialize, Serialize};
-use std::{fmt::Display, io, path::Path, pin::Pin, process::ExitStatus};
+use std::{
+    fmt::Display,
+    io,
+    path::{Path, PathBuf},
+    pin::Pin,
+    process::ExitStatus,
+};
 use thiserror::Error;
 use tokio::process::{ChildStderr, ChildStdout};
 use tracing::info;
@@ -11,6 +28,8 @@ use crate::spawn::{spawn_checked, spawn_read};
 use crate::{Offline, OperationType};
 
 use crate::operations::file::FilePath;
+
+pub mod macos;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UserOperation {
@@ -55,7 +74,7 @@ pub enum UserOperation {
 /// are killed.
 const PROCESSES_END_WITHIN_SECONDS: u32 = 10;
 
-/// The exit of [`END_PROCESSES_SCRIPT`] where a process outlived its kill.
+/// The exit of each system's script where a process outlived its kill.
 const OUTLIVED: i32 = 3;
 
 /// Ends what the account `$1`, of the uid `$2`, runs, and gives each step
@@ -121,7 +140,8 @@ fi
 pub struct Process {
     /// The process's id.
     pub pid: u32,
-    /// The command's name, as the kernel's `comm` has it.
+    /// The command's name: the kernel's `comm` on Linux, and what `ps`
+    /// lists as `comm` on macOS.
     pub command: String,
 }
 
@@ -131,15 +151,18 @@ impl Display for Process {
     }
 }
 
-/// The processes the account of `uid` runs on this machine, as `/proc` holds
-/// them.
+/// The processes the account of `uid` runs on this machine: as `/proc` holds
+/// them on Linux, and as `ps` lists them on macOS, which has no `/proc`.
 // Note(cc): a `/proc` mounted with `hidepid` keeps another user's processes
 // from a worker that is not root: their directories are not listed, or
 // their `status` cannot be read, which is read here as a process that is
 // not the account's. So this finds none, and `userdel` refuses a busy
 // account in its own words. Trigger: a machine that mounts `/proc` so.
 pub fn processes_of(uid: u32) -> io::Result<Vec<Process>> {
-    processes_in(Path::new("/proc"), uid)
+    match OsKind::BUILT_FOR {
+        OsKind::Linux => processes_in(Path::new("/proc"), uid),
+        OsKind::Macos => macos::processes_listed(uid),
+    }
 }
 
 /// [`processes_of`], over a directory laid out as `/proc`. A process that
@@ -250,8 +273,8 @@ pub enum UserApplyError {
     )]
     WouldEndTheRun { name: String },
 
-    /// A step ahead of the kill failed: `sudo`, or `loginctl`. The
-    /// operation's stderr says which and why.
+    /// A step ahead of the kill failed: `sudo`, `loginctl` on Linux, or
+    /// `ps` on macOS. The operation's stderr says which and why.
     #[error("could not end the processes of the account `{name}`: {status}")]
     EndProcesses { name: String, status: ExitStatus },
 
@@ -264,14 +287,247 @@ pub enum UserApplyError {
     )]
     ProcessesOutlived { name: String, processes: String },
 
-    /// A process outlived its kill, and `/proc` could not be read to name
-    /// it.
+    /// A process outlived its kill, and the machine's processes could not
+    /// be read to name it.
     #[error("could not read the processes of the account `{name}`: {source}")]
     ReadProcesses {
         name: String,
         #[source]
         source: io::Error,
     },
+
+    /// On macOS the name is a part of the record's path, so lusid takes
+    /// only a name of [`macos::is_record_name`]. A plan for a macOS entry
+    /// is refused for an account's name as it is read.
+    #[error("`{name}` is no name lusid writes into a record of macOS")]
+    NotARecordName { name: String },
+
+    /// On macOS `dscl` picks no id, so the item gives one. A plan for a
+    /// macOS entry is refused for it as it is read.
+    #[error("the account `{name}` has no `uid`, and on macOS nothing picks one")]
+    NeedsUid { name: String },
+
+    /// The item wants another uid than the account has. On macOS the
+    /// record alone would take it, and every file of the account would
+    /// keep the old one. Change the files' owner and the record by hand,
+    /// or give the item the uid the account has.
+    #[error(
+        "the account `{name}` is not given the uid {uid}: on macOS its files would keep the uid it has"
+    )]
+    UidChangeOnMacos { name: String, uid: u32 },
+
+    /// The lookup of the primary group failed, so nothing says which id
+    /// to write into the record.
+    #[error("could not look up the group `{group}`: {source}")]
+    LookupGroup {
+        group: String,
+        #[source]
+        source: nix::Error,
+    },
+
+    /// The item's primary group is not on the machine. On macOS lusid
+    /// makes no group.
+    #[error("no group `{group}` is there to be the account's primary group")]
+    NoSuchGroup { group: String },
+
+    /// The account's home, as the machine holds it, is not plainly the
+    /// account's own, so it is not removed, and neither is the account.
+    /// Remove the account with `remove_home: false`.
+    #[error(
+        "the home `{home}` of the account `{name}` is not removed: its last part is not the account's name"
+    )]
+    HomeNotRemoved { name: String, home: String },
+}
+
+impl UserOperation {
+    /// The Linux case of an operation that is one start of a program of
+    /// shadow's: the program, then its arguments. `None` for
+    /// [`Self::EndProcesses`], which is a script.
+    fn for_linux(&self) -> Option<(&'static str, Vec<String>)> {
+        let mut args: Vec<String> = Vec::new();
+        let mut flag = |flag: &str, value: String| args.extend([flag.to_string(), value]);
+        let program = match self {
+            UserOperation::Add {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+                system,
+                create_home,
+            } => {
+                if let Some(uid) = uid {
+                    flag("-u", uid.to_string());
+                }
+                if let Some(group) = primary_group {
+                    flag("-g", group.clone());
+                }
+                if !append_groups.is_empty() {
+                    flag("-G", append_groups.join(","));
+                }
+                if let Some(comment) = comment {
+                    flag("-c", comment.clone());
+                }
+                if let Some(home) = home {
+                    flag("-d", home.to_string());
+                }
+                if let Some(shell) = shell {
+                    flag("-s", shell.clone());
+                }
+                if *system {
+                    args.push("-r".into());
+                }
+                args.push(if *create_home { "-m" } else { "-M" }.into());
+                args.extend(["--".to_string(), name.clone()]);
+                "useradd"
+            }
+            UserOperation::Modify {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+            } => {
+                if let Some(uid) = uid {
+                    flag("-u", uid.to_string());
+                }
+                if let Some(group) = primary_group {
+                    flag("-g", group.clone());
+                }
+                if let Some(groups) = append_groups {
+                    // `-aG` appends rather than replacing: groups the user is already
+                    // a member of are untouched, including ones not listed here.
+                    flag("-aG", groups.join(","));
+                }
+                if let Some(comment) = comment {
+                    flag("-c", comment.clone());
+                }
+                if let Some(home) = home {
+                    // Note(cc): we set the home path in /etc/passwd but don't pass `-m` to
+                    // move the existing home contents - that would touch user data, which is
+                    // out of scope for a declarative "this is the home dir" statement.
+                    flag("-d", home.to_string());
+                }
+                if let Some(shell) = shell {
+                    flag("-s", shell.clone());
+                }
+                args.extend(["--".to_string(), name.clone()]);
+                "usermod"
+            }
+            UserOperation::Delete { name, remove_home } => {
+                if *remove_home {
+                    args.push("-r".into());
+                }
+                args.extend(["--".to_string(), name.clone()]);
+                "userdel"
+            }
+            UserOperation::EndProcesses { .. } => return None,
+        };
+        Some((program, args))
+    }
+
+    /// The macOS case of the same operations: the steps of
+    /// [`macos`], in order. `gid_of` looks a group's id up and `home_of`
+    /// an account's home, each asked only where a step needs it.
+    fn for_macos(
+        &self,
+        gid_of: impl Fn(&str) -> nix::Result<Option<u32>>,
+        home_of: impl Fn(&str) -> nix::Result<Option<PathBuf>>,
+    ) -> Result<Vec<macos::Step>, UserApplyError> {
+        let gid = |group: &str| macos::gid_of(group, gid_of(group));
+        match self {
+            UserOperation::Add {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+                system,
+                create_home,
+            } => {
+                debug_assert!(!system, "a plan for a macOS entry is refused a `system`");
+                macos::add_steps(&macos::Add {
+                    name,
+                    uid: *uid,
+                    gid: gid(primary_group.as_deref().unwrap_or(macos::DEFAULT_GROUP))?,
+                    append_groups,
+                    comment: comment.as_deref(),
+                    home: home.as_ref().map(FilePath::as_path),
+                    shell: shell.as_deref(),
+                    create_home: *create_home,
+                })
+            }
+            UserOperation::Modify {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+            } => macos::modify_steps(&macos::Modify {
+                name,
+                uid: *uid,
+                gid: primary_group.as_deref().map(gid).transpose()?,
+                append_groups: append_groups.as_deref().unwrap_or_default(),
+                comment: comment.as_deref(),
+                home: home.as_ref().map(FilePath::as_path),
+                shell: shell.as_deref(),
+            }),
+            UserOperation::Delete { name, remove_home } => {
+                let home = if *remove_home {
+                    macos::home_to_remove(name, home_of(name))?
+                } else {
+                    None
+                };
+                macos::delete_steps(name, home.as_deref())
+            }
+            UserOperation::EndProcesses { .. } => {
+                unreachable!("an operation that ends processes builds its own command")
+            }
+        }
+    }
+
+    /// The command of an operation that is no script of its own, for `os`.
+    fn command_on(&self, os: OsKind) -> Result<Command, UserApplyError> {
+        match os {
+            OsKind::Linux => {
+                let (program, args) = self
+                    .for_linux()
+                    .expect("an operation that ends processes builds its own command");
+                let mut cmd = Command::new(program);
+                cmd.args(args);
+                Ok(cmd)
+            }
+            OsKind::Macos => {
+                let steps = self.for_macos(
+                    |group| {
+                        nix::unistd::Group::from_name(group)
+                            .map(|group| group.map(|group| group.gid.as_raw()))
+                    },
+                    |name| nix::unistd::User::from_name(name).map(|user| user.map(|user| user.dir)),
+                )?;
+                let mut cmd = Command::new("sh");
+                cmd.args(["-c", &macos::script_of(&steps)]);
+                Ok(cmd)
+            }
+        }
+    }
+}
+
+/// The script that ends an account's processes on `os`, which takes the
+/// account's name, its uid and the seconds each step is given.
+fn end_processes_script(os: OsKind) -> String {
+    match os {
+        OsKind::Linux => END_PROCESSES_SCRIPT.to_string(),
+        OsKind::Macos => macos::end_processes_script(),
+    }
 }
 
 /// The uid whose processes [`UserOperation::EndProcesses`] ends for `name`,
@@ -303,7 +559,8 @@ fn the_run_s_uids(own: u32, sudo_uid: Option<&str>) -> Vec<u32> {
     std::iter::once(own).chain(started_by).collect()
 }
 
-/// What the exit of [`END_PROCESSES_SCRIPT`] says. `left` reads the
+/// What the exit of the script that ends an account's processes says, on
+/// either system. `left` reads the
 /// processes the account still runs, and is asked only where one outlived
 /// its kill.
 fn end_of_the_ending(
@@ -363,84 +620,10 @@ impl OperationType for User {
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         match operation {
-            UserOperation::Add {
-                name,
-                uid,
-                primary_group,
-                append_groups,
-                comment,
-                home,
-                shell,
-                system,
-                create_home,
-            } => {
-                info!("[user] add: {}", name);
-                let mut cmd = Command::new("useradd");
-                if let Some(uid) = uid {
-                    cmd.arg("-u").arg(uid.to_string());
-                }
-                if let Some(group) = primary_group {
-                    cmd.arg("-g").arg(group);
-                }
-                if !append_groups.is_empty() {
-                    cmd.arg("-G").arg(append_groups.join(","));
-                }
-                if let Some(comment) = comment {
-                    cmd.arg("-c").arg(comment);
-                }
-                if let Some(home) = home {
-                    cmd.arg("-d").arg(home.as_path());
-                }
-                if let Some(shell) = shell {
-                    cmd.arg("-s").arg(shell);
-                }
-                if *system {
-                    cmd.arg("-r");
-                }
-                if *create_home {
-                    cmd.arg("-m");
-                } else {
-                    cmd.arg("-M");
-                }
-                cmd.arg("--").arg(name);
-                spawn_checked(cmd.sudo()).await
-            }
-            UserOperation::Modify {
-                name,
-                uid,
-                primary_group,
-                append_groups,
-                comment,
-                home,
-                shell,
-            } => {
-                info!("[user] modify: {}", name);
-                let mut cmd = Command::new("usermod");
-                if let Some(uid) = uid {
-                    cmd.arg("-u").arg(uid.to_string());
-                }
-                if let Some(group) = primary_group {
-                    cmd.arg("-g").arg(group);
-                }
-                if let Some(groups) = append_groups {
-                    // `-aG` appends rather than replacing: groups the user is already
-                    // a member of are untouched, including ones not listed here.
-                    cmd.arg("-aG").arg(groups.join(","));
-                }
-                if let Some(comment) = comment {
-                    cmd.arg("-c").arg(comment);
-                }
-                if let Some(home) = home {
-                    // Note(cc): we set the home path in /etc/passwd but don't pass `-m` to
-                    // move the existing home contents - that would touch user data, which is
-                    // out of scope for a declarative "this is the home dir" statement.
-                    cmd.arg("-d").arg(home.as_path());
-                }
-                if let Some(shell) = shell {
-                    cmd.arg("-s").arg(shell);
-                }
-                cmd.arg("--").arg(name);
-                spawn_checked(cmd.sudo()).await
+            UserOperation::Add { name, .. } => info!("[user] add: {}", name),
+            UserOperation::Modify { name, .. } => info!("[user] modify: {}", name),
+            UserOperation::Delete { name, remove_home } => {
+                info!("[user] delete: {} (remove_home = {})", name, remove_home)
             }
             UserOperation::EndProcesses { name } => {
                 info!("[user] end processes: {}", name);
@@ -457,25 +640,17 @@ impl OperationType for User {
                     ),
                 )?;
                 let mut cmd = Command::new("sh");
-                cmd.args(["-c", END_PROCESSES_SCRIPT, "sh", name])
+                cmd.args(["-c", &end_processes_script(OsKind::BUILT_FOR), "sh", name])
                     .arg(uid.to_string())
                     .arg(PROCESSES_END_WITHIN_SECONDS.to_string());
                 let name = name.clone();
-                spawn_read(cmd.sudo(), move |status| {
+                return spawn_read(cmd.sudo(), move |status| {
                     end_of_the_ending(&name, status, || processes_of(uid))
                 })
-                .await
-            }
-            UserOperation::Delete { name, remove_home } => {
-                info!("[user] delete: {} (remove_home = {})", name, remove_home);
-                let mut cmd = Command::new("userdel");
-                if *remove_home {
-                    cmd.arg("-r");
-                }
-                cmd.arg("--").arg(name);
-                spawn_checked(cmd.sudo()).await
+                .await;
             }
         }
+        spawn_checked(operation.command_on(OsKind::BUILT_FOR)?.sudo()).await
     }
 }
 
@@ -596,5 +771,172 @@ mod tests {
             matches!(&failed, Err(UserApplyError::EndProcesses { name, .. }) if name == "ada"),
             "{failed:?}"
         );
+    }
+
+    fn add() -> UserOperation {
+        UserOperation::Add {
+            name: "ada".into(),
+            uid: Some(1500),
+            primary_group: Some("staff".into()),
+            append_groups: vec!["sudo".into(), "docker".into()],
+            comment: Some("Ada Lovelace".into()),
+            home: Some(FilePath::new("/srv/ada")),
+            shell: Some("/bin/bash".into()),
+            system: false,
+            create_home: true,
+        }
+    }
+
+    fn modify() -> UserOperation {
+        UserOperation::Modify {
+            name: "ada".into(),
+            uid: None,
+            primary_group: Some("staff".into()),
+            append_groups: Some(vec!["admin".into()]),
+            comment: None,
+            home: None,
+            shell: Some("/bin/sh".into()),
+        }
+    }
+
+    fn delete(remove_home: bool) -> UserOperation {
+        UserOperation::Delete {
+            name: "ada".into(),
+            remove_home,
+        }
+    }
+
+    fn line(command: Option<(&'static str, Vec<String>)>) -> String {
+        let (program, args) = command.expect("one program");
+        format!("{program} {}", args.join(" "))
+    }
+
+    #[test]
+    fn each_operation_of_a_user_for_linux_is_one_start_of_useradd_usermod_or_userdel() {
+        assert_eq!(
+            line(add().for_linux()),
+            "useradd -u 1500 -g staff -G sudo,docker -c Ada Lovelace -d /srv/ada -s /bin/bash -m -- ada"
+        );
+        let system = UserOperation::Add {
+            name: "svc".into(),
+            uid: None,
+            primary_group: None,
+            append_groups: Vec::new(),
+            comment: None,
+            home: None,
+            shell: None,
+            system: true,
+            create_home: false,
+        };
+        assert_eq!(line(system.for_linux()), "useradd -r -M -- svc");
+        assert_eq!(
+            line(modify().for_linux()),
+            "usermod -g staff -aG admin -s /bin/sh -- ada"
+        );
+        assert_eq!(line(delete(true).for_linux()), "userdel -r -- ada");
+        assert_eq!(line(delete(false).for_linux()), "userdel -- ada");
+        let ends = UserOperation::EndProcesses { name: "ada".into() };
+        assert!(ends.for_linux().is_none());
+        assert_eq!(
+            add()
+                .command_on(OsKind::Linux)
+                .expect("a command")
+                .to_string(),
+            "useradd -u 1500 -g staff -G sudo,docker -c 'Ada Lovelace' -d /srv/ada -s /bin/bash -m -- ada"
+        );
+    }
+
+    #[test]
+    fn each_operation_of_a_user_for_macos_is_the_steps_of_dscl_with_the_ids_and_the_home_looked_up()
+    {
+        let gids = |group: &str| {
+            Ok(match group {
+                "staff" => Some(20),
+                "admin" => Some(80),
+                _ => None,
+            })
+        };
+        let home = |_: &str| Ok(Some(PathBuf::from("/Users/ada")));
+        let unasked = |_: &str| -> nix::Result<Option<PathBuf>> { panic!("no home is looked up") };
+        let lines = |steps: Vec<macos::Step>| -> Vec<String> {
+            steps.iter().map(|step| step.join(" ")).collect()
+        };
+
+        let steps = add().for_macos(gids, unasked).expect("the steps");
+        assert_eq!(
+            steps[3].join(" "),
+            "dscl . -create /Users/ada PrimaryGroupID 20"
+        );
+        assert_eq!(
+            steps.last().expect("a step").join(" "),
+            "createhomedir -c -u ada"
+        );
+
+        // An item that names no group is in `staff`.
+        let UserOperation::Add { name, uid, .. } = add() else {
+            unreachable!()
+        };
+        let bare = UserOperation::Add {
+            name,
+            uid,
+            primary_group: None,
+            append_groups: Vec::new(),
+            comment: None,
+            home: None,
+            shell: None,
+            system: false,
+            create_home: false,
+        };
+        assert_eq!(
+            lines(bare.for_macos(gids, unasked).expect("the steps"))[3],
+            "dscl . -create /Users/ada PrimaryGroupID 20"
+        );
+
+        assert_eq!(
+            lines(modify().for_macos(gids, unasked).expect("the steps")),
+            [
+                "dscl . -create /Users/ada PrimaryGroupID 20",
+                "dseditgroup -o edit -n . -a ada -t user admin",
+                "dscl . -create /Users/ada UserShell /bin/sh",
+            ]
+        );
+        assert_eq!(
+            lines(delete(true).for_macos(gids, home).expect("the steps")),
+            ["rm -rf -- /Users/ada", "dscl . -delete /Users/ada"]
+        );
+        assert_eq!(
+            lines(delete(false).for_macos(gids, unasked).expect("the steps")),
+            ["dscl . -delete /Users/ada"]
+        );
+
+        // A primary group the machine does not hold is refused by name.
+        let UserOperation::Modify { name, .. } = modify() else {
+            unreachable!()
+        };
+        let crew = UserOperation::Modify {
+            name,
+            uid: None,
+            primary_group: Some("crew".into()),
+            append_groups: None,
+            comment: None,
+            home: None,
+            shell: None,
+        };
+        let refused = crew.for_macos(gids, unasked);
+        assert!(
+            matches!(&refused, Err(UserApplyError::NoSuchGroup { group }) if group == "crew"),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn the_script_that_ends_an_account_s_processes_is_each_system_s_own() {
+        assert_eq!(end_processes_script(OsKind::Linux), END_PROCESSES_SCRIPT);
+        let macos = end_processes_script(OsKind::Macos);
+        assert!(
+            macos.contains("ps -A") && !macos.contains("/proc"),
+            "{macos}"
+        );
+        assert!(!END_PROCESSES_SCRIPT.contains("ps -A"));
     }
 }

@@ -72,7 +72,22 @@ pub fn resource_module(
         Systemd::ID => resource_module_for_resource::<Systemd>(params, &span, ctx, os)
             .map(ResourceParams::Systemd),
         User::ID => {
-            resource_module_for_resource::<User>(params, &span, ctx, os).map(ResourceParams::User)
+            // The parse takes the value apart, and a refusal is placed
+            // where the item wrote its param.
+            // Note(cc): `user` is the one type with a param a system
+            // refuses, so the check is in its arm. Trigger: a second such
+            // type, which makes it a function of `ResourceType`.
+            let written = params.clone();
+            let params = resource_module_for_resource::<User>(params, &span, ctx, os)?;
+            if let Some(refusal) = params.refused_on(os.kind()) {
+                let place = place_of_param(written.as_ref(), refusal.param());
+                return Err(PlanItemToResourceError::UserNotOnSystem {
+                    refusal,
+                    // A param the item leaves out is placed at its module.
+                    span: place.unwrap_or(span),
+                });
+            }
+            Ok(ResourceParams::User(params))
         }
         Group::ID => {
             resource_module_for_resource::<Group>(params, &span, ctx, os).map(ResourceParams::Group)
@@ -81,6 +96,15 @@ pub fn resource_module(
             id: other.to_string(),
             span,
         }),
+    }
+}
+
+/// Where an item's params write `param`: the value's span, or `None` where
+/// the item leaves it out or its params are no object.
+fn place_of_param(params: Option<&Spanned<Value>>, param: &str) -> Option<Span> {
+    match params?.inner() {
+        Value::Object(map) => map.get(param).map(|value| value.span().clone()),
+        _ => None,
     }
 }
 

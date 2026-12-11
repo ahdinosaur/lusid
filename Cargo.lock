@@ -2812,6 +2812,7 @@ dependencies = [
  "lusid-fs",
  "lusid-http",
  "lusid-params",
+ "lusid-system",
  "nix 0.31.3",
  "pin-project",
  "rimu",

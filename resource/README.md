@@ -33,7 +33,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 1. New module under `src/resources/`.
 2. Implement `ResourceType` for a zero-sized marker (`struct MyResource;`).
 3. Say which systems it is for, in `ResourceType::SYSTEMS`, which has no default:
-   - Each is an `OsKind` ([`lusid-system`](../system)), the `type` of an `os`: `OsKind::Linux` or `OsKind::Macos`. Name each system the type is to run on, and no other. A type whose probe or operations differ on a system gets that system's case and its tests in the change that names the system.
+   - Each is an `OsKind` ([`lusid-system`](../system)), the `type` of an `os`: `OsKind::Linux` or `OsKind::Macos`. Name each system the type is to run on, and no other. A type whose probe or operations differ on a system gets that system's case and its tests in the change that names the system, as `user` has: each case is a plain function built on every system, and `OsKind::BUILT_FOR` picks one where the command is started (`lusid_operation::operations::user`). What a plan for one system may not write is refused as the plan is read, from the declared OS: `user` alone has such params, so `lusid-plan` asks `UserParams::refused_on` in the type's own arm, and no trait holds it.
    - No kind stands for every system, so a system lusid learns later is refused until the type names it.
    - `lusid-plan` refuses an item of the type for a declared OS of none of them, before the item's params are read (`resource_module_for_resource`). The type does nothing more for it.
    - Give it its line in `each_type_says_the_systems_it_is_for` in [`src/catalog.rs`](./src/catalog.rs), and its row in the table of the [resources reference](../docs/reference/resources.md#systems).

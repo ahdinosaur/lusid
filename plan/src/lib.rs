@@ -20,7 +20,7 @@ use displaydoc::Display;
 use lusid_params::{
     ParamsContext, ParamsValidationError, ParseError, in_a_file, innermost_span, validate,
 };
-use lusid_resource::ResourceParams;
+use lusid_resource::{ResourceParams, user::UserRefusal};
 use lusid_store::{Store, StoreError, StoreItemId};
 use lusid_system::{OsKind, System};
 use rimu::{Span, Spanned, Value};
@@ -280,6 +280,14 @@ pub enum PlanItemToResourceError {
         span: Span,
     },
 
+    /// `@resource/user` {refusal}
+    UserNotOnSystem {
+        /// What the item writes that its declared system does not take.
+        refusal: UserRefusal,
+        /// The param, or the item's module string where it is left out.
+        span: Span,
+    },
+
     /// operations cannot appear at the top level - `@operation/{id}` is only valid inside `on_change`. To run an action when a resource changes, attach it via `on_change` on the relevant `@resource/*`. For idempotent imperative actions at the top level, see `@resource/command`.
     OperationModuleAsTopLevel { id: String, span: Span },
 
@@ -325,6 +333,7 @@ impl PlanItemToResourceError {
             Self::MissingParams { .. }
             | Self::UnsupportedResourceModuleId { .. }
             | Self::NotForSystem { .. }
+            | Self::UserNotOnSystem { .. }
             | Self::OperationModuleAsTopLevel { .. }
             | Self::OnChangeOnNonResource { .. }
             | Self::OnChangeItemModuleNotAnOperation { .. }
@@ -338,6 +347,7 @@ impl PlanItemToResourceError {
             Self::Parse(error) => Some(innermost_span(error, ParseError::span)),
             Self::UnsupportedResourceModuleId { span, .. }
             | Self::NotForSystem { span, .. }
+            | Self::UserNotOnSystem { span, .. }
             | Self::OperationModuleAsTopLevel { span, .. }
             | Self::OnChangeOnNonResource { span, .. }
             | Self::OnChangeItemModuleNotAnOperation { span, .. }
@@ -839,14 +849,14 @@ setup: (params, system) =>
         let macos = || Os::Macos { version: 15 };
 
         // A type for Linux is for each distribution, and not for a Mac.
-        for module in ["apt", "pacman", "systemd", "user"] {
+        for module in ["apt", "pacman", "systemd", "group"] {
             let module = format!("@resource/{module}");
             assert!(!not_for(&module, debian()).await, "{module}");
             assert!(!not_for(&module, arch()).await, "{module}");
             assert!(not_for(&module, macos()).await, "{module}");
         }
         // The types that carry over to a Mac.
-        for module in ["file", "directory", "git", "command", "secret"] {
+        for module in ["file", "directory", "git", "command", "secret", "user"] {
             let module = format!("@resource/{module}");
             assert!(!not_for(&module, macos()).await, "{module}");
             assert!(!not_for(&module, debian()).await, "{module}");
@@ -1019,6 +1029,67 @@ setup: (params, system) =>
             planned_on(&[("plan.lusid", plan.as_str())], None, &a_mac())
                 .await
                 .unwrap_or_else(|error| panic!("{params:?}: {error}"));
+        }
+    }
+
+    /// A `user` item reads for a Linux entry and for a Mac. For a Mac a
+    /// param macOS has no meaning for is refused by name as the plan is
+    /// read, at the param where the item writes it and at the item's
+    /// `module` where it leaves it out. The same items read for Linux.
+    #[tokio::test]
+    async fn a_user_item_for_a_macos_entry_is_refused_a_param_macos_has_no_meaning_for_as_the_plan_is_read()
+     {
+        let on = async |params: &[&str], system: System| {
+            let plan = one_item_plan("@resource/user", params);
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, &system).await;
+            (plan, read)
+        };
+        for params in [
+            &[
+                r#"state: "present""#,
+                r#"name: "ada""#,
+                "uid: 502",
+                r#"append_groups: ["admin"]"#,
+            ][..],
+            &[r#"name: "ada""#, r#"state: "absent""#, "remove_home: true"][..],
+        ] {
+            let (_, read) = on(params, a_mac()).await;
+            read.unwrap_or_else(|error| panic!("{params:?}: {error}"));
+        }
+
+        for (params, at, says) in [
+            (
+                &[
+                    r#"state: "present""#,
+                    r#"name: "svc""#,
+                    "uid: 300",
+                    "system: true",
+                ][..],
+                "true",
+                "`@resource/user` takes no `system` for macos: a Mac has no system accounts a tool picks an id for. Give the account its `uid`, and `create_home: false` where it is to have no home",
+            ),
+            (
+                &[r#"state: "present""#, r#"name: "ada""#][..],
+                "\"@resource/user\"",
+                "`@resource/user` needs a `uid` for macos where `state` is \"present\": nothing on a Mac picks one",
+            ),
+            (
+                &[r#"name: "../Groups/admin""#, r#"state: "absent""#][..],
+                "\"../Groups/admin\"",
+                "`@resource/user` takes for macos only a `name` of a letter or `_`, then letters, digits, `_`, `-` and `.`: the name is a part of the account's record",
+            ),
+        ] {
+            let (plan, read) = on(params, a_mac()).await;
+            let error = read.expect_err(says);
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{params:?}: {error}");
+            };
+            assert_eq!(error.to_string(), says);
+            let span = error.span().expect("the refusal has a place");
+            assert_eq!(&plan[span.start()..span.end()], at, "{params:?}");
+
+            let (_, read) = on(params, scratch_system()).await;
+            read.unwrap_or_else(|error| panic!("for Linux, {params:?}: {error}"));
         }
     }
 

@@ -1,3 +1,18 @@
+//! `@resource/user`: a user account, on Linux and on macOS.
+//!
+//! The atom, the probe's state and the change are the same on both. What
+//! differs is what a plan for macOS may write ([`UserParams::refused_on`]),
+//! how an account's processes are read, and the commands of each
+//! operation, which `lusid_operation::operations::user` holds.
+//!
+//! The probe is one read for both systems. The account is looked up with
+//! `getpwnam_r`, through `nix::unistd::User::from_name` (nix 0.31.3,
+//! `src/unistd.rs`: `User` and `from_name` are built for every target but
+//! Redox, and `gecos` for every one but 32-bit Android). The groups are
+//! read from `id -Gn`, which id(1) of macOS has as Linux's does. Not
+//! verified, since no agent holds a Mac: that the lookup there answers for
+//! a record `dscl` made, and that `gecos` is the record's `RealName`.
+
 use std::{collections::BTreeSet, fmt::Display};
 
 use async_trait::async_trait;
@@ -8,7 +23,7 @@ use lusid_operation::{
     Operation,
     operations::{
         file::FilePath,
-        user::{UserOperation, processes_of},
+        user::{UserOperation, macos::is_record_name, processes_of},
     },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
@@ -53,7 +68,7 @@ pub enum UserParams {
 }
 
 impl DeclaredParams for UserParams {
-    const MEANS: &'static str = "A Unix user account. It sets no password.";
+    const MEANS: &'static str = "A user account. It sets no password. On macOS it is a local account, and an administrator is an account in the group `admin`.";
 
     const SHAPES: &'static [Shape] = {
         const NAME: Param = Param::new("name", Kind::String, "The account's name.");
@@ -67,9 +82,13 @@ impl DeclaredParams for UserParams {
                     Param::new(
                         "uid",
                         Kind::Number,
-                        "The account's id. The machine picks one where it is left out.",
+                        "The account's id. On Linux the machine picks one where it is left out. On macOS nothing does, so it is required there.",
                     ),
-                    Param::new("group", Kind::String, "The account's primary group."),
+                    Param::new(
+                        "group",
+                        Kind::String,
+                        "The account's primary group. Left out on macOS, it is `staff`.",
+                    ),
                     Param::new(
                         "append_groups",
                         Kind::StringList,
@@ -80,12 +99,20 @@ impl DeclaredParams for UserParams {
                         Kind::String,
                         "The account's comment, as a full name.",
                     ),
-                    Param::new("home", Kind::TargetPath, "The home directory."),
-                    Param::new("shell", Kind::String, "The login shell, as `/bin/bash`."),
+                    Param::new(
+                        "home",
+                        Kind::TargetPath,
+                        "The home directory. Left out on macOS, it is `/Users/<name>`.",
+                    ),
+                    Param::new(
+                        "shell",
+                        Kind::String,
+                        "The login shell, as `/bin/bash`. Left out on macOS, it is `/bin/zsh`.",
+                    ),
                     Param::new(
                         "system",
                         Kind::Boolean,
-                        "True to make a system account. False where it is left out.",
+                        "True to make a system account. False where it is left out. Refused on macOS, which has no such account.",
                     ),
                     Param::new(
                         "create_home",
@@ -128,6 +155,73 @@ impl DeclaredParams for UserParams {
             },
             _ => unreachable!(),
         })
+    }
+}
+
+/// What a `user` item writes that its declared system does not take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserRefusal {
+    /// `system`, on macOS: the word picks an id from Linux's range of
+    /// system accounts, and macOS has no such range that a tool picks from.
+    SystemOnMacos,
+
+    /// No `uid` for an account that is to be there, on macOS: `dscl`
+    /// picks none.
+    NoUidOnMacos,
+
+    /// A `name` lusid does not write into a record's path, on macOS.
+    NameOnMacos,
+}
+
+impl UserRefusal {
+    /// The param the refusal is of, which the plan error is placed at
+    /// where the item writes it.
+    pub fn param(self) -> &'static str {
+        match self {
+            UserRefusal::SystemOnMacos => "system",
+            UserRefusal::NoUidOnMacos => "uid",
+            UserRefusal::NameOnMacos => "name",
+        }
+    }
+}
+
+impl Display for UserRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            UserRefusal::SystemOnMacos => {
+                "takes no `system` for macos: a Mac has no system accounts a tool picks an id for. Give the account its `uid`, and `create_home: false` where it is to have no home"
+            }
+            UserRefusal::NoUidOnMacos => {
+                "needs a `uid` for macos where `state` is \"present\": nothing on a Mac picks one"
+            }
+            UserRefusal::NameOnMacos => {
+                "takes for macos only a `name` of a letter or `_`, then letters, digits, `_`, `-` and `.`: the name is a part of the account's record"
+            }
+        })
+    }
+}
+
+impl UserParams {
+    /// What of this item a plan for `os` may not write, read from the
+    /// declared system alone. `None` for Linux, which takes every param.
+    ///
+    /// `remove_home`, `create_home`, `group`, `append_groups`, `comment`,
+    /// `home` and `shell` each have their meaning on macOS.
+    pub fn refused_on(&self, os: OsKind) -> Option<UserRefusal> {
+        if os != OsKind::Macos {
+            return None;
+        }
+        let (UserParams::Present { name, .. } | UserParams::Absent { name, .. }) = self;
+        if !is_record_name(name) {
+            return Some(UserRefusal::NameOnMacos);
+        }
+        match self {
+            UserParams::Present {
+                system: Some(_), ..
+            } => Some(UserRefusal::SystemOnMacos),
+            UserParams::Present { uid: None, .. } => Some(UserRefusal::NoUidOnMacos),
+            UserParams::Present { .. } | UserParams::Absent { .. } => None,
+        }
     }
 }
 
@@ -237,8 +331,9 @@ pub enum UserStateError {
         source: nix::Error,
     },
 
-    /// `/proc` could not be read, so the probe cannot say whether the
-    /// account runs a process.
+    /// The machine's processes could not be read, `/proc` on Linux and
+    /// `ps` on macOS, so the probe cannot say whether the account runs a
+    /// process.
     #[error("could not read the processes of the user `{name}`: {source}")]
     Processes {
         name: String,
@@ -320,7 +415,7 @@ pub struct User;
 #[async_trait]
 impl ResourceType for User {
     const ID: &'static str = "user";
-    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
     type Params = UserParams;
     type Resource = UserResource;
@@ -514,8 +609,15 @@ impl ResourceType for User {
                     .cloned();
 
                 let append_groups_change = append_groups.as_ref().and_then(|declared| {
-                    let current: BTreeSet<&str> =
-                        current_extra_groups.iter().map(String::as_str).collect();
+                    // The primary group is one the account is in, so an
+                    // item that lists it asks nothing more: the one the
+                    // account is left with, where the item names another.
+                    let primary = group.as_deref().unwrap_or(current_primary_group);
+                    let current: BTreeSet<&str> = current_extra_groups
+                        .iter()
+                        .map(String::as_str)
+                        .chain([primary])
+                        .collect();
                     let mut seen: BTreeSet<&str> = BTreeSet::new();
                     let missing: Vec<String> = declared
                         .iter()
@@ -683,18 +785,29 @@ fn read_primary_group(
 
 /// All supplementary groups for `name`, i.e. every group the user is a member of
 /// except the primary one. Uses `id -Gn` for the full list, then filters.
+// Note(cc): no test holds that this probe leaves a Mac as it was. The two
+// readings of `id -Gn` in `macos_tests`, and the `ps` listing in the tests of
+// `lusid_operation::operations::user::macos`, are written by form and none
+// was taken from a Mac. Trigger: an agent that holds a Mac.
 async fn get_supplementary_groups(
     name: &str,
     primary_group: &str,
 ) -> Result<Vec<String>, UserStateError> {
     let stdout = Command::new("id").args(["-Gn", name]).run().await?;
-    let stdout = String::from_utf8_lossy(&stdout);
-    let groups: Vec<String> = stdout
+    Ok(groups_beside(
+        &String::from_utf8_lossy(&stdout),
+        primary_group,
+    ))
+}
+
+/// The groups `id -Gn` printed, less the primary one: names with white
+/// space between them, on Linux and on macOS alike.
+fn groups_beside(printed: &str, primary_group: &str) -> Vec<String> {
+    printed
         .split_whitespace()
         .filter(|group| *group != primary_group)
         .map(str::to_string)
-        .collect();
-    Ok(groups)
+        .collect()
 }
 
 #[cfg(test)]
@@ -1001,5 +1114,218 @@ mod absent_tests {
             );
         }
         assert!(User::change(&absent(false), &UserState::Absent).is_none());
+    }
+}
+
+/// The type on macOS: what a plan for a Mac may write, the reading of an
+/// account there, and the change for each pair of wanted and found. The
+/// commands of each change are tested in `lusid-operation`.
+#[cfg(test)]
+mod macos_tests {
+    use super::*;
+
+    /// What `id -Gn <name>` prints on a Mac for an account that is no
+    /// administrator and for one that is. Written by form, none taken from a
+    /// Mac: id(1) says `-G` prints the groups "as white-space separated
+    /// numbers, in no particular order" and `-n` their names, and the names
+    /// are groups macOS ships.
+    const STANDARD: &str = "staff everyone localaccounts _lpoperator com.apple.access_ssh\n";
+    const ADMINISTRATOR: &str = "staff everyone localaccounts _appserverusr admin _appserveradm _lpadmin _appstore _lpoperator _developer com.apple.access_ssh\n";
+
+    fn found(printed: &str) -> UserState {
+        UserState::Present {
+            uid: 502,
+            primary_group: "staff".into(),
+            extra_groups: groups_beside(printed, "staff"),
+            comment: "Ada Lovelace".into(),
+            home: "/Users/ada".into(),
+            shell: "/bin/zsh".into(),
+            runs_a_process: None,
+        }
+    }
+
+    fn wanted(groups: Option<&[&str]>) -> UserResource {
+        UserResource::Present {
+            name: "ada".into(),
+            uid: Some(502),
+            group: Some("staff".into()),
+            append_groups: groups
+                .map(|groups| groups.iter().map(|group| group.to_string()).collect()),
+            comment: Some("Ada Lovelace".into()),
+            home: Some(FilePath::new("/Users/ada")),
+            shell: Some("/bin/zsh".into()),
+            system: false,
+            create_home: true,
+        }
+    }
+
+    #[test]
+    fn the_recorded_reading_of_a_standard_user_and_of_an_administrator_on_macos_parses_to_its_groups()
+     {
+        assert_eq!(
+            groups_beside(STANDARD, "staff"),
+            [
+                "everyone",
+                "localaccounts",
+                "_lpoperator",
+                "com.apple.access_ssh"
+            ]
+        );
+        let administrator = groups_beside(ADMINISTRATOR, "staff");
+        assert!(administrator.iter().any(|group| group == "admin"));
+        assert!(!administrator.iter().any(|group| group == "staff"));
+        assert!(
+            !groups_beside(STANDARD, "staff")
+                .iter()
+                .any(|group| group == "admin")
+        );
+        // A user that is not there is no reading of `id`: the lookup before
+        // it says so, which `probe_tests` holds, and for real on the
+        // machine the suite runs on.
+    }
+
+    #[test]
+    fn a_user_s_change_on_macos_is_a_create_a_modify_a_delete_or_none_for_each_pair_of_wanted_and_found()
+     {
+        let change = |wanted: &UserResource, found: &UserState| {
+            User::change(wanted, found).map(|change| change.to_string())
+        };
+        let gone = UserResource::Absent {
+            name: "ada".into(),
+            remove_home: false,
+        };
+        let standard = found(STANDARD);
+        let administrator = found(ADMINISTRATOR);
+
+        // A user as wanted is no change, a standard one and an
+        // administrator alike.
+        assert_eq!(change(&wanted(None), &standard), None);
+        assert_eq!(change(&wanted(Some(&[])), &standard), None);
+        assert_eq!(change(&wanted(Some(&["admin"])), &administrator), None);
+        // A list of groups is appended to: an administrator stays one
+        // under an item that does not name `admin`.
+        assert_eq!(change(&wanted(None), &administrator), None);
+        assert_eq!(change(&gone, &UserState::Absent), None);
+
+        assert_eq!(
+            change(&wanted(Some(&["admin"])), &UserState::Absent).as_deref(),
+            Some("User::Create(name = ada)")
+        );
+        assert_eq!(
+            change(&gone, &standard).as_deref(),
+            Some("User::Delete(name = ada, remove_home = false)")
+        );
+
+        // A standard user the item marks as an administrator joins `admin`
+        // and nothing else of it changes.
+        let Some(UserChange::Modify {
+            uid,
+            primary_group,
+            append_groups,
+            comment,
+            home,
+            shell,
+            ..
+        }) = User::change(&wanted(Some(&["admin", "staff"])), &standard)
+        else {
+            panic!("a standard user that is to be an administrator is modified");
+        };
+        assert_eq!(append_groups, Some(vec!["admin".to_string()]));
+
+        assert!(
+            uid.is_none()
+                && primary_group.is_none()
+                && comment.is_none()
+                && home.is_none()
+                && shell.is_none()
+        );
+
+        // An item that moves the account to another primary group and
+        // lists the one it leaves appends that one in the same change.
+        let moved = UserResource::Present {
+            name: "ada".into(),
+            uid: None,
+            group: Some("admin".into()),
+            append_groups: Some(vec!["staff".into(), "admin".into()]),
+            comment: None,
+            home: None,
+            shell: None,
+            system: false,
+            create_home: true,
+        };
+        let Some(UserChange::Modify {
+            primary_group,
+            append_groups,
+            ..
+        }) = User::change(&moved, &standard)
+        else {
+            panic!("a new primary group is a change");
+        };
+        assert_eq!(primary_group.as_deref(), Some("admin"));
+        assert_eq!(append_groups, Some(vec!["staff".to_string()]));
+    }
+
+    fn present(name: &str, uid: Option<u32>, system: Option<bool>) -> UserParams {
+        UserParams::Present {
+            name: name.into(),
+            uid,
+            group: None,
+            append_groups: None,
+            comment: None,
+            home: None,
+            shell: None,
+            system,
+            create_home: None,
+        }
+    }
+
+    #[test]
+    fn a_user_item_for_macos_is_refused_a_system_an_account_with_no_uid_and_a_name_that_is_no_record_s()
+     {
+        let on = |params: &UserParams, os| params.refused_on(os);
+        let macos = OsKind::Macos;
+        assert_eq!(on(&present("ada", Some(502), None), macos), None);
+        for system in [true, false] {
+            assert_eq!(
+                on(&present("ada", Some(502), Some(system)), macos),
+                Some(UserRefusal::SystemOnMacos)
+            );
+        }
+        assert_eq!(
+            on(&present("ada", None, None), macos),
+            Some(UserRefusal::NoUidOnMacos)
+        );
+        assert_eq!(
+            on(&present("../Groups/admin", Some(502), None), macos),
+            Some(UserRefusal::NameOnMacos)
+        );
+        let absent = |name: &str| UserParams::Absent {
+            name: name.into(),
+            remove_home: Some(true),
+        };
+        // An account that is to be gone needs no uid.
+        assert_eq!(on(&absent("ada"), macos), None);
+        assert_eq!(on(&absent("a/b"), macos), Some(UserRefusal::NameOnMacos));
+
+        // Linux takes each of them.
+        for params in [
+            present("ada", None, Some(true)),
+            present("../Groups/admin", None, None),
+            absent("a/b"),
+        ] {
+            assert_eq!(on(&params, OsKind::Linux), None);
+        }
+        for refusal in [
+            UserRefusal::SystemOnMacos,
+            UserRefusal::NoUidOnMacos,
+            UserRefusal::NameOnMacos,
+        ] {
+            assert!(
+                refusal
+                    .to_string()
+                    .contains(&format!("`{}`", refusal.param())),
+                "{refusal}"
+            );
+        }
     }
 }

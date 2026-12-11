@@ -37,7 +37,7 @@ A preview and an apply end with the same error, before any probe.
 | `podman` | linux |
 | `secret` | linux, macos |
 | `systemd` | linux |
-| `user` | linux |
+| `user` | linux, macos |
 
 - A system is the `type` of an entry's `os`: `linux` or `macos`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
@@ -195,7 +195,7 @@ What each type's probe does where what it rests on is not there:
 | `launchd` | Runs `launchctl print` for the job in its domain, as the run's user, with no `sudo`: `gui/<uid>/<name>` for a user's job, and `system/<name>` for the machine's. A job that is not loaded is an answer. Where that print fails for a user's job, a second one asks for the domain `gui/<uid>` itself. A domain that is not there is an answer for a job wanted not loaded, and fails the probe by name for a job wanted loaded. Any other failure of `launchctl` fails the probe. | `launchctl` is not on the machine. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
-| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. For an account an item wants gone it reads `/proc` too, for whether the account runs a process. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
+| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
 
 ---
 
@@ -1084,7 +1084,7 @@ The word is the answer, and the exit code says no more than the word does: `syst
 
 ## `@resource/user`
 
-Manage a Unix user.
+Manage a user account, on Linux and on macOS. [On macOS](#a-user-on-macos) it is a local account.
 
 ```yaml
 - module: "@resource/user"
@@ -1104,7 +1104,7 @@ Manage a Unix user.
 | `"present"` | `name` (required), `uid` (optional), `group` (string, optional), `append_groups` (list of string, optional), `comment` (string, optional), `home` (target-path, optional), `shell` (string, optional), `system` (bool, optional), `create_home` (bool, optional). |
 | `"absent"` | `name` (required), `remove_home` (bool, optional). |
 
-`append_groups` is append-only: missing groups are added, existing memberships are left alone, and groups not listed here are **not** removed.
+`append_groups` is append-only: missing groups are added, existing memberships are left alone, and groups not listed here are **not** removed. The account's primary group is one it is in, so listing it adds nothing.
 
 A user lusid made that the description stops naming is left in place, with its home: the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). `state: "absent"` is what removes a user.
 
@@ -1119,4 +1119,53 @@ A user lusid made that the description stops naming is left in place, with its h
 - **An apply held to a preview's change set** stops as not as approved where the account ran no process at the preview and runs one now, or the other way around: take a fresh preview.
 - **On a machine that is not booted** no process is read and none is ended.
 
-The plan does not set passwords. Combine with `@resource/command` shelling out to `chpasswd` for that - see the [arch-desktop example](../../examples/arch-desktop/).
+The plan does not set passwords. On Linux, combine with `@resource/command` shelling out to `chpasswd` for that - see the [arch-desktop example](../../examples/arch-desktop/).
+
+### A user on macOS
+
+On a Mac the item manages a local account: a record of the machine's own directory, which `dscl .` reads and writes. The params are the ones above, and each change runs under `sudo`, as on Linux.
+
+```yaml
+- module: "@resource/user"
+  id: "ada"
+  params:
+    state: "present"
+    name: "ada"
+    uid: 502
+    comment: "Ada Lovelace"
+    append_groups: ["admin"]
+```
+
+What differs from Linux:
+
+- **`uid` is required** for `state: "present"`. Nothing on a Mac picks an id for a record `dscl` makes.
+- **`system` is refused**, at any value: a Mac has no range of system accounts that a tool picks an id from. For an account no person signs in to, give its `uid`, `shell: "/usr/bin/false"` and `create_home: false`, as macOS's own role accounts have them.
+- **`name`** is a letter or `_`, then letters, digits, `_`, `-` and `.`. The rule is lusid's own, and narrower than macOS's: the name is a part of the record's path.
+- Each of those three is a mistake a [`lusid check`](./cli.md#check) says for an entry whose `os` is macOS, before any machine is reached.
+- **What an item leaves out, lusid writes**, since `dscl` picks nothing: `group` is `staff`, `home` is `/Users/<name>` and `shell` is `/bin/zsh`. `group` names a group that is there: lusid makes no group on a Mac.
+- **`comment`** is the account's full name, the record's `RealName`.
+- **`create_home`** makes and fills the home with Apple's `createhomedir`. It is true where it is left out.
+- **An administrator is an account in the group `admin`**: `append_groups: ["admin"]`. The `sudoers` file Apple ships grants that group all of `sudo`: `%admin ALL = (ALL) ALL`. Not verified: that the group is all System Settings writes for an administrator. As on Linux, where it is `sudo` or `wheel`, the list is appended to. An item that stops naming `admin` leaves the account an administrator, and lusid takes no account out of a group.
+- **A new `uid` for an account that is there is refused** as the change is applied. The record alone would take it, and every file of the account would keep the old one.
+- **A new `home`** is written into the record, and nothing is moved, as on Linux.
+
+An account lusid makes has no password. Lusid writes `*` as its record's `Password`, the mark a passwd entry has in the place of a password where the account has none, and writes no other credential.
+
+- **What it can do**: own files, and run what root starts as it, such as a launchd job with a `UserName` or `sudo -u ada`.
+- **What it cannot do** until it has a password: sign in at the login window, unlock the screen, or answer `sudo`.
+- **What a person does after**: gives it a password, as an administrator, with `sudo dscl . -passwd /Users/ada` or in System Settings, under Users & Groups. Lusid never does, and holds none.
+- dscl(1) says of that command that "if FileVault is enabled then the user's old password must be specified", and the account has none. Not verified on a Mac: whether it then takes a new password, that nothing signs in to an account made so, and whether an account whose password was first set so can unlock a disk that FileVault encrypts.
+
+What a person does before:
+
+- **macOS may ask before a program changes its accounts.** nix-darwin, which changes and removes accounts with `dscl`, says of it: on a terminal a dialog asks whether the terminal may administer the computer, and over SSH there is no dialog, so the change is refused until Remote Login allows full disk access for remote users, in System Settings under General, Sharing, the `i` beside Remote Login. Lusid has not met it on a Mac, and shows the tool's own words where a change is refused. A change refused in the middle of making an account leaves a record with a part of its properties: delete it with `sudo dscl . -delete /Users/<name>` once macOS allows the change, then apply again.
+
+`state: "absent"` removes the record with `dscl . -delete`, and under `remove_home: true` the home first, with `rm -rf`. An account that runs a process has its processes ended first, as above: the change says so, a process that outlives its kill fails the run, root and the run's own account are refused, and an apply held to a preview's change set stops where the account's processes differ. What differs on a Mac:
+
+- **Nothing refuses an account that runs a process.** `userdel` does on Linux, and nothing shows that `dscl` does. So an account that starts its first process after the probe is removed with that process still running, under an id no account has. End it by hand.
+- **The processes are read from `ps`**, and `hidepid` is no matter of a Mac's.
+- **What is ended.** The account's two launchd domains, `gui/<uid>` and `user/<uid>`, are taken down with `launchctl bootout`, so that launchd starts none of its jobs again. Then each process left is sent `SIGTERM`, and ten seconds later `SIGKILL`.
+- **The home that is removed** is the one the record names, and only where its last part is the account's name, as `/Users/ada` is. Any other home is refused, and the account is left: a home such as `/var/empty` is one many accounts share. Remove such an account with `remove_home: false`.
+- **The account's name stays in each group's list of members.** `dscl` removes the record alone. An account made later under the same name is in those groups: take the name out by hand with `dseditgroup -o edit -d <name> -t user <group>`.
+
+No part of this was run on a Mac yet.

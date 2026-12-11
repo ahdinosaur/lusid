@@ -46,7 +46,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/podman` | Manage podman containers. |
 | `@resource/secret` | Materialise an [age-encrypted secret](../guides/secrets.md) as a file. |
 | `@resource/systemd` | Enable / start / stop systemd units. |
-| `@resource/user` | Manage Unix users. |
+| `@resource/user` | Manage user accounts, on Linux and on macOS. |
 
 The full param schema for each lives in the [resource reference](../reference/resources.md).
 
