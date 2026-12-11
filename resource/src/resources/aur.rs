@@ -227,6 +227,16 @@ impl ResourceType for Aur {
         Offline::PlanError
     }
 
+    /// No lock holds an AUR package yet, so an install is never pinned.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            AurResource::Present { .. } => {
+                crate::Fetch::NotPinned(crate::NotPinned::PackageOfNoLock)
+            }
+            AurResource::Absent { .. } => crate::Fetch::Nothing,
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: the package is not installed.
         let nothing_there = matches!(state, AurState::NotInstalled);
@@ -404,6 +414,22 @@ mod unknown_tests {
             crate::key::offline_answers::<Aur>(params),
             [Offline::PlanError]
         );
+    }
+
+    #[test]
+    fn an_aur_atom_s_fetch_is_not_pinned_and_one_that_wants_its_package_gone_fetches_nothing() {
+        let present = AurResource::Present {
+            package: "paru".into(),
+        };
+        assert_eq!(
+            Aur::fetch(&present),
+            crate::Fetch::NotPinned(crate::NotPinned::PackageOfNoLock)
+        );
+        let gone = AurResource::Absent {
+            package: "paru".into(),
+            with: Vec::new(),
+        };
+        assert_eq!(Aur::fetch(&gone), crate::Fetch::Nothing);
     }
 }
 

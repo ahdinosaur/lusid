@@ -756,6 +756,11 @@ impl ResourceType for Directory {
         Offline::AsLive
     }
 
+    /// A directory is made from the plan and the machine alone.
+    fn fetch(_resource: &Self::Resource) -> crate::Fetch {
+        crate::Fetch::Nothing
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: nothing at the path, which is all `NotSourced`
         // says, and which `NotLinked` says for a link. The kept entries, a
@@ -1769,6 +1774,22 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Directory>(params),
             [Offline::AsLive]
+        );
+    }
+
+    #[test]
+    fn a_directory_atom_fetches_nothing() {
+        let params = DirectoryParams::Present {
+            path: FilePath::new("/srv/www"),
+            mode: None,
+            user: None,
+            group: None,
+            keep_only: None,
+            sudo: true,
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<Directory>(params),
+            [crate::Fetch::Nothing]
         );
     }
 }

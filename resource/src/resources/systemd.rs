@@ -236,6 +236,11 @@ impl ResourceType for Systemd {
         }
     }
 
+    /// A unit is enabled and started from what the machine holds.
+    fn fetch(_resource: &Self::Resource) -> crate::Fetch {
+        crate::Fetch::Nothing
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there, for each aspect: a unit that is disabled, and a
         // unit that is stopped. An aspect the atom wants nothing of is as
@@ -643,6 +648,14 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Systemd>(unit(false, None)),
             [Offline::InPart { left: None }]
+        );
+    }
+
+    #[test]
+    fn a_systemd_atom_fetches_nothing() {
+        assert_eq!(
+            crate::key::fetch_answers::<Systemd>(unit(true, None)),
+            [crate::Fetch::Nothing]
         );
     }
 

@@ -730,6 +730,17 @@ impl ResourceType for Apt {
         Offline::AsLive
     }
 
+    /// An install is of the lock's version, from a file held to the
+    /// lock's digest: a locked machine's atom holds what the lock says.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            AptResource::Present { .. } | AptResource::PresentAt(_) | AptResource::Held { .. } => {
+                crate::Fetch::Pinned
+            }
+            AptResource::Absent { .. } => crate::Fetch::Nothing,
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: the package is not installed.
         let nothing_there = matches!(state, AptState::NotInstalled { .. });
@@ -990,6 +1001,31 @@ mod unknown_tests {
             crate::key::offline_answers::<Apt>(params),
             [Offline::AsLive]
         );
+    }
+
+    #[test]
+    fn an_apt_atom_s_fetch_is_pinned_and_one_that_wants_its_package_gone_fetches_nothing() {
+        let held = Held {
+            package: "curl".into(),
+            version: "8.14.1-2".into(),
+            arch: "amd64".into(),
+        };
+        for installs in [
+            AptResource::Present {
+                package: "curl".into(),
+            },
+            AptResource::PresentAt(held.clone()),
+            AptResource::Held {
+                packages: vec![held],
+            },
+        ] {
+            assert_eq!(Apt::fetch(&installs), crate::Fetch::Pinned, "{installs}");
+        }
+        let gone = AptResource::Absent {
+            package: "curl".into(),
+            with: Vec::new(),
+        };
+        assert_eq!(Apt::fetch(&gone), crate::Fetch::Nothing);
     }
 }
 

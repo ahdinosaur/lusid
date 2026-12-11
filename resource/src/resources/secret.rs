@@ -186,6 +186,10 @@ impl ResourceType for Secret {
         File::offline(resource)
     }
 
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        File::fetch(resource)
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         <File as ResourceType>::first(resource, state)
     }
@@ -330,6 +334,22 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Secret>(params),
             [Offline::PlanError, Offline::AsLive]
+        );
+    }
+
+    #[test]
+    fn a_secret_s_atoms_fetch_nothing() {
+        let params = SecretParams {
+            name: "api_token".into(),
+            path: FilePath::new("/etc/myapp/token"),
+            mode: None,
+            user: None,
+            group: None,
+            sudo: false,
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<Secret>(params),
+            [crate::Fetch::Nothing, crate::Fetch::Nothing]
         );
     }
 }

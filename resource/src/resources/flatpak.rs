@@ -273,6 +273,15 @@ impl ResourceType for Flatpak {
         Offline::PlanError
     }
 
+    /// An install takes whatever its remote serves, and no lock refuses
+    /// it yet.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            FlatpakResource::Present { .. } => crate::Fetch::Floats,
+            FlatpakResource::Absent { .. } => crate::Fetch::Nothing,
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: the application is not installed.
         let nothing_there = matches!(state, FlatpakState::NotInstalled);
@@ -600,6 +609,22 @@ mod unknown_tests {
             crate::key::offline_answers::<Flatpak>(params),
             [Offline::PlanError]
         );
+    }
+
+    #[test]
+    fn a_flatpak_atom_s_fetch_floats_and_one_that_wants_its_app_gone_fetches_nothing() {
+        let present = FlatpakResource::Present {
+            name: "org.signal.Signal".into(),
+            remote: "flathub".into(),
+            user: false,
+        };
+        assert_eq!(Flatpak::fetch(&present), crate::Fetch::Floats);
+        let gone = FlatpakResource::Absent {
+            name: "org.signal.Signal".into(),
+            user: false,
+            delete_data: false,
+        };
+        assert_eq!(Flatpak::fetch(&gone), crate::Fetch::Nothing);
     }
 }
 

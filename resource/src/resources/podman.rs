@@ -517,6 +517,15 @@ impl ResourceType for Podman {
         Offline::PlanError
     }
 
+    /// A container's image is pulled as its registry serves it, and no
+    /// lock refuses it yet.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            PodmanResource::Present { .. } => crate::Fetch::Floats,
+            PodmanResource::Absent { .. } => crate::Fetch::Nothing,
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: no container of the name.
         let nothing_there = matches!(state, PodmanState::Absent);
@@ -1564,6 +1573,28 @@ mod unknown_tests {
             crate::key::offline_answers::<Podman>(params),
             [Offline::PlanError]
         );
+    }
+
+    #[test]
+    fn a_podman_atom_s_fetch_floats_and_one_that_wants_its_container_gone_fetches_nothing() {
+        let present = PodmanResource::Present {
+            name: "redis".into(),
+            image: "docker.io/library/redis:7".into(),
+            command: None,
+            env: Vec::new(),
+            ports: Vec::new(),
+            volumes: Vec::new(),
+            restart_policy: None,
+            network: None,
+            running: true,
+            sudo: false,
+        };
+        assert_eq!(Podman::fetch(&present), crate::Fetch::Floats);
+        let gone = PodmanResource::Absent {
+            name: "redis".into(),
+            sudo: false,
+        };
+        assert_eq!(Podman::fetch(&gone), crate::Fetch::Nothing);
     }
 }
 

@@ -12,7 +12,7 @@ use crate::harness::Scratch;
 
 /// Run `git` in `dir`, with no config of the machine's or its user's, and
 /// return what it printed, trimmed.
-fn git(dir: &Path, args: &[&str]) -> String {
+pub(crate) fn git(dir: &Path, args: &[&str]) -> String {
     let output = Command::new("git")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
@@ -31,7 +31,7 @@ fn git(dir: &Path, args: &[&str]) -> String {
 
 /// A repository at `dir` whose default branch is `main`, and whose branch
 /// `live` holds the file `load.zsh`, which `main` does not.
-fn repository(dir: &Path) {
+pub(crate) fn repository(dir: &Path) {
     std::fs::create_dir(dir).expect("create the repository's directory");
     git(dir, &["init", "--quiet", "--initial-branch=main", "."]);
     git(dir, &["config", "user.email", "test@example.invalid"]);

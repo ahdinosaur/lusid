@@ -228,8 +228,8 @@ use lusid_plan::{
     Selected, SubItemScope, map_plan_subitems,
 };
 use lusid_resource::{
-    AtomKey, Left, Made, Offline, Resource, ResourceChange, ResourceChangeTrait, ResourceState,
-    ResourceStateError, Undo,
+    AtomKey, Fetch, Left, Made, Offline, Resource, ResourceChange, ResourceChangeTrait,
+    ResourceState, ResourceStateError, Undo,
     apt::{Compared, Differs, Held, Installed, compared},
 };
 use lusid_secrets::Redactor;
@@ -238,7 +238,9 @@ use lusid_tree::Tree;
 use crate::approval::Approved;
 use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
+use crate::pinned::Unpinned;
 use crate::set::{Entry, Others};
+use crate::sources::Source;
 
 /// Whether a run makes the changes it finds, and what approves them.
 #[derive(Debug)]
@@ -484,6 +486,16 @@ pub(crate) enum Ending<F> {
     /// ended as the one effect of [`Run::held_to`], before it began:
     /// nothing was probed, and no set was read.
     AheadOfLock { ahead: Vec<Differs> },
+
+    /// The machine is locked, and the run covers a fetch that is not
+    /// pinned, `fetches`, or the machine holds a source of apt's that
+    /// its lock does not, `sources`: one of the two is never empty. The
+    /// run ended as the one effect of [`Run::pinned_to`], before it
+    /// began: nothing was probed, and no set was read.
+    NotPinned {
+        fetches: Vec<Unpinned>,
+        sources: Vec<Source>,
+    },
 
     /// The run is held to a change set, and its removals are not as
     /// that approved: `differences`, never empty, each of a removal
@@ -913,6 +925,32 @@ impl Run {
         (run, effects)
     }
 
+    /// Hold a locked machine's run to what is pinned: `not_held` is
+    /// every source of apt's the machine holds that its lock does not,
+    /// as the driver read and compared them. The driver of a locked
+    /// machine's run calls it once, after [`Run::start`] and before
+    /// [`Run::held_to`], and never for a run that ended as it started.
+    ///
+    /// Where the run covers an atom whose fetch is not pinned
+    /// ([`Fetch::NotPinned`]), or `not_held` holds a source, the run
+    /// ends here, with that as the call's one effect: an apply and a
+    /// preview alike, before any probe and any operation. Else it
+    /// returns nothing, and the run goes on.
+    pub(crate) fn pinned_to<F>(&mut self, not_held: Vec<Source>) -> Vec<Effect<F>> {
+        debug_assert!(
+            matches!(self.stage, Stage::Started),
+            "a run is held to what is pinned once, after its start and before it begins",
+        );
+        let fetches = self.not_pinned();
+        match fetches.is_empty() && not_held.is_empty() {
+            true => Vec::new(),
+            false => self.end_as_begun(Ending::NotPinned {
+                fetches,
+                sources: not_held,
+            }),
+        }
+    }
+
     /// Hold the machine to its lock: `held` is every package the run's
     /// atoms hold to the lock, and `installed` every package the machine has installed,
     /// as the driver read it. The driver of a locked machine's run
@@ -1095,7 +1133,8 @@ impl Run {
         effects
     }
 
-    /// End the run in [`Run::begin`] or [`Run::held_to`], with `ending`
+    /// End the run in [`Run::begin`], [`Run::pinned_to`] or
+    /// [`Run::held_to`], with `ending`
     /// as that call's one effect.
     fn end_as_begun<F>(&mut self, ending: Ending<F>) -> Vec<Effect<F>> {
         self.stage = Stage::Ended;
@@ -1950,6 +1989,46 @@ impl Run {
         );
     }
 
+    /// The plan file of each item of the tree, by the item's path.
+    fn plan_of_each_item(&self) -> HashMap<&PlanPath, &lusid_plan::PlanId> {
+        let nodes = self.tree.nodes_indexed();
+        nodes
+            .filter_map(|(_, node)| {
+                let (PlanFlatTreeNode::Branch { meta, .. } | PlanFlatTreeNode::Leaf { meta, .. }) =
+                    node;
+                meta.item()
+            })
+            .collect()
+    }
+
+    /// What the run covers whose fetch is not pinned: each atom whose
+    /// type says so, under each item that declares it, in the epochs'
+    /// order. An atom the run leaves out is not asked.
+    fn not_pinned(&self) -> Vec<Unpinned> {
+        let plan_of = self.plan_of_each_item();
+        let mut unpinned = Vec::new();
+        for (index, resource) in self.epochs.iter().flatten() {
+            let Fetch::NotPinned(why) = resource.fetch() else {
+                continue;
+            };
+            let atom = self.atom_at(*index);
+            for path in &atom.paths {
+                let plan_id = *plan_of
+                    .get(path)
+                    .expect("each path of an atom is that of a plan item in the tree");
+                unpinned.push(Unpinned {
+                    item: ItemPlace {
+                        path: path.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    atom: atom.key.clone(),
+                    why: why.clone(),
+                });
+            }
+        }
+        unpinned
+    }
+
     /// What the run covers that cannot be applied to a machine that is
     /// not booted: each atom whose type says so, under each item that
     /// declares it, in the epochs' order, and after them each `on_change`
@@ -1958,15 +2037,7 @@ impl Run {
     /// asked, and neither are the handlers of an item whose atoms are all
     /// left out.
     fn refused_offline(&self) -> Vec<RefusedOffline> {
-        let plan_of: HashMap<&PlanPath, &lusid_plan::PlanId> = self
-            .tree
-            .nodes_indexed()
-            .filter_map(|(_, node)| {
-                let (PlanFlatTreeNode::Branch { meta, .. } | PlanFlatTreeNode::Leaf { meta, .. }) =
-                    node;
-                meta.item()
-            })
-            .collect();
+        let plan_of = self.plan_of_each_item();
         let mut refused = Vec::new();
         for (index, resource) in self.epochs.iter().flatten() {
             if resource.offline() != Offline::PlanError {
@@ -3719,6 +3790,15 @@ mod tests {
                 Effect::End(Ending::AheadOfLock { ahead }) => {
                     let ahead: Vec<String> = ahead.iter().map(Differs::to_string).collect();
                     format!("-> end: ahead of the lock: {}", ahead.join("; "))
+                }
+                Effect::End(Ending::NotPinned { fetches, sources }) => {
+                    let fetches: Vec<String> = fetches.iter().map(Unpinned::to_string).collect();
+                    let sources: Vec<String> = sources.iter().map(Source::to_string).collect();
+                    format!(
+                        "-> end: not pinned: fetches [{}], sources [{}]",
+                        fetches.join("; "),
+                        sources.join("; ")
+                    )
                 }
                 Effect::End(Ending::RemovalsNotAsApproved { differences }) => {
                     format!(
@@ -6448,6 +6528,112 @@ mod tests {
                     "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
                   4 (ResourceStatesNodeStart file:/b)"
                 ],
+            );
+        }
+    }
+
+    /// A plan of two items in one epoch, started on a live machine: `conf`,
+    /// a file at `/a`, and `dotfiles`, a git checkout at `version`. In
+    /// the arena the items are 1 and 3 and their atoms 2 and 4. The run
+    /// covers the items `names` name, or the whole plan with none.
+    fn started_with_a_checkout(version: Option<&str>, names: &[&str], writes: Writes) -> Run {
+        let checkout = Resource::Git(lusid_resource::git::GitResource {
+            repo: "https://example.com/dotfiles.git".into(),
+            path: lusid_operation::operations::file::FilePath::new("/home/me/dotfiles"),
+            version: version.map(str::to_owned),
+            update: true,
+            force: false,
+        });
+        let PlanTree::Branch { meta, .. } = item("dotfiles", vec![], &[]) else {
+            unreachable!("an item is a branch");
+        };
+        let dotfiles = PlanTree::Branch {
+            meta,
+            children: vec![PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: checkout.clone(),
+            }],
+        };
+        let tree = atoms(plain_branch(vec![item("conf", vec![], &["/a"]), dotfiles]));
+        let epochs = vec![vec![(2, file("/a")), (4, checkout)]];
+        let requires = requires(&[]);
+        let cover = (!names.is_empty()).then(|| {
+            let names: Vec<SelectionName> = names
+                .iter()
+                .map(|name| name.parse().expect("a name"))
+                .collect();
+            select(&tree, &requires, &names).expect("each name names an atom")
+        });
+        let (run, _) = Run::start::<Failure>(
+            Planned {
+                tree,
+                epochs,
+                requires,
+                forget: BTreeSet::new(),
+            },
+            cover,
+            writes,
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        run
+    }
+
+    const A_COMMIT: &str = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+
+    /// On a locked machine a fetch that is not pinned refuses the run by
+    /// its item's name, an apply and a preview alike, as the one effect
+    /// of the call that holds the run to what is pinned: before the run
+    /// begins, so before any probe and any operation.
+    #[test]
+    fn a_fetch_that_is_not_pinned_refuses_a_locked_machine_s_run_by_its_item_before_any_probe() {
+        for writes in [asks(), Writes::Off] {
+            let mut run = started_with_a_checkout(Some("main"), &[], writes);
+            let held: Vec<Effect<Failure>> = run.pinned_to(Vec::new());
+            assert_eq!(
+                told(&held),
+                ["-> end: not pinned: fetches [dotfiles in test.lusid \
+                     (git:/home/me/dotfiles): its `version`, \"main\", is no commit's full id, \
+                     and a branch, a tag or a shortened id can come to name another commit: \
+                     name the commit by its full id, 40 hex digits], sources []"],
+            );
+            // The run has ended: what is fed after is dropped.
+            assert_eq!(step(&mut run, probed(2, present())), Vec::<String>::new());
+        }
+    }
+
+    /// A checkout at a commit's full id refuses nothing, and neither
+    /// does one a selection leaves out: the run goes on to begin.
+    #[test]
+    fn a_pinned_fetch_and_one_the_run_leaves_out_refuse_nothing_on_a_locked_machine() {
+        for (version, names) in [(A_COMMIT, &[][..]), ("main", &["conf"][..])] {
+            let mut run = started_with_a_checkout(Some(version), names, asks());
+            let held: Vec<Effect<Failure>> = run.pinned_to(Vec::new());
+            assert_eq!(told(&held), Vec::<String>::new(), "{version}");
+            let begun: Vec<Effect<Failure>> = run.begin(Some(Vec::new()), &Others::default());
+            assert!(
+                told(&begun).iter().any(|line| line.contains("-> probe")),
+                "{version}: {:?}",
+                told(&begun)
+            );
+        }
+    }
+
+    /// A source of apt's that the lock does not hold refuses the run by
+    /// the source's name, with every fetch of the plan pinned.
+    #[test]
+    fn an_apt_source_the_lock_does_not_hold_refuses_the_run_by_the_source_s_name() {
+        for writes in [asks(), Writes::Off] {
+            let mut run = started_with_a_checkout(Some(A_COMMIT), &[], writes);
+            let not_held = vec![Source {
+                uri: "https://apt.example.com/tools".into(),
+                suite: "stable".into(),
+            }];
+            let held: Vec<Effect<Failure>> = run.pinned_to(not_held);
+            assert_eq!(
+                told(&held),
+                ["-> end: not pinned: fetches [], sources [https://apt.example.com/tools stable]"],
             );
         }
     }

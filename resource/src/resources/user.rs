@@ -360,6 +360,11 @@ impl ResourceType for User {
         Offline::AsLive
     }
 
+    /// A user is made from the plan and the machine alone.
+    fn fetch(_resource: &Self::Resource) -> crate::Fetch {
+        crate::Fetch::Nothing
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: no user of the name.
         let nothing_there = matches!(state, UserState::Absent);
@@ -826,6 +831,30 @@ mod unknown_tests {
             crate::key::offline_answers::<User>(params),
             [Offline::AsLive]
         );
+    }
+
+    #[test]
+    fn a_user_atom_fetches_nothing() {
+        let params = UserParams::Absent {
+            name: "deploy".into(),
+            remove_home: None,
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<User>(params),
+            [crate::Fetch::Nothing]
+        );
+        let made = UserResource::Present {
+            name: "deploy".into(),
+            uid: None,
+            group: None,
+            append_groups: None,
+            comment: None,
+            home: None,
+            shell: None,
+            system: false,
+            create_home: true,
+        };
+        assert_eq!(User::fetch(&made), crate::Fetch::Nothing);
     }
 }
 

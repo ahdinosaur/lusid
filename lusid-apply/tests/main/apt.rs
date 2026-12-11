@@ -150,6 +150,7 @@ impl ScratchApt {
             ("sudo", GRANTS.to_owned()),
             ("apt-get", script("apt-get")),
             ("apt-cache", script("apt-cache")),
+            ("apt-config", script("apt-config")),
             ("apt-mark", script("apt-mark")),
             ("dpkg-query", script("dpkg-query")),
         ];
@@ -240,9 +241,14 @@ impl ScratchApt {
     }
 
     /// Write a lock that holds each of `packages`, a name, a version and
-    /// a SHA-256, and return its path.
+    /// a SHA-256, and return its path. It holds the machine's one
+    /// source, the archive, as a locked machine's lock has to.
     fn lock_of(&self, packages: &[(&str, &str, String)]) -> String {
-        let mut lock = "version = 1\n".to_owned();
+        let archive = self.scratch.dir.path().join("archive");
+        let mut lock = format!(
+            "version = 1\n\n[[source]]\nuri = \"file://{}\"\nsuite = \"./\"\n",
+            archive.display()
+        );
         for (name, version, sha256) in packages {
             lock.push_str(&format!(
                 "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\narch = \"all\"\nsha256 = \"{sha256}\"\n",

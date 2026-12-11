@@ -246,6 +246,17 @@ impl ResourceType for Git {
         Offline::AsLive
     }
 
+    /// A checkout is pinned where its `version` is a commit's full id,
+    /// which names the commit by its content.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource.version.as_deref() {
+            Some(version) if is_a_full_commit_id(version) => crate::Fetch::Pinned,
+            _ => crate::Fetch::NotPinned(crate::NotPinned::GitVersion {
+                version: resource.version.clone(),
+            }),
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: nothing at the path.
         let nothing_there = matches!(state, GitState::Absent);
@@ -413,7 +424,7 @@ impl ResourceType for Git {
                     CausalityMeta::requires(vec!["clone".into()]),
                     Operation::Git(GitOperation::Checkout {
                         path,
-                        version,
+                        version: checked_out_as(version),
                         force: false,
                     }),
                 ),
@@ -434,7 +445,7 @@ impl ResourceType for Git {
                             CausalityMeta::requires(vec!["fetch".into()]),
                             Operation::Git(GitOperation::Checkout {
                                 path,
-                                version,
+                                version: checked_out_as(version),
                                 force,
                             }),
                         ),
@@ -444,7 +455,7 @@ impl ResourceType for Git {
                         CausalityMeta::default(),
                         Operation::Git(GitOperation::Checkout {
                             path,
-                            version,
+                            version: checked_out_as(version),
                             force,
                         }),
                     )]
@@ -468,6 +479,22 @@ fn change_for_present(
     version_commit: Option<&str>,
 ) -> Option<GitChange> {
     if let Some(version) = resource.version.as_deref() {
+        // A commit's full id names that commit, and never a branch. A
+        // checkout may hold a local branch of the same name all the same,
+        // as a clone does where the repository's default branch is named
+        // so. It is never followed: the checkout is at its version only
+        // where `HEAD` is the commit.
+        if is_a_full_commit_id(version) {
+            if head.is_some_and(|head| head.eq_ignore_ascii_case(version)) {
+                return None;
+            }
+            return Some(GitChange::Checkout {
+                path: resource.path.clone(),
+                version: version.to_string(),
+                force: resource.force,
+                fetch: resource.update,
+            });
+        }
         let matches = branch == Some(version)
             || head == Some(version)
             || version_commit.is_some_and(|commit| head == Some(commit));
@@ -555,6 +582,24 @@ fn names_a_commit(version: &str) -> bool {
     (4..=64).contains(&version.len()) && version.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Whether `version` is a commit's full id: the 40 hex digits of a
+/// SHA-1 name, or the 64 of a SHA-256 one. It names one commit for
+/// good, where it is checked out as [`checked_out_as`] writes it.
+fn is_a_full_commit_id(version: &str) -> bool {
+    matches!(version.len(), 40 | 64) && version.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// What `git checkout` is told for `version`. A commit's full id is
+/// written as `<id>^{commit}`, which names the object and can be no
+/// branch's name: told the bare id, git 2.47.3 takes a local branch of
+/// that name where the checkout holds one, and leaves `HEAD` on it.
+fn checked_out_as(version: String) -> String {
+    match is_a_full_commit_id(&version) {
+        true => format!("{version}^{{commit}}"),
+        false => version,
+    }
+}
+
 async fn git_run<'a>(
     resource: &GitResource,
     args: impl IntoIterator<Item = &'a str>,
@@ -590,6 +635,37 @@ mod tests {
         // The `change_for_present` tests never touch the filesystem, so any
         // path-shaped placeholder works.
         resource(version, update, force, Path::new("/nonexistent"), "repo")
+    }
+
+    /// A checkout at a commit's full id is never on a branch that it
+    /// follows: on a local branch that shares the id's name it is checked
+    /// out again, as the object, and never pulled. Where `HEAD` is the
+    /// commit it changes nothing, on that branch or off it.
+    #[test]
+    fn a_checkout_at_a_commit_s_full_id_never_follows_a_branch_of_that_name() {
+        let id = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+        let elsewhere = "7d03e59a9ed75d3654a407e1f8ee10cf8247292a";
+        let r = dummy(Some(id), true, false);
+
+        let change = change_for_present(&r, Some(elsewhere), Some(id), None).expect("a checkout");
+        assert!(
+            matches!(&change, GitChange::Checkout { version, .. } if version == id),
+            "{change}"
+        );
+        let operations = crate::key::leaves(Git::operations(change));
+        let told: Vec<String> = operations.iter().map(ToString::to_string).collect();
+        assert!(
+            told.iter()
+                .any(|operation| operation.contains(&format!("{id}^{{commit}}"))),
+            "{told:?}"
+        );
+
+        for branch in [Some(id), Some("main"), None] {
+            assert!(change_for_present(&r, Some(id), branch, None).is_none());
+        }
+        // A shortened id and a branch are checked out as written.
+        assert_eq!(checked_out_as("9fceb02".into()), "9fceb02");
+        assert_eq!(checked_out_as("main".into()), "main");
     }
 
     // --- change_for_present: no `version` -------------------------------
@@ -1123,6 +1199,33 @@ mod unknown_tests {
             crate::key::offline_answers::<Git>(params),
             [Offline::AsLive]
         );
+    }
+
+    #[test]
+    fn a_git_atom_s_fetch_is_pinned_where_its_version_is_a_commit_s_full_id() {
+        let at = |version: Option<&str>| GitResource {
+            repo: "https://example.com/dotfiles.git".into(),
+            path: FilePath::new("/home/me/dotfiles"),
+            version: version.map(str::to_owned),
+            update: true,
+            force: false,
+        };
+        let sha1 = "9fceb02d0ae598e95dc970b74767f19372d61af8";
+        let sha256 = "0".repeat(64);
+        for full in [sha1, sha256.as_str()] {
+            assert_eq!(Git::fetch(&at(Some(full))), crate::Fetch::Pinned, "{full}");
+        }
+        // A branch, a tag, a shortened id and no version at all: each
+        // can come to name another commit.
+        for moves in [Some("main"), Some("v1.2.0"), Some(&sha1[..12]), None] {
+            assert_eq!(
+                Git::fetch(&at(moves)),
+                crate::Fetch::NotPinned(crate::NotPinned::GitVersion {
+                    version: moves.map(str::to_owned),
+                }),
+                "{moves:?}"
+            );
+        }
     }
 }
 

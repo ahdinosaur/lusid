@@ -980,6 +980,11 @@ impl ResourceType for File {
         }
     }
 
+    /// A file's content comes from the plan and its project.
+    fn fetch(_resource: &Self::Resource) -> crate::Fetch {
+        crate::Fetch::Nothing
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: nothing at the path, which `NotLinked` says for
         // a link. A mode, a user and a group are aspects of a file, and
@@ -2277,6 +2282,23 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<File>(absent),
             [Offline::AsLive]
+        );
+    }
+
+    #[test]
+    fn a_file_atom_fetches_nothing() {
+        let sourced = FileParams::Sourced {
+            source: SourceName::Outside("/plan/nftables.conf".into()),
+            source_span: rimu::Span::new(rimu::SourceId::empty(), 0, 0),
+            path: FilePath::new("/etc/nftables.conf"),
+            mode: Some(FileMode::new(0o644)),
+            user: None,
+            group: None,
+            sudo: true,
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<File>(sourced),
+            [crate::Fetch::Nothing, crate::Fetch::Nothing]
         );
     }
 }

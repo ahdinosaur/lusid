@@ -263,6 +263,13 @@ pub(crate) fn offline_answers<R: crate::ResourceType>(params: R::Params) -> Vec<
         .collect()
 }
 
+/// What each atom `params` expands into fetches, in the order the type
+/// makes them.
+#[cfg(test)]
+pub(crate) fn fetch_answers<R: crate::ResourceType>(params: R::Params) -> Vec<crate::Fetch> {
+    leaves(R::resources(params)).iter().map(R::fetch).collect()
+}
+
 /// For each atom `one` expands into whose key an atom of `other` has too,
 /// in the order `one` makes them: the written key, then `agrees` where the
 /// two atoms are equal and `differs` where they are not. Both items are

@@ -317,6 +317,17 @@ impl ResourceType for FlatpakRemote {
         Offline::PlanError
     }
 
+    /// A remote is added from what its `url` serves, and no lock
+    /// refuses it yet.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            FlatpakRemoteResource::Present { .. } => crate::Fetch::Floats,
+            FlatpakRemoteResource::Absent { .. } | FlatpakRemoteResource::Unmade { .. } => {
+                crate::Fetch::Nothing
+            }
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: no remote of the name, and none a package ships
         // that flatpak adds as it sets the installation up.
@@ -894,6 +905,28 @@ mod unknown_tests {
             crate::key::offline_answers::<FlatpakRemote>(params),
             [Offline::PlanError]
         );
+    }
+
+    #[test]
+    fn a_flatpak_remote_atom_s_fetch_floats_and_one_that_wants_its_remote_gone_fetches_nothing() {
+        let present = FlatpakRemoteResource::Present {
+            name: "flathub".into(),
+            url: "https://dl.flathub.org/repo/flathub.flatpakrepo".into(),
+            user: false,
+        };
+        assert_eq!(FlatpakRemote::fetch(&present), crate::Fetch::Floats);
+        for gone in [
+            FlatpakRemoteResource::Absent {
+                name: "flathub".into(),
+                user: false,
+            },
+            FlatpakRemoteResource::Unmade {
+                name: "flathub".into(),
+                user: false,
+            },
+        ] {
+            assert_eq!(FlatpakRemote::fetch(&gone), crate::Fetch::Nothing);
+        }
     }
 }
 

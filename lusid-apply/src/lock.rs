@@ -26,6 +26,8 @@ use lusid_resource::{
 };
 use lusid_system::Arch;
 
+use crate::sources::{Source, SourcesError};
+
 /// The version of the lock's format this lusid reads and writes.
 pub const LOCK_VERSION: u32 = 1;
 
@@ -173,6 +175,11 @@ pub enum LockError {
         "the machine's installed packages could not be read to hold them against its lock: {0}"
     )]
     Installed(#[source] AptStateError),
+
+    /// The sources of apt's the machine holds could not be read, so
+    /// they cannot be held against the lock.
+    #[error("the machine's sources of apt's could not be read to hold them against its lock: {0}")]
+    Sources(#[source] SourcesError),
 }
 
 impl Lock {
@@ -277,6 +284,22 @@ impl Lock {
             files: self.packages.iter().map(file).collect(),
             at_an_instant: self.sources.iter().any(|held| held.snapshot.is_some()),
         }
+    }
+
+    /// The sources of `sources`, those the machine holds, that the lock
+    /// does not hold, in their order. A source is held by its archive
+    /// and its suite as written, but for a `/` at the archive's end,
+    /// which apt reads the same with and without.
+    pub fn not_held(&self, sources: &[Source]) -> Vec<Source> {
+        let archive = |uri: &str| uri.trim_end_matches('/').to_owned();
+        let holds = |source: &Source| {
+            let mut held = self.sources.iter();
+            held.any(|held| {
+                archive(&held.uri) == archive(&source.uri) && held.suite == source.suite
+            })
+        };
+        let not_held = sources.iter().filter(|source| !holds(source));
+        not_held.cloned().collect()
     }
 
     /// What the lock holds for the package an item names as `name`, on
@@ -511,6 +534,38 @@ sha256 = "{DIGEST}"
         let floats = lock_text().replace("snapshot = \"20261201T000000Z\"\n", "");
         let locked = Lock::parse(&floats).expect("the lock reads").locked();
         assert!(!locked.at_an_instant);
+    }
+
+    /// The lock of [`lock_text`] holds Debian's `trixie` and the tools'
+    /// `stable`. A source the machine holds is held by its archive and
+    /// its suite: another suite of a held archive is not, and neither
+    /// is another archive of a held suite.
+    #[test]
+    fn an_apt_source_the_lock_does_not_hold_is_told_from_one_it_holds() {
+        let lock = Lock::parse(&lock_text()).expect("a lock");
+        let source = |uri: &str, suite: &str| Source {
+            uri: uri.into(),
+            suite: suite.into(),
+        };
+        let held = [
+            source("http://deb.debian.org/debian", "trixie"),
+            source("http://deb.debian.org/debian/", "trixie"),
+            source("https://apt.example.com/tools", "stable"),
+        ];
+        assert_eq!(lock.not_held(&held), []);
+
+        let not_held = [
+            source("http://deb.debian.org/debian", "trixie-backports"),
+            source("https://apt.example.org/tools", "stable"),
+            source("http://deb.debian.org/debian/extra", "trixie"),
+        ];
+        let mut machine = held.to_vec();
+        machine.extend(not_held.iter().cloned());
+        assert_eq!(lock.not_held(&machine), not_held);
+
+        // A lock that holds no source holds none of the machine's.
+        let empty = Lock::parse("version = 1\n").expect("a lock");
+        assert_eq!(empty.not_held(&held), held);
     }
 
     /// A lock file reads back each source's instant, and each package's

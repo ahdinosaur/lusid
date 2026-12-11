@@ -559,6 +559,24 @@ impl ResourceType for AptRepo {
         Offline::AsLive
     }
 
+    /// The key download is pinned where the item names the key's
+    /// fingerprints: the key file is held to them.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            AptRepoResource::Present {
+                key_fingerprints: Some(_),
+                ..
+            } => crate::Fetch::Pinned,
+            AptRepoResource::Present {
+                key_fingerprints: None,
+                ..
+            } => crate::Fetch::NotPinned(crate::NotPinned::KeyWithNoFingerprints),
+            AptRepoResource::Absent { .. } | AptRepoResource::Unmade { .. } => {
+                crate::Fetch::Nothing
+            }
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: neither file, each read itself. So made says
         // that lusid made both: a key file that was there makes the
@@ -1539,6 +1557,49 @@ mod unknown_tests {
             crate::key::offline_answers::<AptRepo>(params),
             [Offline::AsLive]
         );
+    }
+
+    #[test]
+    fn an_apt_repo_atom_s_fetch_is_pinned_where_its_key_has_fingerprints() {
+        let fingerprint = Fingerprint::parse("9DC8 5822 9FC7 DD38 854A E2D8 8D81 803C 0EBF CD88")
+            .expect("a fingerprint");
+        let present = |key_fingerprints: Option<Vec<Fingerprint>>| {
+            AptRepoParams::Present(AptRepoPresent {
+                name: "docker".into(),
+                uris: vec!["https://download.docker.com/linux/debian".into()],
+                suites: vec!["trixie".into()],
+                components: vec!["stable".into()],
+                key_url: "https://download.docker.com/linux/debian/gpg".into(),
+                key_fingerprints,
+                types: None,
+                architectures: None,
+                enabled: None,
+            })
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<AptRepo>(present(Some(vec![fingerprint]))),
+            [crate::Fetch::Pinned]
+        );
+        assert_eq!(
+            crate::key::fetch_answers::<AptRepo>(present(None)),
+            [crate::Fetch::NotPinned(
+                crate::NotPinned::KeyWithNoFingerprints
+            )]
+        );
+        let gone = AptRepoParams::Absent {
+            name: "docker".into(),
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<AptRepo>(gone),
+            [crate::Fetch::Nothing]
+        );
+        let unmade = AptRepoResource::Unmade {
+            name: "docker".into(),
+            sources_path: sources_path("docker"),
+            key_path: key_path("docker"),
+            wrote: None,
+        };
+        assert_eq!(AptRepo::fetch(&unmade), crate::Fetch::Nothing);
     }
 }
 

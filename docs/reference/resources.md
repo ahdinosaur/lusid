@@ -172,6 +172,27 @@ Each resource type says what an atom of it does offline, from the atom alone:
 
 ---
 
+## What an atom fetches
+
+A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinned. A fetch is pinned where it brings the same thing whenever it runs. Each resource type says what an atom of it fetches, from the atom alone:
+
+| Resource | What it fetches |
+| --- | --- |
+| `command`, `directory`, `file`, `group`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
+| `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
+| `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
+| `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
+| `aur`, `pacman` | Not pinned: a lock holds no package of either yet. |
+| `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
+
+- **An atom that wants its thing gone fetches nothing**, whatever its type. So an item with `state: "absent"` is never refused.
+- **A fetch that is not pinned refuses the run on a locked machine**, an apply and a preview alike, before anything is probed. The message names each such item by its path and its plan file, with the key of the atom, and says what would pin it. It is a plan error.
+- **Only an atom the run covers is asked.** An item that a [selection](./cli.md#selecting-a-part-of-a-plan) leaves out raises nothing.
+- **A branch, a tag and a shortened commit id are each not pinned.** Each can come to name another commit: a branch moves, a tag can be written again, and a shortened id names a commit only until another shares its digits. A full id names one commit for good.
+- **A machine with no lock is refused nothing.**
+
+---
+
 ## What lusid did first
 
 Each resource type says what lusid did first to the thing an atom manages, from the atom and its first probe:
@@ -419,6 +440,8 @@ apt trusts every key in the key file for every package the repository serves. `k
 - The key must be ASCII-armored. A key served as bare packets, as a `.gpg` file is, is refused.
 
 lusid checks which keys the file holds, and apt verifies the signatures.
+
+On a machine with a [lock](./lock.md), an item with no `key_fingerprints` refuses the run: see [What an atom fetches](#what-an-atom-fetches). The repository itself has to be a `[[source]]` of the lock, once it is on the machine: see [What a locked machine refuses](./lock.md#what-a-locked-machine-refuses).
 
 ### Flat repositories
 
@@ -691,6 +714,8 @@ Clone or update a git working tree.
 | `version` | string | optional | Branch / tag / SHA to check out. The apply that clones the checkout checks it out at once, so an item that requires this one reads `version` from the first apply. A branch is at its version where the checkout is on it, whether or not a tag shares its name, since `git checkout` takes the branch. A tag or a commit, short or full, is where `HEAD` is the commit it names in the checkout, so a later apply finds nothing to do. A tag or a commit the checkout has not fetched names nothing yet, so it is checked out, after a fetch where `update` is `true`. Any other name, as a remote-tracking branch such as `origin/main`, is checked out again on every apply, after a fetch where `update` is `true`, so the checkout follows it. |
 | `update` | boolean | optional | Default `true`. Pulls a checkout that is on a branch on every apply, fast-forward only, and fetches before a later apply's checkout of `version`. |
 | `force` | boolean | optional | Default `false`. `true` goes on where the working tree has local changes, and a checkout of `version` then discards them. A pull stays fast-forward only. |
+
+A `version` that is a commit's full id, 40 hex digits or 64, names that commit and never a branch. The checkout is at its version only where `HEAD` is that commit. Where it is not, it is checked out as the commit itself, which leaves `HEAD` on no branch. A branch of the same name is never followed, as one a clone holds where the repository's default branch is named so. On a machine with a [lock](./lock.md), `version` has to be such an id: see [What an atom fetches](#what-an-atom-fetches).
 
 A checkout has no undo. Where the description stops naming one that lusid cloned, the working tree is left behind as it is, the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo).
 

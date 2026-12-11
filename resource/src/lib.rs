@@ -5,6 +5,7 @@ use std::fmt::Display;
 use std::path::{Path, PathBuf};
 
 pub use crate::catalog::{CatalogEntry, catalog};
+pub use crate::fetch::{Fetch, NotPinned};
 pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub mod catalog;
+pub mod fetch;
 pub mod first;
 pub mod key;
 pub mod probe;
@@ -149,6 +151,12 @@ pub trait ResourceType {
     /// the atom alone. A worker that is told it is offline asks it of each
     /// atom its run covers, before any probe.
     fn offline(resource: &Self::Resource) -> Offline;
+
+    /// What `resource` fetches from outside the machine, and whether a
+    /// locked machine takes it, read from the atom alone. The worker of
+    /// a locked machine asks it of each atom its run covers, before any
+    /// probe.
+    fn fetch(resource: &Self::Resource) -> Fetch;
 
     /// What lusid did first to the thing `resource` manages, read from
     /// `state`, the atom's first probe: it made the thing, changed it or
@@ -793,6 +801,28 @@ impl Resource {
             Resource::Systemd(resource) => Systemd::offline(resource),
             Resource::User(resource) => User::offline(resource),
             Resource::Group(resource) => Group::offline(resource),
+        }
+    }
+
+    /// What this atom fetches from outside the machine, and whether a
+    /// locked machine takes it: [`ResourceType::fetch`], asked of the
+    /// atom's type.
+    pub fn fetch(&self) -> Fetch {
+        match self {
+            Resource::Apt(resource) => Apt::fetch(resource),
+            Resource::AptRepo(resource) => AptRepo::fetch(resource),
+            Resource::Aur(resource) => Aur::fetch(resource),
+            Resource::File(resource) => File::fetch(resource),
+            Resource::Directory(resource) => Directory::fetch(resource),
+            Resource::Flatpak(resource) => Flatpak::fetch(resource),
+            Resource::FlatpakRemote(resource) => FlatpakRemote::fetch(resource),
+            Resource::Pacman(resource) => Pacman::fetch(resource),
+            Resource::Podman(resource) => Podman::fetch(resource),
+            Resource::Command(resource) => Command::fetch(resource),
+            Resource::Git(resource) => Git::fetch(resource),
+            Resource::Systemd(resource) => Systemd::fetch(resource),
+            Resource::User(resource) => User::fetch(resource),
+            Resource::Group(resource) => Group::fetch(resource),
         }
     }
 

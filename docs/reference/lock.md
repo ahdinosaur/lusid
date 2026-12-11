@@ -52,6 +52,7 @@ The file is TOML. A key that is not listed here is refused.
 - **The instant is apt's own word.** It is the value apt takes as a source's `Snapshot`, and as `apt-get --snapshot` (`sources.list(5)` and `apt-get(8)` of apt 3.0.4, Debian 13). So a source is read at its instant with no translation.
 - **A source with no snapshot service has no `snapshot`.** Its packages are in the lock all the same, each with its version and its digest.
 - A lock holds a source once, by its `uri` and `suite`.
+- **The lock holds every source the machine has.** A source of the machine's that is no `[[source]]` here refuses the run: see [What a locked machine refuses](#what-a-locked-machine-refuses).
 
 ### `[[package]]`
 
@@ -99,12 +100,26 @@ The check of how old a source's index is, apt's `Check-Valid-Until`, is off for 
 
 The files pass through `apt-lock` in the cache directory of the user lusid runs as on the machine, and are removed once they are installed.
 
+## What a locked machine refuses
+
+Every preview and apply of a locked machine is refused, before anything is probed or changed, where one of these holds. The message names each.
+
+- **A source of apt's that the lock does not hold.** Lusid reads the sources the machine has from apt's own files: the one-line file and each `.list` and `.sources` file of the parts directory that apt reads by its name, where `apt-config` says apt looks. It fetches nothing. A source is one archive and one suite, as the entry writes them, so an entry of two `URIs` and two `Suites` is four sources. Each has to be a `[[source]]` of the lock, by the same `uri` and `suite`. A `/` at the end of an archive is not told apart.
+  - An entry with `Enabled: no` is no source of apt's, and is not held to the lock.
+  - A `deb-src` entry is a source as a `deb` one is.
+  - The message names each source by its archive and suite. The two roads out: write the source into the lock, or take it off the machine.
+  - It is the machine's error and not the plan's: the run ends with the kind `Environment`.
+- **A fetch of the plan that is not pinned**: a git item whose `version` is no commit's full id, an apt-repo item with no `key_fingerprints`, and a pacman or an aur item that installs. [What an atom fetches](./resources.md#what-an-atom-fetches) has each resource type's answer. The message names each item, and it is a plan error.
+- **A source an apt-repo item adds is on the machine from the apply that adds it.** That apply is not refused for it: the source is read before the item is applied. The next run is, unless the lock holds the source. Until then, every package is held to the lock all the same, so nothing the lock does not hold is installed from it.
+
+A machine whose entry names no lock is refused none of these.
+
 ## What a lock does not hold yet
 
-Each of these waits on a later change to lusid, and lusid writes no lock until the last is built.
+Neither of these is built.
 
 - **Lusid does not put a source at its instant.** `apt-get update` reads each source as the machine's own configuration has it. A source is read at an instant where its own entry says so, with apt's `Snapshot` field. The lock's `snapshot` is read and held to its form, and turns the expiry check off, and nothing more.
-- **A source the lock does not hold is not refused**, and neither is a fetch that is not pinned, as a git item that follows a branch.
+- **A flatpak, a flatpak remote and a container's image are not pinned and not refused.** No lock holds one yet.
 
 ## See also
 

@@ -222,6 +222,11 @@ impl ResourceType for Group {
         Offline::AsLive
     }
 
+    /// A group is made from the plan and the machine alone.
+    fn fetch(_resource: &Self::Resource) -> crate::Fetch {
+        crate::Fetch::Nothing
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: no group of the name.
         let nothing_there = matches!(state, GroupState::Absent);
@@ -569,6 +574,24 @@ mod unknown_tests {
             crate::key::offline_answers::<Group>(params),
             [Offline::AsLive]
         );
+    }
+
+    #[test]
+    fn a_group_atom_fetches_nothing() {
+        let params = GroupParams::Absent {
+            name: "deploy".into(),
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<Group>(params),
+            [crate::Fetch::Nothing]
+        );
+        let made = GroupResource::Present {
+            name: "deploy".into(),
+            gid: None,
+            system: false,
+            append_users: None,
+        };
+        assert_eq!(Group::fetch(&made), crate::Fetch::Nothing);
     }
 }
 

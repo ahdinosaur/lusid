@@ -392,6 +392,17 @@ impl ResourceType for Pacman {
         Offline::PlanError
     }
 
+    /// No lock holds a pacman package yet, so an install is never
+    /// pinned.
+    fn fetch(resource: &Self::Resource) -> crate::Fetch {
+        match resource {
+            PacmanResource::Present { .. } => {
+                crate::Fetch::NotPinned(crate::NotPinned::PackageOfNoLock)
+            }
+            PacmanResource::Absent { .. } => crate::Fetch::Nothing,
+        }
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: the package is not installed.
         let nothing_there = matches!(state, PacmanState::NotInstalled { .. });
@@ -572,6 +583,22 @@ mod unknown_tests {
             crate::key::offline_answers::<Pacman>(params),
             [Offline::PlanError]
         );
+    }
+
+    #[test]
+    fn a_pacman_atom_s_fetch_is_not_pinned_and_one_that_wants_its_package_gone_fetches_nothing() {
+        let present = PacmanResource::Present {
+            package: "curl".into(),
+        };
+        assert_eq!(
+            Pacman::fetch(&present),
+            crate::Fetch::NotPinned(crate::NotPinned::PackageOfNoLock)
+        );
+        let gone = PacmanResource::Absent {
+            package: "curl".into(),
+            with: Vec::new(),
+        };
+        assert_eq!(Pacman::fetch(&gone), crate::Fetch::Nothing);
     }
 }
 

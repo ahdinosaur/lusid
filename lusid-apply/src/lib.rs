@@ -95,6 +95,8 @@ use crate::offline::{Machine, format_refused_offline};
 pub use crate::offline::{RefusedOffline, RefusedPart};
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 use crate::owed::{Before, left_by_the_apply_before};
+pub use crate::pinned::Unpinned;
+use crate::pinned::format_not_pinned;
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
@@ -105,6 +107,7 @@ pub use crate::set::{
     Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, SecretsWrote, Set, SetError,
     SetName, SetNameError, Sets, keep_until_let_go, say_secrets_wrote, starts_as_root_for_a_worker,
 };
+pub use crate::sources::{Source, SourcesError};
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
 mod answers;
@@ -117,11 +120,13 @@ mod message;
 mod offline;
 mod output;
 mod owed;
+mod pinned;
 mod read;
 mod record;
 mod run;
 mod session;
 mod set;
+mod sources;
 mod staged;
 
 /// Inputs for [`apply`]. `root_path` is the project's directory as this
@@ -528,6 +533,20 @@ pub enum ApplyError {
     /// for a password and before an apply becomes its set's writer.
     #[error("{}", format_ahead(ahead))]
     AheadOfLock { ahead: Vec<Differs> },
+
+    /// The machine is locked, and the run covers a fetch that is not
+    /// pinned, `fetches`, each with the item that declares it, or the
+    /// machine holds a source of apt's that its lock does not,
+    /// `sources`: one of the two is never empty. The run is refused, an
+    /// apply and a preview alike. Raised as the core is handed what the
+    /// machine's sources are, before any probe of the plan, before
+    /// anyone is asked for a password and before an apply becomes its
+    /// set's writer. An item a selection leaves out raises none.
+    #[error("{}", format_not_pinned(fetches, sources))]
+    NotPinned {
+        fetches: Vec<Unpinned>,
+        sources: Vec<Source>,
+    },
 
     #[error(transparent)]
     Plan(#[from] PlanError),
@@ -1359,6 +1378,16 @@ fn error_ending(
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
+        // The plan's where it holds a fetch that is not pinned: the
+        // message names each item, and the kind the plan file of the
+        // first. A source of the machine's alone is the machine's.
+        ApplyError::NotPinned { fetches, .. } => match fetches.first() {
+            Some(unpinned) => RunErrorKind::Plan {
+                file: unpinned.item.file(),
+                span: None,
+            },
+            None => RunErrorKind::Environment,
+        },
         // A plan error that points at no span: the message names each
         // item, and the kind the plan file of the first.
         ApplyError::RefusedOffline { refused } => RunErrorKind::Plan {
@@ -1931,23 +1960,42 @@ async fn run(
     }
     // What an aborted run's message says comes after it.
     let again = Again::of(previews, offline);
-    // A locked machine is held to its lock before the run begins: what
-    // dpkg holds as installed is read here, a read of dpkg's own
-    // database that fetches nothing, and the core refuses the run where
-    // a package is ahead of the lock. A run refused so reads no set.
-    if lock.is_some() && !refused_as_it_started {
-        let installed = installed().await.map_err(LockError::Installed)?;
-        opening.extend(run.held_to(&held_to_the_lock, &installed));
+    // A locked machine is held to its lock before the run begins, in
+    // two steps of the core, each of which may refuse the run. A run
+    // refused so reads no set.
+    let ended_on_its_lock = |opening: &[Effect<_>]| {
+        let mut effects = opening.iter();
+        effects.any(|effect| {
+            matches!(
+                effect,
+                Effect::End(Ending::NotPinned { .. } | Ending::AheadOfLock { .. })
+            )
+        })
+    };
+    if let Some(lock) = lock.as_ref().filter(|_| !refused_as_it_started) {
+        // The sources of apt's the machine holds are read here, from
+        // apt's own files, and the core refuses the run where the lock
+        // does not hold one, or where the run covers a fetch that is not
+        // pinned.
+        let sources = sources::of_the_machine()
+            .await
+            .map_err(LockError::Sources)?;
+        opening.extend(run.pinned_to(lock.not_held(&sources)));
+        // What dpkg holds as installed is read here, a read of dpkg's
+        // own database that fetches nothing, and the core refuses the
+        // run where a package is ahead of the lock.
+        if !ended_on_its_lock(&opening) {
+            let installed = installed().await.map_err(LockError::Installed)?;
+            opening.extend(run.held_to(&held_to_the_lock, &installed));
+        }
     }
-    let ahead_of_its_lock = opening
-        .iter()
-        .any(|effect| matches!(effect, Effect::End(Ending::AheadOfLock { .. })));
+    let refused_by_its_lock = ended_on_its_lock(&opening);
     // The run's set is read once the plan is read, and before anyone is
     // asked for a password: what the set holds may refuse the run, and
     // may give it a step under `sudo`, a removal. A read makes nothing,
     // so a run that is refused after it leaves the machine, and a root,
     // as it was. Every run reads the set itself.
-    if !refused_as_it_started && !ahead_of_its_lock {
+    if !refused_as_it_started && !refused_by_its_lock {
         let found = sets.read(&set)?;
         // The core is handed the set's entries before it asks for its
         // first probe, and says what the plan stopped naming. This read
@@ -1975,8 +2023,8 @@ async fn run(
     // a removal its set does not give. No other of that call is: a run
     // of no epochs ends there too, and keeps its set.
     //
-    // A run the core ended on what its lock holds (`Run::held_to`) was
-    // never handed its set, and is read here with them: it keeps no set
+    // A run the core ended on what its lock holds (`Run::pinned_to` and
+    // `Run::held_to`) was never handed its set, and is read here with them: it keeps no set
     // and starts no `sudo` either.
     let refused_by_its_set = opening.iter().any(|effect| {
         matches!(
@@ -1985,6 +2033,7 @@ async fn run(
                 Ending::EveryMadeDropped { .. }
                     | Ending::RemovalsNotAsApproved { .. }
                     | Ending::AheadOfLock { .. }
+                    | Ending::NotPinned { .. }
             )
         )
     });
@@ -2136,6 +2185,14 @@ async fn run(
                 "refused: the plan names none of the keys its set records as made"
             );
             Err(ApplyError::EveryMadeDropped { dropped })
+        }
+        Ending::NotPinned { fetches, sources } => {
+            info!(
+                fetches = fetches.len(),
+                sources = sources.len(),
+                "refused: the machine is locked, and a fetch or a source of it is not pinned"
+            );
+            Err(ApplyError::NotPinned { fetches, sources })
         }
         Ending::AheadOfLock { ahead } => {
             info!(

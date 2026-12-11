@@ -325,6 +325,12 @@ impl ResourceType for Command {
         Offline::AsLive
     }
 
+    /// What a command runs is the plan's own words, and no fetch of
+    /// lusid's.
+    fn fetch(_resource: &Self::Resource) -> crate::Fetch {
+        crate::Fetch::Nothing
+    }
+
     fn first(resource: &Self::Resource, state: &Self::State) -> First {
         // Nothing there: `is_installed` said no.
         let nothing_there = matches!(state, CommandState::NotInstalled);
@@ -589,6 +595,20 @@ mod unknown_tests {
         assert_eq!(
             crate::key::offline_answers::<Command>(params),
             [Offline::AsLive]
+        );
+    }
+
+    #[test]
+    fn a_command_atom_fetches_nothing() {
+        let params = CommandParams::Install {
+            is_installed: "test -f /etc/foo".into(),
+            install: "curl -o /etc/foo https://example.com/foo".into(),
+            uninstall: None,
+            sudo: true,
+        };
+        assert_eq!(
+            crate::key::fetch_answers::<Command>(params),
+            [crate::Fetch::Nothing]
         );
     }
 }

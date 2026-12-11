@@ -16,6 +16,7 @@ mod offline;
 mod others;
 mod output;
 mod pacman;
+mod pinned;
 mod plan_names;
 mod podman;
 mod preview;
