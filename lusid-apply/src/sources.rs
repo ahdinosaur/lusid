@@ -23,6 +23,8 @@ use thiserror::Error;
 
 use lusid_cmd::{Command, CommandError};
 
+use crate::lock::is_instant;
+
 /// One source of apt's: an archive and a suite of it, each as the
 /// machine's entry writes it.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -32,6 +34,13 @@ pub struct Source {
 
     /// The suite, as the entry's `Suites` names it.
     pub suite: String,
+
+    /// The instant the entry has apt read the source at: its `Snapshot`,
+    /// or the `snapshot` among a one-line entry's options, where that is
+    /// an instant as a lock writes one. `None` for an entry with none,
+    /// and for one that only turns snapshots on, as `enable`, and names
+    /// no instant.
+    pub snapshot: Option<String>,
 }
 
 impl fmt::Display for Source {
@@ -80,10 +89,13 @@ pub(crate) fn read_list(text: &str) -> Result<Vec<Source>, String> {
         }
         let rest = rest.trim_start();
         // The options stand in one pair of brackets, and may hold spaces.
-        let rest = match rest.strip_prefix('[') {
-            Some(options) => options.split_once(']').ok_or_else(no_source)?.1,
-            None => rest,
+        let (options, rest) = match rest.strip_prefix('[') {
+            Some(options) => options.split_once(']').ok_or_else(no_source)?,
+            None => ("", rest),
         };
+        let snapshot = options
+            .split_whitespace()
+            .find_map(|option| option.strip_prefix("snapshot="));
         let mut words = rest.split_whitespace();
         let (Some(uri), Some(suite)) = (words.next(), words.next()) else {
             return Err(no_source());
@@ -91,9 +103,18 @@ pub(crate) fn read_list(text: &str) -> Result<Vec<Source>, String> {
         sources.push(Source {
             uri: uri.to_owned(),
             suite: suite.to_owned(),
+            snapshot: instant(snapshot),
         });
     }
     Ok(sources)
+}
+
+/// `snapshot`, what an entry gives as its snapshot, where it names an
+/// instant.
+fn instant(snapshot: Option<&str>) -> Option<String> {
+    snapshot
+        .filter(|snapshot| is_instant(snapshot))
+        .map(str::to_owned)
 }
 
 /// The sources of a file in the deb822 style: stanzas with a blank line
@@ -158,12 +179,14 @@ fn read_stanza(lines: &[&str]) -> Result<Vec<Source>, String> {
         }
     };
     let (uris, suites) = (words("uris")?, words("suites")?);
+    let snapshot = instant(field("snapshot"));
     let mut sources = Vec::new();
     for uri in &uris {
         for suite in &suites {
             sources.push(Source {
                 uri: (*uri).to_owned(),
                 suite: (*suite).to_owned(),
+                snapshot: snapshot.clone(),
             });
         }
     }
@@ -270,9 +293,23 @@ pub(crate) async fn of_the_machine() -> Result<Vec<Source>, SourcesError> {
             sources.extend(read(&text).map_err(entry(&file))?);
         }
     }
+    Ok(each_once(sources))
+}
+
+/// `sources` in order, each archive and suite once. Where two entries
+/// name one source, as a `deb` and a `deb-src` entry do, it is at an
+/// instant only where each names the same one: apt reads each entry as
+/// that entry says, so a source one entry reads live is at no instant.
+fn each_once(mut sources: Vec<Source>) -> Vec<Source> {
     sources.sort();
-    sources.dedup();
-    Ok(sources)
+    sources.dedup_by(|later, kept| {
+        let same = later.uri == kept.uri && later.suite == kept.suite;
+        if same && kept.snapshot != later.snapshot {
+            kept.snapshot = None;
+        }
+        same
+    });
+    sources
 }
 
 #[cfg(test)]
@@ -283,7 +320,76 @@ mod tests {
         Source {
             uri: uri.into(),
             suite: suite.into(),
+            snapshot: None,
         }
+    }
+
+    #[test]
+    fn a_source_is_at_the_instant_its_own_entry_names_and_at_none_where_it_names_none() {
+        let at = |uri: &str, suite: &str, snapshot: &str| Source {
+            snapshot: Some(snapshot.into()),
+            ..source(uri, suite)
+        };
+        let list = "\
+deb [snapshot=20250311T030104Z arch=amd64] http://deb.debian.org/debian trixie main
+deb [snapshot=enable] http://deb.debian.org/debian trixie-updates main
+deb https://apt.example.com/tools stable main
+";
+        assert_eq!(
+            read_list(list),
+            Ok(vec![
+                at("http://deb.debian.org/debian", "trixie", "20250311T030104Z"),
+                source("http://deb.debian.org/debian", "trixie-updates"),
+                source("https://apt.example.com/tools", "stable"),
+            ])
+        );
+        let deb822 = "\
+Types: deb deb-src
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main
+Snapshot: 20250311T030104Z
+
+Types: deb
+URIs: http://security.debian.org/debian-security
+Suites: trixie-security
+Components: main
+Snapshot: yes
+";
+        assert_eq!(
+            read_deb822(deb822),
+            Ok(vec![
+                at("http://deb.debian.org/debian", "trixie", "20250311T030104Z"),
+                at(
+                    "http://deb.debian.org/debian",
+                    "trixie-updates",
+                    "20250311T030104Z"
+                ),
+                source(
+                    "http://security.debian.org/debian-security",
+                    "trixie-security"
+                ),
+            ])
+        );
+        // Two entries of one source are one source, at an instant only
+        // where each names the same one.
+        let twice = vec![
+            at("http://deb.debian.org/debian", "trixie", "20250311T030104Z"),
+            at("http://deb.debian.org/debian", "trixie", "20250311T030104Z"),
+            source("http://deb.example.com/live", "stable"),
+            at("http://deb.example.com/live", "stable", "20250311T030104Z"),
+            at("http://deb.example.com/two", "stable", "20250311T030104Z"),
+            at("http://deb.example.com/two", "stable", "20260101T000000Z"),
+            at("http://deb.example.com/two", "stable", "20260101T000000Z"),
+        ];
+        assert_eq!(
+            each_once(twice),
+            [
+                at("http://deb.debian.org/debian", "trixie", "20250311T030104Z"),
+                source("http://deb.example.com/live", "stable"),
+                source("http://deb.example.com/two", "stable"),
+            ]
+        );
     }
 
     #[test]
@@ -346,7 +452,11 @@ Enabled: yes";
                 source("https://apt.example.com/tools/", "testing"),
                 source("https://mirror.example.com/tools", "stable"),
                 source("https://mirror.example.com/tools", "testing"),
-                source("http://deb.debian.org/debian", "trixie-updates"),
+                // The stanza names its instant, and the source is at it.
+                Source {
+                    snapshot: Some("20261201T000000Z".into()),
+                    ..source("http://deb.debian.org/debian", "trixie-updates")
+                },
             ])
         );
     }

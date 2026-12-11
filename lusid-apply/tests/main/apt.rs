@@ -944,3 +944,126 @@ fn a_package_an_install_would_pull_in_that_the_lock_does_not_hold_refuses_it_by_
     );
     assert_eq!(machine.installed(), Vec::<String>::new(), "{refused}");
 }
+
+/// The lock a preview that writes one sent, as its file's text, with
+/// the event that holds it.
+fn lock_written(run: &Run) -> (toml::Value, &Value) {
+    let sent = run.events_named("LockWritten");
+    assert_eq!(sent.len(), 1, "the preview sends one lock: {run}");
+    let text = sent[0]["lock"].as_str().expect("the lock's text");
+    let lock = toml::from_str(text).unwrap_or_else(|error| panic!("the lock is TOML: {error}"));
+    (lock, sent[0])
+}
+
+/// A preview told to write the lock sends a lock of every package the
+/// machine would have: each installed package at the version an upgrade
+/// brings it to, and each package the plan's install would add, with the
+/// SHA-256 of the file the archive holds. It holds the machine's one
+/// source, which its entry pins to no instant, and names it as such. It
+/// probes nothing and sends no change set. The root differs after only
+/// under apt's own lists: the package apt would install is not
+/// installed, and apt keeps no cache of what it read.
+#[test]
+fn a_preview_that_writes_the_lock_sends_every_package_the_machine_would_have_with_its_sha256_and_the_root_differs_only_under_apt_s_lists()
+ {
+    let machine = ScratchApt::new();
+    let installed = machine.run(&plan_of(&[("other", "")]), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    // The archive gains a later version of an installed package, which
+    // the machine's lists do not hold until the fetch.
+    machine.publish("lib-shared", "2.0");
+    let plan = plan_of(&[("other", ""), ("app", "")]);
+    let before = machine.files();
+
+    let wrote = machine.run(&plan, &["--preview", "--write-lock"]);
+
+    assert_eq!(wrote.code, Some(0), "{wrote}");
+    assert_eq!(wrote.events_named("ChangeSet").len(), 0, "{wrote}");
+    let probed = wrote.events_named("ResourceStatesNodeStart");
+    assert_eq!(probed.len(), 0, "it probes no atom: {wrote}");
+    let (lock, sent) = lock_written(&wrote);
+    let held: Vec<(String, String, String, String)> = lock["package"]
+        .as_array()
+        .expect("the lock's packages")
+        .iter()
+        .map(|package| {
+            let field = |name: &str| package[name].as_str().expect("a field").to_owned();
+            (
+                field("name"),
+                field("version"),
+                field("arch"),
+                field("sha256"),
+            )
+        })
+        .collect();
+    let of = |name: &str, version: &str| {
+        let digest = machine.digest(name, version).expect("the archive's file");
+        (
+            name.to_owned(),
+            version.to_owned(),
+            "all".to_owned(),
+            digest,
+        )
+    };
+    assert_eq!(
+        held,
+        [
+            of("app", "1.0"),
+            of("lib-a", "1.0"),
+            of("lib-shared", "2.0"),
+            of("other", "1.0"),
+        ],
+        "{wrote}"
+    );
+    let archive = machine.scratch.dir.path().join("archive");
+    let source = format!("file://{} ./", archive.display());
+    assert_eq!(sent["no_instant"], json!([source]), "{wrote}");
+    assert_eq!(sent["in_no_index"], json!([]), "{wrote}");
+    let sources = lock["source"].as_array().expect("the lock's sources");
+    assert_eq!(sources.len(), 1, "{wrote}");
+    assert_eq!(sources[0].get("snapshot"), None, "{wrote}");
+
+    // Nothing a plan manages changed, and nothing was installed.
+    assert_eq!(machine.installed(), ["lib-shared", "other"], "{wrote}");
+    assert_eq!(machine.version("lib-shared"), "1.0", "{wrote}");
+    let lists = machine.root().join("var/lib/apt/lists");
+    let outside = |files: BTreeMap<PathBuf, Vec<u8>>| -> BTreeMap<PathBuf, Vec<u8>> {
+        let kept = files.into_iter();
+        kept.filter(|(path, _)| !path.starts_with(&lists)).collect()
+    };
+    let after = machine.files();
+    assert_ne!(after, before, "the fetch wrote apt's lists: {wrote}");
+    assert_eq!(
+        outside(after),
+        outside(before),
+        "the root differs only under apt's own lists: {wrote}"
+    );
+
+    // The lock it wrote is one a locked run of the same plan takes.
+    let path = machine.scratch.dir.path().join("written.lock");
+    fs::write(&path, sent["lock"].as_str().expect("the lock's text")).expect("write the lock");
+    let locked = machine.run(&plan, &["--yes", "--lock", &path.to_string_lossy()]);
+    assert_eq!(locked.code, Some(0), "{locked}");
+    assert_eq!(machine.version("lib-shared"), "2.0", "{locked}");
+    assert_eq!(
+        machine.installed(),
+        ["app", "lib-a", "lib-shared", "other"],
+        "{locked}"
+    );
+}
+
+/// A package the plan names that no source of the machine holds ends
+/// the preview that writes a lock as failed, by apt's own words, with no
+/// lock sent.
+#[test]
+fn a_preview_that_writes_the_lock_fails_by_name_where_the_plan_names_a_package_no_source_holds() {
+    let machine = ScratchApt::new();
+
+    let wrote = machine.run(&plan_of(&[("nowhere", "")]), &["--preview", "--write-lock"]);
+
+    assert_eq!(wrote.code, Some(2), "{wrote}");
+    assert_eq!(wrote.events_named("LockWritten").len(), 0, "{wrote}");
+    let said = failure(&wrote);
+    assert!(said.contains("no lock was written"), "{said}");
+    assert!(said.contains("nowhere"), "{said}");
+}

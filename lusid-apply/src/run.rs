@@ -6629,6 +6629,7 @@ mod tests {
             let not_held = vec![Source {
                 uri: "https://apt.example.com/tools".into(),
                 suite: "stable".into(),
+                snapshot: None,
             }];
             let held: Vec<Effect<Failure>> = run.pinned_to(not_held);
             assert_eq!(

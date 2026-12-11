@@ -2,7 +2,7 @@
 
 A lock is a file in the project that says which version of each package a machine is held to. A machine is locked when its entry in `lusid.toml` names a lock file, as [`lock`](./lusid-toml.md#lock). A machine whose entry names none floats: it takes whatever version apt picks.
 
-Lusid writes no lock yet. Until it does, a lock is written by hand.
+A lock is written by [`lusid preview <machine> --write-lock`](#writing-a-lock), from what the machine holds. [A locked machine](../guides/locked-machine.md) walks through writing one and building from it.
 
 ## Example
 
@@ -65,12 +65,62 @@ The file is TOML. A key that is not listed here is refused.
 
 - A lock holds a package once, by its `name` and `arch`. One name may be held for two architectures.
 
+## Writing a lock
+
+`lusid preview <machine> --write-lock` writes the lock of a machine whose entry names one, to the file the entry names:
+
+```sh
+sudo lusid preview web --root /mnt/image --write-lock   # inside a base root, for an image
+lusid preview web --dev --write-lock                    # in the machine's dev VM
+lusid preview web --write-lock                          # on the machine itself
+```
+
+The lock is read off the machine the run reaches, so it is written where the machine's packages come from: inside the base root for an image, and on the machine itself for one made from no image.
+
+- **What it holds.** Every source of apt's the machine has, and every package the machine would have once each installed package is brought to what those sources hold and each package the plan names is added. Lusid asks apt what it would install, with a simulated `apt-get dist-upgrade` that names the plan's packages, and reads each package's version and SHA-256 from the archive's index, with `apt-cache show`. So the lock holds what an install pulls in too.
+- **What it changes.** It fetches apt's lists, with `apt-get update`, into apt's own lists directory, `/var/lib/apt/lists`. Lusid's own commands write nothing else: no package is installed or downloaded, nothing a plan manages is touched, and apt is told to keep no cache of what it read. The update is apt's own, so a hook the machine's apt configuration runs after every update, as `APT::Update::Post-Invoke-Success`, runs after this one too, and writes what it writes.
+- **A package the upgrade would remove stays in the lock**, at the version it is installed at. Lusid removes no package for a lock, and a locked install refuses one that would. The file in the project is written whole, once the run has ended well. A run that fails leaves the file as it was.
+- **It is no preview of changes.** The run reads the whole plan, probes no atom and shows no change set. Run `lusid preview <machine>` after it to see what the new lock changes.
+- **It is held to no lock.** The file need not be there yet, and a package ahead of the old lock refuses nothing. So it is the first road out of every refusal a lock makes.
+- **`--select` is refused beside it.** A lock holds the packages of the whole plan.
+- **An entry that names no `lock` is refused**, by the machine's id, before anything is started: there is no file to write.
+
+### The yes
+
+Writing a lock picks a version for every package of the machine, and fetches on it. So on a real machine it waits for a yes, before anything is started:
+
+- **In a root and in the dev VM it asks nothing**: with `--root` and with `--dev`.
+- **By any other way in it needs `--yes`, or a `y` at the terminal.** With no `--yes`, lusid asks once on the terminal, and anything but `y` or `yes` is a no, which exits `130`. With no `--yes` and no terminal it is refused, and exits `1`. In each case no worker was started and nothing was fetched.
+- **The MCP server has no such yes.** Its `plan_preview` takes no word that writes a lock, and writes none.
+
+### A source's instant
+
+A source is at an instant where its own entry on the machine names one: `Snapshot: <ID>` in a `.sources` file, or `snapshot=<ID>` among the options of a one-line entry, with the ID written `YYYYMMDDTHHMMSSZ`. The lock holds that instant as the source's `snapshot`. Lusid picks no instant, and puts no source at one.
+
+- **A source that names no instant is locked all the same**, by each package's version and SHA-256, and lusid names it as it writes the lock:
+
+  ```
+  lock: wrote locks/web.lock: 322 package(s) of 3 source(s)
+  lock: the source https://apt.example.com/tools stable is pinned to no instant: its entry on the machine names no instant as its `Snapshot`. Its packages are held by version and SHA-256 all the same, until the source drops a version
+  ```
+
+  An entry with `Snapshot: enable`, which turns snapshots on and names none, is such a source. So is a source that two entries name, as a `deb` and a `deb-src` entry do, unless each names the same instant.
+- **To pin a source, name the instant in its entry**, then write the lock. apt reads a source at an instant only where it knows the archive's snapshot service. An archive names its own in its `Release` file, which apt has to have fetched for that, and apt's configuration names one for some archives where the file names none: Debian's, Ubuntu's and Launchpad's (`Acquire::Snapshots::URI` in `apt-config dump`, and `apt.conf(5)`, apt 3.0.4). An archive with no such service cannot be pinned: over a scratch archive with none, apt 3.0.4 failed every read with `Snapshots not supported`.
+- **An ID that is no timestamp is read as no instant.** apt takes any ID its server knows. A lock takes the timestamp form alone, so such a source is held at no instant and named as one. So is a source read at a snapshot that apt's configuration sets and its entry does not.
+- The check of how old an index is, is off for the fetch where any source is at an instant, as it is for [a locked install](#what-a-locked-install-is-held-to).
+
+### What it cannot hold
+
+- **A package no source has a file for is left out, and named**, as `lock: by-hand (amd64) at 0.1 is not held: ...`: one installed by hand from a file, or one whose version its source has dropped. A lock holds a package by its file's SHA-256, and no index gives one. A locked machine [leaves such a package alone](#what-a-lock-holds-a-machine-to).
+- **A package the plan names that no source of the machine holds fails the run**, by apt's own words, and no lock is written. The source has to be on the machine first: where the plan itself adds it, with an apt-repo item, apply that item before the entry names a lock, or with [`--select`](./cli.md#selecting-a-part-of-a-plan).
+- **Two sources that hold different files under one version of a package fail the run**, by the package's name.
+
 ## What a lock holds a machine to
 
 Every preview and apply of a locked machine reads what dpkg holds as installed and holds it against the lock, package by package, by name and architecture, but for a package an item wants gone. It reads dpkg's own database, so it fetches nothing.
 
 - **A package behind the lock is a change**, to the lock's version. A preview shows it, and an apply makes it.
-- **A package ahead of the lock refuses the run**, a preview and an apply alike, before anything is probed or changed. Lusid never takes a package back to an earlier version. The message names each package and the two roads out: write the lock again so that it holds what the machine has, or put the package back by hand.
+- **A package ahead of the lock refuses the run**, a preview and an apply alike, before anything is probed or changed. Lusid never takes a package back to an earlier version. The message names each package and the two roads out: [write the lock again](#writing-a-lock) so that it holds what the machine has, or put the package back by hand.
 - **A package an item wants gone is held to no version.** An item with `state: "absent"` removes its package whatever version is installed, ahead of the lock or not.
 - **A package the plan installs is installed at the lock's version.** One the plan wants that the lock does not hold refuses the run, by the package's name, before anything is probed.
 - **A package the plan does not name is held too**, by one atom of the lock's own: see [`@resource/apt`](./resources.md#on-a-locked-machine). It brings an installed package up to the lock's version, and installs none.
@@ -118,10 +168,11 @@ A machine whose entry names no lock is refused none of these.
 
 Neither of these is built.
 
-- **Lusid does not put a source at its instant.** `apt-get update` reads each source as the machine's own configuration has it. A source is read at an instant where its own entry says so, with apt's `Snapshot` field. The lock's `snapshot` is read and held to its form, and turns the expiry check off, and nothing more.
+- **Lusid does not put a source at its instant.** `apt-get update` reads each source as the machine's own configuration has it. A source is read at an instant where its own entry says so, with apt's `Snapshot` field, and [the lock is written with that instant](#a-sources-instant). On a run the lock's `snapshot` is read and held to its form, and turns the expiry check off, and nothing more: a machine whose entry names another instant than its lock, or none, is not refused for it.
 - **A flatpak, a flatpak remote and a container's image are not pinned and not refused.** No lock holds one yet.
 
 ## See also
 
+- [A locked machine](../guides/locked-machine.md), the guide.
 - [`lusid.toml`](./lusid-toml.md#lock), for the key that names a lock.
 - [`@resource/apt`](./resources.md#on-a-locked-machine), for what an apt item does on a locked machine.

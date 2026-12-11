@@ -18,6 +18,7 @@ use crate::{Offline, OperationType};
 
 pub mod lock;
 pub mod locked;
+pub mod pin;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptOperation {

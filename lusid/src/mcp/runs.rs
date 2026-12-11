@@ -31,7 +31,7 @@ use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
     ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding, RunErrorKind,
-    RunName, Sequenced, ToldBy, Unapproved, WhyLeft, fold_owed,
+    RunName, Sequenced, ToldBy, Unapproved, WhyLeft, WrittenLock, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -512,6 +512,14 @@ enum EventEntry {
         plan: String,
     },
 
+    /// A preview that writes its machine's lock read the lock off the
+    /// machine. The lock's text is left out: each source it holds at no
+    /// instant, and each package it does not hold.
+    LockWritten {
+        no_instant: Vec<String>,
+        in_no_index: Vec<String>,
+    },
+
     /// What the run's managed set holds that the plan stopped naming:
     /// the keys an apply forgets and those that wait on an undo, each
     /// list cut to its bound.
@@ -804,6 +812,14 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
         AppUpdate::SetNamesAnotherPlan(AnotherPlan { set, named, plan }) => {
             EventEntry::SetNamesAnotherPlan { set, named, plan }
         }
+        AppUpdate::LockWritten(WrittenLock {
+            lock: _,
+            no_instant,
+            in_no_index,
+        }) => EventEntry::LockWritten {
+            no_instant,
+            in_no_index,
+        },
         AppUpdate::SetHoldsUnnamed(unnamed) => {
             EventEntry::SetHoldsUnnamed(UnnamedShown::of(&unnamed))
         }

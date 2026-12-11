@@ -342,6 +342,14 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             not_read,
         } => carried_in_lines(items, of_other_plans, not_read.as_ref()),
         AppUpdate::SetNamesAnotherPlan(another) => Some(format!("[set] {}", another.words())),
+        // The lock itself is its starter's to write, and to name: the
+        // line says that it was read, and how much it could not pin.
+        AppUpdate::LockWritten(written) => Some(format!(
+            "[lock] the machine's lock was read off the machine: {} source(s) at no instant, \
+             {} package(s) it does not hold",
+            written.no_instant.len(),
+            written.in_no_index.len()
+        )),
         // A line for what is forgotten, one for what waits and one for
         // what another set holds, or one for a machine with no set.
         AppUpdate::SetHoldsUnnamed(unnamed) => {

@@ -639,7 +639,18 @@ A worker handed `--lock <file>` holds its machine's packages to that [lock](../d
   - `InstallCompared` names each compared file to `apt-get install` by its path, with apt shown no source, so nothing is fetched. It then marks each package that came with a named one as automatically installed, with `apt-mark auto`, and removes the files.
 - **The lock's own atom starts `sudo` as any apt atom does.** So an apply of a locked machine by a worker that is not root authenticates to `sudo` as it starts, whatever its plan holds.
 - **A run of a part** is held to the lock as it begins too. It covers the lock's own atom only where its selection names the key.
-- **Not built yet**: lusid puts no source at its instant, and a source the lock does not hold is not refused. [The lock's page](../docs/reference/lock.md#what-a-lock-does-not-hold-yet) says each.
+- **Not built yet**: lusid puts no source at its instant, and no lock holds a flatpak, a flatpak remote or a container's image. [The lock's page](../docs/reference/lock.md#what-a-lock-does-not-hold-yet) says each.
+
+### Writing the lock
+
+`--preview --write-lock` reads the machine's lock off the machine and sends it, as one `LockWritten` event. [Writing a lock](../docs/reference/lock.md#writing-a-lock) has what it promises.
+
+- **It is a preview that steps no epoch.** The plan is read whole, to its tree of atoms, with no lock: the worker is handed none, and `--lock` is refused beside the flag. `lock::wanted_in` gives the packages its apt atoms want installed. Then the run ends: no probe, no change set, and no read of the set.
+- **The fetch is its one step under `sudo`**: `apt-get update`, with apt told to keep no cache, and with the expiry check off where a source is at an instant (`pin::fetch` in `operation/src/operations/apt/pin.rs`). So a worker that is not root authenticates to `sudo` first, as a run with such a step does, and a worker told it is offline starts no `sudo`.
+- **What the lock holds is read with no write** (`pin::would_hold`): dpkg's list of what is installed, a simulated `apt-get dist-upgrade` that names the plan's packages, and `apt-cache show` for each package's SHA-256. `after` and `digests` there are the two readings, each a pure function of its text.
+- **A source is at the instant its own entry names** (`Source::snapshot` in `src/sources.rs`), and at none where it names none.
+- **The worker writes no file.** `lock::read_off_the_machine` makes the lock's text and holds it to the lock's own reading, so a name or a version the reading refuses fails the run and is never sent. `lusid` writes the file in the project.
+- **It fails with the kind `Environment` and exit 2** where apt's lists cannot be fetched, or apt knows no package of a name the plan wants.
 
 ## CLI
 
@@ -651,6 +662,8 @@ lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--
              [--carry-on] [--stage-of <user> --staged <name>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] [--offline] --preview [--answers] [--select <name>]...
+lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
+             [--carry-on] [--stage-of <user> --staged <name>] [--offline] --preview --write-lock [--answers]
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] [--offline] --change-set <file> [--change-set-name <name>]
              [--answers]
@@ -683,7 +696,9 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 - **Every run takes it.** One with none is refused by name, with exit 2 and no stream: nothing stands in for the name. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 - **The name is one word.** One or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. Any other is refused with the name, with exit 2 and no stream.
 
-`--lock <file>` says the machine is locked, and names its lock: the `lock` of the machine's entry in `lusid.toml`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#lock)). An apply, a preview and `--parse-only` each take it. [A locked machine](#a-locked-machine) says what the worker does with it. With none, the machine floats. A read of the records, a cancel and `--hold-staged` are refused it.
+`--lock <file>` says the machine is locked, and names its lock: the `lock` of the machine's entry in `lusid.toml`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#lock)). An apply, a preview and `--parse-only` each take it. [A locked machine](#a-locked-machine) says what the worker does with it. With none, the machine floats. A read of the records, a cancel and `--hold-staged` are refused it, and so is `--write-lock`.
+
+`--write-lock`, beside `--preview`, has the run read the machine's lock off the machine and send it, in place of a preview's probes and its change set: see [Writing the lock](#writing-the-lock). It is refused beside `--lock` and beside `--select`.
 
 `--sets <dir>` is a test's door, which no way in passes, and each kind of run above takes it: the run keeps its set in `<dir>`, in place of the machine's own `/var/lib/lusid/sets`. The worker reads and writes `<dir>` as itself, makes it where it is missing, and holds it and each set in it to being its own user's, in place of root's. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 

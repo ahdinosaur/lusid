@@ -284,6 +284,15 @@ pub(crate) enum Mode {
         answers: bool,
     },
 
+    /// Read the machine's lock off the machine: the preview that writes
+    /// a lock, whose stream holds the lock and no change set. It covers
+    /// the whole plan, and its worker is handed no lock to be held to,
+    /// so a machine whose lock is not there yet, or holds what the
+    /// machine is ahead of, is refused nothing. `answers` is as a
+    /// [`Preview`](Self::Preview) has it: the fetch of apt's lists runs
+    /// under `sudo`.
+    WriteLock { answers: bool },
+
     /// Read the records the machine keeps of its runs, and run no plan:
     /// the worker's reading mode, which the [`Read`] says what to read in.
     /// It is no run. A way stages the worker for it and nothing else: no
@@ -312,6 +321,7 @@ impl Mode {
                 approval: Approval::ChangeSet { .. },
             }
             | Mode::Parse
+            | Mode::WriteLock { .. }
             | Mode::Runs(_) => &[],
         }
     }
@@ -424,7 +434,7 @@ impl Job<'_> {
         let verb = match self.mode {
             Mode::Apply { .. } => "apply",
             Mode::Parse => "parse",
-            Mode::Preview { .. } => "preview",
+            Mode::Preview { .. } | Mode::WriteLock { .. } => "preview",
             Mode::Runs(_) => "runs",
         };
         let dev = if dev { " --dev" } else { "" };
@@ -447,6 +457,7 @@ impl Job<'_> {
             }
             | Mode::Parse
             | Mode::Preview { .. }
+            | Mode::WriteLock { .. }
             | Mode::Runs(_) => Ok(None),
         }
     }
@@ -657,6 +668,13 @@ impl Job<'_> {
                     args.push("--answers".to_owned());
                 }
             }
+            Mode::WriteLock { answers } => {
+                args.push("--preview".to_owned());
+                args.push("--write-lock".to_owned());
+                if *answers {
+                    args.push("--answers".to_owned());
+                }
+            }
             Mode::Runs(_) => unreachable!("a read of the records returned above"),
         }
         // Each name is one word, passed on as it was given.
@@ -710,13 +728,15 @@ impl Job<'_> {
 /// machine, so a locked machine whose lock is not there, or is no lock,
 /// is refused by the file's name before any way in is taken and any
 /// worker started. A read of the records is no run of a plan, and is
-/// handed none.
+/// handed none. Nor is the preview that writes the lock: it is held to
+/// no lock, and the file may not be there yet.
 pub(crate) fn held_lock(
     root: &Path,
     lock: Option<PathBuf>,
     mode: &Mode,
 ) -> Result<Option<PathBuf>, AppError> {
-    let Some(place) = lock.filter(|_| !matches!(mode, Mode::Runs(_))) else {
+    let held_to_none = matches!(mode, Mode::Runs(_) | Mode::WriteLock { .. });
+    let Some(place) = lock.filter(|_| !held_to_none) else {
         return Ok(None);
     };
     Lock::read(&root.join(&place))?;
@@ -926,6 +946,9 @@ where
         ended,
         process: _,
     } = worker;
+    // Where this command's preview writes a lock, the lock is read off
+    // the stream as it passes, whatever shows the stream.
+    let stdout = crate::lock::tapped(stdout);
     let wait = Box::pin(async move {
         WorkerFailure::from_end(ended.await?)?;
         Ok::<_, TuiError>(())

@@ -130,7 +130,7 @@ use lusid_system::System;
 /// a read of the records takes none of. `stage_of` is not here, since what
 /// holds a run's directory takes it and none of these: it names what it
 /// conflicts with itself.
-const OF_A_RUN: [&str; 20] = [
+const OF_A_RUN: [&str; 21] = [
     "root_path",
     "plan_path",
     "system",
@@ -145,6 +145,7 @@ const OF_A_RUN: [&str; 20] = [
     "guest_mode",
     "parse_only",
     "preview",
+    "write_lock",
     "yes",
     "change_set",
     "change_set_name",
@@ -286,6 +287,21 @@ struct Cli {
     /// its first probe (`--answers`).
     #[arg(long = "preview", conflicts_with_all = ["parse_only", "yes"])]
     preview: bool,
+
+    /// With `--preview`: read the machine's lock off the machine and
+    /// send it as one `LockWritten` event, in place of a preview's
+    /// probes and its change set. The lock holds every source of apt's
+    /// the machine has, and every package it would have once each
+    /// installed package is brought to what those sources hold and what
+    /// the plan names is added, each with its version, its architecture
+    /// and the SHA-256 of its file.
+    ///
+    /// It fetches apt's lists, with `apt-get update` under `sudo`, and
+    /// changes nothing else. The worker writes no file: whoever started
+    /// it writes the lock into the project. It covers the whole plan,
+    /// and is handed no lock to be held to.
+    #[arg(long = "write-lock", requires = "preview", conflicts_with_all = ["lock", "select"])]
+    write_lock: bool,
 
     /// Answer every ask about a change yes, unseen: the apply still emits
     /// `EpochReady` before each epoch that has something to do, and reads
@@ -834,6 +850,8 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
         lock: cli.lock,
         mode: if cli.parse_only {
             Mode::ParseOnly
+        } else if cli.write_lock {
+            Mode::WriteLock
         } else if cli.preview {
             Mode::Preview {
                 selection: cli.select,

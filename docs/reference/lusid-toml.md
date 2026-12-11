@@ -109,6 +109,7 @@ lock = "./locks/web.lock"
 The machine's [lock file](./lock.md). An entry that names one is a locked machine: every package the lock holds is held to its version there. An entry that names none floats, as before.
 
 - **The file lies in the project**, and is named as a plan file is: see [Where a plan file lies](#where-a-plan-file-lies). A `lock` that is absolute or leads outside the project does not load, naming the entry.
+- **The file is written by `lusid preview <machine> --write-lock`**, from what the machine holds: see [Writing a lock](./lock.md#writing-a-lock). That run alone needs no file there.
 - **Two entries may name one lock.** The lock an image was built from then serves every entry of a box made from that image, as one `set` does.
 - **A lock that is not there refuses the run**, by the file's name, before any worker is started: a preview and an apply, by every way in. So does a file that is no lock. `lusid runs` and `lusid check` read no lock.
 - Every way in hands the file to the worker, as [`lusid-apply --lock`](../../lusid-apply/README.md#cli). A way that stages the plan stages the lock at its own place in the project.

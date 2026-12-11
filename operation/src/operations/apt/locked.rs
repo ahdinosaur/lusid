@@ -74,7 +74,7 @@ pub(super) const ONLY_THE_FILES: [&str; 8] = [
 /// (`sources.list(5)` of apt 3.0.4, `Check-Valid-Until`, which
 /// "Defaults to the value of configuration option
 /// Acquire::Check-Valid-Until").
-const NO_EXPIRY_CHECK: [&str; 2] = ["-o", "Acquire::Check-Valid-Until=false"];
+pub(super) const NO_EXPIRY_CHECK: [&str; 2] = ["-o", "Acquire::Check-Valid-Until=false"];
 
 /// The word that names a package at a version to apt: `curl=8.14.1-2`,
 /// and `libc6:i386=2.41-12` for a package of one architecture.
@@ -95,7 +95,7 @@ fn mark_word(package: &str, arch: &str) -> String {
 
 /// One package a simulated install would unpack: an `Inst` line.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Unpacked {
+pub(super) struct Unpacked {
     /// The package's name, with no architecture.
     pub package: String,
     /// The version the install would unpack.
@@ -119,7 +119,7 @@ impl Unpacked {
 /// architecture that is not the machine's own: the version opens the
 /// parentheses and the architecture closes them. A line that opens with
 /// `Inst` and reads otherwise is returned as the error.
-fn unpacks(stdout: &str) -> Result<Vec<Unpacked>, String> {
+pub(super) fn unpacks(stdout: &str) -> Result<Vec<Unpacked>, String> {
     let mut unpacked = Vec::new();
     for line in stdout.lines() {
         let Some(step) = line.strip_prefix("Inst ") else {

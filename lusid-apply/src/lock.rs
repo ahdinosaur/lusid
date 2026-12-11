@@ -8,6 +8,11 @@
 //! lock's packages no item names ([`hold`]). What the machine has
 //! installed is held against the lock as the run begins, in the core
 //! (`Run::held_to`).
+//!
+//! A preview told to write the lock reads one off the machine
+//! ([`read_off_the_machine`]): it fetches apt's lists, and changes
+//! nothing else. The worker writes no file. It sends the lock in its
+//! stream, and whoever started it writes the file in the project.
 
 use std::{
     collections::BTreeSet,
@@ -18,11 +23,14 @@ use std::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use lusid_apply_stdio::WrittenLock;
+use lusid_cmd::CommandError;
 use lusid_ctx::{Locked, LockedFile};
+use lusid_operation::operations::apt::pin::{self, At, PinError, Pinned};
 use lusid_plan::{Atom, PlanMeta, PlanTree};
 use lusid_resource::{
     Resource,
-    apt::{AptResource, AptStateError, Held},
+    apt::{AptResource, AptStateError, Held, Installed, installed},
 };
 use lusid_system::Arch;
 
@@ -180,6 +188,20 @@ pub enum LockError {
     /// they cannot be held against the lock.
     #[error("the machine's sources of apt's could not be read to hold them against its lock: {0}")]
     Sources(#[source] SourcesError),
+
+    /// A lock was to be written, and apt's lists could not be fetched.
+    #[error("apt's lists could not be fetched, so no lock was written: {0}")]
+    Fetch(#[source] CommandError),
+
+    /// A lock was to be written, and what it would hold could not be
+    /// read from apt. A package the plan names that no source of the
+    /// machine holds ends so, by apt's own words.
+    #[error("what the lock would hold could not be read from apt, so no lock was written: {0}")]
+    Pin(#[source] PinError),
+
+    /// What was read off the machine makes no lock.
+    #[error("what was read off the machine makes no lock, so none was written: {0}")]
+    NotWritable(#[source] NotALock),
 }
 
 impl Lock {
@@ -270,6 +292,28 @@ impl Lock {
         })
     }
 
+    /// The lock of a machine that holds `sources` and would have
+    /// `packages`: each source once, at the instant its own entry names,
+    /// and each package with its digest.
+    fn of(sources: &[Source], packages: &[Pinned]) -> Self {
+        let source = |source: &Source| LockedSource {
+            uri: source.uri.clone(),
+            suite: source.suite.clone(),
+            snapshot: source.snapshot.clone(),
+        };
+        let package = |pinned: &Pinned| LockedPackage {
+            name: pinned.at.package.clone(),
+            version: pinned.at.version.clone(),
+            arch: pinned.at.arch.clone(),
+            sha256: pinned.sha256.clone(),
+        };
+        Lock {
+            version: LOCK_VERSION,
+            sources: sources.iter().map(source).collect(),
+            packages: packages.iter().map(package).collect(),
+        }
+    }
+
     /// What the lock holds, as an operation of a locked install reads
     /// it: each package's file, and whether a source is held at an
     /// instant.
@@ -314,7 +358,7 @@ impl Lock {
 
 /// Whether `snapshot` is an instant as apt writes a snapshot's ID:
 /// `YYYYMMDDTHHMMSSZ`.
-fn is_instant(snapshot: &str) -> bool {
+pub(crate) fn is_instant(snapshot: &str) -> bool {
     let bytes = snapshot.as_bytes();
     bytes.len() == 16
         && bytes[8] == b'T'
@@ -405,6 +449,65 @@ pub(crate) fn held_in(tree: &PlanTree<Atom>) -> Vec<Held> {
         _ => Vec::new(),
     };
     atoms(tree).into_iter().flat_map(held).collect()
+}
+
+/// The packages the atoms of `tree` want installed, on a machine that
+/// is told of no lock: what a lock has to hold beside what is installed.
+pub(crate) fn wanted_in(tree: &PlanTree<Atom>) -> Vec<String> {
+    let wanted = |atom: &Atom| match &atom.resource {
+        Resource::Apt(AptResource::Present { package }) => Some(package.clone()),
+        _ => None,
+    };
+    atoms(tree).into_iter().filter_map(wanted).collect()
+}
+
+/// What a preview that writes a lock sends: the lock of a machine that
+/// holds `sources` and would have `would`, as its file's text, with the
+/// sources it holds at no instant and the packages it cannot hold.
+fn written(sources: &[Source], would: &pin::WouldHold) -> Result<WrittenLock, LockError> {
+    let lock = Lock::of(sources, &would.packages);
+    let text = toml::to_string(&lock).expect("a lock is written as TOML");
+    // The file is read by the one reading, so what is written is held
+    // to it here: a name or a version it refuses is said now.
+    Lock::parse(&text).map_err(LockError::NotWritable)?;
+    let no_instant = sources.iter().filter(|source| source.snapshot.is_none());
+    let unheld = |at: &At| format!("{} ({}) at {}", at.package, at.arch, at.version);
+    Ok(WrittenLock {
+        lock: text,
+        no_instant: no_instant.map(Source::to_string).collect(),
+        in_no_index: would.in_no_index.iter().map(unheld).collect(),
+    })
+}
+
+/// Read the machine's lock off the machine, for a plan that wants
+/// `wanted` installed: every source of apt's the machine holds, and
+/// every package it would have once each installed package is brought
+/// to what those sources hold and `wanted` is added.
+///
+/// It fetches apt's lists, under `sudo`, and changes nothing else: what
+/// apt would install is read from a simulation, and each version and
+/// digest from the lists. A source is read as its own entry has it, at
+/// an instant where the entry names one. The check of an index's age is
+/// off for the fetch where any source is at an instant, as it is for a
+/// locked install.
+pub(crate) async fn read_off_the_machine(wanted: &[String]) -> Result<WrittenLock, LockError> {
+    let sources = crate::sources::of_the_machine()
+        .await
+        .map_err(LockError::Sources)?;
+    let at_an_instant = sources.iter().any(|source| source.snapshot.is_some());
+    let fetched = pin::fetch(at_an_instant).sudo().run().await;
+    fetched.map_err(LockError::Fetch)?;
+    let installed = installed().await.map_err(LockError::Installed)?;
+    let at = |held: &Installed| At {
+        package: held.package.clone(),
+        version: held.version.clone(),
+        arch: held.arch.clone(),
+    };
+    let installed: Vec<At> = installed.iter().map(at).collect();
+    let would = pin::would_hold(wanted, &installed)
+        .await
+        .map_err(LockError::Pin)?;
+    written(&sources, &would)
 }
 
 /// Hold the atoms of `tree` to `lock`, on a machine whose own
@@ -546,6 +649,7 @@ sha256 = "{DIGEST}"
         let source = |uri: &str, suite: &str| Source {
             uri: uri.into(),
             suite: suite.into(),
+            snapshot: None,
         };
         let held = [
             source("http://deb.debian.org/debian", "trixie"),
@@ -782,5 +886,60 @@ sha256 = "{DIGEST}"
             panic!("{error}");
         };
         assert_eq!(packages, &["curl", "git"]);
+    }
+
+    /// What a preview that writes a lock sends is a lock its own parse
+    /// reads back: each source at the instant its entry names, and each
+    /// package with its digest. A source its entry pins to no instant
+    /// is named, and so is a package no index gives a digest for.
+    #[test]
+    fn a_written_lock_reads_back_and_a_source_that_can_be_pinned_to_no_instant_is_named() {
+        let source = |uri: &str, suite: &str, snapshot: Option<&str>| Source {
+            uri: uri.into(),
+            suite: suite.into(),
+            snapshot: snapshot.map(str::to_owned),
+        };
+        let sources = [
+            source(
+                "http://deb.debian.org/debian",
+                "trixie",
+                Some("20261201T000000Z"),
+            ),
+            source("https://apt.example.com/tools", "stable", None),
+        ];
+        let at = |package: &str, version: &str, arch: &str| At {
+            package: package.into(),
+            version: version.into(),
+            arch: arch.into(),
+        };
+        let pinned = |at: At| Pinned {
+            at,
+            sha256: DIGEST.into(),
+        };
+        let would = pin::WouldHold {
+            packages: vec![
+                pinned(at("curl", "8.14.1-2", "amd64")),
+                pinned(at("tzdata", "2025b-4+deb13u1", "all")),
+            ],
+            in_no_index: vec![at("by-hand", "0.1", "amd64")],
+        };
+
+        let sent = written(&sources, &would).expect("it makes a lock");
+
+        assert_eq!(
+            Lock::parse(&sent.lock).expect("the lock's own parse reads it back"),
+            Lock::parse(&lock_text()).expect("a lock")
+        );
+        assert_eq!(sent.no_instant, ["https://apt.example.com/tools stable"]);
+        assert_eq!(sent.in_no_index, ["by-hand (amd64) at 0.1"]);
+
+        // A name the lock's reading refuses is said as the lock is
+        // made, and never written.
+        let bad = pin::WouldHold {
+            packages: vec![pinned(at("Not A Name", "1.0", "all"))],
+            in_no_index: Vec::new(),
+        };
+        let refused = written(&sources, &bad).expect_err("no lock");
+        assert!(matches!(refused, LockError::NotWritable(_)), "{refused}");
     }
 }

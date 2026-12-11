@@ -31,3 +31,4 @@ mod selection;
 mod skill;
 mod sourced_owner;
 mod verbs;
+mod write_lock;

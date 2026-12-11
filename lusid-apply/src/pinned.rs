@@ -80,6 +80,7 @@ mod tests {
         let sources = [Source {
             uri: "https://apt.example.com/tools".into(),
             suite: "stable".into(),
+            snapshot: None,
         }];
         assert_eq!(
             format_not_pinned(&[], &sources),

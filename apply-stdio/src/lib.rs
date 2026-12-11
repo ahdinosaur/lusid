@@ -218,7 +218,11 @@ pub use unapproved::{Difference, Unapproved};
 /// From 63 on a locked machine's install is the apt change `InstallAt`,
 /// and a locked machine's apt change lowers to three operations of
 /// their own: `Download`, `Compare` and `InstallCompared`.
-pub const STREAM_VERSION: u32 = 63;
+///
+/// From 64 on a preview that writes its machine's lock sends
+/// `LockWritten`, the lock it read off the machine, and sends no change
+/// set.
+pub const STREAM_VERSION: u32 = 64;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -519,6 +523,14 @@ pub enum AppUpdate {
     /// none. It refuses nothing: an apply goes on, and its set names the
     /// run's plan file from then on.
     SetNamesAnotherPlan(AnotherPlan),
+
+    /// The lock a preview that writes its machine's lock read off the
+    /// machine. Sent once, by such a preview alone, once the plan is
+    /// read and apt's lists are fetched, and before the final event. The
+    /// run probes no atom and sends no [`AppUpdate::ChangeSet`]. The
+    /// worker writes no file: whoever started it writes the lock where
+    /// the machine's entry names it.
+    LockWritten(WrittenLock),
 
     /// What the run's managed set holds that no part of the plan names
     /// any more, and what becomes of each such key. Sent once, by a
@@ -1337,6 +1349,22 @@ pub struct CarriedOn {
 
     /// The run that left the item's handlers owed.
     pub run: RunName,
+}
+
+/// A machine's lock as a preview read it off the machine: what
+/// [`AppUpdate::LockWritten`] holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WrittenLock {
+    /// The lock, as the text of its file.
+    pub lock: String,
+    /// Each source of apt's the lock holds at no instant, as its archive
+    /// and its suite with a space between: the source's own entry on the
+    /// machine names none.
+    pub no_instant: Vec<String>,
+    /// Each package the machine would have that the lock does not hold,
+    /// since no index of apt's gives a SHA-256 for its file, as
+    /// `curl (amd64) at 8.14.1-2`.
+    pub in_no_index: Vec<String>,
 }
 
 /// A managed set that names another plan file than its run's own: what
@@ -2744,6 +2772,9 @@ impl AppView {
             }
 
             SetNamesAnotherPlan(another) => self.set_names_another_plan = Some(another),
+
+            // The lock is its starter's to write, and no part of the view.
+            LockWritten(_) => {}
 
             // Its keys are of things the plan stopped naming, so none is
             // looked up in the tree.

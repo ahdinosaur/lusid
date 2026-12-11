@@ -3540,6 +3540,9 @@ impl<V: DevVms> Server<V> {
             whose record it could not read for them, with `why`, or null. \
             `HandlersDropped` holds the `items` it carried in and drops, each with `why`: \
             `ItemGone`, `NoOnChange` or `NoAtom`. \
+            `LockWritten` says that a preview that writes its machine's lock read the lock \
+            off the machine: `no_instant` lists each source of apt's it holds at no instant, \
+            and `in_no_index` each package it does not hold. No tool here starts such a run. \
             `SetNamesAnotherPlan` says that the machine's managed set `set` was last written \
             by the plan file `named`, another than the run's own `plan`: \
             two descriptions were given one set's name, or the plan file moved. \

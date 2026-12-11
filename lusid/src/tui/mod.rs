@@ -1780,6 +1780,7 @@ impl TuiApp {
             | AppUpdate::HandlersCarriedIn { .. }
             | AppUpdate::HandlersDropped { .. }
             | AppUpdate::SetNamesAnotherPlan(_)
+            | AppUpdate::LockWritten(_)
             | AppUpdate::SetHoldsUnnamed(_)
             | AppUpdate::Removal(_)
             | AppUpdate::EpochReady { .. }

@@ -43,6 +43,7 @@ mod check;
 mod config;
 mod embedded;
 mod leave;
+mod lock;
 pub mod log;
 mod mcp;
 mod reach;
@@ -191,6 +192,33 @@ pub struct ApprovalArgs {
     /// change set does, the selection of its preview included.
     #[arg(long = "change-set", value_name = "FILE", conflicts_with_all = ["yes", "select"])]
     pub change_set: Option<PathBuf>,
+}
+
+/// Whether a `preview` writes its machine's lock, and what lets it.
+#[derive(Args, Debug, Clone, Copy)]
+pub struct WriteLockArgs {
+    /// Write the machine's lock, in place of a preview of its changes.
+    ///
+    /// The lock is the file the machine's entry names as `lock`. It is
+    /// written from what the machine holds: every source of apt's, and
+    /// every package the machine would have once each installed package
+    /// is brought to what those sources hold and what the plan names is
+    /// added, each with its version, its architecture and the SHA-256 of
+    /// its file. The run fetches apt's lists on the machine, and changes
+    /// nothing a plan manages. It probes no atom and shows no change
+    /// set, and is held to no lock, so the file need not be there yet.
+    ///
+    /// With --root and with --dev it asks nothing. By any other way in
+    /// it waits for a yes: --yes, or a `y` at the terminal's ask, before
+    /// anything is started. Refused beside --select: a lock holds the
+    /// packages of the whole plan.
+    #[arg(long = "write-lock", conflicts_with = "select")]
+    pub write_lock: bool,
+
+    /// The yes that --write-lock waits for on a real machine: ask
+    /// nothing. Needs --write-lock: a preview asks about nothing else.
+    #[arg(long = "yes", short = 'y', requires = "write_lock")]
+    pub yes: bool,
 }
 
 /// The part of the plan an `apply` or a `preview` covers. Each takes it.
@@ -407,6 +435,8 @@ pub enum Cmd {
         select: SelectArgs,
         #[command(flatten)]
         output: OutputArgs,
+        #[command(flatten)]
+        lock: WriteLockArgs,
     },
     /// Apply a machine's plan to it.
     ///
@@ -549,6 +579,51 @@ pub enum AppError {
     /// before any way in is taken, so no worker was started.
     #[error(transparent)]
     Lock(#[from] LockError),
+
+    /// `preview --write-lock` of a machine whose entry names no lock, so
+    /// there is no file to write. Raised before anything is started.
+    #[error(
+        "the entry of the machine {machine} names no lock, so there is no file to write one to: \
+         give the entry a `lock`, the file's place in the project, as `lock = \"locks/{machine}.lock\"`"
+    )]
+    NoLockNamed { machine: String },
+
+    /// `preview --write-lock` by a way in to a real machine, with no
+    /// `--yes` and no terminal to ask in. Nothing was started, so
+    /// nothing was fetched.
+    #[error(
+        "writing the lock of the machine {machine} waits for a yes: it fetches apt's lists on \
+         the machine and picks a version for every package. Pass --yes / -y, or run from a \
+         terminal to be asked. In a root (--root) and in the dev VM (--dev) it asks nothing. \
+         Nothing was started, and nothing was fetched"
+    )]
+    NoYesToWriteLock { machine: String },
+
+    /// The person at the terminal said no to writing a lock. Nothing was
+    /// started.
+    #[error("no yes to writing the lock, so nothing was started and no lock was written")]
+    LockNotApproved,
+
+    /// The answer to the ask about writing a lock could not be read.
+    #[error("failed to read the answer from the terminal: {0}")]
+    ReadYes(#[source] std::io::Error),
+
+    /// A preview that was to write a lock ended well and sent none.
+    #[error("the run ended with no lock in its stream, so no lock was written")]
+    NoLockSent,
+
+    /// What the worker sent as the machine's lock reads as none, so it
+    /// was not written.
+    #[error("the worker sent a lock that reads as none, so no lock was written: {reason}")]
+    LockSentIsNone { reason: String },
+
+    /// The lock could not be written into the project.
+    #[error("the lock could not be written at {}: {source}", path.display())]
+    LockNotWritten {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
 
     #[error(transparent)]
     Command(#[from] CommandError),
@@ -916,7 +991,7 @@ impl AppError {
                     | ChangeSetFileError::TwoChangeSets,
                 ..
             } => EXIT_CHANGE_SET_NOT_APPLIED,
-            AppError::NotApproved => EXIT_NOT_APPROVED,
+            AppError::NotApproved | AppError::LockNotApproved => EXIT_NOT_APPROVED,
             AppError::LeftRun(_) => EXIT_LEFT_RUN,
             AppError::RunDidNotSucceed { code, .. } => *code,
             _ => 1,
@@ -1079,11 +1154,22 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             root,
             select,
             output,
+            lock,
         } => {
             let reached = Reached::read(&config, &machine, root)?;
             let renderer = pick(output);
-            let mode = preview_of(select.select, renderer.answers());
             let id = machine.machine_id;
+            if lock.write_lock {
+                let written = WrittenTo::settle(&config, &reached, &id, lock.yes)?;
+                let mode = Mode::WriteLock {
+                    answers: renderer.answers(),
+                };
+                let ran = reached
+                    .run(config, id, secrets_dir, identity_path, mode, renderer)
+                    .await;
+                return written.write(ran);
+            }
+            let mode = preview_of(select.select, renderer.answers());
             reached
                 .run(config, id, secrets_dir, identity_path, mode, renderer)
                 .await
@@ -1300,6 +1386,62 @@ fn approval(
         (None, false) => return Ok(ApplyFlow::PreviewFirst { selection }),
     };
     Ok(ApplyFlow::Start(approval))
+}
+
+/// Where a `preview --write-lock` writes its lock, once it is let start.
+struct WrittenTo {
+    /// The project's directory.
+    root: PathBuf,
+    /// The lock's place in it, as the machine's entry names it.
+    place: PathBuf,
+}
+
+impl WrittenTo {
+    /// Let a preview of the machine `machine_id` that writes its lock
+    /// start, or refuse it, before any way in is taken: an entry that
+    /// names no lock has no file to write, and a way in to a real
+    /// machine waits for a yes ([`lock::Start`]). From here the lock is
+    /// expected on the worker's stream.
+    fn settle(
+        config: &Config,
+        reached: &Reached,
+        machine_id: &str,
+        yes: bool,
+    ) -> Result<Self, AppError> {
+        let machine = || machine_id.to_owned();
+        let named = config.get_machine(machine_id)?.lock;
+        let place = named.ok_or_else(|| AppError::NoLockNamed { machine: machine() })?;
+        let free = matches!(reached, Reached::InRoot(_) | Reached::By(WayIn::Dev));
+        match lock::Start::of(free, yes, lock::can_ask()) {
+            lock::Start::Free | lock::Start::Yes => {}
+            lock::Start::Ask => {
+                if !lock::asked(machine_id, &place)? {
+                    return Err(AppError::LockNotApproved);
+                }
+            }
+            lock::Start::Refused => {
+                return Err(AppError::NoYesToWriteLock { machine: machine() });
+            }
+        }
+        lock::expect();
+        Ok(Self {
+            root: config.root().to_path_buf(),
+            place,
+        })
+    }
+
+    /// Write the lock the worker sent, where `ran` says its run ended
+    /// well, and say what was written. A run that did not writes none,
+    /// and the file is as it was.
+    fn write(self, ran: Result<(), AppError>) -> Result<(), AppError> {
+        let sent = lock::taken();
+        ran?;
+        let sent = sent.ok_or(AppError::NoLockSent)?;
+        for line in lock::write(&self.root, &self.place, &sent)? {
+            write_stderr_line(&line)?;
+        }
+        Ok(())
+    }
 }
 
 /// The mode of a `preview` of the part of the plan `selection` names.

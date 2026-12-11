@@ -349,6 +349,13 @@ pub enum Mode {
     /// empty for the whole plan: see [`Approval::Asked`].
     Preview { selection: Vec<SelectionName> },
 
+    /// Read the machine's lock off the machine and send it, as
+    /// [`AppUpdate::LockWritten`]: the preview that writes a lock. It
+    /// reads the whole plan, fetches apt's lists, and changes nothing
+    /// else. It probes no atom and sends no change set, and is held to
+    /// no lock: the worker is handed none.
+    WriteLock,
+
     /// Stop after planning and validation: parse the plan, expand resource
     /// params, validate host-paths, build the atoms tree, hold that atoms
     /// of one key agree and make one atom of them, and run
@@ -364,7 +371,7 @@ impl Mode {
     fn kind(&self) -> RunKind {
         match self {
             Mode::Apply { .. } => RunKind::Apply,
-            Mode::Preview { .. } => RunKind::Preview,
+            Mode::Preview { .. } | Mode::WriteLock => RunKind::Preview,
             Mode::ParseOnly => RunKind::Parse,
         }
     }
@@ -1100,7 +1107,7 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
     // a signal ends it as the system does.
     let signalled = match options.mode {
         Mode::ParseOnly => Ok(None),
-        Mode::Apply { .. } | Mode::Preview { .. } => {
+        Mode::Apply { .. } | Mode::Preview { .. } | Mode::WriteLock => {
             stop_signalled().map(Some).map_err(ApplyError::Signals)
         }
     };
@@ -1275,7 +1282,7 @@ async fn begin(options: &ApplyOptions) -> Result<Begun, ApplyError> {
             };
             (start, Some(read))
         }
-        Mode::ParseOnly => (RunStart::new(name, plan, Vec::new()), None),
+        Mode::ParseOnly | Mode::WriteLock => (RunStart::new(name, plan, Vec::new()), None),
     };
     Ok(Begun {
         paths,
@@ -1815,6 +1822,7 @@ async fn run(
             approval: Approval::Yes { .. },
         } => Some(Answers::yes(stdin()?, Some(road()?))),
         Mode::Preview { .. }
+        | Mode::WriteLock
         | Mode::Apply {
             approval: Approval::Asked { .. } | Approval::ChangeSet { .. },
         } => Some(Answers::of(stdin()?, Some(road()?), Monotonic::start())),
@@ -1882,6 +1890,9 @@ async fn run(
         })
         .collect();
 
+    // A preview that writes the lock holds every package the plan wants
+    // installed, whatever part of the plan a later run covers.
+    let wanted_in_the_lock = matches!(mode, Mode::WriteLock).then(|| lock::wanted_in(&atoms));
     // `cover` is the part of the plan the run covers: what its selection
     // covers, or its change set's.
     let (writes, cover) = match mode {
@@ -1905,6 +1916,7 @@ async fn run(
             }
         }
         Mode::Preview { selection } => (Writes::Off, covered(&atoms, &requires, &selection)?),
+        Mode::WriteLock => (Writes::Off, None),
     };
     let previews = matches!(writes, Writes::Off);
     if let Some(cover) = &cover {
@@ -1960,6 +1972,35 @@ async fn run(
     }
     // What an aborted run's message says comes after it.
     let again = Again::of(previews, offline);
+    // A preview that writes the lock ends here: it reads the lock off
+    // the machine and sends it, and steps no epoch. The fetch of apt's
+    // lists is its one step under `sudo`, so it authenticates first, as
+    // a run with such a step does, and holds the password it was given
+    // until the lock is read. A worker told it is offline is root in a
+    // root, and starts no `sudo`.
+    if let Some(wanted) = wanted_in_the_lock {
+        let mut held = None;
+        if !offline {
+            let took = authenticate(&mut stops, epochs_count, again, redactor).await?;
+            held = took
+                .map(|password| HeldPassword::hold(password.expose_secret()))
+                .transpose()?;
+        }
+        info!(
+            packages_wanted = wanted.len(),
+            "reading the machine's lock off the machine: fetching apt's lists first"
+        );
+        let written = lock::read_off_the_machine(&wanted).await;
+        drop(held);
+        let written = written?;
+        info!(
+            sources_at_no_instant = written.no_instant.len(),
+            packages_not_held = written.in_no_index.len(),
+            "the machine's lock was read off the machine: nothing a plan manages was changed"
+        );
+        emit(AppUpdate::LockWritten(written)).await?;
+        return Ok(false);
+    }
     // A locked machine is held to its lock before the run begins, in
     // two steps of the core, each of which may refuse the run. A run
     // refused so reads no set.
