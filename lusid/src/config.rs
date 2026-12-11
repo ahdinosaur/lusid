@@ -134,6 +134,20 @@ pub enum ConfigError {
         #[source]
         source: PlanNameError,
     },
+
+    /// A machine's `lock` is absolute, names the project's directory,
+    /// leads outside the project, or leads through a `..` that follows a
+    /// symlink, so the file has no place in the project.
+    #[error(
+        "machine {machine_id:?}: the lock {lock:?} is no file of the project at {project:?}: {source}"
+    )]
+    LockNotInProject {
+        machine_id: String,
+        lock: PathBuf,
+        project: PathBuf,
+        #[source]
+        source: PlanNameError,
+    },
 }
 
 /// Why a key of `[machines.<id>]` is not one name.
@@ -195,19 +209,23 @@ struct MachineConfigToml {
     /// Read as a string, so that an entry with none, or with a name that
     /// is not one, is refused with the entry's id.
     pub set: Option<String>,
+    pub lock: Option<PathBuf>,
     pub params: Option<Value>,
 }
 
 /// Per-machine entry. `plan` is the plan file's name in the project (see
 /// [`Config::plan_name`]); `set` is the name of the managed set its runs
-/// keep on the machine, handed to `lusid-apply --set`; `params` is a raw
-/// TOML value that will be converted to JSON and handed to
+/// keep on the machine, handed to `lusid-apply --set`; `lock` is the
+/// place in the project of the machine's lock file, named as a plan file
+/// is, and `None` for a machine that floats; `params` is a raw TOML
+/// value that will be converted to JSON and handed to
 /// `lusid-apply --params`.
 #[derive(Debug, Clone)]
 pub struct MachineConfig {
     pub machine: Machine,
     pub plan: PlanId,
     pub set: SetName,
+    pub lock: Option<PathBuf>,
     pub params: Option<Value>,
 }
 
@@ -284,6 +302,7 @@ impl Config {
                     machine,
                     plan,
                     set: _,
+                    lock: _,
                     params: _,
                 } = config;
                 let Machine {
@@ -362,6 +381,7 @@ impl Config {
                     machine,
                     plan,
                     set,
+                    lock,
                     params,
                 } = config;
                 let set = set
@@ -381,6 +401,21 @@ impl Config {
                         source,
                     }
                 })?;
+                // The lock is named as the plan file is: by its place
+                // in the project, the same in every checkout.
+                let project = || config_path.parent().unwrap_or(config_path).to_owned();
+                let lock = lock
+                    .map(|lock| match Self::plan_name(config_path, &lock) {
+                        Ok(PlanId::Path(place)) => Ok(place),
+                        Ok(PlanId::Git(..)) => unreachable!("a path of the project names a file"),
+                        Err(source) => Err(ConfigError::LockNotInProject {
+                            machine_id: name.clone(),
+                            lock,
+                            project: project(),
+                            source,
+                        }),
+                    })
+                    .transpose()?;
                 let login_password = machine
                     .vm
                     .as_ref()
@@ -394,6 +429,7 @@ impl Config {
                     machine,
                     plan,
                     set,
+                    lock,
                     params,
                 };
                 Ok((name, config))
@@ -623,6 +659,60 @@ plan = "./plan.lusid"
         }
     }
 
+    /// Two entries may name one lock, each by its own spelling of the
+    /// file's place in the project, and an entry that names none has
+    /// none. A lock outside the project is refused with the entry's id.
+    #[tokio::test]
+    async fn two_entries_may_name_one_lock_and_an_entry_with_none_has_none() {
+        let dir = tempfile::tempdir().expect("make a scratch directory");
+        let entry = |id: &str, lines: &str| {
+            format!(
+                r#"
+[machines.{id}]
+hostname = "{id}"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+plan = "./plan.lusid"
+set = "web"
+{lines}
+"#
+            )
+        };
+        let load = async |toml: String| {
+            let path = dir.path().join("lusid.toml");
+            std::fs::write(&path, toml).expect("write lusid.toml");
+            let cli =
+                Cli::try_parse_from(["lusid", "machines", "list"]).expect("the command reads");
+            Config::load(&path, &cli).await
+        };
+        let toml = [
+            entry("web-a", r#"lock = "./locks/web.lock""#),
+            entry("web-b", r#"lock = "locks/../locks/web.lock""#),
+            entry("desk", ""),
+        ]
+        .concat();
+
+        let config = load(toml).await.expect("the config loads");
+
+        let lock_of = |id: &str| config.machines[id].lock.clone();
+        let one = Some(PathBuf::from("locks/web.lock"));
+        assert_eq!(lock_of("web-a"), one);
+        assert_eq!(lock_of("web-b"), one);
+        assert_eq!(lock_of("desk"), None);
+
+        for outside in ["../web.lock", "/etc/web.lock", "plans/../.."] {
+            let toml = entry("web-a", &format!("lock = {outside:?}"));
+            let error = load(toml)
+                .await
+                .expect_err("the lock is not in the project");
+            assert!(
+                matches!(&error, ConfigError::LockNotInProject { machine_id, .. } if machine_id == "web-a"),
+                "{error}"
+            );
+            assert!(error.to_string().contains(outside), "{error}");
+        }
+    }
+
     #[tokio::test]
     async fn a_machine_id_that_is_not_one_name_does_not_load_and_is_named() {
         // An id names the machine's dev VM's directory, so an id that is
@@ -678,6 +768,7 @@ plan = "./plan.lusid"
             machine: toml::from_str(toml).unwrap(),
             plan: PlanId::Path(PathBuf::from("plan.lusid")),
             set: "web".parse().expect("the test's set is a name"),
+            lock: None,
             params: Some(toml::from_str("secret = \"not listed\"").unwrap()),
         };
         let config = Config {

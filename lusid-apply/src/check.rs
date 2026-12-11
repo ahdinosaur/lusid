@@ -162,6 +162,7 @@ async fn read(options: CheckOptions) -> Result<(PlanRead, Reads), ApplyError> {
             params_json,
             secrets_dir: &secrets_dir,
             system: &system,
+            lock: None,
         };
         let read = read_plan(source, &mut store, async |_event| Ok(())).await?;
         let reads = Reads {

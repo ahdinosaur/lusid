@@ -1913,6 +1913,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
             machine,
             plan: lusid_plan::PlanId::Path(PathBuf::from("plans/desk.lusid")),
             set: "desk".parse().expect("the test's set is a name"),
+            lock: None,
             params: None,
         };
         let config = Config {

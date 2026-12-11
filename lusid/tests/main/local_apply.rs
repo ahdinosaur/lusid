@@ -47,6 +47,38 @@ fn plan_mistake_exits_1() {
     }
 }
 
+/// An entry that names a lock file that is not there is refused by the
+/// file's name, a preview and an apply alike, with no worker started:
+/// no run has a record, and nothing of the plan was made. So is one
+/// whose lock file is no lock.
+#[test]
+fn an_entry_that_names_a_lock_that_is_not_there_is_refused_by_name_with_no_worker_started() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    // The scratch machine's entry is the file's last table.
+    let config = std::fs::read_to_string(project.config_file()).expect("read lusid.toml");
+    let locked = format!("{config}lock = \"./locks/scratch.lock\"\n");
+    std::fs::write(project.config_file(), locked).expect("write lusid.toml");
+
+    let refused = |said: &str| {
+        for args in [
+            &["--no-tui", "preview", MACHINE][..],
+            &["--no-tui", "apply", MACHINE, "-y"][..],
+        ] {
+            let run = project.lusid(args);
+            assert_eq!(run.code, Some(1), "{args:?}: {run}");
+            assert!(run.stderr.contains(said), "{args:?}: {run}");
+            assert!(run.stderr.contains("locks/scratch.lock"), "{args:?}: {run}");
+            assert!(!project.has_records_dir(), "{args:?} started a worker");
+            assert!(!project.target().exists(), "{args:?} made the target");
+        }
+    };
+    refused("is not there");
+
+    project.write_at("locks/scratch.lock", "packages: [curl]\n");
+    refused("is no lock");
+}
+
 #[test]
 fn clean_apply_needs_no_user_uid_or_runtime_dir() {
     let project = ScratchProject::new();

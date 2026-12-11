@@ -66,7 +66,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
-use lusid_apply::Read;
+use lusid_apply::{LockError, Read};
 use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs, StreamReader};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
@@ -544,6 +544,11 @@ pub enum MachinesCmd {
 pub enum AppError {
     #[error(transparent)]
     Config(#[from] ConfigError),
+
+    /// A locked machine's lock file is not there, or is no lock. Raised
+    /// before any way in is taken, so no worker was started.
+    #[error(transparent)]
+    Lock(#[from] LockError),
 
     #[error(transparent)]
     Command(#[from] CommandError),
@@ -1687,6 +1692,10 @@ pub(crate) async fn cmd_run<Out>(
 where
     Out: PassedTo,
 {
+    // Before any way in is taken: a locked machine whose lock file is not
+    // there, or is no lock, is refused with no VM booted, no machine
+    // reached and no worker started.
+    reach::held_lock(config.root(), config.get_machine(&machine_id)?.lock, &mode)?;
     match way {
         WayIn::Local => {
             run_local(
@@ -1742,6 +1751,7 @@ where
         plan,
         machine,
         set,
+        lock,
         params,
     } = config.get_machine(&machine_id)?;
     let job = Job {
@@ -1754,6 +1764,7 @@ where
         log: &config.log,
         system: check::declared_system(&machine),
         set,
+        lock: reach::held_lock(config.root(), lock, &mode)?,
         params: params.as_ref(),
         mode,
     };
@@ -2543,6 +2554,7 @@ where
         plan,
         machine,
         set,
+        lock,
         params,
     } = entry;
     let remote = machine
@@ -2564,6 +2576,7 @@ where
         log: &config.log,
         system: check::declared_system(&machine),
         set,
+        lock: reach::held_lock(config.root(), lock, &mode)?,
         params: params.as_ref(),
         mode,
     };
@@ -3444,6 +3457,7 @@ where
         plan,
         machine,
         set,
+        lock,
         params,
     } = entry;
     let DevVm {
@@ -3462,6 +3476,7 @@ where
         log: &config.log,
         system: check::declared_system(&machine),
         set,
+        lock: reach::held_lock(config.root(), lock, &mode)?,
         params: params.as_ref(),
         mode,
     };
@@ -3756,6 +3771,7 @@ async fn ssh_dev(
         plan: _,
         machine,
         set: _,
+        lock: _,
         params: _,
     } = config.get_machine(&machine_id)?;
 
@@ -4165,6 +4181,7 @@ mod tests {
             log: "info",
             system: check::declared_system(&web_entry(None).machine),
             set: web_entry(None).set,
+            lock: None,
             params: None,
             mode: Mode::Apply {
                 approval: Approval::Yes {
@@ -5384,6 +5401,7 @@ remote = { host = "web-a.invalid" }
             machine,
             plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
             set: "web".parse().expect("the test's set is a name"),
+            lock: None,
             params,
         }
     }
@@ -6516,6 +6534,162 @@ setup: (params, system) =>
             .unwrap()
             .shell_line();
         assert!(!read.contains("--set"), "{read}");
+    }
+
+    /// A lock that holds one package, as a test's project holds it.
+    const WEB_LOCK: &str = r#"version = 1
+
+[[package]]
+name = "curl"
+version = "8.14.1-2"
+arch = "amd64"
+sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+"#;
+
+    /// The worker of a locked machine is handed its lock by each way in:
+    /// its line names the lock file at its place in the project on the
+    /// worker's machine, and a way that stages the plan stages the file
+    /// there. The way into a root is held to the same in its own module.
+    /// A machine whose entry names no lock is told none, and neither is
+    /// a read of the records.
+    #[tokio::test]
+    async fn the_worker_of_each_way_in_is_handed_the_lock_by_its_line_and_what_it_stages() {
+        let project = scratch_project(&[
+            ("plans/web.lusid", TOOLS_PLAN),
+            ("locks/web.lock", WEB_LOCK),
+        ]);
+        let project = project.path();
+        let mut entry = web_entry(None);
+        entry.lock = Some(PathBuf::from("locks/web.lock"));
+        let job = |mode| Job {
+            root: project,
+            lock: entry.lock.clone(),
+            mode,
+            ..job()
+        };
+        // The word after `--lock` on `line`, which holds it once.
+        let lock_of = |line: &str| {
+            let words = shell_words::split(line).expect("the line splits into words");
+            let at: Vec<usize> = (0..words.len())
+                .filter(|&at| words[at] == "--lock")
+                .collect();
+            assert_eq!(at.len(), 1, "--lock is in {line:?} once");
+            words[at[0] + 1].clone()
+        };
+        let started = |steps: &[String]| {
+            let mut started = steps.iter().filter(|step| step.starts_with("start "));
+            started.next().expect("the way started its worker").clone()
+        };
+        let here = project.join("locks/web.lock");
+        // Where a way staged the lock file, by the step that put it.
+        let staged_at = |steps: &[String]| {
+            let put = format!("put the file {} at ", here.display());
+            let mut staged = steps.iter().filter_map(|step| step.strip_prefix(&put));
+            staged.next().map(str::to_owned)
+        };
+
+        // The local way's worker reads the project where it stands.
+        let preview = Mode::Preview {
+            selection: Vec::new(),
+            answers: false,
+        };
+        for mode in [preview, Mode::Parse] {
+            let line = job(mode)
+                .command(
+                    "lusid-apply",
+                    &project.to_string_lossy(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .shell_line();
+            assert_eq!(Path::new(&lock_of(&line)), here, "the local way: {line}");
+        }
+
+        // The dev way builds its job from the entry in the config, and
+        // the remote way stages the project: each puts the file where its
+        // line says.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        parse_in_the_dev_vm(config_of(project, entry.clone()), session)
+            .await
+            .expect("the run in the dev VM went on");
+        let dev = steps.taken();
+        let told = lock_of(&started(&dev));
+        assert!(told.ends_with("/locks/web.lock"), "the dev way: {dev:?}");
+        assert_eq!(staged_at(&dev), Some(told), "the dev way: {dev:?}");
+
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        run_within_budget(
+            remote_way(session, job(Mode::Parse), &remote, Vec::new()),
+            "parse web",
+        )
+        .await
+        .expect("the run over SSH went on");
+        let remote = steps.taken();
+        let told = lock_of(&started(&remote));
+        assert!(
+            told.ends_with("/locks/web.lock"),
+            "the remote way: {remote:?}"
+        );
+        assert_eq!(staged_at(&remote), Some(told), "the remote way: {remote:?}");
+
+        // A machine that floats is told no lock, and a read of the
+        // records none either.
+        let floats = Job {
+            lock: None,
+            ..job(Mode::Parse)
+        };
+        let line = floats
+            .command("lusid-apply", "/project", Vec::new(), None, None)
+            .unwrap()
+            .shell_line();
+        assert!(!line.contains("--lock"), "{line}");
+        assert_eq!(
+            floats.staged("/project").len(),
+            1,
+            "the plan's directory alone"
+        );
+        let read = job(Mode::Runs(Read::List))
+            .command("lusid-apply", "", Vec::new(), None, None)
+            .unwrap()
+            .shell_line();
+        assert!(!read.contains("--lock"), "{read}");
+    }
+
+    /// The lock a run hands its worker is read first, on the operator's
+    /// machine: one that is not there, or is no lock, is refused by the
+    /// file's name, and a read of the records reads none.
+    #[test]
+    fn a_lock_that_is_missing_or_is_no_lock_is_refused_by_name_before_a_job_is_made() {
+        let project = scratch_project(&[
+            ("locks/web.lock", WEB_LOCK),
+            ("locks/bad.lock", "packages: [curl]"),
+        ]);
+        let project = project.path();
+        let held =
+            |lock: &str, mode: Mode| reach::held_lock(project, Some(PathBuf::from(lock)), &mode);
+
+        assert_eq!(
+            held("locks/web.lock", Mode::Parse).expect("the lock reads"),
+            Some(PathBuf::from("locks/web.lock"))
+        );
+        assert_eq!(reach::held_lock(project, None, &Mode::Parse).unwrap(), None);
+        let missing = held("locks/gone.lock", Mode::Parse).expect_err("the file is not there");
+        assert!(
+            missing.to_string().contains("locks/gone.lock is not there"),
+            "{missing}"
+        );
+        let bad = held("locks/bad.lock", Mode::Parse).expect_err("the file is no lock");
+        assert!(
+            bad.to_string().contains("locks/bad.lock is no lock"),
+            "{bad}"
+        );
+        let read = Mode::Runs(Read::List);
+        assert_eq!(held("locks/gone.lock", read).unwrap(), None);
     }
 
     /// A run's name, as a `runs` is given one.

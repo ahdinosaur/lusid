@@ -65,6 +65,7 @@ use lusid_plan::{
 pub use lusid_resource::HostSource;
 use lusid_resource::{
     AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError, Wrote,
+    apt::{Differs, format_ahead, installed},
 };
 use lusid_secrets::{LoadError, Redactor, Secret, Secrets};
 use lusid_store::Store;
@@ -88,6 +89,7 @@ pub use crate::approval::OtherPlan;
 use crate::askpass::{Authenticating, HeldPassword, Step, no_core_dump};
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 pub use crate::gone::{Gone, reader_gone};
+pub use crate::lock::{LOCK_VERSION, Lock, LockError, LockedPackage, LockedSource, NotALock};
 use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
 pub use crate::offline::{RefusedOffline, RefusedPart};
@@ -110,6 +112,7 @@ mod approval;
 pub mod askpass;
 mod check;
 mod gone;
+mod lock;
 mod message;
 mod offline;
 mod output;
@@ -197,6 +200,9 @@ pub struct ApplyOptions {
     /// in starts: the set is then the machine's own, in [`SETS_DIR`],
     /// which is root's.
     pub sets: Option<PathBuf>,
+    /// The machine's lock file, which every way in hands the worker of a
+    /// locked machine as `--lock`. `None` for a machine that floats.
+    pub lock: Option<PathBuf>,
     /// Whether the run is the worker's own: stdout takes its stream only
     /// as far as the line that names the run, [`AppUpdate::RunStarted`],
     /// and the record alone holds every line after it. A stdout that fails
@@ -506,6 +512,22 @@ pub enum ApplyError {
     /// read is never read as no set.
     #[error("the run's managed set cannot be read or kept: {0}")]
     Set(#[from] SetError),
+
+    /// The machine's lock cannot be used: its file is not there or is no
+    /// lock, the plan wants a package it does not hold, or what the
+    /// machine has installed could not be read to hold against it.
+    /// Raised before any probe.
+    #[error("{0}")]
+    Lock(#[from] LockError),
+
+    /// The machine is locked, and packages of it are installed at a later
+    /// version than its lock holds: `ahead`, never empty. Lusid never
+    /// takes a package back, so the run is refused, an apply and a
+    /// preview alike. Raised as the core is handed what the machine has
+    /// installed, before any probe of the plan, before anyone is asked
+    /// for a password and before an apply becomes its set's writer.
+    #[error("{}", format_ahead(ahead))]
+    AheadOfLock { ahead: Vec<Differs> },
 
     #[error(transparent)]
     Plan(#[from] PlanError),
@@ -1332,6 +1354,8 @@ fn error_ending(
         | ApplyError::SudoPasswordNotHeld(_)
         | ApplyError::Answers(_)
         | ApplyError::Set(_)
+        | ApplyError::Lock(_)
+        | ApplyError::AheadOfLock { .. }
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
@@ -1698,6 +1722,7 @@ async fn run(
         mode,
         set,
         sets,
+        lock,
         carry_on: _,
         answers,
         hold: _,
@@ -1736,6 +1761,11 @@ async fn run(
             });
         }
     }
+
+    // A locked machine runs only against its lock: a file that is not
+    // there, or is no lock, ends the run before anything of the plan is
+    // read.
+    let lock = lock.as_deref().map(Lock::read).transpose()?;
 
     // Who this run hears from: whoever answers its asks, and whoever
     // cancels it. The road is made before anything of the plan is read, so
@@ -1794,6 +1824,7 @@ async fn run(
             params_json,
             secrets_dir: &secrets_dir_for_mark,
             system: &system,
+            lock: lock.as_ref(),
         },
         &mut store,
         emit,
@@ -1802,6 +1833,10 @@ async fn run(
     // Before any probe, and for a parse too: a link into a project this
     // run removes as it ends would lead to nothing.
     holds_in(project, linked)?;
+    // What the machine is held to: the packages its atoms hold to the
+    // lock, and none on a machine that floats. A package an item wants
+    // gone is held to no version.
+    let held_to_the_lock = lock::held_in(&atoms);
     let epochs_count = atom_epochs.len();
     let atom_epochs: Vec<Vec<(usize, Resource)>> = atom_epochs
         .into_iter()
@@ -1891,12 +1926,23 @@ async fn run(
     }
     // What an aborted run's message says comes after it.
     let again = Again::of(previews, offline);
+    // A locked machine is held to its lock before the run begins: what
+    // dpkg holds as installed is read here, a read of dpkg's own
+    // database that fetches nothing, and the core refuses the run where
+    // a package is ahead of the lock. A run refused so reads no set.
+    if lock.is_some() && !refused_as_it_started {
+        let installed = installed().await.map_err(LockError::Installed)?;
+        opening.extend(run.held_to(&held_to_the_lock, &installed));
+    }
+    let ahead_of_its_lock = opening
+        .iter()
+        .any(|effect| matches!(effect, Effect::End(Ending::AheadOfLock { .. })));
     // The run's set is read once the plan is read, and before anyone is
     // asked for a password: what the set holds may refuse the run, and
     // may give it a step under `sudo`, a removal. A read makes nothing,
     // so a run that is refused after it leaves the machine, and a root,
     // as it was. Every run reads the set itself.
-    if !refused_as_it_started {
+    if !refused_as_it_started && !ahead_of_its_lock {
         let found = sets.read(&set)?;
         // The core is handed the set's entries before it asks for its
         // first probe, and says what the plan stopped naming. This read
@@ -1921,12 +1967,20 @@ async fn run(
     // the set as it was: to become its writer is to write it. Two
     // endings of `Run::begin` are read so: a plan that names nothing its
     // set records as made, and an apply held to a change set that holds
-    // a removal its set does not give. No other is: a run of no epochs
-    // ends there too, and keeps its set.
+    // a removal its set does not give. No other of that call is: a run
+    // of no epochs ends there too, and keeps its set.
+    //
+    // A run the core ended on what its lock holds (`Run::held_to`) was
+    // never handed its set, and is read here with them: it keeps no set
+    // and starts no `sudo` either.
     let refused_by_its_set = opening.iter().any(|effect| {
         matches!(
             effect,
-            Effect::End(Ending::EveryMadeDropped { .. } | Ending::RemovalsNotAsApproved { .. })
+            Effect::End(
+                Ending::EveryMadeDropped { .. }
+                    | Ending::RemovalsNotAsApproved { .. }
+                    | Ending::AheadOfLock { .. }
+            )
         )
     });
     if refused_by_its_set {
@@ -2078,6 +2132,13 @@ async fn run(
             );
             Err(ApplyError::EveryMadeDropped { dropped })
         }
+        Ending::AheadOfLock { ahead } => {
+            info!(
+                packages = ahead.len(),
+                "refused: packages of the machine are ahead of its lock"
+            );
+            Err(ApplyError::AheadOfLock { ahead })
+        }
         Ending::RemovalsNotAsApproved { differences } => {
             info!(
                 differences = differences.len(),
@@ -2162,6 +2223,11 @@ struct PlanSource<'a> {
 
     /// What the plan is given as `system`.
     system: &'a System,
+
+    /// The machine's lock, which the plan's atoms are held to
+    /// ([`lock::hold`]), and `None` for a machine that floats and for a
+    /// check, which reads a plan for no machine.
+    lock: Option<&'a Lock>,
 }
 
 /// A plan as far as reading it goes: its tree of atoms, each key one atom,
@@ -2223,6 +2289,7 @@ async fn read_plan(
         params_json,
         secrets_dir,
         system,
+        lock,
     } = source;
 
     info!(plan = %plan_id, "using plan");
@@ -2313,6 +2380,13 @@ async fn read_plan(
     // From here on a key names one atom, and an arena index is one of the
     // merged tree.
     let atoms: PlanTree<Atom> = merge_atoms(&atoms_nested)?;
+    // On a locked machine each package's atom is told what the lock
+    // holds for it, and the lock's own atom joins the tree: before the
+    // tree is sent, so every reader of the run sees the atoms it runs.
+    let atoms = match lock {
+        Some(lock) => lock::hold(atoms, lock, lock::dpkg_arch(system.arch))?,
+        None => atoms,
+    };
 
     send(AppUpdate::ResourcesStart {}).await?;
     send(AppUpdate::ResourcesNode {

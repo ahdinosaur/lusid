@@ -1,4 +1,4 @@
-use std::fmt::Display;
+use std::{cmp::Ordering, fmt::Display};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
@@ -139,6 +139,204 @@ pub enum AptResource {
     /// managed set's entry holds them. An item gives none, since a plan
     /// reads no set.
     Absent { package: String, with: Vec<String> },
+
+    /// The package is installed, at the version its machine's lock
+    /// holds it at. No item gives it: on a locked machine the worker
+    /// tells each atom that wants its package installed what the lock
+    /// holds for it, once the atoms of each key agree.
+    PresentAt(Held),
+
+    /// Each of `packages` that is installed is at the version the lock
+    /// holds it at: the packages of a machine's lock that no item of
+    /// the plan names. It installs none of them. No item gives it: the
+    /// worker makes it from the lock.
+    Held { packages: Vec<Held> },
+}
+
+/// A package as a machine's lock holds it: its name, the version the
+/// machine is held to, and the architecture, as dpkg writes each.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Held {
+    /// The package's name.
+    pub package: String,
+    /// The version the lock holds.
+    pub version: String,
+    /// The architecture, as `amd64` or `all`.
+    pub arch: String,
+}
+
+impl Held {
+    /// The word that names the package at its version to `apt-get
+    /// install`: `curl=8.14.1-2`, and `libc6:i386=2.41-12` for a package
+    /// of one architecture, which a machine may hold beside the same
+    /// package of another.
+    pub fn word(&self) -> String {
+        let Held {
+            package,
+            version,
+            arch,
+        } = self;
+        match arch.as_str() {
+            ALL => format!("{package}={version}"),
+            _ => format!("{package}:{arch}={version}"),
+        }
+    }
+}
+
+/// The architecture of a package that is the same on every machine.
+const ALL: &str = "all";
+
+/// A package dpkg holds as installed: its name, its version and its
+/// architecture.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Installed {
+    /// The package's name.
+    pub package: String,
+    /// The version that is installed.
+    pub version: String,
+    /// The architecture, as `amd64` or `all`.
+    pub arch: String,
+}
+
+/// An installed package that is not at the version its lock holds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Differs {
+    /// What the lock holds.
+    pub held: Held,
+    /// The version dpkg holds as installed.
+    pub installed: String,
+}
+
+impl Display for Differs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Held {
+            package,
+            version,
+            arch,
+        } = &self.held;
+        write!(
+            f,
+            "{package} ({arch}) is installed at {}, and the lock holds {version}",
+            self.installed
+        )
+    }
+}
+
+/// What a comparison of the installed packages with a lock found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Compared {
+    /// Installed at an earlier version than the lock holds, in the
+    /// lock's order: each is a change, to the lock's version.
+    pub behind: Vec<Differs>,
+    /// Installed at a later version than the lock holds, in the lock's
+    /// order. Lusid never takes a package back, so each refuses its run.
+    pub ahead: Vec<Differs>,
+}
+
+/// Hold `installed`, the packages dpkg holds as installed, against
+/// `held`, what a lock holds: a package is looked up by its name and
+/// its architecture. One the lock holds that is not installed is in
+/// neither list, and so is an installed one the lock does not hold. It
+/// reads two lists and nothing else: no index of apt's, so no fetch.
+pub fn compared(held: &[Held], installed: &[Installed]) -> Compared {
+    let mut compared = Compared::default();
+    for held in held {
+        let found = installed
+            .iter()
+            .find(|found| found.package == held.package && found.arch == held.arch);
+        let Some(found) = found else { continue };
+        let differs = || Differs {
+            held: held.clone(),
+            installed: found.version.clone(),
+        };
+        match compare_versions(&found.version, &held.version) {
+            Ordering::Less => compared.behind.push(differs()),
+            Ordering::Greater => compared.ahead.push(differs()),
+            Ordering::Equal => {}
+        }
+    }
+    compared
+}
+
+/// Which of two Debian versions is the later, as dpkg orders them.
+///
+/// Written from `deb-version(7)` of dpkg 1.22.22, "Sorting algorithm".
+/// A version is `[epoch:]upstream-version[-debian-revision]`: the epoch
+/// is a number, and none is 0; the revision is what follows the last
+/// hyphen, and none sorts as 0. The epochs are compared as numbers, then
+/// the upstream versions and then the revisions as text
+/// ([`compare_text`]).
+pub fn compare_versions(one: &str, other: &str) -> Ordering {
+    fn parts(version: &str) -> (u64, &str, &str) {
+        let (epoch, rest) = match version.split_once(':') {
+            Some((epoch, rest)) => (epoch.parse().unwrap_or(0), rest),
+            None => (0, version),
+        };
+        let (upstream, revision) = rest.rsplit_once('-').unwrap_or((rest, ""));
+        (epoch, upstream, revision)
+    }
+    let (one_epoch, one_upstream, one_revision) = parts(one);
+    let (other_epoch, other_upstream, other_revision) = parts(other);
+    one_epoch
+        .cmp(&other_epoch)
+        .then_with(|| compare_text(one_upstream, other_upstream))
+        .then_with(|| compare_text(one_revision, other_revision))
+}
+
+/// Compare two upstream versions, or two revisions. Each is read as
+/// runs of non-digits and runs of digits in turn, the first of
+/// non-digits, which may be empty. Two runs of non-digits are compared
+/// a character at a time: a `~` sorts before everything, the end of
+/// the run included, then the end, then the letters, then every other
+/// character. Two runs of digits are compared as numbers, and an empty
+/// one counts as 0.
+fn compare_text(one: &str, other: &str) -> Ordering {
+    /// Where a character of a run of non-digits sorts, and `None` for
+    /// the run's end.
+    fn weight(character: Option<char>) -> u32 {
+        match character {
+            Some('~') => 0,
+            None => 1,
+            Some(letter) if letter.is_ascii_alphabetic() => 2 + letter as u32,
+            Some(other) => 2 + 256 + other as u32,
+        }
+    }
+    /// `text` cut after its first run of characters that `is_in` holds.
+    fn run(text: &str, is_in: impl Fn(char) -> bool) -> (&str, &str) {
+        let end = text.find(|character| !is_in(character));
+        text.split_at(end.unwrap_or(text.len()))
+    }
+    let is_digit = |character: char| character.is_ascii_digit();
+    let (mut one, mut other) = (one, other);
+    while !one.is_empty() || !other.is_empty() {
+        let (one_text, one_rest) = run(one, |character| !is_digit(character));
+        let (other_text, other_rest) = run(other, |character| !is_digit(character));
+        let (mut one_chars, mut other_chars) = (one_text.chars(), other_text.chars());
+        loop {
+            let (left, right) = (one_chars.next(), other_chars.next());
+            if left.is_none() && right.is_none() {
+                break;
+            }
+            let ordering = weight(left).cmp(&weight(right));
+            if ordering != Ordering::Equal {
+                return ordering;
+            }
+        }
+        let (one_digits, one_rest) = run(one_rest, is_digit);
+        let (other_digits, other_rest) = run(other_rest, is_digit);
+        // A number of any length: the longer is the greater, once
+        // neither opens with a zero.
+        let (left, right) = (
+            one_digits.trim_start_matches('0'),
+            other_digits.trim_start_matches('0'),
+        );
+        let ordering = left.len().cmp(&right.len()).then_with(|| left.cmp(right));
+        if ordering != Ordering::Equal {
+            return ordering;
+        }
+        (one, other) = (one_rest, other_rest);
+    }
+    Ordering::Equal
 }
 
 impl AptResource {
@@ -152,13 +350,24 @@ impl AptResource {
         self
     }
 
-    /// The package the atom is of.
-    pub fn package(&self) -> &str {
+    /// The same atom, held to `held`, what its machine's lock holds for
+    /// its package. Only an atom that wants its package installed is
+    /// told: one that wants it gone is held to no version.
+    pub fn held_to(self, held: Held) -> Self {
         match self {
-            AptResource::Present { package } | AptResource::Absent { package, .. } => package,
+            AptResource::Present { .. } => AptResource::PresentAt(held),
+            other => other,
         }
     }
 }
+
+/// What names the atom that holds the packages no item names to their
+/// lock, after its aspect.
+const HELD_NAME: &str = "packages";
+
+/// The aspect of the atom that holds the packages no item names to
+/// their lock.
+const HELD_ASPECT: &str = "lock";
 
 impl Display for AptResource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -169,6 +378,10 @@ impl Display for AptResource {
             }
             AptResource::Absent { package, with } => {
                 write!(f, "Apt::Absent({package}, with = [{}])", with.join(", "))
+            }
+            AptResource::PresentAt(held) => write!(f, "Apt({})", held.word()),
+            AptResource::Held { packages } => {
+                write!(f, "Apt::Held({} package(s) of the lock)", packages.len())
             }
         }
     }
@@ -195,6 +408,11 @@ pub enum AptState {
         packages: Vec<String>,
         takes: Vec<String>,
     },
+
+    /// Read on a locked machine: `behind` are the atom's packages that
+    /// are installed at an earlier version than the lock holds, never
+    /// empty.
+    Behind { behind: Vec<Differs> },
 }
 
 impl Display for AptState {
@@ -202,6 +420,9 @@ impl Display for AptState {
         match self {
             AptState::NotInstalled { .. } => write!(f, "Apt::NotInstalled"),
             AptState::Installed | AptState::Removable { .. } => write!(f, "Apt::Installed"),
+            AptState::Behind { behind } => {
+                write!(f, "Apt::Behind({} package(s))", behind.len())
+            }
         }
     }
 }
@@ -213,6 +434,48 @@ pub enum AptStateError {
 
     #[error("failed to parse status: {status}")]
     ParseStatus { status: String },
+
+    /// A line of dpkg's list of packages is not a name, a version, an
+    /// architecture and a status.
+    #[error("failed to parse a line of dpkg's packages: {line:?}")]
+    ParseInstalled { line: String },
+
+    /// On a locked machine, a package of the atom's is installed at a
+    /// later version than the lock holds. A run is held to its lock as
+    /// it begins, so the package came to be ahead since.
+    #[error("{}", format_came_ahead(ahead))]
+    AheadOfLock { ahead: Vec<Differs> },
+}
+
+/// The message of a run refused as it begins because `ahead` are
+/// installed at a later version than the machine's lock holds: each
+/// package by its name, that nothing was changed, and the two roads out.
+pub fn format_ahead(ahead: &[Differs]) -> String {
+    ahead_message(ahead, "so nothing was changed")
+}
+
+/// [`format_ahead`], for a probe that finds it once the run has begun:
+/// what the run did before this probe stays done. It says nothing of
+/// whether the run stopped: an apply ends at a failed probe, and a
+/// preview goes on past it.
+fn format_came_ahead(ahead: &[Differs]) -> String {
+    ahead_message(
+        ahead,
+        "so nothing was done for it, and what the run did before this probe stays done",
+    )
+}
+
+fn ahead_message(ahead: &[Differs], what_was_done: &str) -> String {
+    debug_assert!(!ahead.is_empty(), "a run is refused for a package ahead");
+    let named: Vec<String> = ahead.iter().map(Differs::to_string).collect();
+    format!(
+        "{} package(s) of this machine are ahead of its lock: {}. Lusid never takes a package \
+         back to an earlier version, {what_was_done}. There are two roads out. Write the \
+         lock again, so that it holds what the machine has. Or put each package back by hand, to \
+         the version the lock holds, and run again",
+        ahead.len(),
+        named.join("; "),
+    )
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -229,6 +492,13 @@ pub enum AptChange {
         packages: Vec<String>,
         takes: Vec<String>,
     },
+
+    /// Bring each of `packages` to the version its lock holds: each
+    /// installed at an earlier one, named at the lock's as
+    /// [`Held::word`] writes it.
+    Upgrade {
+        packages: Vec<String>,
+    },
 }
 
 impl AptChange {
@@ -236,7 +506,7 @@ impl AptChange {
     /// takes with them. None for an install.
     pub fn takes(&self) -> impl Iterator<Item = &str> {
         let (packages, takes): (&[String], &[String]) = match self {
-            AptChange::Install { .. } => (&[], &[]),
+            AptChange::Install { .. } | AptChange::Upgrade { .. } => (&[], &[]),
             AptChange::Remove { packages, takes } => (packages, takes),
         };
         let more = takes.iter().filter(|taken| !packages.contains(taken));
@@ -260,6 +530,9 @@ impl Display for AptChange {
                 }
                 write!(f, ")")
             }
+            AptChange::Upgrade { packages } => {
+                write!(f, "Apt::Upgrade({})", packages.join(", "))
+            }
         }
     }
 }
@@ -269,6 +542,7 @@ impl ResourceChangeTrait for AptChange {
         match self {
             AptChange::Install { .. } => ChangeKind::Added,
             AptChange::Remove { .. } => ChangeKind::Removed,
+            AptChange::Upgrade { .. } => ChangeKind::Modified,
         }
     }
 }
@@ -328,10 +602,71 @@ async fn is_installed(package: &str) -> Result<bool, AptStateError> {
         .await?
 }
 
+/// What `dpkg-query` is told to write of each package: its name, its
+/// version, its architecture and the last word of its status, a line
+/// for each, with a tab between.
+const INSTALLED_FORMAT: &str = "${Package}\t${Version}\t${Architecture}\t${db:Status-Status}\n";
+
+/// Every package dpkg holds as installed. It reads dpkg's own database
+/// and nothing of apt's, so it fetches nothing.
+pub async fn installed() -> Result<Vec<Installed>, AptStateError> {
+    let stdout = Command::new("dpkg-query")
+        .args(["-W", "-f", INSTALLED_FORMAT])
+        .run()
+        .await?;
+    read_installed(&String::from_utf8_lossy(&stdout))
+}
+
+/// Read what [`installed`] has `dpkg-query` write. A package dpkg knows
+/// and does not hold as installed, as one removed whose configuration
+/// stays, is left out.
+fn read_installed(listed: &str) -> Result<Vec<Installed>, AptStateError> {
+    let mut installed = Vec::new();
+    for line in listed.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        let [package, version, arch, status] = fields[..] else {
+            return Err(AptStateError::ParseInstalled {
+                line: line.to_owned(),
+            });
+        };
+        if status == "installed" {
+            installed.push(Installed {
+                package: package.to_owned(),
+                version: version.to_owned(),
+                arch: arch.to_owned(),
+            });
+        }
+    }
+    Ok(installed)
+}
+
+/// What a locked machine's atom finds of `held`, its packages: an error
+/// where one is ahead of the lock, and else those behind it.
+fn behind(held: &[Held], installed: &[Installed]) -> Result<Vec<Differs>, AptStateError> {
+    let Compared { behind, ahead } = compared(held, installed);
+    match ahead.is_empty() {
+        true => Ok(behind),
+        false => Err(AptStateError::AheadOfLock { ahead }),
+    }
+}
+
 /// What a simulated `apt-get` with `args` says it would do.
 async fn simulate(args: &[&str]) -> Result<Simulated, CommandError> {
     let stdout = simulation().args(args).run().await?;
     Ok(Simulated::read(&String::from_utf8_lossy(&stdout)))
+}
+
+/// The packages apt says an install of `word` would add, `word` a
+/// package's name or a name at a version. A simulation that fails says
+/// nothing, and gives none: apt knows no package its lists do not hold.
+async fn adds_of(word: &str) -> Vec<String> {
+    match simulate(&["install", word]).await {
+        Ok(simulated) => simulated.installs,
+        Err(error) => {
+            debug!(%word, %error, "[apt] a simulated install said nothing");
+            Vec::new()
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -374,7 +709,9 @@ impl ResourceType for Apt {
     /// them, is of the package alone: the entry says lusid installed
     /// that one, whatever else came with it.
     fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
-        if !made.first.made() {
+        // The atom that holds packages to a lock installs none, so its
+        // entry never says made.
+        if !made.first.made() || made.key.aspect().is_some() {
             return Undo::Wait;
         }
         let package = made.key.name().to_owned();
@@ -389,14 +726,22 @@ impl ResourceType for Apt {
     /// them.
     fn added(resource: &Self::Resource, state: &Self::State) -> Vec<String> {
         match (resource, state) {
-            (AptResource::Present { .. }, AptState::NotInstalled { adds }) => adds.clone(),
+            (
+                AptResource::Present { .. } | AptResource::PresentAt(_),
+                AptState::NotInstalled { adds },
+            ) => adds.clone(),
             _ => Vec::new(),
         }
     }
 
     /// The package, whether the atom wants it there or gone.
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
-        AtomKey::new(Self::ID, resource.package())
+        match resource {
+            AptResource::Present { package }
+            | AptResource::Absent { package, .. }
+            | AptResource::PresentAt(Held { package, .. }) => AtomKey::new(Self::ID, package),
+            AptResource::Held { .. } => AtomKey::new(Self::ID, HELD_NAME).with_aspect(HELD_ASPECT),
+        }
     }
 
     type State = AptState;
@@ -417,6 +762,12 @@ impl ResourceType for Apt {
     /// its lists do not hold, and the install runs `apt-get update`
     /// first.
     ///
+    /// On a locked machine, for an atom the worker told what the lock
+    /// holds: every package dpkg holds as installed, read once, and
+    /// held against the lock with no index of apt's read and nothing
+    /// fetched ([`compared`]). A package that is not installed has its
+    /// install simulated at the lock's version.
+    ///
     /// For an atom that wants the package gone and finds it installed:
     /// which of `with` nothing would need, read from a simulated
     /// removal that takes every unused package, and then what the
@@ -427,19 +778,42 @@ impl ResourceType for Apt {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        let installed = is_installed(resource.package()).await?;
-        match resource {
-            AptResource::Present { .. } if installed => Ok(AptState::Installed),
-            AptResource::Present { package } => {
-                let adds = match simulate(&["install", package]).await {
-                    Ok(simulated) => simulated.installs,
-                    Err(error) => {
-                        debug!(%package, %error, "[apt] a simulated install said nothing");
-                        Vec::new()
-                    }
-                };
-                Ok(AptState::NotInstalled { adds })
+        let held = match resource {
+            AptResource::Present { .. } | AptResource::Absent { .. } => None,
+            AptResource::PresentAt(held) => Some(std::slice::from_ref(held)),
+            AptResource::Held { packages } => Some(packages.as_slice()),
+        };
+        // On a locked machine: what dpkg holds as installed, against
+        // what the lock holds for the atom's packages.
+        if let Some(held) = held {
+            let installed = installed().await?;
+            if let AptResource::PresentAt(held) = resource {
+                let is_it =
+                    |found: &Installed| found.package == held.package && found.arch == held.arch;
+                if !installed.iter().any(is_it) {
+                    let adds = adds_of(&held.word()).await;
+                    return Ok(AptState::NotInstalled { adds });
+                }
             }
+            let behind = behind(held, &installed)?;
+            return Ok(match behind.is_empty() {
+                true => AptState::Installed,
+                false => AptState::Behind { behind },
+            });
+        }
+        let (AptResource::Present { package } | AptResource::Absent { package, .. }) = resource
+        else {
+            unreachable!("a locked machine's atom was read above");
+        };
+        let installed = is_installed(package).await?;
+        match resource {
+            AptResource::PresentAt(_) | AptResource::Held { .. } => {
+                unreachable!("a locked machine's atom was read above")
+            }
+            AptResource::Present { .. } if installed => Ok(AptState::Installed),
+            AptResource::Present { package } => Ok(AptState::NotInstalled {
+                adds: adds_of(package).await,
+            }),
             AptResource::Absent { .. } if !installed => {
                 Ok(AptState::NotInstalled { adds: Vec::new() })
             }
@@ -477,8 +851,24 @@ impl ResourceType for Apt {
                     takes: takes.clone(),
                 })
             }
-            (AptResource::Present { .. }, AptState::Removable { .. })
-            | (AptResource::Absent { .. }, AptState::Installed) => {
+            (AptResource::PresentAt(_) | AptResource::Held { .. }, AptState::Installed) => None,
+            (AptResource::PresentAt(held), AptState::NotInstalled { .. }) => {
+                Some(AptChange::Install {
+                    package: held.word(),
+                })
+            }
+            (AptResource::PresentAt(_) | AptResource::Held { .. }, AptState::Behind { behind }) => {
+                Some(AptChange::Upgrade {
+                    packages: behind.iter().map(|differs| differs.held.word()).collect(),
+                })
+            }
+            (AptResource::Present { .. }, AptState::Removable { .. } | AptState::Behind { .. })
+            | (AptResource::Absent { .. }, AptState::Installed | AptState::Behind { .. })
+            | (AptResource::PresentAt(_), AptState::Removable { .. })
+            | (
+                AptResource::Held { .. },
+                AptState::Removable { .. } | AptState::NotInstalled { .. },
+            ) => {
                 panic!("Unmatched resource and state")
             }
         }
@@ -496,6 +886,21 @@ impl ResourceType for Apt {
                         node: Operation::Apt(AptOperation::Install {
                             packages: vec![package],
                         }),
+                        meta: CausalityMeta::requires(vec!["update".into()]),
+                    },
+                ]
+            }
+            // apt's own install of each package at the lock's version.
+            // Its lists may be older than the lock, so they are read
+            // again first, as for an install.
+            AptChange::Upgrade { packages } => {
+                vec![
+                    CausalityTree::Leaf {
+                        node: Operation::Apt(AptOperation::Update),
+                        meta: CausalityMeta::id("update".into()),
+                    },
+                    CausalityTree::Leaf {
+                        node: Operation::Apt(AptOperation::Install { packages }),
                         meta: CausalityMeta::requires(vec!["update".into()]),
                     },
                 ]
@@ -838,5 +1243,276 @@ mod undo_tests {
             panic!("a removal is one operation");
         };
         assert_eq!(node.to_string(), "Apt::Remove(packages = [app, lib-a])");
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    use super::*;
+    use crate::Did;
+
+    fn held(package: &str, version: &str) -> Held {
+        Held {
+            package: package.into(),
+            version: version.into(),
+            arch: "amd64".into(),
+        }
+    }
+
+    fn installed(package: &str, version: &str) -> Installed {
+        Installed {
+            package: package.into(),
+            version: version.into(),
+            arch: "amd64".into(),
+        }
+    }
+
+    /// The order is dpkg's, by `deb-version(7)`: an epoch first, a `~`
+    /// before the end, letters before other characters, and each run of
+    /// digits as a number.
+    #[test]
+    fn two_debian_versions_are_ordered_as_dpkg_orders_them() {
+        let later = [
+            ("1.0-2", "1.0-1"),
+            ("1.10", "1.9"),
+            ("1:0.1", "9.9"),
+            ("1.0", "1.0~rc1"),
+            ("1.0~rc2", "1.0~rc1"),
+            ("1.0+b1", "1.0"),
+            ("1.0+b1", "1.0a"),
+            ("2.41-12", "2.41-9+deb13u1"),
+            ("1.0-1", "1.0"),
+            ("1.0a", "1.0"),
+            ("1.0-1.1", "1.0-1"),
+            ("8.14.1-2+deb13u2", "8.14.1-2"),
+            ("1.2.3-10", "1.2.3-9"),
+        ];
+        for (one, other) in later {
+            assert_eq!(
+                compare_versions(one, other),
+                Ordering::Greater,
+                "{one} > {other}"
+            );
+            assert_eq!(
+                compare_versions(other, one),
+                Ordering::Less,
+                "{other} < {one}"
+            );
+        }
+        for (one, other) in [
+            ("1.0", "1.0"),
+            ("1.0", "0:1.0"),
+            ("1.0", "1.0-0"),
+            ("1.01", "1.1"),
+        ] {
+            assert_eq!(
+                compare_versions(one, other),
+                Ordering::Equal,
+                "{one} = {other}"
+            );
+        }
+    }
+
+    /// The comparison is a function of the two lists: a package behind
+    /// the lock, one ahead of it, and none for one at the lock's
+    /// version, one the lock holds that is not installed, one installed
+    /// that the lock does not hold, and one of another architecture.
+    #[test]
+    fn installed_packages_held_against_a_lock_are_behind_it_ahead_of_it_or_neither() {
+        let lock = [
+            held("behind", "2.0"),
+            held("ahead", "1.0"),
+            held("level", "1.0"),
+            held("absent", "1.0"),
+            held("foreign", "2.0"),
+        ];
+        let machine = [
+            installed("behind", "1.0"),
+            installed("ahead", "1.1"),
+            installed("level", "1.0"),
+            installed("unheld", "9"),
+            Installed {
+                arch: "i386".into(),
+                ..installed("foreign", "1.0")
+            },
+        ];
+
+        let compared = compared(&lock, &machine);
+
+        let named = |differs: &[Differs]| -> Vec<String> {
+            differs.iter().map(Differs::to_string).collect()
+        };
+        assert_eq!(
+            named(&compared.behind),
+            ["behind (amd64) is installed at 1.0, and the lock holds 2.0"]
+        );
+        assert_eq!(
+            named(&compared.ahead),
+            ["ahead (amd64) is installed at 1.1, and the lock holds 1.0"]
+        );
+    }
+
+    /// What `dpkg-query` writes reads back as the packages it holds as
+    /// installed, and a line that is not the four fields is refused.
+    #[test]
+    fn dpkg_s_list_reads_as_the_packages_it_holds_as_installed() {
+        let listed = "curl\t8.14.1-2\tamd64\tinstalled\n\
+                      old\t1.0\tall\tconfig-files\n\
+                      tzdata\t2025b-4\tall\tinstalled\n";
+        let read = read_installed(listed).expect("the list reads");
+        assert_eq!(
+            read,
+            [
+                installed("curl", "8.14.1-2"),
+                Installed {
+                    arch: "all".into(),
+                    ..installed("tzdata", "2025b-4")
+                },
+            ]
+        );
+        assert!(matches!(
+            read_installed("curl 8.14.1-2\n"),
+            Err(AptStateError::ParseInstalled { .. })
+        ));
+    }
+
+    /// An atom told what the lock holds keeps its package's key, and the
+    /// atom of the packages no item names has a key of its own, which no
+    /// package's name can be.
+    #[test]
+    fn a_locked_machine_s_apt_atoms_have_their_package_s_key_and_the_lock_s_own() {
+        let told = AptResource::Present {
+            package: "curl".into(),
+        }
+        .held_to(held("curl", "8.14.1-2"));
+        assert_eq!(told, AptResource::PresentAt(held("curl", "8.14.1-2")));
+        assert_eq!(Apt::key(&told, &"").to_string(), "apt:curl");
+        assert_eq!(told.to_string(), "Apt(curl:amd64=8.14.1-2)");
+
+        let gone = AptResource::Absent {
+            package: "curl".into(),
+            with: Vec::new(),
+        };
+        assert_eq!(gone.clone().held_to(held("curl", "8.14.1-2")), gone);
+
+        let lock_s = AptResource::Held {
+            packages: vec![held("libc6", "2.41-12")],
+        };
+        assert_eq!(Apt::key(&lock_s, &"").to_string(), "apt.lock:packages");
+    }
+
+    /// A package behind the lock gives a change to the lock's version,
+    /// by apt's own install of that version, and one at it gives none.
+    /// One that is not installed is installed at the lock's version, and
+    /// its entry holds what the install adds.
+    #[test]
+    fn a_package_behind_its_lock_changes_to_the_lock_s_version_and_one_at_it_does_not() {
+        let all = Held {
+            arch: "all".into(),
+            ..held("tzdata", "2025b-4")
+        };
+        let atom = AptResource::PresentAt(all.clone());
+        assert!(Apt::change(&atom, &AptState::Installed).is_none());
+
+        let behind = AptState::Behind {
+            behind: vec![Differs {
+                held: all.clone(),
+                installed: "2025a-1".into(),
+            }],
+        };
+        let change = Apt::change(&atom, &behind).expect("a change");
+        assert_eq!(change.kind(), ChangeKind::Modified);
+        assert_eq!(change.to_string(), "Apt::Upgrade(tzdata=2025b-4)");
+        assert_eq!(change.takes().count(), 0);
+        assert_eq!(Apt::first(&atom, &behind), First::Thing(Did::Changed));
+        let operations: Vec<String> = Apt::operations(change)
+            .into_iter()
+            .map(|tree| match tree {
+                CausalityTree::Leaf { node, .. } => node.to_string(),
+                CausalityTree::Branch { .. } => panic!("an apt change gives leaves"),
+            })
+            .collect();
+        assert_eq!(
+            operations,
+            ["Apt::Update", "Apt::Install(packages = [tzdata=2025b-4])"]
+        );
+
+        let not_installed = AptState::NotInstalled {
+            adds: vec!["tzdata".into(), "tzdata-legacy".into()],
+        };
+        let install = Apt::change(&atom, &not_installed).expect("a change");
+        assert_eq!(install.kind(), ChangeKind::Added);
+        assert_eq!(install.to_string(), "Apt::Install(tzdata=2025b-4)");
+        assert_eq!(Apt::first(&atom, &not_installed), First::Thing(Did::Made));
+        assert_eq!(
+            Apt::added(&atom, &not_installed),
+            ["tzdata", "tzdata-legacy"]
+        );
+    }
+
+    /// The atom of the packages no item names changes those behind the
+    /// lock, each to the lock's version, and nothing where none is. It
+    /// never reads as made, so no removal comes of it.
+    #[test]
+    fn the_lock_s_own_atom_changes_each_package_behind_it_and_is_never_made() {
+        let atom = AptResource::Held {
+            packages: vec![held("libc6", "2.41-12"), held("zlib1g", "1.3")],
+        };
+        assert!(Apt::change(&atom, &AptState::Installed).is_none());
+        assert_eq!(
+            Apt::first(&atom, &AptState::Installed),
+            First::Thing(Did::Found)
+        );
+
+        let behind = AptState::Behind {
+            behind: vec![Differs {
+                held: held("libc6", "2.41-12"),
+                installed: "2.41-9".into(),
+            }],
+        };
+        let change = Apt::change(&atom, &behind).expect("a change");
+        assert_eq!(change.to_string(), "Apt::Upgrade(libc6:amd64=2.41-12)");
+        assert_eq!(Apt::first(&atom, &behind), First::Thing(Did::Changed));
+        assert!(Apt::added(&atom, &behind).is_empty());
+
+        let key = Apt::key(&atom, &"");
+        let undo = Apt::undo(&Made {
+            key: &key,
+            sudo: false,
+            first: First::Thing(Did::Made),
+            wrote: None,
+            added: &[],
+        });
+        assert_eq!(undo, Undo::Wait);
+    }
+
+    /// The refusal names each package ahead of the lock, and both roads
+    /// out.
+    #[test]
+    fn the_refusal_of_a_package_ahead_of_its_lock_names_it_and_both_roads_out() {
+        let message = format_ahead(&[Differs {
+            held: held("curl", "8.14.1-2"),
+            installed: "8.15.0-1".into(),
+        }]);
+        assert!(
+            message.contains("curl (amd64) is installed at 8.15.0-1, and the lock holds 8.14.1-2"),
+            "{message}"
+        );
+        assert!(message.contains("Write the lock again"), "{message}");
+        assert!(
+            message.contains("put each package back by hand"),
+            "{message}"
+        );
+        assert!(message.contains("so nothing was changed"), "{message}");
+
+        // A probe that finds it later never says that nothing was changed.
+        let ahead = vec![Differs {
+            held: held("curl", "8.14.1-2"),
+            installed: "8.15.0-1".into(),
+        }];
+        let later = AptStateError::AheadOfLock { ahead }.to_string();
+        assert!(!later.contains("nothing was changed"), "{later}");
+        assert!(later.contains("before this probe stays done"), "{later}");
+        assert!(later.contains("curl (amd64)"), "{later}");
     }
 }

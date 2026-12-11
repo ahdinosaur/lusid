@@ -1050,6 +1050,7 @@ where
         plan,
         machine,
         set,
+        lock,
         params,
     } = entry;
     let worker = embedded::embedded_lusid_apply(machine.arch)?;
@@ -1061,6 +1062,7 @@ where
         log: &config.log,
         system: check::declared_system(&machine),
         set,
+        lock: crate::reach::held_lock(config.root(), lock, &mode)?,
         params: params.as_ref(),
         mode,
     };
@@ -1301,6 +1303,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
             log: "info",
             system: check::declared_system(&entry),
             set: "web".parse().expect("the test's set is a name"),
+            lock: None,
             params: None,
             mode,
         }
@@ -1356,6 +1359,46 @@ os = { type = "linux", linux = "debian", debian = 13 }
                 // The close is what takes lusid's own out of the root.
                 "close".to_owned(),
             ]
+        );
+    }
+
+    /// The way into a root stages a locked machine's lock at its place
+    /// in the staged project, on the run's own `/run`, and its worker's
+    /// line names the file there.
+    #[tokio::test]
+    async fn the_way_into_a_root_stages_the_lock_and_tells_its_worker_where() {
+        let session = StandIn::new(
+            &crate::test_stream::clean_stream(),
+            WorkerEnd::Status(Default::default()),
+        );
+        let steps = session.steps();
+        let preview = Mode::Preview {
+            selection: Vec::new(),
+            answers: false,
+        };
+        let way = RootWay {
+            session,
+            job: Job {
+                lock: Some(PathBuf::from("locks/web.lock")),
+                ..job(preview)
+            },
+            worker: b"worker",
+        };
+        let renderer = Renderer::<tokio::io::Stdout>::Plain;
+        run_worker(way, "preview web --root /mnt/root", renderer, None)
+            .await
+            .expect("the stand-in run succeeded");
+        let steps = steps.taken();
+
+        let put = "put the file /project/locks/web.lock at /run/lusid/project/locks/web.lock";
+        assert!(steps.iter().any(|step| step == put), "{steps:?}");
+        let start = steps
+            .iter()
+            .find(|step| step.starts_with("start "))
+            .expect("the worker was started");
+        assert!(
+            start.contains(" --lock /run/lusid/project/locks/web.lock "),
+            "{start}"
         );
     }
 

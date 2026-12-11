@@ -130,12 +130,13 @@ use lusid_system::System;
 /// a read of the records takes none of. `stage_of` is not here, since what
 /// holds a run's directory takes it and none of these: it names what it
 /// conflicts with itself.
-const OF_A_RUN: [&str; 19] = [
+const OF_A_RUN: [&str; 20] = [
     "root_path",
     "plan_path",
     "system",
     "set",
     "sets",
+    "lock",
     "offline",
     "params_json",
     "identity_path",
@@ -202,6 +203,16 @@ struct Cli {
     /// root's. Every run takes it, and a run that only parses reads none.
     #[arg(long = "sets", value_name = "DIR")]
     sets: Option<PathBuf>,
+
+    /// The machine is locked: FILE is its lock, which its entry in
+    /// `lusid.toml` names as `lock`. Every package the lock holds is
+    /// held to its version there: one installed behind it is a change,
+    /// and one ahead of it refuses the run. A file that is not there,
+    /// or is no lock, refuses the run by its name. With no `--lock` the
+    /// machine floats. A read of the records, a cancel and
+    /// `--hold-staged` take none.
+    #[arg(long = "lock", value_name = "FILE")]
+    lock: Option<PathBuf>,
 
     /// This machine is not booted: the worker was started inside a root,
     /// a directory that holds a root file system, as root. The worker is
@@ -820,6 +831,7 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
         offline: cli.offline,
         set,
         sets: cli.sets,
+        lock: cli.lock,
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.preview {

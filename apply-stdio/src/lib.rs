@@ -207,7 +207,14 @@ pub use unapproved::{Difference, Unapproved};
 /// either that is installed and wanted gone is `Removable`, and a change
 /// of either may be a `Remove`: each holds the packages the removal names
 /// and those pacman takes. A pacman operation may be a `Remove`.
-pub const STREAM_VERSION: u32 = 61;
+///
+/// From 62 on a locked machine's apt atom may be `PresentAt`, a package
+/// at the version its lock holds, or `Held`, the packages of the lock
+/// that no item names: that atom's key is `apt.lock:packages` and its
+/// `paths` are empty, in the tree, in a change set's answer and in a
+/// set's entry. An apt state may be `Behind`, and an apt change an
+/// `Upgrade`.
+pub const STREAM_VERSION: u32 = 62;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -5555,6 +5562,58 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&gone).unwrap(),
             serde_json::json!({ "Aur": { "Absent": { "package": "app", "with": ["lib-a"] } } }),
+        );
+    }
+
+    /// The version rose with a locked machine's apt atoms: a package at
+    /// the version its lock holds, the atom of the lock's packages that
+    /// no item names, the state of a package behind its lock and the
+    /// change that brings it to the lock's version.
+    #[test]
+    fn a_locked_machine_s_apt_atoms_their_state_and_their_change_have_shapes_of_their_own_and_the_version_rose()
+     {
+        use lusid_resource::apt::{AptChange, AptResource, AptState, Differs, Held};
+
+        const { assert!(STREAM_VERSION >= 62) };
+        let held = || Held {
+            package: "curl".to_owned(),
+            version: "8.14.1-2".to_owned(),
+            arch: "amd64".to_owned(),
+        };
+        let written = serde_json::json!({
+            "package": "curl", "version": "8.14.1-2", "arch": "amd64",
+        });
+        let told = Resource::Apt(AptResource::PresentAt(held()));
+        assert_eq!(
+            serde_json::to_value(&told).unwrap(),
+            serde_json::json!({ "Apt": { "PresentAt": written } }),
+        );
+        let lock_s = Resource::Apt(AptResource::Held {
+            packages: vec![held()],
+        });
+        assert_eq!(
+            serde_json::to_value(&lock_s).unwrap(),
+            serde_json::json!({ "Apt": { "Held": { "packages": [written] } } }),
+        );
+        assert_eq!(lock_s.key(&"").to_string(), "apt.lock:packages");
+        let behind = ResourceState::Apt(AptState::Behind {
+            behind: vec![Differs {
+                held: held(),
+                installed: "8.14.1-1".to_owned(),
+            }],
+        });
+        assert_eq!(
+            serde_json::to_value(&behind).unwrap(),
+            serde_json::json!({ "Apt": { "Behind": { "behind": [
+                { "held": written, "installed": "8.14.1-1" },
+            ] } } }),
+        );
+        let change = ResourceChange::Apt(AptChange::Upgrade {
+            packages: vec![held().word()],
+        });
+        assert_eq!(
+            serde_json::to_value(&change).unwrap(),
+            serde_json::json!({ "Apt": { "Upgrade": { "packages": ["curl:amd64=8.14.1-2"] } } }),
         );
     }
 

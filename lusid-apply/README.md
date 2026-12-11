@@ -623,11 +623,25 @@ An apply leaves a file on its machine that says which managed set this is, the s
   - On a machine that is not booted nothing runs under `sudo`, and the worker there is root. One that is not root is refused by name (`SetError::NotRoot`), before any probe.
 - **In a test.** `--sets <dir>` hands the worker another directory for its sets: see [CLI](#cli). The harness of the worker's tests hands every run one inside its scratch directory (`sets_dir` in `tests/main/harness.rs`). A test of a worker that is not root and is handed none runs it on a machine whose `/var/lib` is a scratch directory (`ScratchVarLib` there): in a user namespace and a mount namespace of its own, where the test's user is not root and root is another id of the user's range, with a `sudo` that is a script of the test's. Such a test fails by name on a machine that gives it no such namespace. The harness of the `lusid` binary's tests does it through `lusid`'s own door, the variable `LUSID_LOCAL_SETS` ([`lusid`](../lusid/README.md#reaching-a-machine)). So no test reads or writes the machine's own `/var/lib/lusid/sets`.
 
+## A locked machine
+
+A worker handed `--lock <file>` holds its machine's packages to that [lock](../docs/reference/lock.md). `lusid-apply/src/lock.rs` reads the file, and `resource/src/resources/apt.rs` compares.
+
+- **The lock is read before the plan.** A file that is not there, or is no lock, ends the run as failed with the kind `Environment` and exit 2, by a message that names the file.
+- **Each apt atom that wants its package installed is told what the lock holds for it** (`lock::hold`), once the atoms of each key agree and before the tree is sent. It goes on the stream as `PresentAt`, with the package, the version and the architecture. A package the plan wants that the lock does not hold ends the run the same way, by the package's name, before any probe.
+- **The tree gains one atom of no item**: `Held`, under the key `apt.lock:packages`, with no path. It holds the lock's packages that no apt atom names. It is the tree's last leaf, requires nothing, and is in the first epoch.
+- **The machine is held to the lock before the run begins.** The driver reads what dpkg holds as installed, a read of dpkg's own database, and hands it to the core (`Run::held_to`) with the packages the run's atoms hold to the lock (`lock::held_in`). A package an item wants gone is none of them. A package ahead of the lock ends the run there (`Ending::AheadOfLock`): before the set is read, before anyone is asked for a password, and before any probe. An apply and a preview end alike, with the kind `Environment` and exit 2. The message names each package and the two roads out.
+- **A package behind the lock is its atom's change**, `Upgrade`, in the atom's epoch: `apt-get update`, then `apt-get install` of each package at the lock's version. The comparison reads none of apt's lists, and no probe fetches. The probe of a package that is not installed simulates its install, which reads the lists apt has.
+- **The lock's own atom starts `sudo` as any apt atom does.** So an apply of a locked machine by a worker that is not root authenticates to `sudo` as it starts, whatever its plan holds.
+- **A run of a part** is held to the lock as it begins too. It covers the lock's own atom only where its selection names the key.
+- **Not built yet**: the downloaded file is not held to the lock's SHA-256, what an install pulls in is at apt's pick, a source is not read at its instant, and a source the lock does not hold is not refused. [The lock's page](../docs/reference/lock.md#what-a-lock-does-not-hold-yet) says each.
+
 ## CLI
 
 ```
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
-             [--sets <dir>] [--carry-on] [--stage-of <user> --staged <name>] [--offline] [--yes] [--answers] [--select <name>]...
+             [--lock <file>] [--sets <dir>] [--carry-on] [--stage-of <user> --staged <name>] [--offline] [--yes] [--answers]
+             [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
@@ -663,6 +677,8 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 
 - **Every run takes it.** One with none is refused by name, with exit 2 and no stream: nothing stands in for the name. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 - **The name is one word.** One or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. Any other is refused with the name, with exit 2 and no stream.
+
+`--lock <file>` says the machine is locked, and names its lock: the `lock` of the machine's entry in `lusid.toml`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#lock)). An apply, a preview and `--parse-only` each take it. [A locked machine](#a-locked-machine) says what the worker does with it. With none, the machine floats. A read of the records, a cancel and `--hold-staged` are refused it.
 
 `--sets <dir>` is a test's door, which no way in passes, and each kind of run above takes it: the run keeps its set in `<dir>`, in place of the machine's own `/var/lib/lusid/sets`. The worker reads and writes `<dir>` as itself, makes it where it is missing, and holds it and each set in it to being its own user's, in place of root's. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 

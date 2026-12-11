@@ -25,7 +25,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-use lusid_apply::{Project, Read, SetName};
+use lusid_apply::{Lock, Project, Read, SetName};
 use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
@@ -401,6 +401,14 @@ pub(crate) struct Job<'a> {
     /// one name whichever way reached its machine.
     pub set: SetName,
 
+    /// The machine's lock file, by its place in the project, for a
+    /// machine whose entry names one ([`held_lock`]). Every way in hands
+    /// the worker the file as `--lock`, at that place in the project on
+    /// the worker's machine, and a way that stages the plan stages the
+    /// file there ([`staged`](Self::staged)). `None` for a machine that
+    /// floats.
+    pub lock: Option<PathBuf>,
+
     /// The machine's `params` in `lusid.toml`, handed to the worker as
     /// JSON.
     pub params: Option<&'a toml::Value>,
@@ -461,8 +469,9 @@ impl Job<'_> {
     /// What a way that stages the plan puts under `project`, the
     /// project's directory on the worker's machine, each at its own place
     /// in the project: the directory that holds the plan file, then each
-    /// file and each directory of [`beside`](Self::beside). So the worker
-    /// finds there every file of the project the plan read here.
+    /// file and each directory of [`beside`](Self::beside), then the
+    /// machine's lock file where it has one. So the worker finds there
+    /// every file of the project the plan read here, and its lock.
     pub fn staged(&self, project: &str) -> Vec<SshVolume> {
         let staged_at = |place: &Path| {
             Path::new(project)
@@ -482,6 +491,12 @@ impl Job<'_> {
                 remote: staged_at(place),
             },
         }));
+        if let Some(place) = &self.lock {
+            volumes.push(SshVolume::FilePath {
+                local: self.root.join(place),
+                remote: staged_at(place),
+            });
+        }
         volumes
     }
 
@@ -510,7 +525,9 @@ impl Job<'_> {
     ///
     /// The worker is told what the plan reads as `system`, the entry's
     /// declared facts, as `--system`: it reads none off its machine. And
-    /// it is told the name of the set the entry names, as `--set`.
+    /// it is told the name of the set the entry names, as `--set`. The
+    /// worker of a locked machine is told its lock file under `project`,
+    /// as `--lock`.
     ///
     /// Each name of the run's selection is handed on as `--select <name>`.
     ///
@@ -580,6 +597,15 @@ impl Job<'_> {
             "--set".to_owned(),
             self.set.to_string(),
         ];
+        if let Some(place) = &self.lock {
+            args.push("--lock".to_owned());
+            args.push(
+                Path::new(project)
+                    .join(place)
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
         args.extend(secrets);
         if let Some(place) = &self.secrets_place {
             args.push("--project-secrets-dir".to_owned());
@@ -676,6 +702,25 @@ impl Job<'_> {
         // A read of the records is told nothing of a project.
         job.command(worker, "", Vec::new(), None, None)
     }
+}
+
+/// The lock a run of `mode` hands its worker: `lock`, the place in the
+/// project at `root` that the machine's entry names, and `None` for an
+/// entry that names none. The file is read here, on the operator's
+/// machine, so a locked machine whose lock is not there, or is no lock,
+/// is refused by the file's name before any way in is taken and any
+/// worker started. A read of the records is no run of a plan, and is
+/// handed none.
+pub(crate) fn held_lock(
+    root: &Path,
+    lock: Option<PathBuf>,
+    mode: &Mode,
+) -> Result<Option<PathBuf>, AppError> {
+    let Some(place) = lock.filter(|_| !matches!(mode, Mode::Runs(_))) else {
+        return Ok(None);
+    };
+    Lock::read(&root.join(&place))?;
+    Ok(Some(place))
 }
 
 /// The name a way in gives the file it stages an approved change set as:

@@ -21,7 +21,8 @@ pub struct Atom {
     pub key: AtomKey,
 
     /// The path of each plan item that declares the atom, each once, in
-    /// the tree's order. Never empty.
+    /// the tree's order. Empty for one atom alone, which no item
+    /// declares: the one a locked machine's worker makes from its lock.
     pub paths: Vec<PlanPath>,
 
     /// What the plan asks of the thing.

@@ -42,7 +42,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 
 | Resource | The keys of its atoms |
 | --- | --- |
-| `apt` | `apt:<package>`, one for each package. |
+| `apt` | `apt:<package>`, one for each package. On a [locked machine](#on-a-locked-machine) there is one key more, `apt.lock:packages`, which no item declares. |
 | `apt-repo` | `apt-repo:<name>`. |
 | `aur` | `aur:<package>`, one for each package. |
 | `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
@@ -62,6 +62,8 @@ What a key leaves out:
 
 - What the item asks of the thing: its `state`, its content, a package's being installed. Two items that ask different things of one file have one key.
 - `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. On a podman container `sudo` picks root's, another container of the same name, so it is in the key.
+
+One key is of no item: `apt.lock:packages`, on a [locked machine](#on-a-locked-machine). The worker makes its atom from the machine's lock, so the atom has no path, its name is the fixed word `packages` and no plan gives it, and its aspect `lock` marks it as the lock's own. No package can have that key: a package's key has no aspect.
 
 Two items whose atoms have one key manage one thing, and [must agree on it](#two-items-one-key).
 
@@ -327,6 +329,23 @@ With `state: "absent"` each package is removed where it is installed, and nothin
 - **The item removes its own package whichever set of the machine holds it**, as every `state: "absent"` does. Only what apt takes with it is held against the other sets.
 - **The removal is read once more just before it runs.** Where apt would by then remove a package the ask did not show, or add one, the operation fails and nothing is removed: the machine changed since the probe, or packages that go in one command do more together than each alone. Preview again.
 - **Two items of one package that differ in `state` are a key conflict.**
+
+### On a locked machine
+
+A machine whose entry names a [lock](./lock.md) holds its packages to the lock's versions. The probe reads what dpkg holds as installed and compares it with the lock. The comparison reads none of apt's lists, and the probe fetches nothing. For a package that is not installed, the probe also simulates the install, which reads the lists apt already has.
+
+- **An item's package is installed at the lock's version**, as `apt-get install curl:amd64=8.14.1-2`, and with no `:<arch>` for a package whose architecture is `all`. Its [managed set](./lusid-toml.md#set) entry records what the install added, as any install's does.
+- **Installed behind the lock, it is a change** to the lock's version, shown as `Apt::Upgrade(curl:amd64=8.14.1-2)`. The change runs `apt-get update` and then installs that version.
+- **Installed ahead of the lock, it refuses the run**, before anything is probed: see [What a lock holds a machine to](./lock.md#what-a-lock-holds-a-machine-to).
+- **A package the item wants that the lock does not hold refuses the run** too, by the package's name.
+- **`state: "absent"` is held to no version.** The package is removed as on any machine.
+
+The packages of the lock that no item names are held by one atom of the lock's own:
+
+- **Its key is `apt.lock:packages`.** No item declares it, so it has no path. The worker makes it from the lock.
+- **It changes each such package that is installed behind the lock**, all in one change, and installs none that the machine lacks.
+- **It is in the first epoch, and requires nothing.** A run of a part of the plan covers it only where the selection names its key.
+- **Its entry in the managed set** has the key, no path, and `found` or `changed` as what lusid did first. It never reads as made, so nothing is removed when the machine stops being locked: the entry is forgotten.
 
 Another program may hold apt's locks as the item applies, as PackageKit does on a desktop a few minutes old. Before each command it runs, the item waits for the locks that command takes to be let go: `apt-get update` takes `/var/lib/apt/lists/lock`, and `apt-get install` and `apt-get remove` each take `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`. While it waits, the operation's output names the lock and the process that holds it. A command that fails, where a look after it finds one of its locks held, is run again once that lock is let go: another program took it as the command began. Each command waits 10 minutes in all (`BOUND` in `operation/src/operations/apt/lock.rs`), and then fails with a message that names the lock and who holds it. A plan cannot change the bound.
 

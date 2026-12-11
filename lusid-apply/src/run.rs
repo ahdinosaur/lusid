@@ -230,6 +230,7 @@ use lusid_plan::{
 use lusid_resource::{
     AtomKey, Left, Made, Offline, Resource, ResourceChange, ResourceChangeTrait, ResourceState,
     ResourceStateError, Undo,
+    apt::{Compared, Differs, Held, Installed, compared},
 };
 use lusid_secrets::Redactor;
 use lusid_tree::Tree;
@@ -477,6 +478,12 @@ pub(crate) enum Ending<F> {
     /// this as the one effect of [`Run::begin`]: nothing was forgotten,
     /// no key was dropped as another set's, and nothing was probed.
     EveryMadeDropped { dropped: Vec<DroppedMade> },
+
+    /// The machine is locked, and packages of it are installed at a
+    /// later version than its lock holds: `ahead`, never empty. The run
+    /// ended as the one effect of [`Run::held_to`], before it began:
+    /// nothing was probed, and no set was read.
+    AheadOfLock { ahead: Vec<Differs> },
 
     /// The run is held to a change set, and its removals are not as
     /// that approved: `differences`, never empty, each of a removal
@@ -906,6 +913,30 @@ impl Run {
         (run, effects)
     }
 
+    /// Hold the machine to its lock: `held` is every package the run's
+    /// atoms hold to the lock, and `installed` every package the machine has installed,
+    /// as the driver read it. The driver of a locked machine's run
+    /// calls it once, after [`Run::start`] and before [`Run::begin`],
+    /// and never for a run that ended as it started.
+    ///
+    /// Where a package is installed at a later version than the lock
+    /// holds, the run ends here, with that as the call's one effect: an
+    /// apply and a preview alike, before any probe and any operation.
+    /// Lusid never takes a package back. Else it returns nothing, and
+    /// the run goes on: a package behind the lock is its atom's to
+    /// change, in its epoch.
+    pub(crate) fn held_to<F>(&mut self, held: &[Held], installed: &[Installed]) -> Vec<Effect<F>> {
+        debug_assert!(
+            matches!(self.stage, Stage::Started),
+            "a run is held to its lock once, after its start and before it begins",
+        );
+        let Compared { ahead, behind: _ } = compared(held, installed);
+        match ahead.is_empty() {
+            true => Vec::new(),
+            false => self.end_as_begun(Ending::AheadOfLock { ahead }),
+        }
+    }
+
     /// Begin the run: hand it `held`, the entries of its managed set as
     /// the driver read it, or `None` where the machine has no set of the
     /// run's name, and `others`, the keys the machine's other sets hold.
@@ -1064,8 +1095,8 @@ impl Run {
         effects
     }
 
-    /// End the run in [`Run::begin`], with `ending` as that call's one
-    /// effect.
+    /// End the run in [`Run::begin`] or [`Run::held_to`], with `ending`
+    /// as that call's one effect.
     fn end_as_begun<F>(&mut self, ending: Ending<F>) -> Vec<Effect<F>> {
         self.stage = Stage::Ended;
         let effects = vec![Effect::End(ending)];
@@ -3684,6 +3715,10 @@ mod tests {
                         })
                         .collect();
                     format!("-> end: every made key dropped: {}", dropped.join(", "))
+                }
+                Effect::End(Ending::AheadOfLock { ahead }) => {
+                    let ahead: Vec<String> = ahead.iter().map(Differs::to_string).collect();
+                    format!("-> end: ahead of the lock: {}", ahead.join("; "))
                 }
                 Effect::End(Ending::RemovalsNotAsApproved { differences }) => {
                     format!(
@@ -6356,6 +6391,65 @@ mod tests {
                 "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/b)",
             ],
         );
+    }
+
+    /// A package installed ahead of the machine's lock refuses the run
+    /// by the package's name, an apply and a preview alike, as the one
+    /// effect of the call that holds the machine to its lock: before the
+    /// run begins, so before any probe and any operation. A package
+    /// behind the lock refuses nothing, and neither does one at it: the
+    /// run goes on to begin.
+    #[test]
+    fn a_package_ahead_of_the_lock_refuses_the_run_by_its_name_before_any_operation() {
+        let of = |package: &str, version: &str| (package.to_owned(), version.to_owned());
+        let lock: Vec<Held> = [of("curl", "8.14.1-2"), of("libc6", "2.41-12")]
+            .into_iter()
+            .map(|(package, version)| Held {
+                package,
+                version,
+                arch: "amd64".into(),
+            })
+            .collect();
+        let machine = |packages: &[(String, String)]| -> Vec<Installed> {
+            let installed = packages.iter().cloned();
+            installed
+                .map(|(package, version)| Installed {
+                    package,
+                    version,
+                    arch: "amd64".into(),
+                })
+                .collect()
+        };
+
+        for writes in [asks(), Writes::Off] {
+            let mut run = two_epochs_started(writes, &[]);
+            let ahead = machine(&[of("curl", "8.15.0-1"), of("libc6", "2.41-9")]);
+            let held: Vec<Effect<Failure>> = run.held_to(&lock, &ahead);
+            assert_eq!(
+                told(&held),
+                [
+                    "-> end: ahead of the lock: curl (amd64) is installed at 8.15.0-1, and the \
+                  lock holds 8.14.1-2"
+                ],
+            );
+            // The run has ended: what is fed after is dropped.
+            assert_eq!(step(&mut run, probed(2, present())), Vec::<String>::new());
+        }
+
+        for writes in [asks(), Writes::Off] {
+            let mut run = two_epochs_started(writes, &[]);
+            let behind = machine(&[of("curl", "8.14.1-2"), of("libc6", "2.41-9")]);
+            let held: Vec<Effect<Failure>> = run.held_to(&lock, &behind);
+            assert_eq!(told(&held), Vec::<String>::new());
+            let begun: Vec<Effect<Failure>> = run.begin(Some(Vec::new()), &Others::default());
+            assert_eq!(
+                told(&begun),
+                [
+                    "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                  4 (ResourceStatesNodeStart file:/b)"
+                ],
+            );
+        }
     }
 
     /// What a run handed `set` and `others` begins with, as an apply and

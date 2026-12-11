@@ -54,6 +54,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `user` | table | optional | The user a plan reads as `system.user`. See [`user`](#user) below. |
 | `plan` | string (path) | yes | Path to the `.lusid` plan file, relative to `lusid.toml`. The file lies in the project, the directory that holds `lusid.toml`: see [below](#where-a-plan-file-lies). |
 | `set` | string | yes | The name of the managed set the machine's runs keep on it. See [`set`](#set) below. |
+| `lock` | string (path) | optional | Path to the machine's lock file, relative to `lusid.toml`. With one, the machine is locked. See [`lock`](#lock) below. |
 | `params` | table | optional | Params forwarded to the plan's `setup` function. Schema validated against the plan's `params:`. |
 | `remote` | table | optional | SSH connection details. With one, the machine is reached over SSH: see [How a machine is reached](#how-a-machine-is-reached) and [`remote`](#remote). |
 | `vm` | table | optional | QEMU options for the machine's dev VM, which `--dev` uses. See [`vm`](#vm). |
@@ -98,6 +99,19 @@ The name of the managed set a run of the entry keeps on its machine: what lusid 
 - The name is one or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. A file with any other name does not load, naming the entry and the name.
 - Every way in hands it to the worker, as [`lusid-apply --set`](../../lusid-apply/README.md#cli). An apply keeps the set as a file on the machine, `/var/lib/lusid/sets/<name>.json`, which says the name, the plan file that last wrote it, and each thing an apply has applied, with [what lusid did first](./resources.md#what-lusid-did-first) to it, and for a file that it is a link, that it is a secret's, or the SHA-256 of what lusid last wrote. It is root's, and every user can read it. The SHA-256 of a secret's file is in a file beside it, `<name>.secrets`, which root alone reads. A run [says](./cli.md#output) what the set holds that the description has stopped naming, and an apply forgets what lusid only found or changed, and what another set of the machine still holds. An apply that asks removes a file lusid made that the description stopped naming, where it is still what lusid wrote, behind an ask that shows the removal: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 - **An apply as a user who is not root needs `sudo`.** An entry with no `remote` is applied by whoever runs lusid, and in its dev VM by the VM's login. Such a worker reads the set itself and keeps it as root, under `sudo`, whatever the plan holds: the run authenticates to `sudo` as it starts, and asks for the password where `sudo` wants one, as [A step that needs root](./cli.md#a-step-that-needs-root) says. On a terminal the TUI asks for it in a box. Outside the TUI `lusid` gives none, so on a machine whose `sudo` asks, such an apply waits there ten minutes for a person to attach on a terminal, and then ends with nothing changed, as one that needs approval. Where `sudo` grants the user nothing, the apply ends before anything is probed, by a message that names `/var/lib/lusid/sets` where the set is all the run wanted root for. A preview needs no `sudo` for the set, and runs. It needs `sudo` for one thing beside it: where the description stopped naming a secret's file lusid made, it reads what lusid wrote of the secret, which is in a file only root reads.
+
+### `lock`
+
+```toml
+lock = "./locks/web.lock"
+```
+
+The machine's [lock file](./lock.md). An entry that names one is a locked machine: every package the lock holds is held to its version there. An entry that names none floats, as before.
+
+- **The file lies in the project**, and is named as a plan file is: see [Where a plan file lies](#where-a-plan-file-lies). A `lock` that is absolute or leads outside the project does not load, naming the entry.
+- **Two entries may name one lock.** The lock an image was built from then serves every entry of a box made from that image, as one `set` does.
+- **A lock that is not there refuses the run**, by the file's name, before any worker is started: a preview and an apply, by every way in. So does a file that is no lock. `lusid runs` and `lusid check` read no lock.
+- Every way in hands the file to the worker, as [`lusid-apply --lock`](../../lusid-apply/README.md#cli). A way that stages the plan stages the lock at its own place in the project.
 
 ### `os`
 

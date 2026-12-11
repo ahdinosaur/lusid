@@ -203,6 +203,43 @@ impl ScratchApt {
         files
     }
 
+    /// Put `name` at `version` in the archive too, beside what it holds.
+    /// The machine's apt knows of it once it reads the archive's index
+    /// again, as an install's `apt-get update` does.
+    fn publish(&self, name: &str, version: &str) {
+        let dir = self.scratch.dir.path();
+        let archive = dir.join("archive");
+        let paragraph = package_at(dir, &archive, name, version, "", false);
+        let index = archive.join("Packages");
+        let mut held = fs::read_to_string(&index).expect("read the archive's index");
+        held.push_str(&paragraph);
+        fs::write(&index, held).expect("write the archive's index");
+    }
+
+    /// Write a lock that holds each of `packages`, a name and a version,
+    /// and return its path. No digest is read yet, so each is a made-up
+    /// one.
+    fn lock(&self, packages: &[(&str, &str)]) -> String {
+        let mut lock = "version = 1\n".to_owned();
+        for (name, version) in packages {
+            lock.push_str(&format!(
+                "\n[[package]]\nname = \"{name}\"\nversion = \"{version}\"\narch = \"all\"\nsha256 = \"{}\"\n",
+                "0".repeat(64)
+            ));
+        }
+        let path = self.scratch.dir.path().join("machine.lock");
+        fs::write(&path, lock).expect("write the lock");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The version dpkg holds `name` installed at.
+    fn version(&self, name: &str) -> String {
+        let listed = ran(Command::new(real("dpkg-query"))
+            .env("DPKG_ROOT", self.root())
+            .args(["-W", "-f=${Version}", name]));
+        listed.trim().to_owned()
+    }
+
     /// The set's entry of `key`, and `None` where the set holds none.
     fn entry(&self, key: &str) -> Option<Value> {
         let sets = sets_dir(self.scratch.dir.path());
@@ -217,13 +254,25 @@ impl ScratchApt {
 /// the archive's index. It ships one file, and a configuration file
 /// under `/etc` where `has_conffile`.
 fn package(dir: &Path, archive: &Path, name: &str, depends: &str, has_conffile: bool) -> String {
-    let tree = dir.join("packages").join(name);
+    package_at(dir, archive, name, "1.0", depends, has_conffile)
+}
+
+/// [`package`], at `version`.
+fn package_at(
+    dir: &Path,
+    archive: &Path,
+    name: &str,
+    version: &str,
+    depends: &str,
+    has_conffile: bool,
+) -> String {
+    let tree = dir.join("packages").join(format!("{name}-{version}"));
     let share = tree.join("usr/share").join(name);
     fs::create_dir_all(tree.join("DEBIAN")).expect("make the package's control directory");
     fs::create_dir_all(&share).expect("make the package's directory");
     fs::write(share.join("data"), "shipped\n").expect("write the package's file");
     let mut control = format!(
-        "Package: {name}\nVersion: 1.0\nArchitecture: all\nMaintainer: A Test <test@example.invalid>\nDescription: a package of the scratch archive\n"
+        "Package: {name}\nVersion: {version}\nArchitecture: all\nMaintainer: A Test <test@example.invalid>\nDescription: a package of the scratch archive\n"
     );
     if !depends.is_empty() {
         control.push_str(&format!("Depends: {depends}\n"));
@@ -235,7 +284,7 @@ fn package(dir: &Path, archive: &Path, name: &str, depends: &str, has_conffile: 
         let conffiles = format!("/etc/{name}.conf\n");
         fs::write(tree.join("DEBIAN/conffiles"), conffiles).expect("write the conffiles");
     }
-    let file = format!("{name}_1.0_all.deb");
+    let file = format!("{name}_{version}_all.deb");
     let built = archive.join(&file);
     ran(Command::new(real("dpkg-deb"))
         .arg("--root-owner-group")
@@ -446,4 +495,224 @@ fn a_package_apt_did_not_know_at_its_probe_has_an_entry_that_holds_none_and_its_
         "{apply}"
     );
     assert_eq!(machine.entry("apt:app"), None, "{apply}");
+}
+
+/// The answer a preview's change set holds for the atom of `key`.
+fn answer_of<'found>(change_set: &'found Value, key: &str) -> &'found Value {
+    let atoms = change_set["answers"].as_array().expect("answers");
+    let mut of_key = atoms.iter().filter(|atom| atom["atom"] == key);
+    of_key.next().expect("the change set answers for the atom")
+}
+
+/// The message a run that failed ended with.
+fn failure(run: &Run) -> String {
+    let ended = run.events.last().expect("a final event");
+    let message = &ended["RunEnded"]["Failed"]["error"]["message"];
+    message
+        .as_str()
+        .unwrap_or_else(|| panic!("the run failed with a message: {run}"))
+        .to_owned()
+}
+
+/// On a locked machine an install is of the lock's version, though the
+/// archive holds a later one, on a machine whose apt has read no index
+/// yet too. The lock's own atom is recorded under its key, as found and
+/// of no item. Where apt's lists are read, the set records what the
+/// install added, as any install's entry does.
+#[test]
+fn an_install_on_a_locked_machine_is_at_the_lock_s_version_and_records_what_it_added() {
+    let machine = ScratchApt::with_no_lists();
+    machine.publish("app", "2.0");
+    let lock = machine.lock(&[("app", "1.0"), ("lib-a", "1.0"), ("lib-shared", "1.0")]);
+    let plan = plan_of(&[("app", "")]);
+
+    let installed = machine.run(&plan, &["--yes", "--lock", &lock]);
+
+    assert_eq!(installed.code, Some(0), "{installed}");
+    assert_eq!(machine.version("app"), "1.0", "{installed}");
+    let app = machine.entry("apt:app").expect("the set holds the package");
+    assert_eq!(app["first"], json!({ "thing": "made" }), "{installed}");
+    let lock_s = machine
+        .entry("apt.lock:packages")
+        .expect("the set holds the lock's own atom");
+    assert_eq!(lock_s["first"], json!({ "thing": "found" }), "{installed}");
+    assert_eq!(lock_s["paths"], json!([]), "{installed}");
+
+    // With the lists read, the probe's simulation is of the lock's
+    // version, and the entry holds what that install adds.
+    let machine = ScratchApt::new();
+    machine.publish("app", "2.0");
+    let lock = machine.lock(&[("app", "1.0"), ("lib-a", "1.0"), ("lib-shared", "1.0")]);
+    let installed = machine.run(&plan, &["--yes", "--lock", &lock]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    assert_eq!(machine.version("app"), "1.0", "{installed}");
+    let app = machine.entry("apt:app").expect("the set holds the package");
+    assert_eq!(
+        app["added"],
+        json!(["lib-a", "lib-shared", "app"]),
+        "{installed}"
+    );
+}
+
+/// A package the plan names, installed behind the lock, gives a change
+/// to the lock's version. The comparison reads dpkg alone: apt's lists
+/// here are older than the lock and hold no such version, and the
+/// preview leaves the root byte for byte as it was, its lists among
+/// them, so nothing was fetched. The apply then brings the package to
+/// the lock's version.
+#[test]
+fn a_package_behind_the_lock_gives_a_change_to_the_lock_s_version_and_the_comparison_runs_no_fetch()
+{
+    let machine = ScratchApt::new();
+    let plan = plan_of(&[("lib-a", "")]);
+    let floats = machine.run(&plan, &["--yes"]);
+    assert_eq!(floats.code, Some(0), "{floats}");
+    assert_eq!(machine.version("lib-a"), "1.0");
+    // The archive gains a version the machine's lists do not hold.
+    machine.publish("lib-a", "2.0");
+    let lock = machine.lock(&[("lib-a", "2.0")]);
+
+    let before = machine.files();
+    let preview = machine.run(&plan, &["--preview", "--lock", &lock]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(
+        machine.files(),
+        before,
+        "the preview wrote and fetched nothing"
+    );
+    let answer = answer_of(change_set(&preview), "apt:lib-a");
+    assert_eq!(
+        answer["answer"]["Change"]["change"],
+        json!({ "Apt": { "Upgrade": { "packages": ["lib-a=2.0"] } } }),
+        "{preview}"
+    );
+
+    let applied = machine.run(&plan, &["--yes", "--lock", &lock]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{applied}");
+    let again = machine.run(&plan, &["--preview", "--lock", &lock]);
+    assert_eq!(again.code, Some(0), "{again}");
+    let answer = answer_of(change_set(&again), "apt:lib-a");
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{again}");
+}
+
+/// A package the lock holds and the plan does not name, installed
+/// behind the lock, gives a change under the key of the lock's own
+/// atom, `apt.lock:packages`, and one at the lock's version gives none.
+/// The apply brings it to the lock's version, and installs no package
+/// of the lock that the machine lacks.
+#[test]
+fn a_package_the_plan_does_not_name_is_held_to_the_lock_by_the_lock_s_own_atom() {
+    let machine = ScratchApt::new();
+    let plan = plan_of(&[("app", "")]);
+    let floats = machine.run(&plan, &["--yes"]);
+    assert_eq!(floats.code, Some(0), "{floats}");
+    machine.publish("lib-a", "2.0");
+    let held = |lib_a: &str| {
+        machine.lock(&[
+            ("app", "1.0"),
+            ("lib-a", lib_a),
+            ("lib-shared", "1.0"),
+            ("other", "1.0"),
+        ])
+    };
+
+    let level = machine.run(&plan, &["--preview", "--lock", &held("1.0")]);
+    assert_eq!(level.code, Some(0), "{level}");
+    let answer = answer_of(change_set(&level), "apt.lock:packages");
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{level}");
+
+    let lock = held("2.0");
+    let behind = machine.run(&plan, &["--preview", "--lock", &lock]);
+    assert_eq!(behind.code, Some(0), "{behind}");
+    let answer = answer_of(change_set(&behind), "apt.lock:packages");
+    assert_eq!(
+        answer["answer"]["Change"]["change"],
+        json!({ "Apt": { "Upgrade": { "packages": ["lib-a=2.0"] } } }),
+        "{behind}"
+    );
+    assert_eq!(
+        answer_of(change_set(&behind), "apt:app")["answer"],
+        json!({ "NoChange": {} }),
+        "{behind}"
+    );
+
+    let applied = machine.run(&plan, &["--yes", "--lock", &lock]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{applied}");
+    assert_eq!(
+        machine.installed(),
+        ["app", "lib-a", "lib-shared"],
+        "the lock's atom installs nothing: {applied}"
+    );
+    let lock_s = machine
+        .entry("apt.lock:packages")
+        .expect("the set holds the lock's own atom");
+    assert_eq!(lock_s["first"], json!({ "thing": "changed" }), "{applied}");
+}
+
+/// A package ahead of the lock refuses the run by the package's name,
+/// with both roads out, an apply and a preview alike: the root is byte
+/// for byte as it was, no probe was made and no set was kept. A package
+/// the plan wants that the lock does not hold refuses it too, and so
+/// does a lock file that is not there.
+#[test]
+fn a_package_ahead_of_the_lock_refuses_the_run_of_the_worker_and_so_does_a_lock_that_is_missing() {
+    let machine = ScratchApt::new();
+    machine.publish("lib-a", "2.0");
+    // An install reads the archive's index again, so it takes the later
+    // version.
+    let plan = plan_of(&[("lib-a", "")]);
+    let floats = machine.run(&plan, &["--yes"]);
+    assert_eq!(floats.code, Some(0), "{floats}");
+    assert_eq!(machine.version("lib-a"), "2.0");
+    let lock = machine.lock(&[("lib-a", "1.0")]);
+    let sets = sets_dir(machine.scratch.dir.path());
+    let set = fs::read(set_file(&sets)).expect("read the set");
+
+    for mode in ["--yes", "--preview"] {
+        let before = machine.files();
+        let refused = machine.run(&plan, &[mode, "--lock", &lock]);
+
+        assert_eq!(refused.code, Some(2), "{refused}");
+        let message = failure(&refused);
+        assert!(
+            message.contains("lib-a (all) is installed at 2.0, and the lock holds 1.0"),
+            "{message}"
+        );
+        assert!(message.contains("Write the lock again"), "{message}");
+        assert!(
+            message.contains("put each package back by hand"),
+            "{message}"
+        );
+        assert_eq!(machine.files(), before, "{refused}");
+        assert_eq!(fs::read(set_file(&sets)).expect("read the set"), set);
+        for event in ["ResourceStatesNodeStart", "OperationApplyStart"] {
+            assert!(refused.events_named(event).is_empty(), "{event}: {refused}");
+        }
+    }
+
+    // An item that wants the package gone is held to no version: the
+    // run is refused nothing, and removes it.
+    let gone = machine.run(
+        &plan_of(&[("lib-a", "state: \"absent\"")]),
+        &["--yes", "--lock", &lock],
+    );
+    assert_eq!(gone.code, Some(0), "{gone}");
+    assert!(machine.installed().is_empty(), "{gone}");
+
+    // The lock holds nothing for a package the plan wants.
+    let other = machine.run(&plan_of(&[("other", "")]), &["--yes", "--lock", &lock]);
+    assert_eq!(other.code, Some(2), "{other}");
+    let message = failure(&other);
+    assert!(message.contains("does not hold: other"), "{message}");
+
+    let missing = machine.run(&plan, &["--preview", "--lock", "/nowhere/machine.lock"]);
+    assert_eq!(missing.code, Some(2), "{missing}");
+    let message = failure(&missing);
+    assert!(
+        message.contains("the lock file /nowhere/machine.lock is not there"),
+        "{message}"
+    );
 }
