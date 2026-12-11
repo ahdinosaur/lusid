@@ -852,10 +852,122 @@ setup: (params, system) =>
             assert!(!not_for(&module, debian()).await, "{module}");
         }
         // A type for a Mac alone is for no Linux.
-        let module = "@resource/brew";
-        assert!(!not_for(module, macos()).await);
-        assert!(not_for(module, debian()).await);
-        assert!(not_for(module, arch()).await);
+        for module in ["@resource/brew", "@resource/defaults"] {
+            assert!(!not_for(module, macos()).await, "{module}");
+            assert!(not_for(module, debian()).await, "{module}");
+            assert!(not_for(module, arch()).await, "{module}");
+        }
+    }
+
+    /// A plan of one `defaults` item whose params are `params`, each a
+    /// line of the plan.
+    fn defaults_plan(params: &[&str]) -> String {
+        let mut plan = String::from(
+            r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/defaults"
+    id: "dock"
+    params:
+"#,
+        );
+        for param in params {
+            plan.push_str("      ");
+            plan.push_str(param);
+            plan.push('\n');
+        }
+        plan
+    }
+
+    fn a_mac() -> System {
+        System {
+            os: Os::Macos { version: 15 },
+            ..scratch_system()
+        }
+    }
+
+    /// A plan that names `@resource/defaults` for a Linux entry is refused
+    /// by name, at the item's `module`, though its params are a defaults
+    /// item's. For a Mac the same plan reads.
+    #[tokio::test]
+    async fn a_plan_that_names_defaults_for_a_linux_entry_is_refused_by_the_resource_and_both_systems()
+     {
+        let plan = defaults_plan(&[
+            r#"domain: "com.apple.dock""#,
+            r#"key: "autohide""#,
+            r#"type: "bool""#,
+            "value: true",
+        ]);
+        let files = [("plan.lusid", plan.as_str())];
+        let error = planned_on(&files, None, &scratch_system())
+            .await
+            .expect_err("a defaults item is not for Linux");
+        let PlanError::PlanItemToResource(error) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            error.to_string(),
+            "`@resource/defaults` is not for linux: it is for macos"
+        );
+        let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(&plan[span.start()..span.end()], "\"@resource/defaults\"");
+
+        planned_on(&files, None, &a_mac())
+            .await
+            .expect("a defaults item is for a Mac");
+    }
+
+    /// A value type the `defaults` type does not hold is refused as the
+    /// plan is read, at the item's `type`, and so is a value that is not
+    /// of the type the item writes: no type is guessed from a value.
+    #[tokio::test]
+    async fn a_defaults_item_of_a_value_type_the_type_does_not_hold_is_refused_as_the_plan_is_read()
+    {
+        for (type_line, value_line, at, says) in [
+            (
+                r#"type: "array""#,
+                r#"value: "x""#,
+                "\"array\"",
+                r#"Discriminator field "type" had unexpected value "array"; expected one of: ["bool", "int", "float", "string"]"#,
+            ),
+            (
+                r#"type: "date""#,
+                r#"value: "2026-01-01""#,
+                "\"date\"",
+                r#"Discriminator field "type" had unexpected value "date"; expected one of: ["bool", "int", "float", "string"]"#,
+            ),
+            (
+                r#"type: "bool""#,
+                r#"value: "true""#,
+                "\"true\"",
+                "Failed to parse field \"value\"",
+            ),
+            (
+                r#"type: "int""#,
+                "value: 0.5",
+                "0.5",
+                "Failed to parse field \"value\"",
+            ),
+        ] {
+            let plan = defaults_plan(&[
+                r#"domain: "com.apple.dock""#,
+                r#"key: "autohide""#,
+                type_line,
+                value_line,
+            ]);
+            let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_mac())
+                .await
+                .expect_err(type_line);
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{type_line}: {error}");
+            };
+            let (error, span) = error.take();
+            assert!(error.to_string().contains(says), "{type_line}: {error}");
+            assert_eq!(&plan[span.start()..span.end()], at, "{type_line}");
+        }
     }
 
     /// A plan that names `@resource/brew` for a Linux entry is refused by

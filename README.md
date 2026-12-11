@@ -220,6 +220,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | `aur` | [resource](./resource/src/resources/aur.rs) | [operation](./operation/src/operations/aur.rs) |
 | `brew` | [resource](./resource/src/resources/brew.rs) | [operation](./operation/src/operations/brew.rs) |
 | `command` | [resource](./resource/src/resources/command.rs) | [operation](./operation/src/operations/command.rs) |
+| `defaults` | [resource](./resource/src/resources/defaults.rs) | [operation](./operation/src/operations/defaults.rs) |
 | `directory` | [resource](./resource/src/resources/directory.rs) | [operation](./operation/src/operations/directory.rs) |
 | `file` | [resource](./resource/src/resources/file.rs) | [operation](./operation/src/operations/file.rs) |
 | `flatpak` | [resource](./resource/src/resources/flatpak.rs.rs) | [operation](./operation/src/operations/flatpak.rs) |

@@ -3,6 +3,7 @@ pub mod apt_repo;
 pub mod aur;
 pub mod brew;
 pub mod command;
+pub mod defaults;
 pub mod directory;
 pub mod file;
 pub mod flatpak;

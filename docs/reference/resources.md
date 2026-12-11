@@ -25,6 +25,7 @@ A preview and an apply end with the same error, before any probe.
 | `aur` | linux |
 | `brew` | macos |
 | `command` | linux, macos |
+| `defaults` | macos |
 | `directory` | linux, macos |
 | `file` | linux, macos |
 | `flatpak` | linux |
@@ -70,7 +71,7 @@ command:web/migrate
 ```
 
 - The head starts with the resource type, as a plan names it after `@resource/`.
-- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container. With no `@user`, the thing is the machine's own.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults. With no `@user`, the thing is the machine's own.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`.
 
@@ -85,6 +86,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `aur` | `aur:<package>`, one for each package. |
 | `brew` | `brew:formula/<package>` for a formula and `brew:cask/<package>` for a cask, one for each package. A formula and a cask of one name are two things on one machine, so the kind is in the name. |
 | `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
+| `defaults` | `defaults@user:<domain>/<key>` for a setting of the run's user, and `defaults:<domain>/<key>` with `sudo: true`, for the machine's. A domain holds no `/`, so the name reads one way. One key name in two domains is two keys, and so is one setting of the user's and of the machine's. |
 | `directory` | `directory:<path>`, then `directory.keep-only:<path>`, `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`, one for each of those fields the item sets. |
 | `file` | `file:<path>`, then `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`, one for each of those fields the item sets. |
 | `flatpak` | `flatpak:<name>`, or `flatpak@user:<name>` with `user: true`. |
@@ -137,6 +139,7 @@ What the atoms of each type compare:
 | `apt`, `aur`, `brew`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
+| `defaults` | `state`, then `type` and `value`. One number as an `int` and as a `float` does not agree. |
 | `directory` | `directory:<path>`: `state`, and `source` where it has one. `directory.keep-only:<path>`: the list. `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`: the value. Each of them: `sudo`. |
 | `file` | `file:<path>`: `state`, and `source` where it has one. `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`: the value. Each of them: `sudo`. |
 | `flatpak` | `state`, then `remote` where present and `delete_data` where absent. |
@@ -180,6 +183,7 @@ What each type's probe does where what it rests on is not there:
 | `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
+| `defaults` | Runs `defaults read-type`, then `defaults read` where the key holds a boolean, an integer, a float or a string. A key that is not set is an answer, and so is a domain that is not there. Any other failure of `defaults` fails the probe, and so does output that is no type or no value of its type. With `sudo: true` each runs under `sudo`. | `defaults` is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent, or shipped where a package ships it: see `@resource/flatpak-remote`. | `flatpak` is not on the machine. |
@@ -201,7 +205,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `flatpak`, `flatpak-remote`, `pacman`, `podman` | A plan error. |
+| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `pacman`, `podman` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -218,7 +222,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 
 | Resource | What it fetches |
 | --- | --- |
-| `command`, `directory`, `file`, `group`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
+| `command`, `defaults`, `directory`, `file`, `group`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
@@ -248,6 +252,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `apt`, `aur`, `brew`, `pacman` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
+| `defaults` | The key is not set, in a domain that is there or in one that is not. | The key holds another value, or a value of another type. The item has `state: "absent"`, and the key is set. |
 | `directory` | Nothing is at the path, for `state: "present"`, `state: "sourced"` and `state: "linked"`. | The directory is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
 | `file`, `secret` | Nothing is at the path, for a file with a `source`, a secret, `state: "present"` and `state: "linked"`. | The file differs from its source or its secret. The file is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `mode`, `user` and `group`, each an atom of its own, differ. |
 | `flatpak` | The application is not installed. | The item has `state: "absent"`, and the application is installed. |
@@ -284,6 +289,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `pacman` | The package is removed, with the packages its install added that nothing left needs. A configuration file that was changed is kept beside its place, as `<file>.pacsave`: the removal never runs with `--nosave`. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
 | `aur` | As a `pacman` package, by pacman's own remove. The set holds the package alone, so what its helper installed with it stays. |
 | `brew` | The formula or the cask is uninstalled, and nothing with it. The formulae its install pulled in stay, since the set does not hold them: `brew autoremove` takes those nothing needs. What a cask's application wrote for the user stays: the uninstall is never a `--zap`. Where an installed formula or cask depends on the package, `brew` refuses and the removal fails. A cask whose uninstall needs root fails where `sudo` asks, as its install does. A package pinned with `brew pin` stays, and its entry is dropped all the same: see [`@resource/brew`](#resourcebrew). |
+| `defaults` | The key is deleted with `defaults delete`, under `sudo` where the item had `sudo: true`, whatever value it holds by then. A key that held a value before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the value of before. |
 | `apt-repo` | The sources file and the key file are deleted, where the sources file is still what lusid last wrote. Where it is not, both files are left. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
@@ -347,7 +353,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -593,6 +599,53 @@ An item with no `is_installed`, or a blank one, is refused as a plan error at th
 `is_installed` is the item's probe, so lusid runs it whenever it probes the item: in an apply, and in a preview, which changes nothing else. Write one that only reads.
 
 A command has no undo. Where the description stops naming one that lusid ran, lusid runs nothing, not its `uninstall` either: what the command did is left behind, the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). To take it back, keep the item with `status: "uninstall"` for one more apply.
+
+---
+
+## `@resource/defaults`
+
+Keep one setting of macOS: one key of one domain of the defaults system, at one value, as the `defaults` tool writes it.
+
+```yaml
+- module: "@resource/defaults"
+  params:
+    domain: "com.apple.dock"
+    key: "autohide"
+    type: "bool"
+    value: true
+# a setting of the machine's
+- module: "@resource/defaults"
+  params:
+    domain: "com.apple.loginwindow"
+    key: "DisableFDEAutoLogin"
+    type: "bool"
+    value: true
+    sudo: true
+# or, to have a key not set
+- module: "@resource/defaults"
+  params:
+    domain: "com.apple.dock"
+    key: "autohide"
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `domain` | string | yes | The domain's name, as `com.apple.dock`, or `NSGlobalDomain`. A name, and never a path. |
+| `key` | string | yes | The key within the domain. |
+| `type` | `"bool"`, `"int"`, `"float"` or `"string"` | with a `value` | The value's type. It picks the flag `defaults write` is given: `-bool`, `-int`, `-float` or `-string`. |
+| `value` | boolean, number or string, as `type` says | with a `type` | The value the key is to hold. |
+| `state` | `"present"` or `"absent"` | optional | Default `"present"`: the key holds the value. With `"absent"` the key is not set, and the item holds no `type` and no `value`. |
+| `sudo` | boolean | optional | Default `false`: the setting is the run's user's own. `true` is a setting of the machine's, read and written under `sudo -A`. |
+
+- **The type is written, never guessed.** `value: 1` is an integer under `type: "int"` and a float under `type: "float"`, and `"true"` under `type: "string"` is a string. A value that is not of its type is refused as the plan is read: a string for a `bool`, a number with a fraction for an `int`.
+- **Four types are held**: a boolean, an integer, a float and a string. Another `type`, as `"array"`, `"dict"`, `"date"` or `"data"`, is refused by name as the plan is read. A key that holds a value of such a type on the machine is written over by an item that wants one of the four, and deleted by `state: "absent"`.
+- **A value is compared as its type.** `defaults` prints a boolean as `1` or `0` and may print a float with other digits than were written, as `48` for `48.0`. Neither is a change: a second apply finds the key as wanted. The same digits as another type are another value: a key that holds the integer `1` is not the boolean `true`, and is written again.
+- **Whose setting it is.** With no `sudo` the item is of the user's [side](./lusid-toml.md#side): `defaults` runs as the run's user, on that user's own defaults, and starts no `sudo`. With `sudo: true` it is of the machine's side: `defaults` runs under `sudo` and is told the domain as its file under `/Library/Preferences`, as Apple's own pages write a setting of the machine (`sudo defaults write /Library/Preferences/com.apple.loginwindow ...`). The two are two keys, so one description may hold both.
+- **A domain is a name.** A path is refused, and so is a word that starts with `-`, which `defaults` would read as an option. `NSGlobalDomain` with `sudo: true` is refused too: this version does not hold the machine's global domain. A setting of one host (`-currentHost`), of a container or of a file elsewhere is not held either.
+- **Nothing is restarted.** A program that is running may not see a new value until it starts again, and may write its own value back. Where a plan wants the program restarted, it says so in the item's `on_change`, as `killall Dock` in an [`@operation/command`](./operations.md).
+- **Only what `defaults` can write.** A setting that a profile or MDM holds, or that only another tool writes, is not this type's. Whether the "Install macOS updates" switch can be set this way, with no MDM, is not verified: nothing here promises it.
+- **Its undo deletes a key lusid made.** Where the description stops naming a key that was not set before lusid wrote it, the key is deleted. A key that held a value before is left as it is: see [A type's undo](#a-types-undo).
 
 ---
 

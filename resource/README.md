@@ -39,7 +39,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - Give it its line in `each_type_says_the_systems_it_is_for` in [`src/catalog.rs`](./src/catalog.rs), and its row in the table of the [resources reference](../docs/reference/resources.md#systems).
 4. Give its atoms a key in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes:
    - The name is what names the thing on the machine, and nothing the item only asks of it.
-   - A name that can be two things on one machine takes a `Scope`, where the two are the machine's and the user's. Where they are two kinds of thing, as a Homebrew formula and a cask, the kind opens the name: `brew:cask/docker`.
+   - A name that can be two things on one machine takes a `Scope`, where the two are the machine's and the user's, as a setting of macOS is: `defaults@user:com.apple.dock/autohide`. Where they are two kinds of thing, as a Homebrew formula and a cask, the kind opens the name: `brew:cask/docker`.
    - Each atom beyond the thing itself takes an aspect.
    - A location comes from a `target-path` field, which is spelled one way.
 5. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.

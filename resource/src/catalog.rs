@@ -16,9 +16,9 @@ use lusid_system::OsKind;
 
 use crate::ResourceType;
 use crate::resources::{
-    apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew, command::Command, directory::Directory,
-    file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group,
-    pacman::Pacman, podman::Podman, secret::Secret, systemd::Systemd, user::User,
+    apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew, command::Command, defaults::Defaults,
+    directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
+    group::Group, pacman::Pacman, podman::Podman, secret::Secret, systemd::Systemd, user::User,
 };
 
 /// One resource type of the catalog.
@@ -52,6 +52,7 @@ fn each_type(each: &mut impl EachType) {
     each.of::<Aur>();
     each.of::<Brew>();
     each.of::<Command>();
+    each.of::<Defaults>();
     each.of::<Directory>();
     each.of::<File>();
     each.of::<Flatpak>();
@@ -127,6 +128,7 @@ mod tests {
             }
             ("systemd", "name") => Value::String("x.service".into()),
             ("apt" | "aur" | "brew" | "pacman", "state") => Value::String("absent".into()),
+            ("defaults", "state") => Value::String("present".into()),
             _ => match param.kind {
                 Kind::String => Value::String("x".into()),
                 Kind::Number => Value::Number(Number::from(1u32)),
@@ -336,12 +338,13 @@ mod tests {
             .map(|entry| (entry.resource_type, entry.systems))
             .collect();
 
-        let wanted: [(&str, &[OsKind]); 16] = [
+        let wanted: [(&str, &[OsKind]); 17] = [
             ("apt", &[Linux]),
             ("apt-repo", &[Linux]),
             ("aur", &[Linux]),
             ("brew", &[Macos]),
             ("command", &[Linux, Macos]),
+            ("defaults", &[Macos]),
             ("directory", &[Linux, Macos]),
             ("file", &[Linux, Macos]),
             ("flatpak", &[Linux]),

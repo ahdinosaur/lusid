@@ -245,7 +245,10 @@ pub use unapproved::{Difference, Unapproved};
 /// From 68 on an atom, a state, a change and an operation may each be a
 /// `Brew`: a Homebrew formula or cask, of a machine whose entry declares
 /// macOS.
-pub const STREAM_VERSION: u32 = 68;
+///
+/// From 69 on an atom, a state, a change and an operation may each be a
+/// `Defaults`: one key of one domain of macOS's defaults system.
+pub const STREAM_VERSION: u32 = 69;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

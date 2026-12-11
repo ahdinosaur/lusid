@@ -12,6 +12,7 @@ use lusid_resource::{
     aur::{AurChange, AurParams, AurResource, AurState},
     brew::{BrewChange, BrewParams, BrewResource, BrewState},
     command::{CommandChange, CommandParams, CommandResource, CommandState},
+    defaults::{DefaultsChange, DefaultsParams, DefaultsResource, DefaultsState},
     directory::{DirectoryChange, DirectoryParams, DirectoryResource, DirectoryState},
     file::{FileChange, FileParams, FileResource, FileState},
     flatpak::{FlatpakChange, FlatpakParams, FlatpakResource, FlatpakState},
@@ -65,6 +66,11 @@ display_render!(BrewState);
 display_render!(FlatpakState);
 display_render!(BrewChange);
 display_render!(FlatpakChange);
+
+display_render!(DefaultsParams);
+display_render!(DefaultsResource);
+display_render!(DefaultsState);
+display_render!(DefaultsChange);
 
 display_render!(FlatpakRemoteParams);
 display_render!(FlatpakRemoteResource);

@@ -5,7 +5,7 @@
 use lusid_params::{ParamsContext, ParseParams};
 use lusid_resource::{
     ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew,
-    command::Command, directory::Directory, file::File, flatpak::Flatpak,
+    command::Command, defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
     flatpak_remote::FlatpakRemote, git::Git, group::Group, pacman::Pacman, podman::Podman,
     secret::Secret, systemd::Systemd, user::User,
 };
@@ -45,6 +45,8 @@ pub fn resource_module(
         Brew::ID => {
             resource_module_for_resource::<Brew>(params, &span, ctx, os).map(ResourceParams::Brew)
         }
+        Defaults::ID => resource_module_for_resource::<Defaults>(params, &span, ctx, os)
+            .map(ResourceParams::Defaults),
         File::ID => {
             resource_module_for_resource::<File>(params, &span, ctx, os).map(ResourceParams::File)
         }

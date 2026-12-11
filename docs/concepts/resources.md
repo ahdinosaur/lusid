@@ -34,6 +34,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/aur` | Install AUR packages on Arch (via an AUR helper), or remove them. |
 | `@resource/brew` | Install or uninstall Homebrew formulae and casks on a Mac. |
 | `@resource/command` | Idempotent shell commands with an `is_installed` probe. |
+| `@resource/defaults` | Keep one setting of macOS: one key of one domain, at one value. |
 | `@resource/directory` | Create / source / link directories on the target. |
 | `@resource/file` | Create / source / link / remove files on the target. |
 | `@resource/flatpak` | Install Flatpak apps (experimental). |
