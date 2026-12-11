@@ -61,6 +61,7 @@ lusid --config ./lusid.toml check --json
 - A plan is read on the machine lusid runs on, as far as a parse goes: it loads, its params and its `host-path` sources validate, its items expand to atoms, atoms of one key agree, and the epochs order. Nothing is probed.
 - No machine is reached and no worker is started, whatever the entry holds: no SSH connection, no VM, and nothing staged. So a check keeps no [record](#the-record-of-a-run).
 - What a plan reads as [`system`](./system.md#where-it-comes-from) is what the machine's entry declares, as in a run: its `hostname`, its `arch`, its `os`, and its [`user`](./lusid-toml.md#user) where it declares one. Nothing is read off the machine lusid runs on. A plan that reads `system.user` for an entry that declares no `user` has a mistake, at the read.
+- A plan that names a resource type the entry's `os` is [not for](./resources.md#systems) has a mistake, at the item's `module`, which names the type, the `type` of the declared `os` and the systems the type is for: `` `@resource/apt` is not for macos: it is for linux ``. The entry's `os` alone is read for it.
 - A `host-path` source is a file on the machine lusid runs on, so one that is not there yet, as a program still to be built, is a mistake.
 - No secret is decrypted, so `--identity` is not read. Nor is any directory of lusid's own: a check runs with no home set.
 - A project that declares no machine is refused, since a check of it would read no plan.
@@ -1060,7 +1061,7 @@ The protocol's `readOnlyHint` does not tell the kinds apart. It is a hint, and i
 | `runs_list` | `machine` and `dev`, as above. `before`, a cursor: a run's name, not given for the list from the newest run. | The runs the machine keeps a record of that began before the cursor's run, newest first, each with how it ended, and the cursor to ask for the rest with. |
 | `run_events` | `machine` and `dev`, as above. `run`, a run's name. `from`, a cursor, `0` where it is not given. | The run's events from the cursor on, the cursor to ask from next, and how the run ended. |
 | `operation_output` | `machine` and `dev`, as above. `run`, a run's name. `operation`, an operation's name, as `0.1`. `from`, a place in the record, `0` where it is not given. `matching`, a text, not given for every chunk. | What the operation printed, as the run's record holds it, from that place on, and the place to ask from next. See [`operation_output`](#operation_output). |
-| `resource_types` | None. | The resource types a plan can declare, each with the params it takes. |
+| `resource_types` | None. | The resource types a plan can declare, each with the systems it is for and the params it takes. |
 | `change_set_apply` | `machine` and `dev`, as above. `change_set`, the `digest` a `plan_preview` of this session returned for the machine. | The name of the run that started, once a person has said yes. See [`change_set_apply`](#change_set_apply). |
 | `plan_rehearse` | `machine`, a machine's id, and `select`, as `plan_preview` takes it. No `dev`: it runs in the machine's dev VM and nowhere else. | The name of the run that started in the dev VM, with nobody asked, or that the VM is not up yet. See [`plan_rehearse`](#plan_rehearse). |
 | `run_cancel` | `machine`, a machine's id, and `run`, a run's name. No `dev`: it reaches the machine itself. | Whether the run was told to stop, once a person has said yes, and how the run stands. See [`run_cancel` and `dev_run_cancel`](#run_cancel-and-dev_run_cancel). |
@@ -1476,7 +1477,7 @@ The three tools that read the records, `runs_list`, `run_events` and `operation_
 
 Each sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_tree` does: reaching a machine writes lusid's worker there.
 
-`resource_types` returns the catalog under `resource_types`: every `@resource/<id>` type a plan can declare, in the order of the ids, each with the shapes its params take. It reaches no machine and reads no project, `lusid.toml` included, so it answers the same for every project. One type of the list:
+`resource_types` returns the catalog under `resource_types`: every `@resource/<id>` type a plan can declare, in the order of the ids, each with the systems it is for and the shapes its params take. It reaches no machine and reads no project, `lusid.toml` included, so it answers the same for every project. One type of the list:
 
 ```json
 {
@@ -1512,11 +1513,13 @@ Each sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan
       "required": [{ "means": "The remote's name, as `flathub`.", "name": "name", "type": "string" }],
       "when": { "is": "absent", "means": "The remote is not set up.", "param": "state" }
     }
-  ]
+  ],
+  "systems": ["linux"]
 }
 ```
 
 - `resource_type` is the id a plan item names the type by, as `module: "@resource/flatpak-remote"`, and `means` says what the type manages.
+- `systems` holds each [system the type is for](./resources.md#systems), `linux` or `macos`, the `type` of an entry's `os`. A plan that names the type for an entry whose `os` is none of them is a plan error.
 - A shape is one form the item's `params` take: `required`, the params an item of the shape must hold, and `optional`, those it may. An item must fit one shape: it holds every required param and no param the shape lacks. A param's `means` says where its value is held to more than its type. An item that fits no shape is a plan error.
 - `when` holds the param whose value picks the shape, as `param` and `is`, and what an item of the shape asks for, as `means`. An item of the shape holds that param with that value: `state: "present"` above. It is `null` for a type's one shape, and for shapes that no one param's value picks, whose params say what tells them apart: the `package` and the `packages` of `apt`, and the two kinds of `suites` of `apt-repo`.
 - A param has its `name`, its `type` and its `means`. A `type` is `string`, `number`, `boolean`, `host-path` or `target-path`, as the [plan-syntax vocabulary](./plan-syntax.md#type-vocabulary) has them, or a list of one of those, written `list of string` or `list of host-path`.

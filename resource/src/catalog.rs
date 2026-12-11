@@ -1,8 +1,9 @@
 //! The catalog: what a plan can declare, as data a program can read.
 //!
 //! Each resource type declares the shapes of its params beside its parser,
-//! in its impl of [`DeclaredParams`]. [`catalog`] lists every type with
-//! them, and the MCP tool `resource_types` returns that list.
+//! in its impl of [`DeclaredParams`], and the systems it is for in its
+//! impl of [`ResourceType`]. [`catalog`] lists every type with both, and
+//! the MCP tool `resource_types` returns that list.
 //!
 //! The parser decides what a plan may write, and the test below holds each
 //! type's shapes to it: a param the parser takes and no shape holds fails
@@ -11,6 +12,7 @@
 use serde::Serialize;
 
 use lusid_params::{DeclaredParams, Shape};
+use lusid_system::OsKind;
 
 use crate::ResourceType;
 use crate::resources::{
@@ -27,6 +29,10 @@ pub struct CatalogEntry {
 
     /// What the type manages, in a line.
     pub means: &'static str,
+
+    /// The systems the type is for. A plan that names it for a machine
+    /// of another system has a mistake.
+    pub systems: &'static [OsKind],
 
     /// Each shape the type's params take.
     pub shapes: &'static [Shape],
@@ -68,6 +74,7 @@ pub fn catalog() -> Vec<CatalogEntry> {
             self.0.push(CatalogEntry {
                 resource_type: R::ID,
                 means: R::Params::MEANS,
+                systems: R::SYSTEMS,
                 shapes: R::Params::SHAPES,
             });
         }
@@ -317,6 +324,68 @@ mod tests {
                 }],
             })
         );
+    }
+
+    #[test]
+    fn each_type_says_the_systems_it_is_for() {
+        use OsKind::{Linux, Macos};
+
+        let said: Vec<(&str, &[OsKind])> = catalog()
+            .iter()
+            .map(|entry| (entry.resource_type, entry.systems))
+            .collect();
+
+        let wanted: [(&str, &[OsKind]); 15] = [
+            ("apt", &[Linux]),
+            ("apt-repo", &[Linux]),
+            ("aur", &[Linux]),
+            ("command", &[Linux, Macos]),
+            ("directory", &[Linux, Macos]),
+            ("file", &[Linux, Macos]),
+            ("flatpak", &[Linux]),
+            ("flatpak-remote", &[Linux]),
+            ("git", &[Linux, Macos]),
+            ("group", &[Linux]),
+            ("pacman", &[Linux]),
+            ("podman", &[Linux]),
+            ("secret", &[Linux, Macos]),
+            ("systemd", &[Linux]),
+            ("user", &[Linux]),
+        ];
+        assert_eq!(said, wanted);
+    }
+
+    #[test]
+    fn the_catalog_lists_each_type_s_systems() {
+        let catalog = serde_json::to_value(catalog()).expect("encode");
+
+        let systems_of = |id: &str| {
+            let entries = catalog.as_array().expect("a list");
+            let entry = entries.iter().find(|entry| entry["resource_type"] == id);
+            entry.expect("the catalog holds the type")["systems"].clone()
+        };
+        assert_eq!(systems_of("apt"), serde_json::json!(["linux"]));
+        assert_eq!(systems_of("file"), serde_json::json!(["linux", "macos"]));
+        for entry in catalog.as_array().expect("a list") {
+            let systems = entry["systems"].as_array().expect("a list");
+            assert!(!systems.is_empty(), "{}", entry["resource_type"]);
+        }
+    }
+
+    /// The row of the systems table of the resources reference for
+    /// `entry`'s type, as the catalog has it.
+    fn systems_row(entry: &CatalogEntry) -> String {
+        let systems: Vec<String> = entry.systems.iter().map(OsKind::to_string).collect();
+        format!("| `{}` | {} |", entry.resource_type, systems.join(", "))
+    }
+
+    #[test]
+    fn the_resources_reference_lists_each_type_s_systems_as_the_catalog_does() {
+        let page = include_str!("../../docs/reference/resources.md");
+        let rows: Vec<String> = catalog().iter().map(systems_row).collect();
+
+        let missing: Vec<&String> = rows.iter().filter(|row| !page.contains(*row)).collect();
+        assert!(missing.is_empty(), "{missing:#?}");
     }
 
     /// The section of the resources reference for the type `id`: from its

@@ -14,6 +14,7 @@ use lusid_params::{
     DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields, parse_list,
     parse_string,
 };
+use lusid_system::OsKind;
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -539,6 +540,7 @@ pub struct AptRepo;
 #[async_trait]
 impl ResourceType for AptRepo {
     const ID: &'static str = "apt-repo";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = AptRepoParams;
     type Resource = AptRepoResource;

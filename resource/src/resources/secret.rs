@@ -35,6 +35,7 @@ use lusid_operation::{
     operations::file::{FileGroup, FileMode, FileOwner, FilePath, FileUser},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 
@@ -122,6 +123,7 @@ pub struct Secret;
 #[async_trait]
 impl ResourceType for Secret {
     const ID: &'static str = "secret";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
     type Params = SecretParams;
     type Resource = FileResource;

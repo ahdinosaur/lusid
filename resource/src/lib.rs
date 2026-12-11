@@ -18,6 +18,7 @@ use lusid_fs::FsError;
 use lusid_operation::Operation;
 pub use lusid_operation::{Left, Offline};
 use lusid_params::{DeclaredParams, SourceName, in_a_file};
+use lusid_system::OsKind;
 use rimu::Span;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -98,6 +99,15 @@ pub trait ResourceChangeTrait {
 pub trait ResourceType {
     /// Stable identifier used as the `@resource/<ID>` module name in plans.
     const ID: &'static str;
+
+    /// The systems this type is for. A plan that names the type for a
+    /// machine whose declared OS is of none of them has a mistake, placed
+    /// at the item, and nothing is probed.
+    ///
+    /// Every type says it, with no default, so that a new type says its
+    /// systems on purpose. No kind stands for every system: a system
+    /// lusid learns later is refused until the type names it.
+    const SYSTEMS: &'static [OsKind];
 
     /// User-facing params struct, parsed directly from the plan's Rimu value
     /// via [`DeclaredParams`]. Each variant of the struct/enum corresponds to an

@@ -116,6 +116,16 @@ An atom's key (`AtomKey` in `resource/src/key.rs`) is its identity: what it is o
 ### A probe writes nothing a plan manages
 A preview probes every atom and applies nothing, so `ResourceType::state` must be a read. A command a probe runs is one that writes nothing: the git probe runs `git --no-optional-locks status`, since a plain `git status` may write the checkout's index. A new probe that runs a command gets a test that what it reads is byte for byte as it was. One probe cannot be made a free read: a `command` item's probe runs the plan's own `is_installed`, and the docs say so wherever they say a preview applies nothing.
 
+### A type says which systems it is for
+A resource is named for its system's tool, and lusid refuses a resource type on a system it is not for, by name, before anything is applied. An `@operation/<id>` says no systems and is refused on none. `docs/reference/resources.md`, "Systems", has each type's systems.
+
+- A type says its systems in `ResourceType::SYSTEMS`, a list of `OsKind` (`system/src/os.rs`). It has no default, so a type added with none does not compile. A kind is the `type` of an `os`, `Linux` or `Macos`, with nothing of a distribution: the suite runs `apt` and `pacman` items through the worker on whichever Linux it is run on, with a program that stands in for each, and the worker holds the declared OS to its machine's.
+- No kind stands for every system: a system lusid learns later is refused by each type until the type names it. Keep it so, and never add a default or an "any".
+- The refusal is a plan mistake, `PlanItemToResourceError::NotForSystem`, placed at the item's `module` and made in `resource_module_for_resource` (`plan/src/resource.rs`) before the item's params are read. It names the type, the kind of the declared OS and the systems the type is for.
+- It reads the declared OS, `System::os` as `plan` is handed it, through `Os::kind`, a function of the value alone. Never read the machine for it: a check reaches none. A preview and an apply read the plan through the same `read_plan`, so each ends with the check's mistake before any probe.
+- The catalog lists each type's `systems` (`CatalogEntry::systems`), so the MCP tool `resource_types` returns them. `each_type_says_the_systems_it_is_for` (`resource/src/catalog.rs`) holds every type's list, and a test beside it holds the table of the resources reference to the catalog.
+- A new type, and a type that gains a system, changes its `SYSTEMS`, that test and that table in one commit.
+
 ### A type says when its atom cannot be probed yet
 A preview probes an atom before what it requires is applied, so a probe may need something that is not there yet, such as the program it starts. `ResourceType::cannot_probe_yet` says so for a probe's error, and every type has one. `docs/reference/resources.md`, "Probes a preview cannot make yet", has each type's answer.
 
@@ -466,7 +476,7 @@ Every tool that reaches a dev VM gets its VM from the session's boot of it (`Boo
 
 `plan_preview` returns the change set its run sent, the one the `preview` command gives. It takes the names of a selection as `select`, read as `--select` reads them (`selection_named`), and its result marks each atom that was pulled in. Its list holds the change set's three lists as entries, a removal, an atom's answer or an item's handlers that would fire, with the removals first and the atoms that would not change last, so that a cut drops those first and a deletion last. The digest and the counts stand beside the list and are of the whole change set, whatever was cut, and the result's `covers` says so. Its description says that a preview probes every atom, and that the probe of a `command` item runs the plan's own `is_installed`.
 
-`resource_types` returns the catalog, `lusid_resource::catalog()`: every resource type with the shapes its params take. It takes no argument, reaches no machine and reads no project. The whole catalog fits the list's bound, which `the_whole_catalog_is_within_the_bound_and_a_cut_catalog_says_so` holds, and the `Note(cc)` at `resource_types_listed` says what to do when a new type puts it over.
+`resource_types` returns the catalog, `lusid_resource::catalog()`: every resource type with the systems it is for and the shapes its params take. It takes no argument, reaches no machine and reads no project. The whole catalog fits the list's bound, which `the_whole_catalog_is_within_the_bound_and_a_cut_catalog_says_so` holds, and the `Note(cc)` at `resource_types_listed` says what to do when a new type puts it over.
 
 ### Every resource type declares its params
 What a plan may write for a `@resource/<id>` is data lusid holds: the catalog (`resource/src/catalog.rs`), which the MCP tool `resource_types` returns. `resource/README.md`, "The catalog", has the whole of it.
@@ -474,6 +484,7 @@ What a plan may write for a `@resource/<id>` is data lusid holds: the catalog (`
 - A type declares the shapes of its params in its impl of `DeclaredParams` (`params/src/catalog.rs`), beside the parser, `parse_fields`. Change the two together: a param added to the parser gets its line in the shape that arm reads.
 - The parser decides what a plan may write, and a test holds the shapes to it, `the_catalog_and_the_parser_agree_for_every_type`. It reads what the parser asked for from `StructFields::asked`, so a parser asks for every key through the `StructFields` it is handed.
 - A new type gets its line in `each_type`, which lists it in the catalog and puts it under that test.
+- The catalog holds each type's systems beside its shapes: see "A type says which systems it is for".
 - `docs/reference/resources.md` says the same in prose, and the catalog leads. A test holds that each type's section there names every param and every state of the catalog.
 - An `@operation/<id>` has no entry: it implements `ParseParams` itself, and `docs/reference/operations.md` holds its params.
 

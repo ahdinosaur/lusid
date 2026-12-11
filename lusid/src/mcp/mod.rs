@@ -3775,7 +3775,10 @@ impl<V: DevVms> Server<V> {
             the list is lusid's own, the same for every project. \
             Returns `resource_types`, in the order of their ids: for each its `resource_type`, \
             the id a plan item names as `module: \"@resource/<id>\"`, \
-            its `means`, what the type manages, and its `shapes`. \
+            its `means`, what the type manages, its `systems` and its `shapes`. \
+            `systems` holds each system the type is for, `linux` or `macos`, \
+            the `type` of the `os` a machine's entry declares. \
+            An item of a type for a machine whose entry declares another is a plan error. \
             A shape is one form the item's `params` take: `required`, the params an item \
             of the shape must hold, and `optional`, those it may. \
             Each param has its `name`, its `type` and its `means`. \

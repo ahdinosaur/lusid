@@ -9,6 +9,7 @@ use lusid_operation::{
     operations::apt::{AptOperation, REMOVES_NO_MORE, Simulated, locked, simulation},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -710,6 +711,7 @@ pub struct Apt;
 #[async_trait]
 impl ResourceType for Apt {
     const ID: &'static str = "apt";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = AptParams;
     type Resource = AptResource;

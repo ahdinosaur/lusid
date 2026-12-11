@@ -6,6 +6,7 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::flatpak::FlatpakOperation};
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -246,6 +247,7 @@ pub struct Flatpak;
 #[async_trait]
 impl ResourceType for Flatpak {
     const ID: &'static str = "flatpak";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = FlatpakParams;
     type Resource = FlatpakResource;

@@ -8,6 +8,41 @@ The catalog leads, and this page follows it. Each type declares its params as da
 
 ---
 
+## Systems
+
+Every type says which systems it is for, and lusid refuses an item of a type on a system the type is not for. The system is the `os` the machine's [entry](./lusid-toml.md#os) declares, never one read off a machine, so [`lusid check`](./cli.md#check) finds the mistake, at the item's `module`:
+
+```
+[mistake] mac (plan): plans/mac.lusid:5:13: Failed to convert plan item to resource: `@resource/apt` is not for macos: it is for linux
+```
+
+A preview and an apply end with the same error, before any probe.
+
+| Resource | The systems it is for |
+| --- | --- |
+| `apt` | linux |
+| `apt-repo` | linux |
+| `aur` | linux |
+| `command` | linux, macos |
+| `directory` | linux, macos |
+| `file` | linux, macos |
+| `flatpak` | linux |
+| `flatpak-remote` | linux |
+| `git` | linux, macos |
+| `group` | linux |
+| `pacman` | linux |
+| `podman` | linux |
+| `secret` | linux, macos |
+| `systemd` | linux |
+| `user` | linux |
+
+- A system is the `type` of an entry's `os`: `linux` or `macos`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
+- No type is for every system. A system lusid learns later is refused by each type until the type names it.
+- One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
+- The MCP tool [`resource_types`](./cli.md#tools) lists each type's `systems`. A test holds this table to that list.
+
+---
+
 ## Target paths
 
 A `target-path` a resource takes is absolute and spelled one way: with no `.` or `..` part, no empty part, so no `//`, and no `/` at its end, but for `/` itself. `/etc/nginx/nginx.conf` passes. `/etc/nginx/../nginx/nginx.conf`, `/etc//nginx/nginx.conf` and `/etc/nginx/` are each an error at the path's place.

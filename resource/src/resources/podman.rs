@@ -11,6 +11,7 @@ use lusid_operation::{
     operations::podman::{CONFIG_HASH_LABEL, PodmanOperation},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -480,6 +481,7 @@ pub struct Podman;
 #[async_trait]
 impl ResourceType for Podman {
     const ID: &'static str = "podman";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = PodmanParams;
     type Resource = PodmanResource;

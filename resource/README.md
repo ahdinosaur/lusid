@@ -22,7 +22,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 
 ## The catalog
 
-`catalog()` in [`src/catalog.rs`](./src/catalog.rs) lists every resource type with the shapes its params take, as data: for each shape its required and its optional params, and for each param its type and a line that says what it means. The MCP tool `resource_types` returns it.
+`catalog()` in [`src/catalog.rs`](./src/catalog.rs) lists every resource type with the systems it is for (`ResourceType::SYSTEMS`) and the shapes its params take, as data: for each shape its required and its optional params, and for each param its type and a line that says what it means. The MCP tool `resource_types` returns it.
 
 - A type declares its shapes beside its parser, in one impl of `DeclaredParams` ([`lusid-params`](../params)).
 - The parser decides what a plan may write. `StructFields` keeps each key the parser asks for and how, and `the_catalog_and_the_parser_agree_for_every_type` holds every shape to that: a param the parser takes and the shape lacks fails, and so does a param the shape holds that the parser does not take, a required param declared optional, and a `state` with no shape.
@@ -32,33 +32,38 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 
 1. New module under `src/resources/`.
 2. Implement `ResourceType` for a zero-sized marker (`struct MyResource;`).
-3. Give its atoms a key in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes:
+3. Say which systems it is for, in `ResourceType::SYSTEMS`, which has no default:
+   - Each is an `OsKind` ([`lusid-system`](../system)), the `type` of an `os`: `OsKind::Linux` or `OsKind::Macos`. Name each system the type is to run on, and no other. A type whose probe or operations differ on a system gets that system's case and its tests in the change that names the system.
+   - No kind stands for every system, so a system lusid learns later is refused until the type names it.
+   - `lusid-plan` refuses an item of the type for a declared OS of none of them, before the item's params are read (`resource_module_for_resource`). The type does nothing more for it.
+   - Give it its line in `each_type_says_the_systems_it_is_for` in [`src/catalog.rs`](./src/catalog.rs), and its row in the table of the [resources reference](../docs/reference/resources.md#systems).
+4. Give its atoms a key in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes:
    - The name is what names the thing on the machine, and nothing the item only asks of it.
    - A name that can be two things on one machine takes a `Scope`.
    - Each atom beyond the thing itself takes an aspect.
    - A location comes from a `target-path` field, which is spelled one way.
-4. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.
-5. Say when its atom cannot be probed yet, in `ResourceType::cannot_probe_yet`, with a test beside it for each case in which it says so:
+5. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.
+6. Say when its atom cannot be probed yet, in `ResourceType::cannot_probe_yet`, with a test beside it for each case in which it says so:
    - It is true of a probe's error that says something the atom rests on is not on the machine, such as the program the probe starts: `CommandError::program_not_found`.
    - It reads the error's variants and never a message's text. Where only a message could tell, it says no, and the probe has failed.
    - A probe under `sudo` that reads its answer from how a program exited asks with `Command::ask_under_sudo`, never with `Command::sudo`: `sudo` exits 1 where it ran nothing, so a plain exit of 1 says nothing of the program. A `sudo` that ran nothing is then the probe's error, and a program that is not there is a `program_not_found`.
    - A probe that can answer for a machine without the thing answers, with a state, and returns no error.
    - It decides nothing more. The run makes the atom unknown only in a preview, and only where something the atom requires is still to be applied.
-6. Say what its atom does on a machine that is not booted, in `ResourceType::offline`, with a test beside it that holds the answer:
+7. Say what its atom does on a machine that is not booted, in `ResourceType::offline`, with a test beside it that holds the answer:
    - It is a pure function of the atom: `Offline::AsLive` where the probe and the operations only read and write files, or run a program that needs nothing running; `Offline::PlanError` where they need a running machine, or would leave in a root what must differ on every machine made from it.
    - `Offline::InPart` is for a type whose probe and operations themselves do less offline. Its `left` is what the atom wants of the part that is not applied, a `Left`, and `None` where the atom wants nothing of it. The run shows it beside the atom, so that an atom with no change and something left never reads as one that is as wanted. The probe asks `lusid_cmd::is_told_offline` and reads what a machine that is not booted can answer, and its state says what it did not read.
    - Give it its place in the table of the [resources reference](../docs/reference/resources.md#offline).
-7. Say what its atom fetches, in `ResourceType::fetch`, with a test beside it that holds the answer for each kind of atom the type makes:
+8. Say what its atom fetches, in `ResourceType::fetch`, with a test beside it that holds the answer for each kind of atom the type makes:
    - It is a pure function of the atom: `Fetch::Nothing` where the atom is made from the plan and the machine alone, and for an atom that wants its thing gone; `Fetch::Pinned` where what it fetches is named by its content or held to a digest, a fingerprint or the machine's lock.
    - `Fetch::NotPinned` refuses the run on a locked machine, with a `NotPinned` that says why and what would pin the fetch. `Fetch::Floats` is a fetch that nothing pins and no lock refuses yet. A new type that fetches what nothing pins answers `NotPinned`, unless a decision says a locked machine takes it.
    - Give it its place in the table of the [resources reference](../docs/reference/resources.md#what-an-atom-fetches).
-8. Say what lusid did first to the thing its atom manages, in `ResourceType::first`, with a test beside it that holds which probed states read as made:
+9. Say what lusid did first to the thing its atom manages, in `ResourceType::first`, with a test beside it that holds which probed states read as made:
    - It is a pure function of the atom and its first probe: `Did::Found` where `change` gives none, `Did::Made` where the change starts from nothing, and `Did::Changed` otherwise. `First::thing` holds that rule: the type hands it whether `change` gives none and whether the state is one of those it counts as nothing there.
    - A state that cannot say that nothing was there is not nothing there: the atom reads as changed.
    - An atom that wants a thing gone never reads as made, and the test holds what it reads.
    - A type whose one atom manages two things, as a unit's atom manages its enabling and its starting, gives a reading for each, as a variant of `First`.
    - Give it its row in the table of the [resources reference](../docs/reference/resources.md#what-lusid-did-first).
-9. Say what undoes a thing of the type that lusid made, in `ResourceType::undo`, with a test beside it that holds the answer:
+10. Say what undoes a thing of the type that lusid made, in `ResourceType::undo`, with a test beside it that holds the answer:
    - It is a pure function of what a managed set's entry says of the thing, a `Made`: its key, whether its item reached it under `sudo`, what lusid did first, what lusid last wrote, where the type says ([`Resource::wrote`]), and the packages an install added, for a package ([`ResourceType::added`], which a type whose things are packages gives).
    - It is one of three answers, an `Undo`.
    - `Undo::Remove` holds the atom that wants the thing gone, built from the entry, its key and for a package what its install added: a removal probes that atom and makes its change, so it does what an item that wants the thing gone does. The test holds that the atom's key is the entry's, and that its change of a thing that is there is a remove.
@@ -69,15 +74,15 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - An undo whose probe may find the thing there and not lusid's to take says so in `ResourceType::left`, and one that holds the thing against what lusid wrote has `ResourceType::wrote` say what to record. Each answers `None` unless the type gives it.
    - On a machine that is not booted the core asks the undo's atom `ResourceType::offline`: one that answers `Offline::PlanError` waits there, and one that applies in part has a probe that reads nothing of the part it leaves, so its change makes no operation that is nothing to do there.
    - Give it its row in the table of the [resources reference](../docs/reference/resources.md#a-types-undo).
-10. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
+11. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
    - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.
    - A shape that a param's value picks, as `state: "present"`, says so with `Shape::when`.
    - The parser asks for every key through the `StructFields` it is handed, and never calls `finish`: `ParseParams::parse_params` does.
-11. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
-12. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
-13. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
-14. Thread it through the match arms in `src/lib.rs`, `Resource::key`, `Resource::offline`, `Resource::fetch`, `Resource::first`, `Resource::undo` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
-15. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+12. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
+13. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
+14. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
+15. Thread it through the match arms in `src/lib.rs`, `Resource::key`, `Resource::offline`, `Resource::fetch`, `Resource::first`, `Resource::undo` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
+16. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

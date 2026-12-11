@@ -9,6 +9,7 @@ use lusid_operation::{
     operations::pacman::{PacmanOperation, print, printed},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -372,6 +373,7 @@ pub struct Pacman;
 #[async_trait]
 impl ResourceType for Pacman {
     const ID: &'static str = "pacman";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = PacmanParams;
     type Resource = PacmanResource;

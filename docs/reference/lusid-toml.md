@@ -179,7 +179,8 @@ A macOS entry is one with no `remote`, run on the Mac it declares:
 
 - With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Mac over SSH, has no dev VM for one and builds no root of one.
 - `lusid check` reads its plan as it reads any entry's.
-- No resource is for macOS yet, and lusid has no build for a Mac yet.
+- Its plan names only the resource types that are [for macOS](./resources.md#systems). An item of any other type is a mistake.
+- lusid has no build for a Mac yet.
 
 ### `user`
 

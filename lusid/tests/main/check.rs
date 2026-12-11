@@ -781,6 +781,57 @@ setup: (params, system) =>
     assert!(listed.stdout.contains("macos-15"), "{listed}");
 }
 
+/// A resource type says which systems it is for, and a check holds a plan
+/// to the system its entry declares: `@resource/apt` on line 5, from
+/// column 13.
+#[test]
+fn check_of_a_macos_entry_whose_plan_names_apt_exits_1_with_a_mistake_at_the_item_that_names_the_resource_and_the_system()
+ {
+    let project = ScratchProject::with_config(&mac_entry(""));
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/apt"
+    id: "tools"
+    params:
+      package: "curl"
+"#,
+    );
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "[mistake] mac (plan): {PLAN_NAME}:5:13: Failed to convert plan item to resource: \
+             `@resource/apt` is not for macos: it is for linux\n"
+        ),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+
+    let run = project.lusid(&["check", "--json"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(
+        report(&run)["machines"][0]["error"],
+        json!({
+            "kind": "Plan",
+            "file": PLAN_NAME,
+            "span": {
+                "start": { "line": 5, "column": 13 },
+                "end": { "line": 5, "column": 28 },
+            },
+            "message": "Failed to convert plan item to resource: \
+                        `@resource/apt` is not for macos: it is for linux",
+        }),
+        "{run}"
+    );
+}
+
 /// A Mac's description is applied on that Mac alone, so each other way to
 /// one is refused by a message that names the way, with nothing started.
 #[test]

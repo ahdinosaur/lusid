@@ -2893,6 +2893,7 @@ dependencies = [
  "lusid-fs",
  "lusid-operation",
  "lusid-params",
+ "lusid-system",
  "lusid-tree",
  "nix 0.31.3",
  "rimu",

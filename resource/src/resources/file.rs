@@ -12,6 +12,7 @@ use lusid_operation::{
     },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, SourceName, StructFields};
+use lusid_system::OsKind;
 use rimu::{Span, Spanned};
 use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
@@ -853,6 +854,7 @@ pub struct File;
 #[async_trait]
 impl ResourceType for File {
     const ID: &'static str = "file";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
     type Params = FileParams;
     type Resource = FileResource;

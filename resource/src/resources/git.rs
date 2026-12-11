@@ -10,6 +10,7 @@ use lusid_operation::{
     operations::{file::FilePath, git::GitOperation},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -227,6 +228,7 @@ pub struct Git;
 #[async_trait]
 impl ResourceType for Git {
     const ID: &'static str = "git";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
     type Params = GitParams;
     type Resource = GitResource;

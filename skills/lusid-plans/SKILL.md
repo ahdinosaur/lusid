@@ -10,7 +10,7 @@ A plan says what a machine should hold, and `lusid.toml` pairs each machine with
 ## Write the plan
 
 - **The syntax**: [docs/reference/plan-syntax.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/plan-syntax.md).
-- **The resource types and their params**: the MCP tool `resource_types`, which answers for the lusid you run. With no MCP server: [docs/reference/resources.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/resources.md).
+- **The resource types, their params and the systems each is for**: the MCP tool `resource_types`, which answers for the lusid you run. With no MCP server: [docs/reference/resources.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/resources.md).
 - **A machine's entry**: [docs/reference/lusid-toml.md](https://github.com/ahdinosaur/lusid/blob/main/docs/reference/lusid-toml.md).
 
 What goes wrong with no page to read:

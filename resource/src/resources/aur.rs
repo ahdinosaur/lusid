@@ -6,6 +6,7 @@ use lusid_cmd::CommandError;
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::aur::AurOperation};
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -207,6 +208,7 @@ pub struct Aur;
 #[async_trait]
 impl ResourceType for Aur {
     const ID: &'static str = "aur";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = AurParams;
     type Resource = AurResource;

@@ -11,6 +11,7 @@ use lusid_operation::{
 use lusid_params::{
     DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields, parse_string,
 };
+use lusid_system::OsKind;
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -288,6 +289,7 @@ pub struct Command;
 #[async_trait]
 impl ResourceType for Command {
     const ID: &'static str = "command";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
     type Params = CommandParams;
     type Resource = CommandResource;

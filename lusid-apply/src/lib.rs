@@ -4735,13 +4735,19 @@ mod tests {
 
         /// Plan `plan.lusid` with no parameters, and return the error in the
         /// final event of the run that the plan's error ends. The system is
-        /// a fixed one, which no plan here reads.
+        /// a fixed Debian.
         async fn failed(&self) -> RunError {
+            self.failed_on(Os::Linux(Linux::Debian { version: 13 }))
+                .await
+        }
+
+        /// As [`Self::failed`], for a machine whose declared OS is `os`.
+        async fn failed_on(&self, os: Os) -> RunError {
             let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
             let system = System {
                 hostname: Hostname::from("scratch".to_string()),
                 arch: Arch::X86_64,
-                os: Os::Linux(Linux::Debian { version: 13 }),
+                os,
                 user: Some(User {
                     name: "scratch".into(),
                     home: "/home/scratch".into(),
@@ -5119,6 +5125,40 @@ setup: (params, system) =>
             error
                 .message
                 .contains("unknown @resource/ module: \"nope\""),
+            "{}",
+            error.message
+        );
+    }
+
+    /// A type says which systems it is for, and the declared system
+    /// alone is read: `"@resource/apt"` on line 5, at columns 13 to 27.
+    #[tokio::test]
+    async fn a_plan_that_names_apt_for_a_macos_entry_is_a_mistake_at_the_item_that_names_the_resource_and_the_system()
+     {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/apt"
+    id: "tools"
+    params:
+      package: "curl"
+"#;
+        let plans = ScratchPlans::new(&[("plan.lusid", plan)]);
+
+        let error = plans.failed_on(Os::Macos { version: 15 }).await;
+
+        assert_eq!(
+            error.kind,
+            RunErrorKind::Plan {
+                file: "plan.lusid".into(),
+                span: spanning((5, 13), (5, 28)),
+            },
+        );
+        assert!(
+            error
+                .message
+                .contains("`@resource/apt` is not for macos: it is for linux"),
             "{}",
             error.message
         );

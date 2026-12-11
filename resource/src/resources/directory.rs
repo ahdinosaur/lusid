@@ -16,6 +16,7 @@ use lusid_params::{
     DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, SourceName, StructFields,
     parse_list, parse_string,
 };
+use lusid_system::OsKind;
 use rimu::{Span, Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -634,6 +635,7 @@ pub struct Directory;
 #[async_trait]
 impl ResourceType for Directory {
     const ID: &'static str = "directory";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
     type Params = DirectoryParams;
     type Resource = DirectoryResource;

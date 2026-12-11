@@ -22,7 +22,7 @@ use lusid_params::{
 };
 use lusid_resource::ResourceParams;
 use lusid_store::{Store, StoreError, StoreItemId};
-use lusid_system::System;
+use lusid_system::{OsKind, System};
 use rimu::{Span, Spanned, Value};
 use std::string::FromUtf8Error;
 use thiserror::Error;
@@ -239,6 +239,23 @@ async fn plan_recursive(
     Ok(resources)
 }
 
+/// The systems a resource type says it is for, which print as a list:
+/// `linux, macos`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Systems(pub &'static [OsKind]);
+
+impl std::fmt::Display for Systems {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, kind) in self.0.iter().enumerate() {
+            if index > 0 {
+                f.write_str(", ")?;
+            }
+            kind.fmt(f)?;
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Error, Display)]
 pub enum PlanItemToResourceError {
     /// Missing required parameters in plan item
@@ -252,6 +269,16 @@ pub enum PlanItemToResourceError {
 
     /// unknown @resource/ module: "{id}"
     UnsupportedResourceModuleId { id: String, span: Span },
+
+    /// `@resource/{id}` is not for {os}: it is for {systems}
+    NotForSystem {
+        id: &'static str,
+        /// The kind of the declared system's OS.
+        os: OsKind,
+        /// The systems the type says it is for.
+        systems: Systems,
+        span: Span,
+    },
 
     /// operations cannot appear at the top level - `@operation/{id}` is only valid inside `on_change`. To run an action when a resource changes, attach it via `on_change` on the relevant `@resource/*`. For idempotent imperative actions at the top level, see `@resource/command`.
     OperationModuleAsTopLevel { id: String, span: Span },
@@ -297,6 +324,7 @@ impl PlanItemToResourceError {
             Self::PlanSubtree { error, .. } => error.dot_dot_after_symlink(),
             Self::MissingParams { .. }
             | Self::UnsupportedResourceModuleId { .. }
+            | Self::NotForSystem { .. }
             | Self::OperationModuleAsTopLevel { .. }
             | Self::OnChangeOnNonResource { .. }
             | Self::OnChangeItemModuleNotAnOperation { .. }
@@ -309,6 +337,7 @@ impl PlanItemToResourceError {
         match self {
             Self::Parse(error) => Some(innermost_span(error, ParseError::span)),
             Self::UnsupportedResourceModuleId { span, .. }
+            | Self::NotForSystem { span, .. }
             | Self::OperationModuleAsTopLevel { span, .. }
             | Self::OnChangeOnNonResource { span, .. }
             | Self::OnChangeItemModuleNotAnOperation { span, .. }
@@ -392,7 +421,13 @@ async fn plan_item_to_resource(
         .collect();
 
     if let Some(resource_module_id) = is_resource_module(&module) {
-        let params = resource_module(resource_module_id, params_value, module.span(), ctx)?;
+        let params = resource_module(
+            resource_module_id,
+            params_value,
+            module.span(),
+            ctx,
+            &system.os,
+        )?;
         Ok(PlanTree::Leaf {
             meta: PlanMeta {
                 id,
@@ -764,6 +799,77 @@ setup: (params, system) =>
         let message = error.to_string();
         assert!(message.contains("key error, key: user"), "{message}");
         assert!(!message.contains("no user is declared"), "{message}");
+    }
+
+    /// A plan of one item of `module`, with no params.
+    fn names(module: &str) -> String {
+        format!(
+            r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "{module}"
+    id: "it"
+"#
+        )
+    }
+
+    /// Whether a plan that names `module` for `os` is refused as not for
+    /// that system. The item holds no params, so a type that is for the
+    /// system is refused for those instead.
+    async fn not_for(module: &str, os: Os) -> bool {
+        let system = System {
+            os,
+            ..scratch_system()
+        };
+        let error = planned_on(&[("plan.lusid", &names(module))], None, &system)
+            .await
+            .expect_err("an item with no params is a mistake");
+        match error {
+            PlanError::PlanItemToResource(PlanItemToResourceError::NotForSystem { .. }) => true,
+            PlanError::PlanItemToResource(PlanItemToResourceError::MissingParams { .. }) => false,
+            other => panic!("{module}: {other}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_type_is_refused_for_a_system_it_is_not_for_before_its_params_are_read() {
+        let debian = || Os::Linux(Linux::Debian { version: 13 });
+        let arch = || Os::Linux(Linux::Arch);
+        let macos = || Os::Macos { version: 15 };
+
+        // A type for Linux is for each distribution, and not for a Mac.
+        for module in ["apt", "pacman", "systemd", "user"] {
+            let module = format!("@resource/{module}");
+            assert!(!not_for(&module, debian()).await, "{module}");
+            assert!(!not_for(&module, arch()).await, "{module}");
+            assert!(not_for(&module, macos()).await, "{module}");
+        }
+        // The types that carry over to a Mac.
+        for module in ["file", "directory", "git", "command", "secret"] {
+            let module = format!("@resource/{module}");
+            assert!(!not_for(&module, macos()).await, "{module}");
+            assert!(!not_for(&module, debian()).await, "{module}");
+        }
+    }
+
+    #[test]
+    fn the_refusal_names_the_resource_the_declared_system_and_each_system_the_type_is_for() {
+        let refusal = |systems| PlanItemToResourceError::NotForSystem {
+            id: "it",
+            os: OsKind::Macos,
+            systems: Systems(systems),
+            span: Span::new(SourceId::empty(), 0, 0),
+        };
+
+        assert_eq!(
+            refusal(&[OsKind::Linux]).to_string(),
+            "`@resource/it` is not for macos: it is for linux"
+        );
+        assert_eq!(
+            refusal(&[OsKind::Linux, OsKind::Macos]).to_string(),
+            "`@resource/it` is not for macos: it is for linux, macos"
+        );
     }
 
     /// The atoms of a planned tree, each item expanded under its own branch

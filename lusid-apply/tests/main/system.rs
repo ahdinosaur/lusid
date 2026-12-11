@@ -232,6 +232,51 @@ setup: (params, system) =>
     assert!(parsed.stdout.contains("/srv/macos"), "{parsed}");
 }
 
+/// A resource type says which systems it is for, and the worker reads a
+/// plan as a check does: a plan that names a type its declared system is
+/// not for ends the read with the mistake, at the item. Every type is for
+/// Linux, and a worker that probes is refused a system that is not its
+/// machine's before it reads the plan, so the read that holds a Mac's
+/// plan here is the one that only parses.
+#[test]
+fn a_worker_that_reads_a_plan_naming_apt_for_a_declared_mac_ends_with_the_mistake_at_the_item() {
+    let scratch = Scratch::new();
+    // The directory comes first, so a read that went on would send it.
+    let plan = format!(
+        r#"{}
+  - module: "@resource/apt"
+    id: "tools"
+    params:
+      package: "curl"
+"#,
+        probing_plan(&scratch.target()).trim_end()
+    );
+    let macos = json!({ "type": "macos", "macos": 15 });
+
+    let ended = run(
+        &scratch.dir,
+        &plan,
+        &system(another_arch(), &macos),
+        &["--parse-only"],
+    );
+
+    assert_eq!(ended.code, Some(1), "{ended}");
+    let last = ended.events.last().expect("a final event");
+    let error = &last["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Plan", "{ended}");
+    assert_eq!(error["span"]["start"]["line"], 10, "{ended}");
+    assert_eq!(error["span"]["start"]["column"], 13, "{ended}");
+    let message = error["message"].as_str().expect("an error has a message");
+    assert!(
+        message.contains("`@resource/apt` is not for macos: it is for linux"),
+        "{ended}"
+    );
+    for event in ["ResourcesNode", "ResourceStatesNodeStart", "ChangeSet"] {
+        assert_eq!(ended.events_named(event).len(), 0, "{ended}");
+    }
+    assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+}
+
 /// A worker started to read a plan reads no fact off its machine where it
 /// was handed none: it names `--system` and writes no stream. One handed
 /// a key it does not know is refused the same way. A read of the records

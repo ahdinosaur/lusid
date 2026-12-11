@@ -41,6 +41,27 @@ pub enum Os {
     },
 }
 
+/// A system a resource type says it is for: the `type` of an [`Os`],
+/// with nothing of its distribution or its version.
+///
+/// There is no kind for every system: a type names each one it is for,
+/// so a system lusid learns later is refused until the type names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OsKind {
+    Linux,
+    Macos,
+}
+
+impl Display for OsKind {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            OsKind::Linux => "linux",
+            OsKind::Macos => "macos",
+        })
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum GetOsError {
     #[error("failed to get OS on Linux: {0}")]
@@ -58,6 +79,15 @@ pub enum GetOsError {
 }
 
 impl Os {
+    /// The kind of this OS. Read from the value alone, so it answers for
+    /// a declared system as for a machine's.
+    pub fn kind(&self) -> OsKind {
+        match self {
+            Os::Linux(_) => OsKind::Linux,
+            Os::Macos { .. } => OsKind::Macos,
+        }
+    }
+
     /// The OS of the machine this build runs on. A build runs only on the
     /// system it was built for, so its target says which reading to make.
     pub async fn get() -> Result<Self, GetOsError> {
@@ -310,6 +340,26 @@ fn validate_ubuntu_version(s: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use serde_json::from_str;
+
+    #[test]
+    fn every_linux_is_of_the_one_kind_and_a_mac_of_its_own() {
+        let ubuntu = Linux::Ubuntu {
+            version: "24.04".into(),
+        };
+        for linux in [Linux::Debian { version: 13 }, ubuntu, Linux::Arch] {
+            assert_eq!(Os::Linux(linux).kind(), OsKind::Linux);
+        }
+        assert_eq!(Os::Macos { version: 15 }.kind(), OsKind::Macos);
+    }
+
+    #[test]
+    fn an_os_kind_is_written_as_its_lowercase_name() {
+        assert_eq!(OsKind::Macos.to_string(), "macos");
+        assert_eq!(
+            serde_json::to_value([OsKind::Linux, OsKind::Macos]).expect("encode"),
+            serde_json::json!(["linux", "macos"])
+        );
+    }
 
     #[test]
     fn ubuntu_valid() {

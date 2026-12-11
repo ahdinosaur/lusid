@@ -10,6 +10,7 @@ use lusid_operation::{
     operations::systemd::{SystemdOperation, parse_unit_name},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -203,6 +204,7 @@ pub struct Systemd;
 #[async_trait]
 impl ResourceType for Systemd {
     const ID: &'static str = "systemd";
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux];
 
     type Params = SystemdParams;
     type Resource = SystemdResource;
