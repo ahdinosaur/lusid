@@ -2,6 +2,10 @@
 //! change it takes at `/etc/lusid/list.toml`. Each test runs the worker
 //! behind an overlay over this machine's `/etc` ([`Listed`]), so the
 //! worker reads the one file it reads on any machine.
+//!
+//! The machine's entry in `lusid.toml` may say two things of the list,
+//! which the worker is handed as `--listed` and `--kinds`: the tests at
+//! the end hold what each does to a run.
 
 use std::path::Path;
 
@@ -387,5 +391,177 @@ setup: (params, system) =>
         );
         // Neither the probe's words nor the install's ran.
         holds_nothing(&listed, &run);
+    }
+}
+
+/// The word after `--kinds`: each of `kinds`, a key and its change.
+fn kinds_of(kinds: &[(String, &str)]) -> String {
+    let kinds: Vec<Value> = kinds
+        .iter()
+        .map(|(key, change)| json!({ "key": key, "change": change }))
+        .collect();
+    Value::from(kinds).to_string()
+}
+
+/// A run that ended before any probe as failed with the kind
+/// `Environment`, exit 2: the message of its error.
+fn refused_as_it_started(run: &Run) -> &str {
+    assert_eq!(run.code, Some(2), "{run}");
+    let ended = run.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Environment", "{run}");
+    assert_eq!(
+        run.events_named("ResourceStatesNodeStart").len(),
+        0,
+        "{run}"
+    );
+    assert_eq!(run.events_named("OperationApplyStart").len(), 0, "{run}");
+    error["message"].as_str().expect("the error's message")
+}
+
+#[test]
+fn a_change_the_machine_s_list_allows_and_the_entry_does_not_refuses_the_run_by_the_change_s_name()
+{
+    let listed = Listed::new();
+    let target = listed.target();
+    let plan = two_files(&target);
+    let (first, second) = (file_key(&target, "first"), file_key(&target, "second"));
+    // The machine's list allows both files, and the entry the first.
+    listed.write_list(&list_of(&[
+        (first.clone(), "added"),
+        (second.clone(), "added"),
+    ]));
+    let kinds = kinds_of(&[(first, "added")]);
+
+    for args in [&["--yes"][..], &["--preview"], &["--answers"]] {
+        let run = listed.run(&plan, &[args, &["--kinds", &kinds]].concat());
+        let error = refused(&run);
+        assert_eq!(error["check"], json!({ "Whole": {} }), "{run}");
+        assert_eq!(error["off"], json!([added(&second)]), "{run}");
+        let message = error["message"].as_str().expect("the error's message");
+        for named in [
+            &format!("{second} would be added"),
+            "which the `kinds` of its entry in `lusid.toml` narrow",
+            "/etc/lusid/list.toml",
+        ] {
+            assert!(message.contains(named), "{named}: {run}");
+        }
+        assert_eq!(run.events_named("OperationApplyStart").len(), 0, "{run}");
+        holds_nothing(&listed, &run);
+    }
+
+    // An entry that takes both kinds lets the run through, as the
+    // machine's list does.
+    let both = kinds_of(&[
+        (file_key(&target, "first"), "added"),
+        (second.clone(), "added"),
+    ]);
+    let run = listed.run(&plan, &["--yes", "--kinds", &both]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(listed.scratch.target_holds(), ["first", "second"], "{run}");
+}
+
+#[test]
+fn a_kind_the_entry_names_and_the_machine_s_list_does_not_is_still_refused() {
+    let listed = Listed::new();
+    let target = listed.target();
+    let plan = two_files(&target);
+    let (first, second) = (file_key(&target, "first"), file_key(&target, "second"));
+    let both = kinds_of(&[(first.clone(), "added"), (second.clone(), "added")]);
+
+    // The machine's list allows the first file, and the entry names both.
+    listed.write_list(&list_of(&[(first.clone(), "added")]));
+    for words in [&["--kinds", &both][..], &["--listed", "--kinds", &both]] {
+        let run = listed.run(&plan, &[&["--yes"], words].concat());
+        assert_eq!(refused(&run)["off"], json!([added(&second)]), "{run}");
+        holds_nothing(&listed, &run);
+    }
+
+    // Nor does the entry turn a list off that allows nothing.
+    listed.write_list(ALLOWS_NOTHING);
+    let run = listed.run(&plan, &["--yes", "--kinds", &both]);
+    let off = json!([added(&first), added(&second)]);
+    assert_eq!(refused(&run)["off"], off, "{run}");
+    holds_nothing(&listed, &run);
+}
+
+#[test]
+fn an_entry_that_says_the_machine_is_listed_on_a_target_with_no_list_is_refused_by_name_with_no_operation_started()
+ {
+    let listed = Listed::new();
+    let target = listed.target();
+    let plan = two_files(&target);
+    let both = kinds_of(&[
+        (file_key(&target, "first"), "added"),
+        (file_key(&target, "second"), "added"),
+    ]);
+
+    for args in [
+        &["--yes"][..],
+        &["--preview"],
+        &["--answers"],
+        &["--parse-only"],
+        // The entry's kinds do not stand in for the list that is gone.
+        &["--yes", "--kinds", &both],
+    ] {
+        let run = listed.run(&plan, &[args, &["--listed"]].concat());
+        let message = refused_as_it_started(&run);
+        for named in ["/etc/lusid/list.toml", "holds no list", "`listed = true`"] {
+            assert!(message.contains(named), "{named}, {args:?}: {run}");
+        }
+        holds_nothing(&listed, &run);
+    }
+
+    // With its list in place, the machine runs as its list has it.
+    listed.write_list(&list_of(&[
+        (file_key(&target, "first"), "added"),
+        (file_key(&target, "second"), "added"),
+    ]));
+    let run = listed.run(&plan, &["--yes", "--listed"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(listed.scratch.target_holds(), ["first", "second"], "{run}");
+}
+
+#[test]
+fn the_kinds_of_an_entry_hold_a_run_on_a_machine_with_no_list_and_kinds_that_do_not_read_refuse_it()
+{
+    let listed = Listed::new();
+    let target = listed.target();
+    let plan = two_files(&target);
+    let (first, second) = (file_key(&target, "first"), file_key(&target, "second"));
+
+    let run = listed.run(&plan, &["--yes", "--kinds", &kinds_of(&[(first, "added")])]);
+    let error = refused(&run);
+    assert_eq!(error["off"], json!([added(&second)]), "{run}");
+    let message = error["message"].as_str().expect("the error's message");
+    assert!(message.contains("the machine holds no list"), "{run}");
+    assert!(message.contains("the entry's `kinds`"), "{run}");
+    holds_nothing(&listed, &run);
+
+    for kinds in ["nonsense", r#"[{"key":"file:/etc/*","change":"added"}]"#] {
+        let run = listed.run(&plan, &["--yes", "--kinds", kinds]);
+        let message = refused_as_it_started(&run);
+        assert!(message.contains("`--kinds`"), "{kinds}: {run}");
+        holds_nothing(&listed, &run);
+    }
+}
+
+#[test]
+fn an_offline_worker_reads_neither_what_its_entry_says_of_the_list() {
+    // A machine with no list, whose entry says it is listed, and kinds
+    // that allow nothing, and kinds that do not read: a worker told its
+    // machine is not booted reads none of them.
+    for words in [
+        &["--listed"][..],
+        &["--kinds", "[]"],
+        &["--listed", "--kinds", "nonsense"],
+    ] {
+        let listed = Listed::new();
+        let target = listed.target();
+        let args = [&["--offline", "--yes"], words].concat();
+        let run = listed.run(&two_files(&target), &args);
+        assert_eq!(run.code, Some(0), "{words:?}: {run}");
+        let held = listed.scratch.target_holds();
+        assert_eq!(held, ["first", "second"], "{words:?}: {run}");
     }
 }

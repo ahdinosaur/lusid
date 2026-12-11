@@ -13,10 +13,17 @@
 //! environment and no word of whoever started the worker names another
 //! file. A worker told its machine is not booted reads none: a build
 //! applies the whole description.
+//!
+//! The machine's entry in `lusid.toml` may say two things of the list,
+//! an [`EntryList`], which every way in hands the worker: that the
+//! machine is listed, so that a machine with no file there is refused by
+//! name, and the kinds the entry takes, which narrow the list. Neither
+//! widens the list or keeps it unread: a run is held to the kinds both
+//! hold ([`EntryList::held`]).
 
 use std::{io, path::Path};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use lusid_apply_stdio::{Answer, ChangeSet, FiredHandler, OffTheList};
@@ -31,7 +38,13 @@ pub const LIST_PATH: &str = "/etc/lusid/list.toml";
 pub const LIST_VERSION: u32 = 1;
 
 /// A machine's list: each kind of change the machine takes.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// It is written two ways. The machine's file is a `version` and a
+/// `[[kind]]` for each kind ([`List::parse`]). The kinds an entry of
+/// `lusid.toml` takes are the kinds alone, a sequence of a `key` and a
+/// `change`, which is how a `List` is read and written through serde.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Vec<WrittenKind>", into = "Vec<WrittenKind>")]
 pub struct List {
     kinds: Vec<Kind>,
 }
@@ -53,20 +66,48 @@ struct Written {
     kinds: Vec<WrittenKind>,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct WrittenKind {
     key: String,
     change: WrittenChange,
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum WrittenChange {
     Added,
     Removed,
     Modified,
 }
+
+impl TryFrom<Vec<WrittenKind>> for List {
+    type Error = NotKinds;
+
+    fn try_from(kinds: Vec<WrittenKind>) -> Result<Self, NotKinds> {
+        Self::of_written(kinds).map_err(NotKinds)
+    }
+}
+
+impl From<List> for Vec<WrittenKind> {
+    fn from(list: List) -> Self {
+        let written = |Kind { key, change }: Kind| WrittenKind {
+            key: key.to_string(),
+            change: match change {
+                ChangeKind::Added => WrittenChange::Added,
+                ChangeKind::Removed => WrittenChange::Removed,
+                ChangeKind::Modified => WrittenChange::Modified,
+            },
+        };
+        list.kinds.into_iter().map(written).collect()
+    }
+}
+
+/// Why the kinds an entry of `lusid.toml` takes are none: one of them is
+/// no kind of a list.
+#[derive(Debug, Error)]
+#[error("`kinds` holds what is no kind of a list: {0}")]
+pub struct NotKinds(#[source] NotAList);
 
 /// Why a file is no list.
 #[derive(Debug, Error)]
@@ -117,6 +158,98 @@ pub enum ListError {
         #[source]
         reason: NotAList,
     },
+
+    /// The machine's entry says the machine is listed, and the machine
+    /// holds no list.
+    #[error(
+        "the machine's entry in `lusid.toml` says the machine is listed, with `listed = true`, and the machine holds no list at {LIST_PATH}, so nothing says which changes the machine takes and the run is refused. Find out why the list is gone, then put it back, as a new image does. Only an entry whose machine is meant to hold no list leaves `listed` out"
+    )]
+    Missing,
+
+    /// The kinds the worker was told its machine's entry takes, as
+    /// `--kinds`, do not read.
+    #[error(
+        "the kinds the machine's entry takes, which the worker was handed as `--kinds`, do not read, so the run is refused: {reason}"
+    )]
+    Kinds {
+        #[source]
+        reason: serde_json::Error,
+    },
+}
+
+/// What the machine's entry in `lusid.toml` says of the machine's list.
+/// The default says nothing, and leaves a run as the machine's own list
+/// has it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EntryList {
+    /// The entry says the machine is listed, as `listed = true`: a run
+    /// that finds no list on the machine is refused by name.
+    pub listed: bool,
+
+    /// The kinds the entry takes, its `kinds`, and `None` for an entry
+    /// that writes none. With some, a run is held to them beside the
+    /// machine's list.
+    pub kinds: Option<List>,
+}
+
+/// What a run is held to: the machine's list, the entry's kinds, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldBy {
+    /// The machine's list alone.
+    Machine,
+    /// The machine's list, narrowed by the entry's kinds.
+    Both,
+    /// The entry's kinds alone, on a machine with no list.
+    Entry,
+}
+
+impl EntryList {
+    /// The words that hand this to the worker, after its other
+    /// arguments: `--listed`, and `--kinds` with the kinds as JSON. None
+    /// for an entry that says nothing.
+    pub fn args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.listed {
+            args.push("--listed".to_owned());
+        }
+        if let Some(kinds) = &self.kinds {
+            args.push("--kinds".to_owned());
+            let json = serde_json::to_string(kinds);
+            args.push(json.expect("a sequence of a key and a word each is written as JSON"));
+        }
+        args
+    }
+
+    /// What the worker was told, read: `listed` is its `--listed`, and
+    /// `kinds` the word after its `--kinds`.
+    pub fn told(listed: bool, kinds: Option<&str>) -> Result<Self, ListError> {
+        let kinds = kinds
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(|reason| ListError::Kinds { reason })?;
+        Ok(Self { listed, kinds })
+    }
+
+    /// What a run is held to on a machine whose own list is `machine`,
+    /// `None` where it has no file, with no IO. `None` where the run is
+    /// held to nothing: a machine with no list, under an entry that says
+    /// nothing.
+    ///
+    /// - An entry that says the machine is listed refuses a machine with
+    ///   no list.
+    /// - The entry's kinds narrow the machine's list: the run is held to
+    ///   the kinds both hold. A kind the entry holds and the machine's
+    ///   list does not is not allowed.
+    /// - On a machine with no list the run is held to the entry's kinds.
+    pub fn held(&self, machine: Option<List>) -> Result<Option<(List, HeldBy)>, ListError> {
+        match (machine, &self.kinds) {
+            (None, _) if self.listed => Err(ListError::Missing),
+            (None, None) => Ok(None),
+            (None, Some(kinds)) => Ok(Some((kinds.clone(), HeldBy::Entry))),
+            (Some(machine), None) => Ok(Some((machine, HeldBy::Machine))),
+            (Some(machine), Some(kinds)) => Ok(Some((machine.narrowed(kinds), HeldBy::Both))),
+        }
+    }
 }
 
 impl List {
@@ -140,6 +273,11 @@ impl List {
         if version != LIST_VERSION {
             return Err(NotAList::Version { found: version });
         }
+        Self::of_written(kinds)
+    }
+
+    /// The list of `kinds` as written, each held to what a kind is.
+    fn of_written(kinds: Vec<WrittenKind>) -> Result<Self, NotAList> {
         let kinds = kinds
             .into_iter()
             .map(|WrittenKind { key, change }| {
@@ -176,6 +314,15 @@ impl List {
             Err(source) if source.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(source) => Err(ListError::Read { source }),
         }
+    }
+
+    /// This list with each kind taken away that `entry` does not hold.
+    /// It only takes away: a kind of `entry` that this list does not
+    /// hold is not in what it gives.
+    fn narrowed(mut self, entry: &List) -> Self {
+        self.kinds
+            .retain(|kind| entry.allows(&kind.key, kind.change));
+        self
     }
 
     /// How many kinds the list holds.
@@ -400,6 +547,165 @@ change = "removed"
             kind: ChangeKind::Removed,
         };
         assert_eq!(held(&theirs), [change_off]);
+    }
+
+    /// What the removal of a package at `key` leaves off the list a run
+    /// is held to, where the machine's list is `machine` and its entry
+    /// says `entry`.
+    fn a_removal_held(machine: Option<List>, entry: &EntryList, key: &str) -> Vec<OffTheList> {
+        use lusid_resource::apt::AptChange;
+        let change = ResourceChange::Apt(AptChange::Remove {
+            packages: Vec::new(),
+            takes: Vec::new(),
+        });
+        let (held, _) = entry
+            .held(machine)
+            .expect("the entry does not say the machine is listed")
+            .expect("the run is held to a list");
+        let mut off = Vec::new();
+        held.change_off(&key.parse().expect("a key"), &change, false, &mut off);
+        off
+    }
+
+    fn kinds(kinds: &[(&str, ChangeKind)]) -> EntryList {
+        EntryList {
+            listed: false,
+            kinds: Some(List::of(kinds)),
+        }
+    }
+
+    #[test]
+    fn a_change_the_machine_s_list_allows_and_the_entry_does_not_is_off_what_the_run_is_held_to() {
+        let machine = List::of(&[
+            ("apt:curl", ChangeKind::Removed),
+            ("apt:wget", ChangeKind::Removed),
+        ]);
+        let entry = kinds(&[("apt:wget", ChangeKind::Removed)]);
+        let off = a_removal_held(Some(machine.clone()), &entry, "apt:curl");
+        let curl = OffTheList::Change {
+            key: "apt:curl".parse().expect("a key"),
+            kind: ChangeKind::Removed,
+        };
+        assert_eq!(off, [curl]);
+        // The kind both hold is allowed.
+        assert_eq!(a_removal_held(Some(machine), &entry, "apt:wget"), []);
+        // An entry whose kinds are none allows nothing.
+        let (none, by) = kinds(&[])
+            .held(Some(List::of(&[("apt:curl", ChangeKind::Removed)])))
+            .expect("not said to be listed")
+            .expect("held");
+        assert!(none.is_empty());
+        assert_eq!(by, HeldBy::Both);
+    }
+
+    #[test]
+    fn a_kind_the_entry_names_and_the_machine_s_list_does_not_is_still_off_the_list() {
+        let machine = List::of(&[("apt:wget", ChangeKind::Removed)]);
+        // The entry names the kind at `apt:curl`, and the same key as
+        // another change than the machine's list holds it.
+        let entry = kinds(&[
+            ("apt:curl", ChangeKind::Removed),
+            ("apt:wget", ChangeKind::Removed),
+            ("apt:wget", ChangeKind::Modified),
+        ]);
+        let off = a_removal_held(Some(machine.clone()), &entry, "apt:curl");
+        assert_eq!(off.len(), 1, "{off:?}");
+        // What the run is held to is no more than the machine's list.
+        let (held, by) = entry.held(Some(machine.clone())).unwrap().unwrap();
+        assert_eq!(held, machine);
+        assert_eq!(by, HeldBy::Both);
+        // Nor does an entry widen a list that allows nothing.
+        let (held, _) = entry.held(Some(List::of(&[]))).unwrap().unwrap();
+        assert!(held.is_empty());
+    }
+
+    #[test]
+    fn an_entry_that_says_the_machine_is_listed_refuses_a_machine_with_no_list_by_name() {
+        let listed = EntryList {
+            listed: true,
+            kinds: None,
+        };
+        let refused = listed.held(None).expect_err("no list is there");
+        assert!(matches!(refused, ListError::Missing), "{refused}");
+        let said = refused.to_string();
+        assert!(said.contains(LIST_PATH), "{said}");
+        assert!(said.contains("`listed = true`"), "{said}");
+        // Its kinds do not stand in for the list that is gone.
+        let both = EntryList {
+            listed: true,
+            ..kinds(&[("apt:curl", ChangeKind::Removed)])
+        };
+        assert!(matches!(both.held(None), Err(ListError::Missing)));
+        // With a list there, the word changes nothing.
+        let machine = List::of(&[("apt:curl", ChangeKind::Removed)]);
+        let held = listed.held(Some(machine.clone())).expect("a list is there");
+        assert_eq!(held, Some((machine, HeldBy::Machine)));
+    }
+
+    #[test]
+    fn an_entry_that_says_neither_leaves_a_run_held_to_its_machine_s_list_alone() {
+        let neither = EntryList::default();
+        assert_eq!(neither.args(), [] as [&str; 0]);
+        assert_eq!(neither.held(None).expect("nothing refuses"), None);
+        let machine = List::of(&[("apt:curl", ChangeKind::Removed)]);
+        let held = neither
+            .held(Some(machine.clone()))
+            .expect("nothing refuses");
+        assert_eq!(held, Some((machine, HeldBy::Machine)));
+    }
+
+    #[test]
+    fn the_kinds_of_an_entry_hold_a_run_on_a_machine_with_no_list() {
+        let entry = kinds(&[("apt:wget", ChangeKind::Removed)]);
+        let (held, by) = entry.held(None).unwrap().expect("held to the kinds");
+        assert_eq!(by, HeldBy::Entry);
+        assert_eq!(Some(held), entry.kinds);
+        assert_eq!(a_removal_held(None, &entry, "apt:curl").len(), 1);
+    }
+
+    #[test]
+    fn what_an_entry_says_of_the_list_reads_back_from_the_words_that_hand_it_to_the_worker() {
+        let entry = EntryList {
+            listed: true,
+            ..kinds(&[
+                ("file:/etc/motd", ChangeKind::Modified),
+                ("apt.lock:packages", ChangeKind::Removed),
+            ])
+        };
+        let args = entry.args();
+        assert_eq!(args[0], "--listed");
+        assert_eq!(args[1], "--kinds");
+        assert_eq!(
+            args[2],
+            r#"[{"key":"file:/etc/motd","change":"modified"},{"key":"apt.lock:packages","change":"removed"}]"#
+        );
+        assert_eq!(args.len(), 3);
+        let told = EntryList::told(true, Some(&args[2])).expect("the kinds read");
+        assert_eq!(told, entry);
+
+        // Kinds are held to what a kind of a list is, as they are read.
+        for (kinds, named) in [
+            (
+                r#"[{"key":"file:/etc/*","change":"added"}]"#,
+                "write each key out whole",
+            ),
+            (
+                r#"[{"key":"motd:/etc/motd","change":"added"}]"#,
+                "no resource type",
+            ),
+            (
+                r#"[{"key":"file:/a","change":"added","deny":true}]"#,
+                "deny",
+            ),
+            (r#"{"version":1}"#, "sequence"),
+            ("nonsense", "expected"),
+        ] {
+            let refused = EntryList::told(false, Some(kinds)).expect_err("no kinds");
+            assert!(matches!(refused, ListError::Kinds { .. }), "{refused}");
+            let said = refused.to_string();
+            assert!(said.contains("`--kinds`"), "{said}");
+            assert!(said.contains(named), "{named}: {said}");
+        }
     }
 
     #[test]

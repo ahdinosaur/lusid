@@ -968,6 +968,7 @@ The whole run is refused: nothing was removed and no operation was run. A fresh 
 
 - lusid exits `5`. Each thing off the list is named, however many.
 - `--yes` and `--change-set` are held to the list as any apply is. No flag of lusid's and no key of `lusid.toml` names another list, and none but `--root` keeps the machine's unread.
+- The machine's entry may narrow the list with its `kinds`, and may say the machine is listed, with `listed = true`: a run that then finds no list on the machine is refused before anything is probed, and lusid exits `2`. Neither widens the list. The message of a run held to `kinds` says so. See [`listed` and `kinds`](./lusid-toml.md#listed-and-kinds).
 - A preview of such a machine shows its change set, then ends the same way. On a terminal, `apply` shows that preview and starts no apply.
 - An apply with no change set probes every atom it covers before it asks about the first epoch, so it probes each atom twice.
 - An apply holds each epoch to the list again as it finds it. One found with a change off the list ends the run before that epoch's first operation, and the epochs before it stay applied.

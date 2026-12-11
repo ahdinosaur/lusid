@@ -12,7 +12,7 @@ use thiserror::Error;
 use tokio::fs::read_to_string;
 use toml::Value;
 
-use lusid_apply::{SetName, SetNameError};
+use lusid_apply::{EntryList, List, SetName, SetNameError};
 use lusid_machine::Machine;
 use lusid_params::{DotDotAfterSymlink, resolve_by_text};
 use lusid_plan::{PlanId, PlanNameError};
@@ -210,6 +210,18 @@ struct MachineConfigToml {
     /// is not one, is refused with the entry's id.
     pub set: Option<String>,
     pub lock: Option<PathBuf>,
+    /// Whether the entry says the machine is listed. `false` is as an
+    /// entry that does not say.
+    ///
+    /// Note(cc): an entry takes a key it does not know, so a misspelled
+    /// `listed` or `kinds` loads and says nothing. Refusing an unknown
+    /// key of an entry would stop a file that loads today, so it is the
+    /// operator's to rule.
+    #[serde(default)]
+    pub listed: bool,
+    /// The kinds of change the entry takes, each held to what a kind of
+    /// a list is as the file loads.
+    pub kinds: Option<List>,
     pub params: Option<Value>,
 }
 
@@ -217,7 +229,9 @@ struct MachineConfigToml {
 /// [`Config::plan_name`]); `set` is the name of the managed set its runs
 /// keep on the machine, handed to `lusid-apply --set`; `lock` is the
 /// place in the project of the machine's lock file, named as a plan file
-/// is, and `None` for a machine that floats; `params` is a raw TOML
+/// is, and `None` for a machine that floats; `list` is what the entry
+/// says of the machine's list, its `listed` and its `kinds`, handed to
+/// the worker as `--listed` and `--kinds`; `params` is a raw TOML
 /// value that will be converted to JSON and handed to
 /// `lusid-apply --params`.
 #[derive(Debug, Clone)]
@@ -226,6 +240,7 @@ pub struct MachineConfig {
     pub plan: PlanId,
     pub set: SetName,
     pub lock: Option<PathBuf>,
+    pub list: EntryList,
     pub params: Option<Value>,
 }
 
@@ -303,6 +318,7 @@ impl Config {
                     plan,
                     set: _,
                     lock: _,
+                    list: _,
                     params: _,
                 } = config;
                 let Machine {
@@ -382,6 +398,8 @@ impl Config {
                     plan,
                     set,
                     lock,
+                    listed,
+                    kinds,
                     params,
                 } = config;
                 let set = set
@@ -430,6 +448,7 @@ impl Config {
                     plan,
                     set,
                     lock,
+                    list: EntryList { listed, kinds },
                     params,
                 };
                 Ok((name, config))
@@ -713,6 +732,82 @@ set = "web"
         }
     }
 
+    /// An entry may say the machine is listed, and may give the kinds
+    /// it takes. One that says neither says nothing of the list.
+    #[tokio::test]
+    async fn an_entry_may_say_its_machine_is_listed_and_give_the_kinds_it_takes_and_one_that_says_neither_says_nothing()
+     {
+        let list_of = async |lines: &str| {
+            let lines = format!("set = \"web\"\n{lines}");
+            let config = load_entry("web", &lines).await.expect("the config loads");
+            config.machines["web"].list.clone()
+        };
+        assert_eq!(list_of("").await, EntryList::default());
+        // `false` is as an entry that does not say: it turns nothing off.
+        assert_eq!(list_of("listed = false").await, EntryList::default());
+
+        let said = list_of(
+            r#"listed = true
+kinds = [
+  { key = "file:/etc/caddy/Caddyfile", change = "modified" },
+  { key = "apt:caddy", change = "added" },
+]"#,
+        )
+        .await;
+        assert!(said.listed);
+        assert_eq!(
+            said.args(),
+            [
+                "--listed",
+                "--kinds",
+                r#"[{"key":"file:/etc/caddy/Caddyfile","change":"modified"},{"key":"apt:caddy","change":"added"}]"#,
+            ]
+        );
+        // Kinds that are none are kinds: the entry takes no change.
+        let none = list_of("kinds = []").await;
+        assert_eq!(none.args(), ["--kinds", "[]"]);
+        assert!(!none.listed);
+    }
+
+    /// A kind of an entry is held to what a kind of a machine's list is,
+    /// as the file loads.
+    #[tokio::test]
+    async fn an_entry_whose_kinds_hold_what_is_no_kind_of_a_list_does_not_load_and_the_error_shows_the_key()
+     {
+        for (kinds, named) in [
+            (
+                r#"[{ key = "file:/etc/caddy/*", change = "modified" }]"#,
+                "write each key out whole",
+            ),
+            (
+                r#"[{ key = "motd:/etc/motd", change = "added" }]"#,
+                "no resource type of lusid's",
+            ),
+            (r#"[{ key = "/etc/motd", change = "added" }]"#, "no \":\""),
+            (
+                r#"[{ key = "file:/etc/motd", change = "replaced" }]"#,
+                "replaced",
+            ),
+            (
+                r#"[{ key = "file:/etc/motd", change = "added", deny = true }]"#,
+                "deny",
+            ),
+        ] {
+            let lines = format!("set = \"web\"\nkinds = {kinds}");
+            let error = load_entry("web", &lines)
+                .await
+                .expect_err(&format!("refused: {kinds}"));
+            assert!(matches!(error, ConfigError::Parse { .. }), "{error}");
+            let ConfigError::Parse { source, .. } = &error else {
+                unreachable!()
+            };
+            let said = source.to_string();
+            assert!(said.contains(named), "{named}: {said}");
+            // The error shows the entry's own line.
+            assert!(said.contains("kinds = ["), "{said}");
+        }
+    }
+
     #[tokio::test]
     async fn a_machine_id_that_is_not_one_name_does_not_load_and_is_named() {
         // An id names the machine's dev VM's directory, so an id that is
@@ -769,6 +864,7 @@ set = "web"
             plan: PlanId::Path(PathBuf::from("plan.lusid")),
             set: "web".parse().expect("the test's set is a name"),
             lock: None,
+            list: EntryList::default(),
             params: Some(toml::from_str("secret = \"not listed\"").unwrap()),
         };
         let config = Config {

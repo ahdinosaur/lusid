@@ -664,13 +664,18 @@ A machine that holds a [list](../docs/reference/list.md) at `/etc/lusid/list.tom
 - **An apply holds its removals and each epoch to the list again**, as it reads the removals under the sets' lock and as each epoch's probes come back. The check comes ahead of every other stop there, so an epoch that is off the list and not as approved ends as off the list.
 - **What is held**: each change under its own key by its kind, each key a change takes as `Removed` (`ResourceChange::takes`), each handler that would fire, each unknown, and each change at the list's own file or a directory above it.
 - **How it ends**: as failed with the kind `OffTheList`, which holds the check that refused the run, `Whole`, `Removals` or `Epoch`, and one entry for each thing off the list, never cut. The worker exits 5.
+- **What the machine's entry says of the list** reaches the worker as `--listed` and `--kinds`, an `EntryList`. `EntryList::held` gives what a run is held to, from the machine's list and the entry's words, with no IO, and the driver hands the core that one `List`: the core knows of no entry.
+  - `--listed` and no file: the run ends as the run of a list that is no list does, as `Environment` and exit 2, before the plan is read (`ListError::Missing`).
+  - `--kinds` narrow the list to the kinds both hold (`List::narrowed`), and never add one. On a machine with no list the run is held to the kinds alone.
+  - The message of a refusal says which the run was held to (`HeldBy`). The stream's error does not: it is as it was.
+  - Neither is read under `--offline`, kinds that do not read among them.
 
 ## CLI
 
 ```
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
-             [--lock <file>] [--sets <dir>] [--carry-on] [--stage-of <user> --staged <name>] [--offline] [--yes] [--answers]
-             [--select <name>]...
+             [--lock <file>] [--listed] [--kinds '<json>'] [--sets <dir>] [--carry-on] [--stage-of <user> --staged <name>]
+             [--offline] [--yes] [--answers] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] --parse-only
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
@@ -710,6 +715,8 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 - **The name is one word.** One or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. Any other is refused with the name, with exit 2 and no stream.
 
 `--lock <file>` says the machine is locked, and names its lock: the `lock` of the machine's entry in `lusid.toml`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#lock)). An apply, a preview and `--parse-only` each take it. [A locked machine](#a-locked-machine) says what the worker does with it. With none, the machine floats. A read of the records, a cancel and `--hold-staged` are refused it, and so is `--write-lock`.
+
+`--listed` and `--kinds '<json>'` are what the machine's entry in `lusid.toml` says of the machine's [list](../docs/reference/list.md), its `listed` and its `kinds`, which `lusid` hands the worker by every way in ([`lusid.toml`](../docs/reference/lusid-toml.md#listed-and-kinds)). `--listed` refuses a run on a machine that holds no list. `--kinds` is a JSON array of a `key` and a `change` each, as `[{"key":"apt:caddy","change":"added"}]`, and narrows the list. Every run of a plan takes them, and one told `--offline` reads neither. [A listed machine](#a-listed-machine) says what the worker does with them. A read of the records, a cancel and `--hold-staged` are refused them.
 
 `--write-lock`, beside `--preview`, has the run read the machine's lock off the machine and send it, in place of a preview's probes and its change set: see [Writing the lock](#writing-the-lock). It is refused beside `--lock` and beside `--select`.
 

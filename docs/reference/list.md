@@ -1,6 +1,6 @@
 # List file reference
 
-A list is a file on a machine that says which kinds of change the machine takes. A machine that holds one is listed: a run that holds one change off the list is refused whole, before its first operation, and each such change is named. A machine with no list runs as any machine does.
+A list is a file on a machine that says which kinds of change the machine takes. A machine that holds one is listed: a run that holds one change off the list is refused whole, before its first operation, and each such change is named. A machine with no list runs as any machine does, unless its entry in `lusid.toml` says otherwise: see [What the machine's entry says](#what-the-machines-entry-says).
 
 A list stops a mistake: a description that grew a change nobody meant for this machine. It is no defense against whoever starts the run. See [What a list does not hold](#what-a-list-does-not-hold).
 
@@ -26,11 +26,11 @@ change = "added"
 
 The list is `/etc/lusid/list.toml`, on the machine itself. The worker reads that file and no other: no flag of `lusid`, no key of `lusid.toml` and nothing the sender says names another file. One thing keeps it unread, a build: see below.
 
-- **No file there**: the machine is not listed.
+- **No file there**: the machine is not listed. Where the machine's entry says it is listed, the run is refused: see [What the machine's entry says](#what-the-machines-entry-says).
 - **A file there that cannot be read, or is no list**: every run is refused before any probe, as failed with the kind `environment` and exit `2`, a run that only parses the plan among them. It is never read as no list.
 - **A build reads none.** A run [into a root](./cli.md#--root-dir) applies the whole description, whatever list the root holds. So a description writes the list into an image with a `file` item, as it writes any file.
 
-A booted machine with no list becomes listed by the first apply that writes the file. From then on no run of lusid's changes the list: see [What no list allows](#what-no-list-allows). A new image changes it, or a hand.
+A booted machine with no list becomes listed by the first apply that writes the file, of an entry with no `listed` and no `kinds`. From then on no run of lusid's changes the list: see [What no list allows](#what-no-list-allows). A new image changes it, or a hand.
 
 ## Keys
 
@@ -72,6 +72,17 @@ A change's kind is its key and how it changes: `added` where the change makes wh
 - **A removal is held as a change is.** A thing lusid made that the description stopped naming is removed only where the list holds its key as `removed`.
 - `--yes` is held to the list as any run is. The list is a ceiling: it lets through nothing that an approval does not.
 
+## What the machine's entry says
+
+The machine's entry in `lusid.toml` may say two things of the list: [`listed` and `kinds`](./lusid-toml.md#listed-and-kinds). Neither widens the list, names another file or keeps the list unread.
+
+- **`listed = true`: the machine is listed.** A run of the entry that finds no file at `/etc/lusid/list.toml` is refused before anything of the plan is read, as failed with the kind `environment` and exit `2`, and the message names the file and the key. So a box whose list has gone missing takes no change.
+- **`kinds`: the kinds the entry takes.** They are written as the list's kinds are, a `key` and a `change` each. A run is held to the kinds that both the machine's list and the entry's `kinds` hold, by every check under [What a run is held to](#what-a-run-is-held-to). A kind the entry names and the machine's list does not is not allowed.
+- **On a machine with no list**, a run of an entry with `kinds` and no `listed = true` is held to the `kinds` alone, as to a list.
+- **The refusal says what the run was held to**: the machine's list, the list as the entry's `kinds` narrow it, or the entry's `kinds` on a machine with no list. It does not say which of the two left a change out.
+- **An entry that says neither** leaves the run held to the machine's list alone.
+- **A build reads neither**, as it reads no list.
+
 ## What no list allows
 
 Each of these refuses the run, whatever the list holds:
@@ -85,7 +96,7 @@ So a description with a `command` item, a handler that fires or an item that wai
 
 ## The refusal
 
-A refused run ends as failed with the kind `off-the-list`, and lusid exits `5`. The message names each thing off the list, never cut. A fresh preview mends nothing: change the description, or the machine's list.
+A refused run ends as failed with the kind `off-the-list`, and lusid exits `5`. The message names each thing off the list, never cut. A fresh preview mends nothing: change the description, the machine's list, or the entry's `kinds` where they are what the run was held to.
 
 Under [`--json`](./cli.md#--json) the final event's error has the kind `OffTheList`. Its `check` says which check refused the run: `Whole`, the whole change set's, with nothing removed and no operation run, `Removals`, the removals' as an apply read them again, with nothing removed, or `Epoch`, with the epoch under `resource_epoch`, counted from `0`. Its `off` holds one entry for each thing:
 
@@ -104,7 +115,8 @@ A probe that failed ends the run as it does on any machine, ahead of a change of
 ## What a list does not hold
 
 - **It is no defense against the sender.** The worker that reads the list is one the sender stages. A sender who stages another worker gets past it. The list holds a run of lusid's own worker to what the machine takes.
-- **Deleting the file unlists the machine**, with no word from lusid.
+- **Deleting the file unlists the machine**, with no word from lusid, unless the run's entry says [`listed = true`](#what-the-machines-entry-says). That word is the sender's: a run of an entry without it takes every change.
+- **The entry's `listed` and `kinds` are the sender's words**, as the worker is the sender's. They stop a mistake, and whoever takes them out of `lusid.toml` is held to the machine's list alone.
 - **Nothing holds the file to an owner or a mode.**
 - **A path is compared as written.** A change that reaches the list's file through a link, or by a path with `..` in it, is not seen as one at the list.
 - **`lusid check` reads no list.** A list that is no list is found by the machine's first run, which is refused.
@@ -112,5 +124,6 @@ A probe that failed ends the run as it does on any machine, ahead of a change of
 
 ## See also
 
+- [A listed machine](../guides/listed-machine.md) - writing a list into an image, and what to do when a run is refused.
 - [Resources](./resources.md#keys) - how a key is written, and each type's aspects.
 - [CLI](./cli.md#exit-codes) - the exit codes.

@@ -55,6 +55,8 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `plan` | string (path) | yes | Path to the `.lusid` plan file, relative to `lusid.toml`. The file lies in the project, the directory that holds `lusid.toml`: see [below](#where-a-plan-file-lies). |
 | `set` | string | yes | The name of the managed set the machine's runs keep on it. See [`set`](#set) below. |
 | `lock` | string (path) | optional | Path to the machine's lock file, relative to `lusid.toml`. With one, the machine is locked. See [`lock`](#lock) below. |
+| `listed` | bool | optional | `true` says the machine is listed: a run that finds no list on the machine is refused. See [`listed` and `kinds`](#listed-and-kinds) below. |
+| `kinds` | array of tables | optional | The kinds of change the entry takes, which narrow the machine's list. See [`listed` and `kinds`](#listed-and-kinds) below. |
 | `params` | table | optional | Params forwarded to the plan's `setup` function. Schema validated against the plan's `params:`. |
 | `remote` | table | optional | SSH connection details. With one, the machine is reached over SSH: see [How a machine is reached](#how-a-machine-is-reached) and [`remote`](#remote). |
 | `vm` | table | optional | QEMU options for the machine's dev VM, which `--dev` uses. See [`vm`](#vm). |
@@ -113,6 +115,30 @@ The machine's [lock file](./lock.md). An entry that names one is a locked machin
 - **Two entries may name one lock.** The lock an image was built from then serves every entry of a box made from that image, as one `set` does.
 - **A lock that is not there refuses the run**, by the file's name, before any worker is started: a preview and an apply, by every way in. So does a file that is no lock. `lusid runs` and `lusid check` read no lock.
 - Every way in hands the file to the worker, as [`lusid-apply --lock`](../../lusid-apply/README.md#cli). A way that stages the plan stages the lock at its own place in the project.
+
+### `listed` and `kinds`
+
+```toml
+listed = true
+kinds = [
+  { key = "file:/etc/caddy/Caddyfile", change = "modified" },
+  { key = "apt:caddy", change = "added" },
+]
+```
+
+What the entry says of the machine's [list](./list.md), the file on the machine that says which kinds of change it takes. Each key is optional, and each stands alone. Neither widens the machine's list, names another file or keeps the list unread.
+
+- **`listed = true` says the machine is listed.** A run that finds no list on the machine is refused by name, before anything of the plan is read: a preview, an apply and a run that only parses. So a box whose list has gone missing takes no change. `listed = false` is as an entry with no `listed`: it turns no list off.
+- **`kinds` are the kinds of change the entry takes.** A run is held to the kinds that both the machine's list and `kinds` hold. A kind that `kinds` names and the machine's list does not is still refused.
+  - Each kind is a `key` and a `change`, as a [`[[kind]]`](./list.md#kind) of a list is, and is held to the same rules as the file loads: a key written out whole, of a resource type of lusid's, with no `*` or `?` in its name, and a `change` of `added`, `removed` or `modified`. A `lusid.toml` with any other kind does not load, and the error shows the entry's `kinds`.
+  - `kinds = []` takes no change.
+  - What [no list allows](./list.md#what-no-list-allows) is refused under `kinds` too.
+- **On a machine with no list, a run of an entry with `kinds` is held to `kinds` alone.** With `listed = true` beside them the run is refused, since the list is gone.
+- **An entry with neither** leaves a run as the machine has it: held to the machine's list where it holds one, and to nothing where it holds none.
+- **A build reads neither.** A run [into a root](./cli.md#--root-dir) applies the whole description, as it reads no list.
+- Every way in hands both to the worker, as [`lusid-apply --listed` and `--kinds`](../../lusid-apply/README.md#cli). `lusid check` reads neither, and `lusid runs` hands neither on.
+- **A misspelled key is not refused.** An entry takes a key it does not know with no word, so `kind = [...]` or `lisetd = true` loads, and the run is held to the machine's list alone. Read the two keys again after you write them.
+- **Both are the sender's words.** They stop a mistake, as the list does. Whoever takes them out of the entry is held to the machine's list alone. The [guide](../guides/listed-machine.md) has when to write each.
 
 ### `os`
 
@@ -213,4 +239,5 @@ Use [`@resource/secret`](../guides/secrets.md) for sensitive values.
 ## See also
 
 - [Apply modes guide](../guides/apply-modes.md) - when `remote`, `vm`, and `params` matter.
+- [A listed machine](../guides/listed-machine.md) - when `listed` and `kinds` matter.
 - [`lusid` crate README](../../lusid/README.md) - the CLI's view of the config.

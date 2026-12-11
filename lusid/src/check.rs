@@ -54,6 +54,8 @@ pub(crate) fn check_options(
         set: _,
         // A check reads the plan for no machine, and holds it to no lock.
         lock: _,
+        // Nor to a list: a check reaches no machine.
+        list: _,
         params,
     } = entry;
     Ok(CheckOptions {

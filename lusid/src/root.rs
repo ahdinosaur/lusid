@@ -1051,6 +1051,7 @@ where
         machine,
         set,
         lock,
+        list,
         params,
     } = entry;
     let worker = embedded::embedded_lusid_apply(machine.arch)?;
@@ -1063,6 +1064,7 @@ where
         system: check::declared_system(&machine),
         set,
         lock: crate::reach::held_lock(config.root(), lock, &mode)?,
+        list,
         params: params.as_ref(),
         mode,
     };
@@ -1304,6 +1306,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
             system: check::declared_system(&entry),
             set: "web".parse().expect("the test's set is a name"),
             lock: None,
+            list: lusid_apply::EntryList::default(),
             params: None,
             mode,
         }
@@ -1400,6 +1403,46 @@ os = { type = "linux", linux = "debian", debian = 13 }
             start.contains(" --lock /run/lusid/project/locks/web.lock "),
             "{start}"
         );
+    }
+
+    /// The way into a root hands its worker what the entry says of the
+    /// machine's list, as every way in does, beside the word that it is
+    /// offline: such a worker reads neither, which a test over the
+    /// worker's binary holds.
+    #[tokio::test]
+    async fn the_way_into_a_root_hands_its_worker_what_the_entry_says_of_the_list_and_that_it_is_offline()
+     {
+        let session = StandIn::new(
+            &crate::test_stream::clean_stream(),
+            WorkerEnd::Status(Default::default()),
+        );
+        let steps = session.steps();
+        let approval = Approval::Yes {
+            selection: Vec::new(),
+            answers: false,
+        };
+        let kinds = r#"[{"key":"apt:caddy","change":"added"}]"#;
+        let way = RootWay {
+            session,
+            job: Job {
+                list: lusid_apply::EntryList::told(true, Some(kinds)).expect("the kinds read"),
+                ..job(Mode::Apply { approval })
+            },
+            worker: b"worker",
+        };
+        let renderer = Renderer::<tokio::io::Stdout>::Plain;
+        run_worker(way, "apply web --root /mnt/root", renderer, None)
+            .await
+            .expect("the stand-in run succeeded");
+        let steps = steps.taken();
+
+        let start = steps
+            .iter()
+            .find(|step| step.starts_with("start "))
+            .expect("the worker was started");
+        let said = format!(" --listed --kinds {} ", shell_words::quote(kinds));
+        assert!(start.contains(&said), "{start}");
+        assert!(start.ends_with(" --offline"), "{start}");
     }
 
     #[tokio::test]

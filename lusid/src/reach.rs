@@ -25,7 +25,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 
-use lusid_apply::{Lock, Project, Read, SetName};
+use lusid_apply::{EntryList, Lock, Project, Read, SetName};
 use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
@@ -419,6 +419,13 @@ pub(crate) struct Job<'a> {
     /// floats.
     pub lock: Option<PathBuf>,
 
+    /// What the machine's entry says of the machine's list: that the
+    /// machine is listed, and the kinds the entry takes. Every way in
+    /// hands the worker both, as `--listed` and `--kinds`, the way into
+    /// a root among them, whose worker is told it is offline and reads
+    /// neither.
+    pub list: EntryList,
+
     /// The machine's `params` in `lusid.toml`, handed to the worker as
     /// JSON.
     pub params: Option<&'a toml::Value>,
@@ -538,7 +545,8 @@ impl Job<'_> {
     /// declared facts, as `--system`: it reads none off its machine. And
     /// it is told the name of the set the entry names, as `--set`. The
     /// worker of a locked machine is told its lock file under `project`,
-    /// as `--lock`.
+    /// as `--lock`. And it is told what the entry says of the machine's
+    /// list, as `--listed` and `--kinds`, where the entry says either.
     ///
     /// Each name of the run's selection is handed on as `--select <name>`.
     ///
@@ -617,6 +625,7 @@ impl Job<'_> {
                     .into_owned(),
             );
         }
+        args.extend(self.list.args());
         args.extend(secrets);
         if let Some(place) = &self.secrets_place {
             args.push("--project-secrets-dir".to_owned());

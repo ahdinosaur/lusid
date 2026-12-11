@@ -1894,6 +1894,7 @@ where
         machine,
         set,
         lock,
+        list,
         params,
     } = config.get_machine(&machine_id)?;
     let job = Job {
@@ -1907,6 +1908,7 @@ where
         system: check::declared_system(&machine),
         set,
         lock: reach::held_lock(config.root(), lock, &mode)?,
+        list,
         params: params.as_ref(),
         mode,
     };
@@ -2697,6 +2699,7 @@ where
         machine,
         set,
         lock,
+        list,
         params,
     } = entry;
     let remote = machine
@@ -2719,6 +2722,7 @@ where
         system: check::declared_system(&machine),
         set,
         lock: reach::held_lock(config.root(), lock, &mode)?,
+        list,
         params: params.as_ref(),
         mode,
     };
@@ -3600,6 +3604,7 @@ where
         machine,
         set,
         lock,
+        list,
         params,
     } = entry;
     let DevVm {
@@ -3619,6 +3624,7 @@ where
         system: check::declared_system(&machine),
         set,
         lock: reach::held_lock(config.root(), lock, &mode)?,
+        list,
         params: params.as_ref(),
         mode,
     };
@@ -3914,6 +3920,7 @@ async fn ssh_dev(
         machine,
         set: _,
         lock: _,
+        list: _,
         params: _,
     } = config.get_machine(&machine_id)?;
 
@@ -4324,6 +4331,7 @@ mod tests {
             system: check::declared_system(&web_entry(None).machine),
             set: web_entry(None).set,
             lock: None,
+            list: lusid_apply::EntryList::default(),
             params: None,
             mode: Mode::Apply {
                 approval: Approval::Yes {
@@ -5544,6 +5552,7 @@ remote = { host = "web-a.invalid" }
             plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
             set: "web".parse().expect("the test's set is a name"),
             lock: None,
+            list: lusid_apply::EntryList::default(),
             params,
         }
     }
@@ -6676,6 +6685,113 @@ setup: (params, system) =>
             .unwrap()
             .shell_line();
         assert!(!read.contains("--set"), "{read}");
+    }
+
+    /// The worker of each way in is handed what its machine's entry says
+    /// of the machine's list, by its line: that the machine is listed,
+    /// and the kinds the entry takes. The way into a root is held to the
+    /// same in its own module. An entry that says neither hands its
+    /// worker neither word, and neither does a read of the records.
+    #[tokio::test]
+    async fn the_worker_of_each_way_in_is_handed_what_the_entry_says_of_the_list_by_its_line() {
+        let project = scratch_project(&[("plans/web.lusid", TOOLS_PLAN)]);
+        let project = project.path();
+        let kinds = r#"[{"key":"file:/etc/caddy/Caddyfile","change":"modified"}]"#;
+        let mut entry = web_entry(None);
+        entry.list = lusid_apply::EntryList::told(true, Some(kinds)).expect("the kinds read");
+        let job = |mode| Job {
+            root: project,
+            list: entry.list.clone(),
+            mode,
+            ..job()
+        };
+        // What `line` says of the list: `--listed` once, and the word
+        // after `--kinds`, which holds it once.
+        let said = |line: &str| {
+            let words = shell_words::split(line).expect("the line splits into words");
+            let listed = words.iter().filter(|word| *word == "--listed").count();
+            let at: Vec<usize> = (0..words.len())
+                .filter(|&at| words[at] == "--kinds")
+                .collect();
+            assert_eq!((listed, at.len()), (1, 1), "both are in {line:?} once");
+            words[at[0] + 1].clone()
+        };
+        let started = |steps: Vec<String>| {
+            let mut started = steps.into_iter().filter(|step| step.starts_with("start "));
+            started.next().expect("the way started its worker")
+        };
+
+        // The local way, for a run of each mode.
+        let approve = |approval| Mode::Apply { approval };
+        let modes = [
+            approve(Approval::Asked {
+                selection: Vec::new(),
+            }),
+            approve(Approval::Yes {
+                selection: Vec::new(),
+                answers: false,
+            }),
+            Mode::Preview {
+                selection: Vec::new(),
+                answers: false,
+            },
+            Mode::WriteLock { answers: false },
+            Mode::Parse,
+        ];
+        for mode in modes {
+            let line = job(mode)
+                .command(
+                    "lusid-apply",
+                    &project.to_string_lossy(),
+                    Vec::new(),
+                    None,
+                    None,
+                )
+                .unwrap()
+                .shell_line();
+            assert_eq!(said(&line), kinds, "the local way: {line}");
+        }
+
+        // The dev way builds its job from the entry in the config.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        parse_in_the_dev_vm(config_of(project, entry.clone()), session)
+            .await
+            .expect("the run in the dev VM went on");
+        let dev = started(steps.taken());
+        assert_eq!(said(&dev), kinds, "the dev way: {dev}");
+
+        // The remote way.
+        let session = clean_session(Some(0));
+        let steps = session.steps();
+        let remote = remote_as("root");
+        run_within_budget(
+            remote_way(session, job(Mode::Parse), &remote, Vec::new()),
+            "parse web",
+        )
+        .await
+        .expect("the run over SSH went on");
+        let remote = started(steps.taken());
+        assert_eq!(said(&remote), kinds, "the remote way: {remote}");
+
+        // An entry that says neither hands its worker neither word, and
+        // a read of the records is told nothing of a list.
+        let neither = Job {
+            list: lusid_apply::EntryList::default(),
+            ..job(Mode::Parse)
+        };
+        let line = neither
+            .command("lusid-apply", "/project", Vec::new(), None, None)
+            .unwrap()
+            .shell_line();
+        assert!(!line.contains("--listed"), "{line}");
+        assert!(!line.contains("--kinds"), "{line}");
+        let read = job(Mode::Runs(Read::List))
+            .command("lusid-apply", "", Vec::new(), None, None)
+            .unwrap()
+            .shell_line();
+        assert!(!read.contains("--listed"), "{read}");
+        assert!(!read.contains("--kinds"), "{read}");
     }
 
     /// A lock that holds one package, as a test's project holds it.

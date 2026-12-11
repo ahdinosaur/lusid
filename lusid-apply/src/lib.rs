@@ -89,7 +89,9 @@ pub use crate::approval::OtherPlan;
 use crate::askpass::{Authenticating, HeldPassword, Step, no_core_dump};
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 pub use crate::gone::{Gone, reader_gone};
-pub use crate::list::{LIST_PATH, LIST_VERSION, List, ListError, NotAList};
+pub use crate::list::{
+    EntryList, HeldBy, LIST_PATH, LIST_VERSION, List, ListError, NotAList, NotKinds,
+};
 pub use crate::lock::{LOCK_VERSION, Lock, LockError, LockedPackage, LockedSource, NotALock};
 use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
@@ -210,6 +212,15 @@ pub struct ApplyOptions {
     /// The machine's lock file, which every way in hands the worker of a
     /// locked machine as `--lock`. `None` for a machine that floats.
     pub lock: Option<PathBuf>,
+    /// Whether the machine's entry says the machine is listed, which
+    /// every way in hands the worker as `--listed`: a run that finds no
+    /// list on its machine is then refused by name. Not read offline, as
+    /// the list is not.
+    pub listed: bool,
+    /// The kinds the machine's entry takes, as the worker was handed
+    /// them: the word after `--kinds`, read where the machine's list is
+    /// ([`EntryList::told`]) and not offline. They narrow the list.
+    pub kinds: Option<String>,
     /// Whether the run is the worker's own: stdout takes its stream only
     /// as far as the line that names the run, [`AppUpdate::RunStarted`],
     /// and the record alone holds every line after it. A stdout that fails
@@ -535,18 +546,21 @@ pub enum ApplyError {
     Lock(#[from] LockError),
 
     /// The machine's list is there and cannot be used: it cannot be
-    /// read, or is no list. Raised before anything of the plan is read,
-    /// so before any probe, for every run on a machine that is booted.
-    /// It is never read as no list.
+    /// read, or is no list. Or the machine's entry says the machine is
+    /// listed and no list is there, or the kinds the entry takes do not
+    /// read. Raised before anything of the plan is read, so before any
+    /// probe, for every run on a machine that is booted. A file that is
+    /// there is never read as no list.
     #[error("{0}")]
     List(#[from] ListError),
 
-    /// The machine holds a list of the kinds of change it takes, and the
-    /// run holds what the list does not allow: `off`, never empty.
-    /// `check` is the check that refused it, and so what the run had
-    /// done by then.
-    #[error("{}", format_off_the_list(*check, *total, off))]
+    /// The run is held to a list of kinds of change, the machine's, its
+    /// entry's or both (`held`), and holds what that does not allow:
+    /// `off`, never empty. `check` is the check that refused it, and so
+    /// what the run had done by then.
+    #[error("{}", format_off_the_list(*held, *check, *total, off))]
     OffTheList {
+        held: HeldBy,
         check: ListCheck,
         total: usize,
         off: Vec<OffTheList>,
@@ -1509,7 +1523,7 @@ fn error_ending(
 /// The message of a run its machine's list refused: which check refused
 /// it and what the run had done by then, each thing off the list, never
 /// cut, and the mend.
-fn format_off_the_list(check: ListCheck, total: usize, off: &[OffTheList]) -> String {
+fn format_off_the_list(held: HeldBy, check: ListCheck, total: usize, off: &[OffTheList]) -> String {
     let named: Vec<String> = off.iter().map(|off| format!("\n  - {off}")).collect();
     let (found, done) = match check {
         ListCheck::Whole {} => (
@@ -1531,11 +1545,35 @@ fn format_off_the_list(check: ListCheck, total: usize, off: &[OffTheList]) -> St
             ),
         ),
     };
+    // What holds the run, what does not allow the things, and what is
+    // changed beside the description.
+    let (holds, by, mend) = match held {
+        HeldBy::Machine => (
+            format!("this machine holds a list of the kinds of change it takes, {LIST_PATH}"),
+            "the list does not allow",
+            "or the machine's list, which no run of lusid's changes",
+        ),
+        HeldBy::Both => (
+            format!(
+                "this machine holds a list of the kinds of change it takes, {LIST_PATH}, which \
+                 the `kinds` of its entry in `lusid.toml` narrow"
+            ),
+            "the list and the entry's `kinds` do not both allow",
+            "or the entry's `kinds`, which only narrow the machine's list, or the machine's \
+             list, which no run of lusid's changes",
+        ),
+        HeldBy::Entry => (
+            format!(
+                "this machine's entry in `lusid.toml` holds its runs to the `kinds` it takes, \
+                 and the machine holds no list at {LIST_PATH}"
+            ),
+            "the entry's `kinds` do not allow",
+            "or the entry's `kinds`",
+        ),
+    };
     format!(
-        "this machine holds a list of the kinds of change it takes, {LIST_PATH}, and {found} {} \
-         thing(s) the list does not allow:{}\n{done}. A fresh preview mends nothing: change the \
-         description so that it holds none of these, or the machine's list, which no run of \
-         lusid's changes.",
+        "{holds}, and {found} {} thing(s) {by}:{}\n{done}. A fresh preview mends nothing: \
+         change the description so that it holds none of these, {mend}.",
         off.len(),
         named.concat(),
     )
@@ -1819,6 +1857,8 @@ async fn run(
         set,
         sets,
         lock,
+        listed,
+        kinds,
         carry_on: _,
         answers,
         hold: _,
@@ -1868,14 +1908,24 @@ async fn run(
     // file that is there and is no list ends the run here, before
     // anything of the plan is read, a run that only parses among them.
     // A build into a root reads none: it applies the whole description.
-    let list = match offline {
+    //
+    // What the machine's entry says of the list is read here too, and
+    // only here: the entry's kinds narrow the list, and an entry that
+    // says the machine is listed refuses a machine with no file. A
+    // build reads neither, as it reads no list.
+    let held = match offline {
         true => None,
-        false => List::of_the_machine()?,
+        false => EntryList::told(listed, kinds.as_deref())?.held(List::of_the_machine()?)?,
+    };
+    let (list, held_by) = match held {
+        Some((list, held_by)) => (Some(list), held_by),
+        None => (None, HeldBy::Machine),
     };
     if let Some(list) = &list {
         info!(
             kinds = list.len(),
-            "this machine is listed: the run is held to {LIST_PATH}"
+            by = ?held_by,
+            "the run is held to a list of kinds: {LIST_PATH}, the `kinds` of the machine's entry, or both"
         );
     }
 
@@ -2444,9 +2494,10 @@ async fn run(
             info!(
                 ?check,
                 off = off.len(),
-                "refused: the run holds what the machine's list does not allow"
+                "refused: the run holds what its list of kinds does not allow"
             );
             Err(ApplyError::OffTheList {
+                held: held_by,
                 check,
                 total: epochs_count,
                 off,
@@ -5276,17 +5327,38 @@ setup: (params, system) => []
                 key: key("command:seed"),
             },
         ];
-        let whole = format_off_the_list(ListCheck::Whole {}, 3, &off);
+        let whole = format_off_the_list(HeldBy::Machine, ListCheck::Whole {}, 3, &off);
+        assert!(whole.contains("the list does not allow"), "{whole}");
+        assert!(whole.contains("or the machine's list"), "{whole}");
+        // What holds the run is named: the list the entry narrows, and
+        // the entry's kinds on a machine with no list.
+        let both = format_off_the_list(HeldBy::Both, ListCheck::Whole {}, 3, &off);
+        assert!(
+            both.contains("which the `kinds` of its entry in `lusid.toml` narrow"),
+            "{both}"
+        );
+        assert!(both.contains("do not both allow"), "{both}");
+        let entry = format_off_the_list(HeldBy::Entry, ListCheck::Whole {}, 3, &off);
+        assert!(entry.contains("the machine holds no list at"), "{entry}");
+        assert!(
+            entry.contains("the entry's `kinds` do not allow"),
+            "{entry}"
+        );
         assert!(whole.contains("the run holds 2 thing(s)"), "{whole}");
         assert!(whole.contains("\n  - file:/a would be added"), "{whole}");
         assert!(whole.contains("\n  - command:seed is a command"), "{whole}");
         assert!(whole.contains("nothing was removed and no operation was run"));
 
-        let removals = format_off_the_list(ListCheck::Removals {}, 3, &off);
+        let removals = format_off_the_list(HeldBy::Machine, ListCheck::Removals {}, 3, &off);
         assert!(removals.contains("the run's removals, as it read them again, hold 2"));
         assert!(removals.contains("nothing was removed and no operation was run"));
 
-        let epoch = format_off_the_list(ListCheck::Epoch { resource_epoch: 2 }, 3, &off);
+        let epoch = format_off_the_list(
+            HeldBy::Machine,
+            ListCheck::Epoch { resource_epoch: 2 },
+            3,
+            &off,
+        );
         assert!(epoch.contains("resource epoch 3 of 3, as the run found it, holds 2"));
         assert!(
             epoch.contains("No operation of that epoch was run"),

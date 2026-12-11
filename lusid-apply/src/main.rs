@@ -133,13 +133,15 @@ use lusid_system::System;
 /// a read of the records takes none of. `stage_of` is not here, since what
 /// holds a run's directory takes it and none of these: it names what it
 /// conflicts with itself.
-const OF_A_RUN: [&str; 21] = [
+const OF_A_RUN: [&str; 23] = [
     "root_path",
     "plan_path",
     "system",
     "set",
     "sets",
     "lock",
+    "listed",
+    "kinds",
     "offline",
     "params_json",
     "identity_path",
@@ -217,6 +219,26 @@ struct Cli {
     /// `--hold-staged` take none.
     #[arg(long = "lock", value_name = "FILE")]
     lock: Option<PathBuf>,
+
+    /// The machine's entry in `lusid.toml` says the machine is listed,
+    /// as `listed = true`: a run that finds no list on the machine, at
+    /// `/etc/lusid/list.toml`, is refused by name before anything of
+    /// the plan is read. It keeps no list unread and names no other
+    /// file. Not read under `--offline`, as the list is not. A read of
+    /// the records, a cancel and `--hold-staged` take none.
+    #[arg(long = "listed")]
+    listed: bool,
+
+    /// The kinds of change the machine's entry in `lusid.toml` takes,
+    /// its `kinds`, as a JSON array of a `key` and a `change` each. They
+    /// narrow the machine's list: the run is held to the kinds both
+    /// hold, and a kind given here that the machine's list does not
+    /// hold is not allowed. On a machine with no list the run is held
+    /// to these. Kinds that do not read refuse the run. Not read under
+    /// `--offline`, as the list is not. A read of the records, a cancel
+    /// and `--hold-staged` take none.
+    #[arg(long = "kinds", value_name = "JSON")]
+    kinds: Option<String>,
 
     /// This machine is not booted: the worker was started inside a root,
     /// a directory that holds a root file system, as root. The worker is
@@ -851,6 +873,8 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
         set,
         sets: cli.sets,
         lock: cli.lock,
+        listed: cli.listed,
+        kinds: cli.kinds,
         mode: if cli.parse_only {
             Mode::ParseOnly
         } else if cli.write_lock {
