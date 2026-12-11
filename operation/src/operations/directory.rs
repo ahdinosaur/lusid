@@ -427,10 +427,9 @@ async fn apply_create_symlink_sudo(
         .unwrap_or_default()
         .as_nanos();
     let stage = format!("{}.{}.tmp", path.as_path().display(), nanos);
-    let script = "ln -s -- \"$0\" \"$1\" && mv -Tf \"$1\" \"$2\"";
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(script)
+        .arg(fs::tools::link_over_script())
         .arg(&source)
         .arg(&stage)
         .arg(path.as_path());
@@ -450,7 +449,7 @@ async fn apply_copy_tree_sudo(
 > {
     check_path_under_sudo(&path)?;
     let mut cmd = Command::new("cp");
-    cmd.arg("--recursive")
+    cmd.args(fs::tools::copy_tree_flags())
         .arg("--")
         .arg(&source)
         .arg(path.as_path());

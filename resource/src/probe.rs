@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use lusid_cmd::{Command, CommandError};
 use lusid_fs::{self as fs, FsError, SymlinkTarget};
+use lusid_system::OsKind;
 use nix::unistd::{Group, User};
 use thiserror::Error;
 
@@ -62,6 +63,12 @@ pub enum ProbeError {
         #[source]
         source: nix::Error,
     },
+
+    /// A probe that follows links read a link whose target is not there.
+    /// A caller that wants the link itself reads it with [`probe_symlink`]
+    /// first; the operator removes the link or gives it a target.
+    #[error("'{path}' is a link that leads nowhere")]
+    LeadsNowhere { path: PathBuf },
 
     /// A directory holds an entry whose name is not UTF-8. Plans name
     /// entries as strings, so such a name can be neither kept nor named
@@ -145,36 +152,30 @@ pub async fn read_file_start(path: &Path, most: u64, sudo: bool) -> Result<Vec<u
     Ok(cmd.sudo().run().await?)
 }
 
-/// Stat `path` and return its raw `st_mode`.
+/// Stat `path` and return its raw `st_mode`: file-type bits and perms.
 ///
-/// Sudo path uses `sudo -A stat -L -c %f -- <path>`. `%f` is the raw
-/// mode (file-type bits + perms) in hex; `-L` follows symlinks to match
-/// [`fs::get_mode`] (which uses `stat(2)`, not `lstat(2)`). Callers
-/// typically mask with `& 0o7777` to compare against a declared mode.
+/// Sudo path runs the `stat` [`stat_command`] builds for the system. It
+/// follows symlinks to match [`fs::get_mode`] (which uses `stat(2)`, not
+/// `lstat(2)`). Callers typically mask with `& 0o7777` to compare against
+/// a declared mode.
 pub async fn get_mode(path: &Path, sudo: bool) -> Result<u32, ProbeError> {
     if !sudo {
         return Ok(fs::get_mode(path).await?);
     }
-    let mut cmd = Command::new("stat");
-    cmd.arg("-L").arg("-c").arg("%f").arg("--").arg(path);
-    let out = cmd.sudo().run().await?;
-    parse_hex_mode(path, &out)
+    stat_under_sudo(StatField::Mode, path).await
 }
 
 /// Look up the owning user of `path`, following symlinks.
 ///
-/// Sudo path uses `sudo -A stat -L -c %u -- <path>` to get the numeric
-/// uid, then resolves it with [`User::from_uid`] - matching
-/// [`fs::get_owner_user`]'s shape. Returns `Ok(None)` when the uid has
-/// no matching entry in the passwd database (orphaned ownership).
+/// Sudo path reads the numeric uid from `stat`, then resolves it with
+/// [`User::from_uid`] - matching [`fs::get_owner_user`]'s shape. Returns
+/// `Ok(None)` when the uid has no matching entry in the passwd database
+/// (orphaned ownership).
 pub async fn get_owner_user(path: &Path, sudo: bool) -> Result<Option<User>, ProbeError> {
     if !sudo {
         return Ok(fs::get_owner_user(path).await?);
     }
-    let mut cmd = Command::new("stat");
-    cmd.arg("-L").arg("-c").arg("%u").arg("--").arg(path);
-    let out = cmd.sudo().run().await?;
-    let uid = parse_id(path, &out, "uid")?;
+    let uid = stat_under_sudo(StatField::Uid, path).await?;
     User::from_uid(uid.into()).map_err(|source| ProbeError::ResolveUid { uid, source })
 }
 
@@ -183,11 +184,118 @@ pub async fn get_owner_group(path: &Path, sudo: bool) -> Result<Option<Group>, P
     if !sudo {
         return Ok(fs::get_owner_group(path).await?);
     }
-    let mut cmd = Command::new("stat");
-    cmd.arg("-L").arg("-c").arg("%g").arg("--").arg(path);
-    let out = cmd.sudo().run().await?;
-    let gid = parse_id(path, &out, "gid")?;
+    let gid = stat_under_sudo(StatField::Gid, path).await?;
     Group::from_gid(gid.into()).map_err(|source| ProbeError::ResolveGid { gid, source })
+}
+
+/// One thing `stat` reads of a path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatField {
+    /// The raw `st_mode`.
+    Mode,
+    /// The owner's numeric id.
+    Uid,
+    /// The group's numeric id.
+    Gid,
+}
+
+/// `field` of `path` as `sudo -A stat` reads it on the system this build
+/// is for, with any link followed.
+async fn stat_under_sudo(field: StatField, path: &Path) -> Result<u32, ProbeError> {
+    let os = OsKind::BUILT_FOR;
+    let out = stat_command(os, field, path).sudo().run().await?;
+    parse_stat(os, field, path, &out)
+}
+
+/// What a Mac's `stat` prints of a path: the raw `st_mode` in hex, then
+/// the numeric uid and gid. stat(1) there: `-f` takes the format, `p` is
+/// `st_mode` and `X` prints it in hex, `u` and `g` are the two ids.
+const MACOS_STAT_FORMAT: &str = "%Xp %u %g";
+
+/// The `stat` that reads `field` of `path`, before it is wrapped in
+/// `sudo -A`. `-L` follows a link on both systems.
+///
+/// Linux: GNU's `-c` takes one format for the one field.
+///
+/// macOS: stat(1) there has no `-c`. Its `-L` reads a link that leads
+/// nowhere as the link itself, where GNU's fails, so every reading
+/// there carries the mode, by which [`parse_macos_stat`] refuses such a
+/// link.
+fn stat_command(os: OsKind, field: StatField, path: &Path) -> Command {
+    let mut cmd = Command::new("stat");
+    cmd.arg("-L");
+    match os {
+        OsKind::Linux => cmd.arg("-c").arg(match field {
+            StatField::Mode => "%f",
+            StatField::Uid => "%u",
+            StatField::Gid => "%g",
+        }),
+        OsKind::Macos => cmd.arg("-f").arg(MACOS_STAT_FORMAT),
+    };
+    cmd.arg("--").arg(path);
+    cmd
+}
+
+/// `field` out of what [`stat_command`] printed for `os`.
+fn parse_stat(os: OsKind, field: StatField, path: &Path, out: &[u8]) -> Result<u32, ProbeError> {
+    match os {
+        OsKind::Linux => match field {
+            StatField::Mode => parse_hex_mode(path, out),
+            StatField::Uid => parse_id(path, out, "uid"),
+            StatField::Gid => parse_id(path, out, "gid"),
+        },
+        OsKind::Macos => {
+            let reading = parse_macos_stat(path, out)?;
+            Ok(match field {
+                StatField::Mode => reading.mode,
+                StatField::Uid => reading.uid,
+                StatField::Gid => reading.gid,
+            })
+        }
+    }
+}
+
+/// A Mac's `stat` reading of a path, under [`MACOS_STAT_FORMAT`].
+#[derive(Debug, PartialEq, Eq)]
+struct MacosStat {
+    mode: u32,
+    uid: u32,
+    gid: u32,
+}
+
+/// Read what a Mac's `stat -L` printed under [`MACOS_STAT_FORMAT`]. A
+/// reading whose kind is a link is of a link that leads nowhere, which
+/// `-L` there reads as itself: it is refused as
+/// [`ProbeError::LeadsNowhere`], since a reading that follows links has
+/// nothing to read there.
+fn parse_macos_stat(path: &Path, out: &[u8]) -> Result<MacosStat, ProbeError> {
+    const TYPE: u32 = 0o170000;
+    const LINK: u32 = 0o120000;
+    let unexpected = || ProbeError::UnexpectedOutput {
+        path: path.to_path_buf(),
+        detail: format!(
+            "expected a mode, a uid and a gid from stat, got {:?}",
+            String::from_utf8_lossy(out)
+        ),
+    };
+    let text = std::str::from_utf8(out).map_err(|_| unexpected())?;
+    let mut fields = text.split_whitespace();
+    let (Some(mode), Some(uid), Some(gid), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(unexpected());
+    };
+    let reading = MacosStat {
+        mode: parse_hex_mode(path, mode.as_bytes())?,
+        uid: parse_id(path, uid.as_bytes(), "uid")?,
+        gid: parse_id(path, gid.as_bytes(), "gid")?,
+    };
+    if reading.mode & TYPE == LINK {
+        return Err(ProbeError::LeadsNowhere {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(reading)
 }
 
 /// Classify `path` as a symlink (with target), a non-symlink that
@@ -517,6 +625,121 @@ mod tests {
     fn parse_id_strips_trailing_newline() {
         assert_eq!(parse_id(p(), b"1000\n", "uid").unwrap(), 1000);
         assert_eq!(parse_id(p(), b"0", "gid").unwrap(), 0);
+    }
+
+    #[test]
+    fn stat_reads_a_field_with_each_system_s_own_arguments() {
+        let stat = |os, field| stat_command(os, field, p()).to_string();
+        assert_eq!(
+            stat(OsKind::Linux, StatField::Mode),
+            "stat -L -c '%f' -- /probe/target"
+        );
+        assert_eq!(
+            stat(OsKind::Linux, StatField::Uid),
+            "stat -L -c '%u' -- /probe/target"
+        );
+        assert_eq!(
+            stat(OsKind::Linux, StatField::Gid),
+            "stat -L -c '%g' -- /probe/target"
+        );
+        for field in [StatField::Mode, StatField::Uid, StatField::Gid] {
+            assert_eq!(
+                stat(OsKind::Macos, field),
+                "stat -L -f '%Xp %u %g' -- /probe/target"
+            );
+        }
+    }
+
+    #[test]
+    fn stat_for_macos_takes_no_flag_gnu_alone_has() {
+        for field in [StatField::Mode, StatField::Uid, StatField::Gid] {
+            let line = stat_command(OsKind::Macos, field, p()).to_string();
+            for word in line.split_whitespace() {
+                assert_ne!(word, "-c", "{line}");
+                assert!(!word.starts_with("--") || word == "--", "{line}");
+            }
+        }
+    }
+
+    /// The readings are written out by stat(1)'s page for macOS, a line
+    /// of the mode in hex and the two ids. No Mac was read for them.
+    #[test]
+    fn a_macos_stat_reading_parses_for_a_file_and_a_directory_and_is_refused_for_a_link_and_a_path_that_is_not_there()
+     {
+        let file = parse_macos_stat(p(), b"81a4 501 20\n").unwrap();
+        assert_eq!(
+            file,
+            MacosStat {
+                mode: 0o100644,
+                uid: 501,
+                gid: 20
+            }
+        );
+        let directory = parse_macos_stat(p(), b"41ed 0 0\n").unwrap();
+        assert_eq!(
+            directory,
+            MacosStat {
+                mode: 0o040755,
+                uid: 0,
+                gid: 0
+            }
+        );
+        // `-L` there reads a link that leads nowhere as the link.
+        assert!(matches!(
+            parse_macos_stat(p(), b"a1ed 501 20\n"),
+            Err(ProbeError::LeadsNowhere { .. })
+        ));
+        // `stat` prints nothing of a path that is not there, and fails.
+        assert!(matches!(
+            parse_macos_stat(p(), b""),
+            Err(ProbeError::UnexpectedOutput { .. })
+        ));
+        for torn in [
+            &b"81a4 501\n"[..],
+            b"81a4 501 20 0\n",
+            b"-rw-r--r-- 501 20\n",
+        ] {
+            assert!(
+                matches!(
+                    parse_macos_stat(p(), torn),
+                    Err(ProbeError::UnexpectedOutput { .. })
+                ),
+                "{torn:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_field_is_read_out_of_each_system_s_reading() {
+        let read = |os, field, out: &[u8]| parse_stat(os, field, p(), out).unwrap();
+        assert_eq!(read(OsKind::Linux, StatField::Mode, b"81a4\n"), 0o100644);
+        assert_eq!(read(OsKind::Linux, StatField::Uid, b"501\n"), 501);
+        assert_eq!(read(OsKind::Linux, StatField::Gid, b"20\n"), 20);
+        let reading = b"81a4 501 20\n";
+        assert_eq!(read(OsKind::Macos, StatField::Mode, reading), 0o100644);
+        assert_eq!(read(OsKind::Macos, StatField::Uid, reading), 501);
+        assert_eq!(read(OsKind::Macos, StatField::Gid, reading), 20);
+    }
+
+    // Rests on GNU's `stat`, which alone takes `-c`.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn stat_for_linux_reads_what_the_path_without_sudo_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("f");
+        tokio::fs::write(&file, b"x").await.unwrap();
+        let read = async |field| {
+            let out = stat_command(OsKind::Linux, field, &file).run().await?;
+            parse_stat(OsKind::Linux, field, &file, &out)
+        };
+        assert_eq!(
+            read(StatField::Mode).await.unwrap(),
+            fs::get_mode(&file).await.unwrap()
+        );
+        let uid = fs::get_owner_user(&file).await.unwrap().unwrap().uid;
+        assert_eq!(read(StatField::Uid).await.unwrap(), uid.as_raw());
+        let gid = fs::get_owner_group(&file).await.unwrap().unwrap().gid;
+        assert_eq!(read(StatField::Gid).await.unwrap(), gid.as_raw());
     }
 
     #[test]

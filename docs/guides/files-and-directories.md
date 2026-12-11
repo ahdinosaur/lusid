@@ -21,7 +21,7 @@
 - **Mode / owner.** Optional `mode` / `user` / `group` fields. With no `user` and no `group` the file is owned by the user the worker runs as: you on this machine, root over SSH. With no `mode` it has the permission bits of `source` on your machine, and with one it is written at that mode. Under `sudo: true` it is root's, with mode `0644` where the item names none. The [resource reference](../reference/resources.md#resourcefile) has the whole of it, and what differs for a directory.
 - **Use when.** The bytes need to live on the target independently of your filesystem - system configs, deployable artifacts, anything you'd apply over SSH, or in the dev VM of a machine reached over SSH, where the operator's machine isn't reachable from the target.
 
-For directories, `sourced` recursively copies the tree.
+For directories, `sourced` recursively copies the tree, and a link in the tree is copied as a link.
 
 ## `linked` - symlink to the source
 

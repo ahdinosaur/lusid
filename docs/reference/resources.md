@@ -612,6 +612,12 @@ password, the run asks for it once, as it starts: see
 The state probes run under `sudo -A` too, so a path under a parent you cannot
 read (e.g. `/root/`) is still observed.
 
+Under `sudo: true` each step is one of the system's own tools, run as root: `install`, `cp`, `rm`, `rmdir`, `chmod` and `chown` for a change, with `sh`, `ln` and `mv` or `perl` for a link, and `sh`, `cat`, `head`, `stat`, `readlink` and `find` for a probe. Where GNU's tool and the one macOS ships take different flags, lusid hands each its own:
+
+- **A `sourced` directory is copied whole, and a link in it stays a link**: `cp --recursive` on Linux, `cp -R -P` on macOS. With no `sudo` the copy is the same `cp`. A Mac's `cp` copies each file's extended attributes too, which GNU's leaves.
+- **A `linked` path is the old thing or the new link at every instant.** The link is made beside `path` and renamed over it: by `mv -Tf` on Linux, and by `perl`'s `rename` on macOS, whose `mv` has no flag that keeps a move out of a directory at the target. A Mac with no `perl` fails the item. With no `sudo` the worker renames the link itself.
+- **A mode and an owner are read by `stat`**: `stat -L -c` on Linux, `stat -L -f` on macOS.
+
 A `sourced` directory whose item names no `user` and no `group` is owned by the user the worker runs as, with all it holds, whoever owns the source: see [The user is read, not acted as](./system.md#the-user-is-read-not-acted-as). Under `sudo: true` it is root's.
 
 With no `mode`, a file of the copy has the permission bits of its source as your machine holds it, less those the worker's umask takes away. On this machine a directory of the copy, `path` among them, has its source directory's bits the same way. In a run that is staged a copy of the project, over SSH and in the dev VM of an entry with a `remote`, and inside a root it does not: a directory's mode is not staged, so each directory of the copy has the mode the umask on that machine gives. A `mode` is the mode of `path` itself, and of nothing inside it.
@@ -666,7 +672,7 @@ Create / source / link / remove a file. Same state vocabulary as `@resource/dire
 | `"linked"` | `source` (host-path, required, must be a regular file), `path`, `sudo` (optional bool, default `false`). No `mode`/`user`/`group`. Refused by a run that is [staged a copy of the project](./cli.md#what-a-run-in-a-dev-vm-or-over-ssh-is-staged). |
 | `"absent"` | `path` (target-path, required), `sudo` (optional bool, default `false`). |
 
-`sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via stage-temp-then-atomic-`mv`, removes via `sudo rm -f`. Probes run under `sudo -A` too.
+`sudo: true` semantics match `@resource/directory`: writes via stage-and-`sudo install`, at the item's `mode` and with none at `0644`, symlinks via a link staged beside `path` and renamed over it, removes via `sudo rm -f`. Probes run under `sudo -A` too.
 
 `state: "absent"` reads the path itself and follows no link: a file or a link at the path is removed, a link whose target is missing among them, and never what a link leads to. A directory at the path fails the remove. A file lusid made that the description stops naming is removed the same way: see [A type's undo](#a-types-undo).
 

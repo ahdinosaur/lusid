@@ -5,6 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [dependencies]
+lusid-system = { path = "../system", version = "0.2" }
 filetime = "0.2.29"
 nix.workspace = true
 thiserror.workspace = true

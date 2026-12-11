@@ -614,25 +614,18 @@ async fn apply_create_symlink_sudo(
     FileApplyError,
 > {
     check_path_under_sudo(&path)?;
-    // Atomic replace: stage a sibling temp symlink and `mv -Tf` it over the
-    // destination. `mv -T` (no-target-directory) refuses to rename into a
-    // directory, matching `rename(2)` semantics on Linux. Both steps run as
-    // root via a single `sudo -A sh -c`, since the sibling lives in the
-    // root-owned target directory.
-    //
-    // Note(cc): `mv -T` is GNU coreutils-specific (no `-T` on BSD `mv`).
-    // lusid targets Linux today (Arch/Debian); a future busybox target would
-    // need to swap the shell shape for a non-atomic `ln -sfn`, or invoke
-    // `mv --no-target-directory` from busybox-coreutils.
+    // Atomic replace: stage a sibling temp symlink and rename it over the
+    // destination, by the script `fs::tools::link_over_script` gives for
+    // the system. Both steps run as root via a single `sudo -A sh -c`,
+    // since the sibling lives in the root-owned target directory.
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
     let stage = format!("{}.{}.tmp", path.as_path().display(), nanos);
-    let script = "ln -s -- \"$0\" \"$1\" && mv -Tf \"$1\" \"$2\"";
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(script)
+        .arg(fs::tools::link_over_script())
         .arg(&source)
         .arg(&stage)
         .arg(path.as_path());

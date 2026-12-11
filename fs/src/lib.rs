@@ -11,8 +11,8 @@
 //! - [`write_file_durable`] / [`sync_dir_all`]: the writes that hold across a machine
 //!   that goes down, where the atomic ones hold across a process that is cut.
 //! - [`change_owner`] / [`change_owner_by_id`]: uid/gid changes, Unix-only.
-//! - [`copy_dir`]: shells out to `cp --recursive` (see the note on the function for
-//!   portability caveats).
+//! - [`copy_dir`]: shells out to `cp`, with the flags [`tools`] gives for the system.
+//! - [`tools`]: what a system's `cp` and its rename over a path are handed.
 //
 // TODO(cc): like `lusid-cmd`, this crate relies on tokio features (`fs`, `io-util`,
 // `process`) that are enabled transitively via the workspace rather than declared in
@@ -31,6 +31,8 @@ use tokio::fs::{self};
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+pub mod tools;
 
 #[derive(Error, Debug)]
 pub enum FsError {
@@ -246,16 +248,15 @@ pub async fn create_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
         })
 }
 
-/// Recursively copy a directory tree.
+/// Recursively copy a directory tree, with each link in it copied as a
+/// link.
 ///
-/// Note(cc): shells out to `cp --recursive`, which is GNU coreutils - BSD `cp` on
-/// macOS uses `-R` instead, and Windows has no `cp` at all. If we ever care about
-/// non-Linux targets, swap to a Rust-native walker (e.g. the `walkdir` + manual copy
-/// pattern, or the `fs_extra` crate).
+/// Shells out to `cp` with the flags [`tools::copy_tree_flags`] gives for
+/// the system.
 ///
-/// Note(cc): callers must ensure `to` does not exist. GNU `cp -r src dst` when
-/// `dst` already exists creates `dst/<basename of src>` (a nested copy) instead
-/// of replacing `dst`'s contents. The current sole caller -
+/// Note(cc): callers must ensure `to` does not exist. `cp` of a tree into
+/// a `dst` that already exists creates `dst/<basename of src>` (a nested
+/// copy) instead of replacing `dst`'s contents. The current sole caller -
 /// `DirectoryOperation::CopyTree` from `@resource/directory state: "sourced"` in
 /// guest mode - short-circuits via the directory-resource state probe (which
 /// reports `Sourced` weakly when `path` exists), so this footgun is masked in
@@ -269,7 +270,7 @@ pub async fn copy_dir<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<
     let to_buf = to_path.to_path_buf();
 
     let mut child = Command::new("cp")
-        .arg("--recursive")
+        .args(tools::copy_tree_flags())
         .arg(from_path)
         .arg(to_path)
         .stdout(Stdio::null())

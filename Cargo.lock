@@ -2766,6 +2766,7 @@ name = "lusid-fs"
 version = "0.2.0"
 dependencies = [
  "filetime",
+ "lusid-system",
  "nix 0.31.3",
  "tempfile",
  "thiserror 2.0.18",
