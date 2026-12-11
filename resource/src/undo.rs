@@ -128,6 +128,26 @@ pub enum Undo<R> {
     Wait,
 }
 
+/// How far the removal of a thing of a type reaches on the machine, as
+/// the type says it beside its undo ([`ResourceType::undo_reach`](crate::ResourceType::undo_reach)).
+///
+/// An apply held to a change set reads it of each removal the change set
+/// holds: after a removal that reaches beyond its path, a file the run
+/// then writes may hold other bytes than the preview read, by the run's
+/// own doing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UndoReach {
+    /// The removal changes nothing but the one path the key names,
+    /// whatever program takes it: a file's, and an empty directory's.
+    PathAlone,
+
+    /// The removal can write or delete a file its key does not name: it
+    /// starts a program that does more than take one path, as a package
+    /// manager that deletes each file a package shipped, or it takes a
+    /// second path.
+    Beyond,
+}
+
 impl<R> Undo<R> {
     /// The same answer, with the atom of a removal turned into what
     /// `into` makes of it.

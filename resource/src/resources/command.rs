@@ -15,7 +15,9 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum CommandParams {
@@ -342,6 +344,12 @@ impl ResourceType for Command {
     /// run says so.
     fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
         Undo::Leave
+    }
+
+    /// No removal of a command is made. An undo built later runs a program
+    /// of the machine's own.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     /// Nothing on the machine names what a command does, so the atom is

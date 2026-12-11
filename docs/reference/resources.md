@@ -233,7 +233,7 @@ A description that stops naming a thing lusid [made](#what-lusid-did-first) has 
 
 A type's undo is one of three answers, read from the machine's [managed set](./lusid-toml.md#set) alone: the thing's key, whether its item reached it under `sudo`, what lusid did first, what lusid last wrote, and for a package the packages its install added.
 
-- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote. So does a directory's: it removes only a directory that is empty.
+- **The thing is removed.** The answer is the atom that wants the thing gone, so a removal is an atom's probe and its change, as an item's is. A file's undo wants less than `state: "absent"` does: it deletes only what lusid wrote. So does a directory's: it removes only a directory that is empty. Those two removals change nothing but their own path. Every other type's can write or delete other files, as a package's deletes each file it shipped, and an apply held to a change set [reads the difference](./cli.md#--change-set-file).
 - **The thing is left.** lusid never takes a thing of the type back, since it may hold what lusid did not write. The thing stays on the machine as it is, with no probe and no operation. The run says so, and an apply drops the thing from the set, so lusid tracks it no longer.
 - **The thing waits.** The type's undo is not built yet, or the machine is [offline](#offline) and the undo cannot be made there. The thing stays on the machine and in the set, and each run says that it waits.
 

@@ -3499,9 +3499,9 @@ impl<V: DevVms> Server<V> {
             `differences` holds what a run held to a change set found other than was approved, \
             for a run that is not as approved and for an `unknown` ask: \
             for each its `atom`, by its key, its `difference`, `Change`, `NoChange`, `OtherChange`, \
-            `WasUnknown` or `Handlers`, and `predicted`, whether the approved answer was a \
-            prediction, null where the difference has no such mark. \
-            A difference on an answer that was no prediction means the machine or the plan \
+            `WasUnknown` or `Handlers`, and `predicted`, whether the difference is a \
+            prediction's, null where the difference has no such mark. \
+            A difference of no prediction means the machine or the plan \
             changed since the preview. A `Handlers` difference has the `item` whose \
             `on_change` the atom fires where no approval covers it: the change set does not \
             hold it for that atom as it would fire, and no yes to an ask covered the atom's change. \

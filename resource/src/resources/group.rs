@@ -9,7 +9,9 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 /// Plan-level parameters for the `@resource/group` resource.
 ///
@@ -238,6 +240,12 @@ impl ResourceType for Group {
     /// item with `state: "absent"` is the word that removes one.
     fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
         Undo::Leave
+    }
+
+    /// No removal of a group is made. One built later runs `groupdel`,
+    /// which rewrites the machine's group files.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

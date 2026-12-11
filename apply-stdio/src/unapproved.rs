@@ -28,11 +28,16 @@ pub struct Unapproved {
 
 /// How what an apply found for an atom differs from what was approved.
 ///
-/// `predicted` is whether the approved answer was a prediction: the
-/// preview probed the atom ahead of a change that the apply made first.
-/// Then the machine may be as the run left it, and that change did other
-/// to the atom than the preview predicted. Where it is `false` the run
-/// made no change before it probed the atom.
+/// `predicted` is whether the difference is a prediction's: the preview
+/// probed the atom ahead of a change that the apply made first, and that
+/// change may have made the difference. Then the machine may be as the run
+/// left it, and that change did other to the atom than the preview
+/// predicted. Where it is `false`, nothing the run did before it probed
+/// the atom can have made the difference: the run made no change before
+/// the probe, or the difference is a file's write that replaces other
+/// bytes than approved where all the run did first was to remove files
+/// and empty directories. That write's answer is marked
+/// `follows_a_change` in the change set all the same.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Difference {
     /// The atom would change, and no change was approved.
@@ -89,8 +94,8 @@ pub enum Difference {
 }
 
 impl Difference {
-    /// The difference's mark: whether the approved answer was a
-    /// prediction. `None` where there is none, for an atom the preview
+    /// The difference's mark: whether it is a prediction's
+    /// ([`Difference`]). `None` where there is none, for an atom the preview
     /// could not probe and for handlers.
     pub fn predicted(&self) -> Option<bool> {
         match self {

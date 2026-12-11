@@ -14,7 +14,7 @@ use thiserror::Error;
 
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
-    WhyLeft,
+    UndoReach, WhyLeft,
 };
 
 /// Plan-level parameters for the `@core/flatpak-remote` resource.
@@ -346,6 +346,11 @@ impl ResourceType for FlatpakRemote {
             name: made.key.name().to_owned(),
             user: made.key.scope() == Scope::User,
         })
+    }
+
+    /// `flatpak remote-delete` rewrites the installation's own files.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     /// A system remote a file of a `remotes.d` names may be the

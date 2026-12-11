@@ -22,7 +22,8 @@ use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
 use crate::{
-    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, WhyLeft,
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+    WhyLeft,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -799,6 +800,12 @@ impl ResourceType for Directory {
             sudo: made.sudo,
             beside: 0,
         })
+    }
+
+    /// The removal is an `rmdir` of the one directory the key names, which
+    /// holds nothing by then.
+    fn undo_reach() -> UndoReach {
+        UndoReach::PathAlone
     }
 
     fn left(resource: &Self::Resource, state: &Self::State) -> Option<WhyLeft> {

@@ -162,7 +162,10 @@
 //! fire for those of their approved atoms that did change, with the
 //! operations approved for them, and not at all where none did. Nor does
 //! a predicted write of a file that leaves what the approved one does and
-//! replaces other bytes ([`Approved::difference`]).
+//! replaces other bytes, where something the run does before it can write
+//! a file: a change of an earlier epoch, handlers that are owed and fire
+//! in one, or a removal of anything but a file or an empty directory
+//! ([`Approved::difference`]).
 //!
 //! An atom the preview could not probe is as approved where it turns out
 //! not to change. Where it turns out to change, nothing has approved that
@@ -683,6 +686,13 @@ pub(crate) struct Run {
     /// that reaches its good end has done it, and to a preview an atom of
     /// a later epoch follows it.
     found_changes: bool,
+    /// For a run held to a change set: whether the approved run does
+    /// something that can write a file in an epoch already diffed. Its
+    /// change set holds a change of such an epoch, or handlers the run
+    /// carried in fire in one. A removal sets nothing here: the change
+    /// set says which removals can write a file
+    /// ([`Approved::difference`]). No other run reads it.
+    wrote_in_an_epoch: bool,
     /// The atoms whose change an ask approved in a run held to a change
     /// set: the preview could not probe them. A yes to that ask covers the
     /// handlers they fire, which may be due in a later epoch. On a machine
@@ -910,6 +920,7 @@ impl Run {
             carried_in: BTreeMap::new(),
             fired_unchanged: BTreeSet::new(),
             found_changes: false,
+            wrote_in_an_epoch: false,
             asked: BTreeSet::new(),
             to_record: Vec::new(),
             writes,
@@ -1744,6 +1755,7 @@ impl Run {
                 continue;
             }
             self.found_changes = true;
+            self.wrote_in_an_epoch = true;
             if self.changed_atoms_by_branch.contains_key(&branch) {
                 continue;
             }
@@ -2429,6 +2441,8 @@ impl Run {
         // fires in one.
         let follows_a_change = self.found_changes;
         let mut epoch_changes = false;
+        // Whether the run's change set holds a change of this epoch.
+        let mut approved_changes = false;
         let mut changes: Vec<Attributed<PlanTree<Operation>>> = Vec::new();
         let mut change_labels: Vec<ChangeLabel> = Vec::new();
         // The atoms of this epoch that are not as a change set approved,
@@ -2493,7 +2507,11 @@ impl Run {
             match &self.writes {
                 Writes::Asked => {}
                 Writes::Approved { approved, .. } => {
-                    if let Some(difference) = approved.difference(&key, change.as_ref()) {
+                    approved_changes |= approved.holds_a_change(&key);
+                    let after_a_write = self.wrote_in_an_epoch;
+                    if let Some(difference) =
+                        approved.difference(&key, change.as_ref(), after_a_write)
+                    {
                         if let Difference::WasUnknown {} = difference {
                             unknown.insert(atom);
                         }
@@ -2576,6 +2594,7 @@ impl Run {
         }
 
         self.found_changes |= epoch_changes;
+        self.wrote_in_an_epoch |= approved_changes;
         // After every change of the epoch is recorded, so that a handler
         // carried in fires for the atoms that changed where any did.
         self.fire_carried_in(resource_epoch);
@@ -8985,6 +9004,92 @@ mod tests {
             other.last().map(String::as_str),
             Some(
                 "-> end: not as approved at epoch 0: file:/a would change another way than was approved"
+            ),
+        );
+    }
+
+    /// The item `conf` has a handler and the file `/a`, and the file `/c`
+    /// of the epoch after is to hold a source's bytes. The preview was
+    /// handed the handler as owed, so its answer for `/c` is a prediction,
+    /// and `/c` was edited after it. An apply that carried the handler in
+    /// fires it before it probes `/c`, and the handler can have written
+    /// the file: the write is held to what it leaves, and is made. An
+    /// apply that did not carry it in has done nothing by then, so the
+    /// write is held whole and stops the run, with no mark of a
+    /// prediction.
+    #[test]
+    fn a_predicted_write_that_replaces_other_bytes_is_made_after_an_owed_handler_fired_and_stops_the_run_where_none_did()
+     {
+        let sourced = || {
+            Resource::File(FileResource::Sourced {
+                mode: None,
+                owner: Default::default(),
+                source: SourceName::InProject("source".into()),
+                path: FilePath::new("/c"),
+                is_secret: false,
+                sudo: false,
+            })
+        };
+        // In the arena `/a` is 2 and `/c` is 4.
+        let tree = || {
+            let mut c = item("c", vec![], &[]);
+            if let PlanTree::Branch { children, .. } = &mut c {
+                children.push(PlanTree::Leaf {
+                    meta: PlanMeta::default(),
+                    node: sourced(),
+                });
+            }
+            atoms(plain_branch(vec![
+                item("conf", vec![handler_op()], &["/a"]),
+                c,
+            ]))
+        };
+        let run = |writes, owed: &[&str]| {
+            begun(
+                Planned {
+                    tree: tree(),
+                    epochs: vec![vec![(2, file("/a"))], vec![(4, sourced())]],
+                    requires: requires(&[(4, 2)]),
+                    forget: BTreeSet::new(),
+                },
+                None,
+                writes,
+                carried(owed),
+                Redactor::empty(),
+                Machine::Live,
+            )
+        };
+        let found = |holds: &'static str| {
+            move |atom| match atom {
+                2 => probed(2, present()),
+                _ => probed(
+                    atom,
+                    ResourceState::File(FileState::NotSourced {
+                        current: Some(Content::Bytes(holds.into())),
+                        desired: Content::Bytes("wanted".into()),
+                    }),
+                ),
+            }
+        };
+        let preview = stepped_to_its_end(run(Writes::Off, &["conf"]), found("old"));
+        let held = |owed: &[&str]| {
+            let approved = Approved::of(&change_set_of(&preview), &tree(), None);
+            run(held_to(approved.expect("of this plan")), owed)
+        };
+
+        let fired = stepped_to_its_end(held(&["conf"]), found("edited"));
+        assert_eq!(operated_for(&fired), [["file:/a"], ["file:/c"]]);
+        assert_eq!(
+            told(&fired).last().map(String::as_str),
+            Some("-> end: succeeded, with changes")
+        );
+
+        let nothing_fired = stepped_to_its_end(held(&[]), found("edited"));
+        assert_eq!(operated_for(&nothing_fired), Vec::<Vec<String>>::new());
+        assert_eq!(
+            told(&nothing_fired).last().map(String::as_str),
+            Some(
+                "-> end: not as approved at epoch 1: file:/c would change another way than was approved"
             ),
         );
     }

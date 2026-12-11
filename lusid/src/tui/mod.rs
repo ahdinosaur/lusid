@@ -2957,8 +2957,8 @@ impl<'a> Stop<'a> {
     /// the rest, so that it never drops one unsaid. A stop at the run's
     /// removals names no epoch: they are ahead of the first.
     ///
-    /// A difference on an answer that was no prediction says what that
-    /// means: the run made no change before it probed the atom, so the
+    /// A difference of no prediction says what that means: nothing the
+    /// run did before it probed the atom can have caused it, so the
     /// machine or the plan has changed since the preview. The pane says no
     /// more of a cause. What else the worker's message says of one, as
     /// that an item gained an `on_change`, is on the header's line, and
@@ -10935,9 +10935,9 @@ mod tests {
         assert!(stopped.contains(OFFERS_A_PREVIEW), "the offer:\n{stopped}");
     }
 
-    /// A difference on an answer that was no prediction is said to mean
-    /// that the machine or the plan has changed since the preview: the
-    /// run made no change before it probed that atom. A difference on a
+    /// A difference of no prediction is said to mean that the machine or
+    /// the plan has changed since the preview: nothing the run did before
+    /// it probed that atom can have caused it. A difference on a
     /// prediction is marked as one, and nothing is said of its cause, nor
     /// of a difference that has no mark.
     ///

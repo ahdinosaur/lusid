@@ -972,7 +972,7 @@ pub enum RunErrorKind {
     /// differences only beside another: alone it is asked about, or ends
     /// the run as [`RunEnding::NeedsApproval`]. `differences` holds
     /// each atom that is not as approved, with how it differs and whether
-    /// its approved answer was a prediction. First, in the epoch's order,
+    /// the difference is a prediction's. First, in the epoch's order,
     /// those of the epoch whose own change is not as approved. After them,
     /// the atoms whose changes fire an item's `on_change` that the change
     /// set does not hold for those atoms, item by item in the tree's order

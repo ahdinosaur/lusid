@@ -24,9 +24,12 @@
 //! length since the preview is the same change.
 //!
 //! A prediction's change of a file is held to what it leaves, and not to
-//! what it replaces ([`leaves_alike`]): an earlier change of the run may
-//! have made or rewritten the file, as a package that ships the config a
-//! later item writes.
+//! what it replaces ([`leaves_alike`]), where something the run does
+//! before it can write a file: an earlier change of the run may have made
+//! or rewritten the file, as a package that ships the config a later item
+//! writes. A removal of a file or of an empty directory writes no file, so
+//! where those are all the run does first, the write is held whole, as an
+//! answer that is no prediction is ([`Approved::difference`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,7 +40,7 @@ use lusid_apply_stdio::{
 };
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
-use lusid_resource::{AtomKey, ResourceChange};
+use lusid_resource::{AtomKey, ResourceChange, UndoReach};
 use lusid_tree::Tree;
 
 /// A change set that is of the run's plan: it answers for each atom of the
@@ -50,6 +53,10 @@ pub(crate) struct Approved {
     answers: BTreeMap<AtomKey, AtomAnswer>,
     handlers: BTreeMap<PlanPath, FiredHandler>,
     removals: BTreeMap<AtomKey, RemovedChange>,
+    /// Whether a removal the change set holds can write a file its key
+    /// does not name ([`UndoReach::Beyond`]): any but a file's and an
+    /// empty directory's.
+    removes_beyond_a_path: bool,
 }
 
 /// Why a change set is not of the plan a run was given: the plan was
@@ -174,10 +181,12 @@ impl Approved {
             .iter()
             .map(|removed| (removed.key.clone(), removed.clone()))
             .collect();
+        let removes_beyond_a_path = removes_beyond_a_path(removals.values());
         Ok(Self {
             answers,
             handlers,
             removals,
+            removes_beyond_a_path,
         })
     }
 
@@ -210,28 +219,52 @@ impl Approved {
         }
     }
 
+    /// Whether the change set holds a change for the atom of `key`: one
+    /// the approved run makes in the atom's epoch, so a later epoch is
+    /// probed after it. A change the preview could not know is none the
+    /// change set holds, and needs none here: an unknown atom waits on a
+    /// change of an earlier epoch, which the change set does hold.
+    pub(crate) fn holds_a_change(&self, key: &AtomKey) -> bool {
+        let answer = self.answers.get(key);
+        answer.is_some_and(|answer| matches!(answer.answer, Answer::Change { .. }))
+    }
+
     /// How `found`, the change an apply found for the atom of `key`,
     /// differs from what was approved for it. `None` where it is what was
     /// approved: the approved change, no change where none was approved or
     /// the preview could not know, or, where the approved change was a
     /// prediction, no change or a change that [leaves](leaves_alike) what
-    /// the approved one does.
+    /// the approved one does and may follow a write of the run's.
     ///
     /// A predicted change that is not needed leaves the atom as the plan
     /// wants it, and the run does nothing for it: an earlier change of the
     /// run may have made it so. On an answer that was no prediction the
     /// run made no change before it probed the atom, so no change where
     /// one was approved is a machine or a plan that has changed.
+    ///
+    /// `after_an_epoch_s_write` is whether the approved run does
+    /// something in an epoch before the atom's that can write a file:
+    /// the change set holds a change of an earlier epoch, or handlers
+    /// that are owed fire in one. A prediction's write of a file is held
+    /// to what it leaves only after that, or after a removal that can
+    /// write a file. Where the run's removals before it are of files and
+    /// of empty directories alone, nothing the run did can have changed
+    /// the bytes the file holds, so the write is held whole, and one that
+    /// replaces other bytes than approved is a difference that holds no
+    /// mark of a prediction: it is the machine that changed.
     pub(crate) fn difference(
         &self,
         key: &AtomKey,
         found: Option<&ResourceChange>,
+        after_an_epoch_s_write: bool,
     ) -> Option<Difference> {
         let approved = self
             .answers
             .get(key)
             .expect("a change set of the run's plan answers for each of its atoms");
         let predicted = approved.follows_a_change;
+        let may_follow_a_write =
+            predicted && (after_an_epoch_s_write || self.removes_beyond_a_path);
         match (&approved.answer, found) {
             (Answer::Failed { .. }, _) => {
                 unreachable!("a change set that holds a failed probe approves no run")
@@ -239,10 +272,11 @@ impl Approved {
             (Answer::NoChange {} | Answer::Unknown { .. }, None) => None,
             (Answer::Change { .. }, None) if predicted => None,
             (Answer::Change { change, .. }, Some(found)) if written_alike(change, found) => None,
-            (Answer::Change { change, .. }, Some(found))
-                if predicted && leaves_alike(change, found) =>
-            {
-                None
+            (Answer::Change { change, .. }, Some(found)) if leaves_alike(change, found) => {
+                match may_follow_a_write {
+                    true => None,
+                    false => Some(Difference::OtherChange { predicted: false }),
+                }
             }
             (Answer::NoChange {}, Some(_)) => Some(Difference::Change { predicted }),
             (Answer::Unknown { .. }, Some(_)) => Some(Difference::WasUnknown {}),
@@ -296,16 +330,22 @@ impl Approved {
 /// `sudo`, with the bytes it replaces not compared. A change of any other type holds no
 /// such part, and is compared whole.
 ///
-/// An apply holds a prediction to this: the preview read what the file
-/// held before the run's earlier changes, one of which may have written
-/// it. The cost is that a file something outside the run wrote after the
-/// preview, before the run began or in the middle of it, is overwritten
-/// with no stop.
+/// An apply holds a prediction to this where the run may have written the
+/// file first: the preview read what the file held before the run's
+/// earlier changes, one of which may have written it. The cost is that a
+/// file something outside the run wrote after the preview, before the run
+/// began or in the middle of it, is overwritten with no stop.
 fn leaves_alike(approved: &ResourceChange, found: &ResourceChange) -> bool {
     written_alike(
         &approved.less_what_it_replaces(),
         &found.less_what_it_replaces(),
     )
+}
+
+/// Whether one of `removals` can write a file its key does not name
+/// ([`UndoReach::Beyond`]).
+fn removes_beyond_a_path<'a>(mut removals: impl Iterator<Item = &'a RemovedChange>) -> bool {
+    removals.any(|removed| removed.change.undo_reach() == UndoReach::Beyond)
 }
 
 /// Read off `tree` each item that has handlers, with their operations.
@@ -330,6 +370,8 @@ mod tests {
     use lusid_operation::operations::file::{FileMode, FileOwner, FilePath, FileSource, FileUser};
     use lusid_resource::{
         ResourceChangeTrait,
+        apt::AptChange,
+        directory::DirectoryChange,
         file::{Content, FileChange},
     };
 
@@ -359,8 +401,45 @@ mod tests {
     }
 
     /// An approval whose one answer is `change` for the file, as a
-    /// prediction or not.
+    /// prediction or not, and that holds no removal.
     fn approved(change: ResourceChange, follows_a_change: bool) -> Approved {
+        approved_with(change, follows_a_change, Vec::new())
+    }
+
+    /// The removal of a file lusid made.
+    fn of_a_file() -> RemovedChange {
+        let path = FilePath::new("/etc/dropped");
+        let change = ResourceChange::File(FileChange::Remove { path, sudo: false });
+        RemovedChange::new(AtomKey::new("file", "/etc/dropped"), Vec::new(), change)
+    }
+
+    /// The removal of an empty directory lusid made.
+    fn of_an_empty_directory() -> RemovedChange {
+        let path = FilePath::new("/etc/dropped.d");
+        let change = ResourceChange::Directory(DirectoryChange::RemoveEmpty { path, sudo: false });
+        RemovedChange::new(
+            AtomKey::new("directory", "/etc/dropped.d"),
+            Vec::new(),
+            change,
+        )
+    }
+
+    /// The removal of a package lusid installed, which a scratch run
+    /// cannot make without root.
+    fn of_a_package() -> RemovedChange {
+        let change = ResourceChange::Apt(AptChange::Remove {
+            packages: vec!["nginx".to_string()],
+            takes: vec!["nginx".to_string()],
+        });
+        RemovedChange::new(AtomKey::new("apt", "nginx"), Vec::new(), change)
+    }
+
+    /// [`approved`], of a change set that holds `removals` too.
+    fn approved_with(
+        change: ResourceChange,
+        follows_a_change: bool,
+        removals: Vec<RemovedChange>,
+    ) -> Approved {
         let answer = AtomAnswer {
             atom: key(),
             paths: Vec::new(),
@@ -373,10 +452,15 @@ mod tests {
             },
             left_offline: None,
         };
+        let removes_beyond_a_path = removes_beyond_a_path(removals.iter());
         Approved {
             answers: BTreeMap::from([(key(), answer)]),
             handlers: BTreeMap::new(),
-            removals: BTreeMap::new(),
+            removals: removals
+                .into_iter()
+                .map(|removed| (removed.key.clone(), removed))
+                .collect(),
+            removes_beyond_a_path,
         }
     }
 
@@ -387,7 +471,51 @@ mod tests {
         let found = write(Some("package"), "mine", "www-data");
 
         assert_eq!(
-            approved.difference(&key(), Some(&found)),
+            approved.difference(&key(), Some(&found), true),
+            Some(Difference::OtherChange { predicted: true })
+        );
+    }
+
+    /// The file was edited after the preview, so the write replaces other
+    /// bytes than approved and leaves the approved ones. A package's
+    /// removal can have rewritten the file, so the write is held to what
+    /// it leaves, and is as approved. Removals of a file and of an empty
+    /// directory cannot, so there it is a difference, and of no
+    /// prediction.
+    #[test]
+    fn a_predicted_write_that_replaces_other_bytes_is_no_difference_after_a_removal_of_another_type_and_is_one_after_removals_of_a_file_and_an_empty_directory()
+     {
+        let change = || write(Some("old"), "mine", "root");
+        let found = write(Some("edited"), "mine", "root");
+        let paths_alone = || vec![of_a_file(), of_an_empty_directory()];
+        let mut with_a_package = paths_alone();
+        with_a_package.push(of_a_package());
+
+        let held = approved_with(change(), true, with_a_package);
+        assert_eq!(held.difference(&key(), Some(&found), false), None);
+
+        let held = approved_with(change(), true, paths_alone());
+        assert_eq!(
+            held.difference(&key(), Some(&found), false),
+            Some(Difference::OtherChange { predicted: false })
+        );
+        // After a change of an earlier epoch, the same write is as
+        // approved, whatever the removals.
+        assert_eq!(held.difference(&key(), Some(&found), true), None);
+    }
+
+    /// The mark is read as it was by every other arm: after removals of
+    /// files alone, a predicted change found not needed is as approved,
+    /// and a write that would leave other bytes keeps its mark.
+    #[test]
+    fn after_removals_of_files_alone_a_predicted_change_not_needed_is_as_approved_and_a_write_that_leaves_other_bytes_keeps_its_mark()
+     {
+        let held = approved_with(write(Some("old"), "mine", "root"), true, vec![of_a_file()]);
+
+        assert_eq!(held.difference(&key(), None, false), None);
+        let found = write(Some("old"), "theirs", "root");
+        assert_eq!(
+            held.difference(&key(), Some(&found), false),
             Some(Difference::OtherChange { predicted: true })
         );
     }

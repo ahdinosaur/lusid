@@ -512,7 +512,8 @@ impl AtomAnswer {
 ///   compares them, and where the same is left offline, which such an
 ///   apply does not compare: what is left of an atom makes no operation.
 ///   The bytes a file's write replaces are compared here always: an
-///   apply alone leaves them out, of a predicted write.
+///   apply alone leaves them out, of a predicted write that something
+///   the run does first can have written.
 /// - Two entries of handlers are the same where they are written alike:
 ///   the same operations, run or left offline, for the changes of the
 ///   same atoms.

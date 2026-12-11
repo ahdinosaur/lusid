@@ -12,6 +12,7 @@ use thiserror::Error;
 
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
+    UndoReach,
 };
 
 /// Default remote name used when a `state: "present"` declaration omits `remote`.
@@ -301,6 +302,11 @@ impl ResourceType for Flatpak {
             user: made.key.scope() == Scope::User,
             delete_data: false,
         })
+    }
+
+    /// `flatpak uninstall` deletes each file the application shipped.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

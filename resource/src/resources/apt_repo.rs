@@ -20,8 +20,8 @@ use thiserror::Error;
 use tracing::warn;
 
 use crate::{
-    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, WhyLeft,
-    Wrote,
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+    WhyLeft, Wrote,
 };
 
 const KEYRINGS_DIR: &str = "/etc/apt/keyrings";
@@ -601,6 +601,12 @@ impl ResourceType for AptRepo {
             key_path: key_path(name),
             wrote: made.wrote.cloned(),
         })
+    }
+
+    /// The removal deletes two files, the sources file and the key beside
+    /// it. The thing's key names the repository, and neither path.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     fn wrote(resource: &Self::Resource, _state: &Self::State) -> Option<Wrote> {

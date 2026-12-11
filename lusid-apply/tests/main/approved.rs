@@ -718,6 +718,171 @@ fn an_apply_stops_at_a_file_that_was_no_prediction_where_it_would_replace_other_
     assert_eq!(written, "edited\n", "{run}");
 }
 
+/// `plan` with one more item, the file `kept` under `target`, which holds
+/// the bytes of the project's `conf`. Lusid makes it in the first apply,
+/// and each later plan names it: a plan that names nothing lusid made is
+/// refused.
+fn and_kept(plan: &str, target: &Path) -> String {
+    let target = target.display();
+    format!(
+        r#"{plan}  - module: "@resource/file"
+    id: "kept"
+    params:
+      state: "sourced"
+      source: "./conf"
+      path: "{target}/kept"
+"#
+    )
+}
+
+/// A plan of the file `dropped` under `target`, which holds the bytes of
+/// the project's `conf`, with `and_a_directory` of the directory
+/// `dropped-dir` beside it, and of [`and_kept`]'s file. Lusid makes each,
+/// so a run of a plan that names `kept` alone of them removes the others:
+/// the file, and the directory while it is empty.
+fn to_be_dropped_plan(target: &Path, and_a_directory: bool) -> String {
+    let kept = |plan: &str| and_kept(plan, target);
+    let target = target.display();
+    let file = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "dropped"
+    params:
+      state: "sourced"
+      source: "./conf"
+      path: "{target}/dropped"
+"#
+    );
+    if !and_a_directory {
+        return kept(&file);
+    }
+    kept(&format!(
+        r#"{file}  - module: "@resource/directory"
+    id: "dropped-dir"
+    params:
+      state: "present"
+      path: "{target}/dropped-dir"
+"#
+    ))
+}
+
+/// The types of the removals `change_set` holds, in its order.
+fn removed_types(change_set: &Value) -> Vec<&str> {
+    let removals = change_set["removals"].as_array().expect("removals");
+    let types = removals
+        .iter()
+        .map(|removal| removal["resource_type"].as_str());
+    types.map(|name| name.expect("a type")).collect()
+}
+
+/// The run drops a file and an empty directory, which marks every answer
+/// a prediction, and does nothing else before its first epoch. Neither
+/// removal can write a file, so the file of that epoch is held whole: it
+/// was edited after the preview, and the run stops and leaves the edit.
+/// The difference holds no mark of a prediction, and the message says the
+/// machine or the plan changed.
+#[test]
+fn an_apply_whose_only_removals_are_of_a_file_and_an_empty_directory_stops_at_a_first_epoch_file_that_would_replace_other_bytes_than_approved()
+ {
+    let (scratch, _project, conf) = project_with_a_conf();
+    let target = scratch.target();
+    scratch.apply(&to_be_dropped_plan(&target, true));
+    let plan = and_kept(&one_sourced_file_plan(&target), &target);
+    fs::write(target.join("conf"), "old\n").expect("write the file the preview reads");
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    assert_eq!(removed_types(approved), ["directory", "file"], "{preview}");
+    let predicted = answer(approved, &conf);
+    assert_eq!(predicted["follows_a_change"], true, "{preview}");
+    fs::write(target.join("conf"), "edited\n").expect("edit the file after the preview");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(3), "{run}");
+    let error = failure(&run);
+    assert_eq!(error["kind"], "NotAsApproved", "{run}");
+    assert_eq!(error["resource_epoch"], 0, "{run}");
+    assert_eq!(
+        error["differences"],
+        json!([{ "atom": conf, "difference": { "OtherChange": { "predicted": false } } }]),
+        "{run}"
+    );
+    let message = error["message"].as_str().expect("a message");
+    assert!(
+        message.contains("so the machine or the plan has changed since the preview."),
+        "{run}"
+    );
+    assert!(!message.contains("cannot tell which"), "{run}");
+    let written = fs::read_to_string(target.join("conf")).expect("read the file");
+    assert_eq!(written, "edited\n", "{run}");
+    // The removals were made first, as approved.
+    assert_eq!(scratch.target_holds(), ["conf", "kept"], "{run}");
+}
+
+/// The run drops a file, and its first epoch's command then writes the
+/// file its second epoch is to write. That write follows a change of an
+/// earlier epoch, so it is held to what it leaves, as it is with no
+/// removal: the run writes it and goes on.
+#[test]
+fn a_write_after_a_change_of_an_earlier_epoch_is_still_held_to_what_it_leaves_beside_removals_of_files_alone()
+ {
+    let (scratch, _project, conf) = project_with_a_conf();
+    let target = scratch.target();
+    scratch.apply(&to_be_dropped_plan(&target, false));
+    let plan = and_kept(&package_then_config_plan(&target, "0o640"), &target);
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    assert_eq!(removed_types(approved), ["file"], "{preview}");
+    let predicted = answer(approved, &conf);
+    assert_eq!(predicted["answer"]["Change"]["kind"], "Added", "{preview}");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    let written = fs::read_to_string(target.join("conf")).expect("read the file");
+    assert_eq!(written, "mine\n", "{run}");
+    assert_eq!(scratch.target_holds(), ["conf", "kept"], "{run}");
+}
+
+/// The run drops a file, so the change of the first epoch's file is a
+/// prediction. The file was brought to the plan's bytes by hand after the
+/// preview, so the apply finds that change not needed. That stops
+/// nothing, as it stops nothing after any other change: the mark is read
+/// as it was.
+#[test]
+fn a_predicted_change_found_not_needed_still_stops_nothing_in_a_run_whose_only_removals_are_of_files()
+ {
+    let (scratch, _project, conf) = project_with_a_conf();
+    let target = scratch.target();
+    scratch.apply(&to_be_dropped_plan(&target, false));
+    let plan = and_kept(&one_sourced_file_plan(&target), &target);
+    fs::write(target.join("conf"), "old\n").expect("write the file the preview reads");
+    let preview = scratch.preview(&plan);
+    let approved = change_set(&preview);
+    assert_eq!(removed_types(approved), ["file"], "{preview}");
+    let predicted = answer(approved, &conf);
+    assert_eq!(predicted["follows_a_change"], true, "{preview}");
+    assert!(predicted["answer"].get("Change").is_some(), "{preview}");
+    fs::write(target.join("conf"), "mine\n").expect("bring the file to the plan's bytes");
+
+    let run = scratch.apply_held_to(&plan, &scratch.keep(approved));
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
+    assert_eq!(run.events.last(), Some(&succeeded), "{run}");
+    let changes = run.events_named("ResourceChangesNode");
+    assert_eq!(changes.len(), 2, "{run}");
+    for found in changes {
+        assert_eq!(found["change"], Value::Null, "{run}");
+    }
+    assert_eq!(scratch.target_holds(), ["conf", "kept"], "{run}");
+}
+
 /// The plan of the `lusid` binary's fixture `program_then_command_plan`,
 /// given as text: the worker's tests share no code with those. It puts a
 /// program in place under `target` and then probes a `command` through it,

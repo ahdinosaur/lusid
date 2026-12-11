@@ -14,7 +14,9 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GitParams {
@@ -268,6 +270,12 @@ impl ResourceType for Git {
     /// run says so.
     fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
         Undo::Leave
+    }
+
+    /// No removal of a checkout is made. One built later would delete a
+    /// tree of files.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

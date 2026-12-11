@@ -16,7 +16,7 @@ use thiserror::Error;
 
 use crate::{
     AtomKey, ChangeKind, Did, First, Left, Made, Offline, ResourceChangeTrait, ResourceType, Scope,
-    Undo,
+    Undo, UndoReach,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +288,12 @@ impl ResourceType for Systemd {
             active,
             user: made.key.scope() == Scope::User,
         })
+    }
+
+    /// A unit that stops may write as it goes, and `systemctl disable`
+    /// deletes links.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

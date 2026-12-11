@@ -39,7 +39,7 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 
 use crate::resources::file::{File, FileChange, FileResource, FileState, FileStateError};
-use crate::{AtomKey, First, Made, Offline, ResourceType, Undo};
+use crate::{AtomKey, First, Made, Offline, ResourceType, Undo, UndoReach};
 
 /// Default mode applied when the plan omits `mode`. `0o600` = read/write
 /// for the owner only. Overridable by the plan (e.g. a secret that is
@@ -196,6 +196,10 @@ impl ResourceType for Secret {
 
     fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
         <File as ResourceType>::undo(made)
+    }
+
+    fn undo_reach() -> UndoReach {
+        <File as ResourceType>::undo_reach()
     }
 
     fn key(resource: &Self::Resource, path: &impl Display) -> AtomKey {

@@ -1000,9 +1000,11 @@ fn format_needs_approval(
 /// [`Unapproved::named`] does, then what can have caused them, and claims
 /// no cause the worker does not know.
 ///
-/// - A difference is on an answer that was no prediction: the run made no
-///   change before it probed that atom, so the machine or the plan has
-///   changed since the preview.
+/// - A difference is of no prediction: nothing the run did before it
+///   probed that atom can have caused it, so the machine or the plan has
+///   changed since the preview. The run made no change before the probe,
+///   or the difference is a file's write that replaces other bytes than
+///   approved after removals of files and of empty directories alone.
 /// - An item's handlers are listed, and no atom they are listed on has a
 ///   difference of its own: see [`gained_on_change`].
 /// - Neither of the two above: an earlier change of the run did other than
@@ -1029,8 +1031,9 @@ fn format_not_as_approved(
     );
     if unpredicted {
         found.push_str(
-            " Where an answer was no prediction, the run made no change before it probed \
-             that atom, so the machine or the plan has changed since the preview.",
+            " Where a difference is of no prediction, nothing the run did before it probed \
+             that atom can have caused it, so the machine or the plan has changed since \
+             the preview.",
         );
     }
     if !gained.is_empty() {
@@ -4333,8 +4336,9 @@ mod tests {
              file:/a would not change, where a change was approved; \
              file:/b would change another way than was approved \
              (a prediction, made ahead of an earlier change). \
-             Where an answer was no prediction, the run made no change before it probed \
-             that atom, so the machine or the plan has changed since the preview. \
+             Where a difference is of no prediction, nothing the run did before it probed \
+             that atom can have caused it, so the machine or the plan has changed since \
+             the preview. \
              No operation of that epoch was run; no earlier epochs ran. \
              Preview again, and apply that change set.",
         );

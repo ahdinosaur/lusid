@@ -13,7 +13,9 @@ use thiserror::Error;
 use super::pacman::{
     Pacman, PacmanStateError, Removal, STATE, is_installed, parse_packages, undone,
 };
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AurParams {
@@ -250,6 +252,12 @@ impl ResourceType for Aur {
             Some((package, with)) => Undo::Remove(AurResource::Absent { package, with }),
             None => Undo::Wait,
         }
+    }
+
+    /// `pacman -R` deletes each file the package shipped, and runs its
+    /// hooks.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     /// The package alone. What the helper installs to build and to run

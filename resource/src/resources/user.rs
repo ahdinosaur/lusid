@@ -16,7 +16,9 @@ use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 /// Plan-level parameters for the `@resource/user` resource.
 ///
@@ -376,6 +378,12 @@ impl ResourceType for User {
     /// with `state: "absent"` is the word that removes one.
     fn undo(_made: &Made<'_>) -> Undo<Self::Resource> {
         Undo::Leave
+    }
+
+    /// No removal of a user is made. One built later runs `userdel`, which
+    /// rewrites the machine's user files.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {

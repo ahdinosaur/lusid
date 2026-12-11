@@ -15,7 +15,9 @@ use thiserror::Error;
 use tracing::debug;
 
 use super::apt::named_by_a_removal;
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanParams {
@@ -417,6 +419,12 @@ impl ResourceType for Pacman {
             Some((package, with)) => Undo::Remove(PacmanResource::Absent { package, with }),
             None => Undo::Wait,
         }
+    }
+
+    /// `pacman -R` deletes each file the package shipped, and runs its
+    /// hooks.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     /// The packages an install of the atom's adds, as its probe read

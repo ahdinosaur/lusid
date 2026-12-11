@@ -9,7 +9,7 @@ pub use crate::fetch::{Fetch, NotPinned};
 pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::resources::*;
-pub use crate::undo::{Made, Undo, WhyLeft, Wrote};
+pub use crate::undo::{Made, Undo, UndoReach, WhyLeft, Wrote};
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
@@ -183,6 +183,13 @@ pub trait ResourceType {
     /// key of the type that is never made, as an aspect of a thing: the
     /// thing stays, and its entry waits in the set.
     fn undo(made: &Made<'_>) -> Undo<Self::Resource>;
+
+    /// How far the removal [`Self::undo`] gives reaches on the machine
+    /// ([`UndoReach`]). Every type says it, with no default, so that a
+    /// new type's undo says which it is. A type whose undo removes
+    /// nothing says [`UndoReach::Beyond`]: nothing reads the answer until
+    /// its undo is built, and that undo then says it again.
+    fn undo_reach() -> UndoReach;
 
     /// What an apply of `resource` leaves written of its thing, read from
     /// `state`, the atom's probe: what a managed set's entry holds, for
@@ -1494,6 +1501,29 @@ impl ResourceChange {
             ResourceChange::Pacman(change) => by_pacman(change.takes()),
             ResourceChange::Aur(change) => by_pacman(change.takes()),
             _ => Vec::new(),
+        }
+    }
+
+    /// How far a removal reaches on the machine, where this is the change
+    /// a removal makes: [`ResourceType::undo_reach`] of the change's type.
+    /// The match names every type, so that a new one says which it is.
+    pub fn undo_reach(&self) -> UndoReach {
+        use ResourceChange as Change;
+        match self {
+            Change::Apt(_) => Apt::undo_reach(),
+            Change::AptRepo(_) => AptRepo::undo_reach(),
+            Change::Aur(_) => Aur::undo_reach(),
+            Change::File(_) => File::undo_reach(),
+            Change::Directory(_) => Directory::undo_reach(),
+            Change::Flatpak(_) => Flatpak::undo_reach(),
+            Change::FlatpakRemote(_) => FlatpakRemote::undo_reach(),
+            Change::Pacman(_) => Pacman::undo_reach(),
+            Change::Podman(_) => Podman::undo_reach(),
+            Change::Command(_) => Command::undo_reach(),
+            Change::Git(_) => Git::undo_reach(),
+            Change::Systemd(_) => Systemd::undo_reach(),
+            Change::User(_) => User::undo_reach(),
+            Change::Group(_) => Group::undo_reach(),
         }
     }
 

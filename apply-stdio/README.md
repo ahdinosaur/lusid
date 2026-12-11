@@ -590,17 +590,22 @@ Outline:
      was approved. `{"OtherChange":{"predicted":...}}`: it would change
      another way than was approved. A predicted write of a file is
      another change only where it would leave the file other than was
-     approved: what it replaces is not compared.
+     approved: what it replaces is not compared. After removals of files
+     and of empty directories alone it is compared, and a write that
+     replaces other bytes than approved is another change whose
+     `predicted` is `false`.
    - `{"NoChange":{}}`: the atom would not change, and a change was
      approved on an answer that was no prediction, so the machine or the
      plan has changed since the preview. It has no mark: a predicted change
      that turns out not to be needed is as approved, and is no difference.
-   - `predicted` is whether the approved answer was a prediction, made
-     ahead of an earlier change of the run, as the change set's
-     `follows_a_change` marks it. Where it is `true`, that change may have
-     done other to the atom than the preview predicted. Where it is
-     `false`, the run made no change before it probed the atom, so the
-     machine or the plan has changed since the preview.
+   - `predicted` is whether the difference is a prediction's: the
+     approved answer was made ahead of an earlier change of the run, as
+     the change set's `follows_a_change` marks it, and that change may
+     have done other to the atom than the preview predicted. Where it is
+     `false`, nothing the run did before it probed the atom can have
+     caused the difference, so the machine or the plan has changed since
+     the preview: the run made no change before the probe, or the
+     difference is the file's write above.
    - `{"Removal":{}}`, `{"NoRemoval":{}}` and `{"OtherRemoval":{}}` are of a removal, and `atom` then holds the thing's key, which is of no atom of the tree. The run's managed set gives the removal of a thing that is there and the change set holds none of it; the change set holds one the run would not make, since the set holds it no longer, another set came to hold it, nothing is there, or what is there is no longer what lusid wrote; or the run would remove the thing another way. None has a mark: a removal is made before the run's first change, so it is never a prediction. A run that stops on these stops before any removal and any operation, with `resource_epoch` as `0`, the epoch it had not begun, and every difference of a removal.
    - `{"WasUnknown":{}}`: the atom would change, and the preview could not probe it, so nothing approved the change. It has no mark. It is here only beside another difference: alone in its epoch it is asked about, or ends the run as `NeedsApproval`, and on a machine that is not booted it is applied with nothing asked (`UnknownsAppliedOffline`).
    - `{"Handlers":{"item":"web/conf"}}`: the atom's change fires the

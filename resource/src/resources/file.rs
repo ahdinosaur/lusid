@@ -19,8 +19,8 @@ use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
 use crate::{
-    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, WhyLeft,
-    Wrote,
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+    WhyLeft, Wrote,
 };
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
@@ -1020,6 +1020,11 @@ impl ResourceType for File {
             wrote: made.wrote.cloned(),
             sudo: made.sudo,
         })
+    }
+
+    /// The removal deletes the one path the key names, and follows no link.
+    fn undo_reach() -> UndoReach {
+        UndoReach::PathAlone
     }
 
     fn wrote(resource: &Self::Resource, state: &Self::State) -> Option<Wrote> {

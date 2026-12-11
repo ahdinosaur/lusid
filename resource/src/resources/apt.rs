@@ -14,7 +14,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tracing::debug;
 
-use crate::{AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo};
+use crate::{
+    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptParams {
@@ -764,6 +766,12 @@ impl ResourceType for Apt {
             with: with.cloned().collect(),
             package,
         })
+    }
+
+    /// `apt-get remove` deletes each file the package shipped, and runs the
+    /// package's own scripts.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     /// The packages an install of the atom's adds, as its probe read

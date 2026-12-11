@@ -18,6 +18,7 @@ use thiserror::Error;
 
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
+    UndoReach,
 };
 
 /// Plan-level parameters for the `@resource/podman` resource.
@@ -544,6 +545,12 @@ impl ResourceType for Podman {
             name: made.key.name().to_owned(),
             sudo: made.key.scope() == Scope::System,
         })
+    }
+
+    /// A container that stops may write as it goes, to a volume or a bound
+    /// directory.
+    fn undo_reach() -> UndoReach {
+        UndoReach::Beyond
     }
 
     /// `sudo` picks root's containers, and without it the name is one of
