@@ -1,16 +1,23 @@
 //! OS detection. On Linux we parse `/etc/os-release` via the `etc-os-release` crate
 //! and map the `ID` to a known distro variant (Ubuntu / Debian / Arch for now).
+//! On a Mac we run Apple's `sw_vers` and keep the major version it prints.
 //!
 //! The serde shape uses nested internal tags: the outer `type: "linux"` discriminates
 //! [`Os`], and the inner `linux: "ubuntu"` discriminates [`Linux`]. Version fields
-//! are named after the distro (`ubuntu: "22.04"`, `debian: 12`) so the plan-facing
-//! YAML reads naturally.
+//! are named after the system (`ubuntu: "22.04"`, `debian: 12`, `macos: 15`) so the
+//! plan-facing YAML reads naturally.
+//!
+//! [`Os::get`] alone picks a system's reading, by the build's target. The
+//! Mac's is parsed by a plain function built on every system, so its test
+//! runs wherever the suite does.
 
 use etc_os_release::{Error as OsReleaseError, OsRelease};
 use serde::{Deserialize, Serialize, de};
 use std::{
     fmt::{self, Display, Formatter},
+    io,
     num::ParseIntError,
+    process::{Command, ExitStatus},
     str::FromStr,
 };
 use thiserror::Error;
@@ -22,19 +29,125 @@ use tokio::task::block_in_place;
 pub enum Os {
     #[serde(rename = "linux")]
     Linux(Linux),
+
+    /// A Mac, by its major version alone: `15` for macOS 15.5. An update
+    /// within a major version leaves the entry as it is, as a Debian point
+    /// release does.
+    #[serde(rename = "macos")]
+    Macos {
+        #[serde(deserialize_with = "validate_macos_version_serde")]
+        #[serde(rename = "macos")]
+        version: u8,
+    },
 }
 
 #[derive(Error, Debug)]
 pub enum GetOsError {
     #[error("failed to get OS on Linux: {0}")]
     Linux(#[from] GetLinuxError),
+
+    /// The Mac's version could not be read. The cause says which step
+    /// failed.
+    #[error("failed to get OS on macOS: {0}")]
+    Macos(#[from] GetMacosError),
+
+    /// This build's target is a system lusid has no reading for, so it
+    /// holds no declared OS against the machine.
+    #[error("lusid does not know the system {system}: it reads the OS of a Linux and of a Mac")]
+    UnknownSystem { system: &'static str },
 }
 
 impl Os {
-    #[cfg(target_os = "linux")]
+    /// The OS of the machine this build runs on. A build runs only on the
+    /// system it was built for, so its target says which reading to make.
     pub async fn get() -> Result<Self, GetOsError> {
-        Ok(Os::Linux(Linux::get().await?))
+        if cfg!(target_os = "linux") {
+            Ok(Os::Linux(Linux::get().await?))
+        } else if cfg!(target_os = "macos") {
+            Ok(Os::Macos {
+                version: get_macos_version()?,
+            })
+        } else {
+            Err(GetOsError::UnknownSystem {
+                system: std::env::consts::OS,
+            })
+        }
     }
+}
+
+/// Apple's own tool for a Mac's version, by its full path: the worker's
+/// `PATH` is not trusted to find it.
+const SW_VERS: &str = "/usr/bin/sw_vers";
+
+/// The oldest macOS lusid reads. Every release before it is version 10,
+/// which one number does not tell apart.
+const OLDEST_MACOS: u8 = 11;
+
+/// Why a Mac's version could not be read from `sw_vers`.
+#[derive(Error, Debug)]
+pub enum GetMacosError {
+    /// `sw_vers` could not be started, as on a machine that is no Mac.
+    #[error("failed to run `{SW_VERS} -productVersion`: {0}")]
+    Run(#[source] io::Error),
+
+    /// `sw_vers` ran and failed. Its stderr says why.
+    #[error("`{SW_VERS} -productVersion` ended with {status}: {stderr}")]
+    Failed { status: ExitStatus, stderr: String },
+
+    /// `sw_vers` printed something that is no version, or a version
+    /// before macOS 11. The reading is quoted whole.
+    #[error(
+        "`{SW_VERS} -productVersion` printed {reading:?}, which lusid cannot read as a macOS \
+         version: {error}"
+    )]
+    NotAVersion { reading: String, error: String },
+
+    /// `sw_vers` printed a major version past what lusid holds one in.
+    #[error(
+        "`{SW_VERS} -productVersion` printed {reading:?}, whose major version lusid cannot \
+         hold: {error}"
+    )]
+    MajorTooLarge {
+        reading: String,
+        #[source]
+        error: ParseIntError,
+    },
+}
+
+/// This Mac's major version, as `sw_vers -productVersion` prints it.
+fn get_macos_version() -> Result<u8, GetMacosError> {
+    let output = block_in_place(|| Command::new(SW_VERS).arg("-productVersion").output())
+        .map_err(GetMacosError::Run)?;
+    if !output.status.success() {
+        return Err(GetMacosError::Failed {
+            status: output.status,
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    macos_version_of_sw_vers(&String::from_utf8_lossy(&output.stdout))
+}
+
+/// The major version in what `sw_vers -productVersion` printed: one line
+/// of numbers with dots between, as `15.5` or `14.6.1`.
+fn macos_version_of_sw_vers(reading: &str) -> Result<u8, GetMacosError> {
+    let not_a_version = |error: String| GetMacosError::NotAVersion {
+        reading: reading.to_owned(),
+        error,
+    };
+    let mut parts = reading.trim().split('.');
+    let major = parts.next().unwrap_or_default();
+    let is_a_number = |part: &str| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit());
+    if !is_a_number(major) || !parts.all(is_a_number) {
+        return Err(not_a_version(
+            "expected numbers with dots between, as 15.5".into(),
+        ));
+    }
+    let major = u8::from_str(major).map_err(|error| GetMacosError::MajorTooLarge {
+        reading: reading.to_owned(),
+        error,
+    })?;
+    validate_macos_version(major).map_err(not_a_version)?;
+    Ok(major)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -135,7 +248,29 @@ impl Display for Os {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
             Os::Linux(l) => write!(f, "linux-{}", l),
+            Os::Macos { version } => write!(f, "macos-{}", version),
         }
+    }
+}
+
+fn validate_macos_version_serde<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let version = u8::deserialize(deserializer)?;
+    validate_macos_version(version).map_err(de::Error::custom)?;
+    Ok(version)
+}
+
+/// Validation for a macOS major version, which the declared one and the
+/// machine's are both held to.
+fn validate_macos_version(version: u8) -> Result<(), String> {
+    if version >= OLDEST_MACOS {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid macOS version {version} (expected the major version, {OLDEST_MACOS} or later)"
+        ))
     }
 }
 
@@ -217,5 +352,58 @@ mod tests {
         }"#;
         let os: Os = from_str(j).unwrap();
         assert_eq!(os.to_string(), "linux-arch");
+    }
+
+    #[test]
+    fn macos_is_declared_by_its_major_version_and_written_back_as_declared() {
+        let j = r#"{"type":"macos","macos":15}"#;
+        let os: Os = from_str(j).unwrap();
+        assert_eq!(os, Os::Macos { version: 15 });
+        assert_eq!(os.to_string(), "macos-15");
+        assert_eq!(serde_json::to_string(&os).unwrap(), j);
+    }
+
+    #[test]
+    fn macos_declared_with_no_version_or_one_before_11_is_refused_by_name() {
+        let err = from_str::<Os>(r#"{"type":"macos"}"#).unwrap_err();
+        assert!(err.to_string().contains("missing field `macos`"), "{err}");
+
+        let err = from_str::<Os>(r#"{"type":"macos","macos":10}"#).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid macOS version 10 (expected the major version, 11 or later)"),
+            "{err}"
+        );
+    }
+
+    /// No reading here was recorded on a Mac. `13.0` is the example
+    /// Apple's `sw_vers(1)` gives for `-productVersion`. The others are
+    /// in its form, one line with its newline: a major and a minor, and
+    /// a patch where the release has one.
+    #[test]
+    fn a_mac_s_reading_gives_its_major_version() {
+        for (reading, major) in [("15.5\n", 15), ("14.6.1\n", 14), ("13.0\n", 13)] {
+            assert_eq!(
+                macos_version_of_sw_vers(reading).unwrap(),
+                major,
+                "{reading:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_mac_s_reading_that_is_no_version_lusid_reads_is_an_error_that_names_it() {
+        for (reading, why) in [
+            ("", "expected numbers with dots between"),
+            ("macOS\n", "expected numbers with dots between"),
+            ("15.\n", "expected numbers with dots between"),
+            ("15.5 (a)\n", "expected numbers with dots between"),
+            ("300.1\n", "number too large to fit in target type"),
+            ("10.15.7\n", "invalid macOS version 10"),
+        ] {
+            let err = macos_version_of_sw_vers(reading).unwrap_err().to_string();
+            assert!(err.contains(&format!("printed {reading:?}")), "{err}");
+            assert!(err.contains(why), "{reading:?}: {err}");
+        }
     }
 }

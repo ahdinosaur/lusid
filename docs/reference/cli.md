@@ -163,6 +163,12 @@ How the machine is reached is read from its entry, so the command is the same fo
   machine "my-server" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-server and this machine's is laptop. Give its entry a `remote` to reach it from here, use its dev VM in its place, or set its `hostname` to laptop if it is this machine
   ```
 
+- An entry whose [`os`](./lusid-toml.md#os) is macOS has the last row's way alone. With a `remote`, under `--dev` or under `--root` it is refused before anything is reached, and lusid exits `1`. So are `lusid ssh` and `lusid runs` for such an entry with a `remote` or under `--dev`, an MCP tool that names such an entry with a `remote` or with `dev`, and `plan_rehearse` for any macOS entry. The error names the way that was asked for:
+
+  ```
+  machine "my-mac" declares macOS, and lusid has no dev VM for a Mac: lusid applies a Mac's description only on that Mac. Run lusid there, under an entry with no `remote`
+  ```
+
 - An entry with a `remote` is reached over SSH from every machine, the one it declares included: its `hostname` is held against no machine's. So one entry is reached one way, wherever the command is run.
 - The plan reads what the entry declares as its [`system`](./system.md), by every way in, as a [`check`](#check) does. The entry's `os` is held against the machine: where the machine the worker runs on has another OS, the run ends before any probe, as failed with the kind `Environment`, and lusid exits `2`. The final line names both:
 
@@ -358,7 +364,7 @@ lusid --config ./lusid.toml preview my-server --dev
 lusid --config ./lusid.toml apply my-server --dev
 ```
 
-With `--dev` the run goes to the machine's dev VM, in place of the machine: a QEMU VM on this machine that matches the entry, which lusid reaches over SSH. The VM is made where there is none, booted where it is not running, and left running, so a later run reuses it. Cloud images are cached under `~/.cache/lusid/vm/images/`. The machine itself is not reached, whatever its entry holds, so `--dev` rehearses a plan for a machine with a `remote` and for one with none.
+With `--dev` the run goes to the machine's dev VM, in place of the machine: a QEMU VM on this machine that matches the entry, which lusid reaches over SSH. The VM is made where there is none, booted where it is not running, and left running, so a later run reuses it. Cloud images are cached under `~/.cache/lusid/vm/images/`. The machine itself is not reached, whatever its entry holds, so `--dev` rehearses a plan for a Linux machine with a `remote` and for one with none. A macOS entry has no dev VM, and is [refused by name](#preview-machine-and-apply-machine).
 
 The worker in the VM is who the entry's own way would have it be, so that what passes in the rehearsal passes on the machine:
 
@@ -408,7 +414,7 @@ sudo lusid --config ./lusid.toml apply my-server --root /mnt/image --yes
 
 With `--root` the run goes inside the root at `<dir>`, in place of the machine. A root is a directory that holds a root file system no machine is booted from, such as the mounted root of an image. lusid is handed the directory: opening the image and closing it again are yours.
 
-The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostname` are not read, and an entry of any machine is built alike. The entry gives the plan and what the plan reads as its [`system`](./system.md). `--root` is refused beside `--dev`.
+The flag names a way in, as `--dev` does. So the entry's `remote` and its `hostname` are not read, and an entry of any Linux machine is built alike. A macOS entry is [refused by name](#preview-machine-and-apply-machine): lusid builds no root of a Mac. The entry gives the plan and what the plan reads as its [`system`](./system.md). `--root` is refused beside `--dev`.
 
 - **What it takes.** Root's privileges, which lusid does not raise: run lusid as root, as under `sudo`, or as root in a user namespace, as under `unshare --user --map-root-user --map-auto` with `XDG_STATE_HOME` set. A lusid that is not root refuses before it stages anything, and exits `1`:
 

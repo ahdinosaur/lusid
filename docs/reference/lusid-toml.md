@@ -70,7 +70,7 @@ An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and
 | Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not held against any machine's, so the machine is reached the same way when the command is run on the machine itself. With [`strict = true`](#remote), by sessions of the box's own worker alone. |
 | Has no `remote` | It is the machine lusid runs on, and the worker runs there with no SSH. The entry's `hostname` must be that machine's: an entry of another hostname is refused, and nothing is reached. The refusal says to give the entry a `remote`, to use the machine's dev VM, or to set the entry's `hostname` to this machine's. |
 
-- `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind. `vm` shapes that VM. The dev VM of an entry with no `remote` mounts the project: see [`--dev`](./cli.md#--dev).
+- `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind whose `os` is a Linux. A [macOS entry](#os) has the second row's way alone. `vm` shapes that VM. The dev VM of an entry with no `remote` mounts the project: see [`--dev`](./cli.md#--dev).
 - A machine that is applied on itself and from another machine is two entries with one `hostname` and one `plan`: one with a `remote`, and one with none. The two run as different users: the worker of the entry with a `remote` as root, and the other as whoever runs lusid. A plan reads the [`system`](./system.md) each entry declares, so two entries that declare the same facts give one tree.
 - The [CLI reference](./cli.md#preview-machine-and-apply-machine) has the commands and their refusals.
 
@@ -146,16 +146,24 @@ What the entry says of the machine's [list](./list.md), the file on the machine 
 os = { type = "linux", linux = "debian", debian = 13 }
 os = { type = "linux", linux = "arch" }
 os = { type = "linux", linux = "ubuntu", ubuntu = "24.04" }
+os = { type = "macos", macos = 15 }
 ```
 
 | Key | Values | Notes |
 | --- | --- | --- |
-| `type` | `"linux"` | macOS / Windows not currently supported as targets. |
-| `linux` | `"debian"`, `"ubuntu"`, `"arch"` | The distro. |
+| `type` | `"linux"`, `"macos"` | Windows is not supported as a target. |
+| `linux` | `"debian"`, `"ubuntu"`, `"arch"` | The distro. Required when `type = "linux"`. |
 | `debian` | integer | Major version (e.g. 12, 13). Required when `linux = "debian"`. |
 | `ubuntu` | string `"YY.MM"` | e.g. `"22.04"`, `"24.04"`. Required when `linux = "ubuntu"`. |
+| `macos` | integer | Major version, 11 or later (e.g. 15 for macOS 15.5). Required when `type = "macos"`. |
 
 Arch is rolling, so no version field.
+
+A macOS entry is one with no `remote`, run on the Mac it declares:
+
+- With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Mac over SSH, has no dev VM for one and builds no root of one.
+- `lusid check` reads its plan as it reads any entry's.
+- No resource is for macOS yet, and lusid has no build for a Mac yet.
 
 ### `user`
 

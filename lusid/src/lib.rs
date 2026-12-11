@@ -95,7 +95,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
-use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig};
+use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig, NoWayToAMac};
 use crate::embedded::EmbeddedError;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
@@ -288,12 +288,14 @@ enum Reached {
 impl Reached {
     /// What `machine` and `root` name. A root names a way, as the dev
     /// VM's flag does, so with one the entry is looked up and neither its
-    /// `remote` nor its `hostname` is read: an entry of any machine is
-    /// built alike.
+    /// `remote` nor its `hostname` is read: an entry of any Linux machine
+    /// is built alike. An entry that declares macOS is refused: lusid
+    /// builds no root of a Mac.
     fn read(config: &Config, machine: &MachineArgs, root: RootArgs) -> Result<Self, ConfigError> {
         match root.root {
             Some(root) => {
-                config.get_machine(&machine.machine_id)?;
+                let entry = config.get_machine(&machine.machine_id)?;
+                reach::refuses_a_mac(&machine.machine_id, &entry.machine, NoWayToAMac::Root)?;
                 Ok(Reached::InRoot(root))
             }
             None => machine.way_in(config).map(Reached::By),
@@ -3588,12 +3590,16 @@ pub(crate) fn share_of_the_dev_vm<'a>(
 ///   `lusid-vm` is told so (`VmOptions::formerly`), and moves that VM to
 ///   its new name where it mounts this project or nothing, or refuses it
 ///   by name where it runs.
+/// - An entry that declares macOS is refused here too, behind the
+///   refusal each road makes as it picks the dev VM, so that a new road
+///   that makes none still asks for no VM of a Mac.
 async fn dev_vm(
     config: &Config,
     machine_id: &str,
     machine: &Machine,
     share: Option<&Path>,
 ) -> Result<Vm, AppError> {
+    reach::refuses_a_mac(machine_id, machine, NoWayToAMac::DevVm)?;
     let project = config.root();
     let mut ctx = Context::create(project).map_err(AppError::DevContext)?;
     let instance_id = dev_vm_id(machine_id, project);

@@ -19,11 +19,12 @@ system
 ├── hostname        string         e.g. "my-laptop"
 ├── arch            string         "x86-64" or "aarch64"
 ├── os
-│   ├── type        string         "linux" (only Linux today)
-│   ├── linux       string         "debian" / "ubuntu" / "arch"
+│   ├── type        string         "linux" or "macos"
+│   ├── linux       string         only when type = "linux"; "debian" / "ubuntu" / "arch"
 │   ├── debian      number         only when linux = "debian"; major version (12, 13, …)
 │   ├── ubuntu      string         only when linux = "ubuntu"; "YY.MM" (e.g. "22.04")
-│   └── (none)                     when linux = "arch" - Arch is rolling
+│   ├── (none)                     when linux = "arch" - Arch is rolling
+│   └── macos       number         only when type = "macos"; major version (14, 15, …)
 └── user                           the entry's `user`, or no `user` at all
     ├── name        string         the user's name
     ├── home        string         the user's home
@@ -34,7 +35,7 @@ The shape is `non_exhaustive` - new fields may be added without breaking existin
 
 ## Branching on OS
 
-`system.os.linux` is a string you can match on to pick distro-specific resources. The exact conditional syntax is Rimu's - see [rimu.dev](https://rimu.dev). The simplest portable pattern is to read fields directly:
+`system.os.type` is `"linux"` or `"macos"`. On a Linux, `system.os.linux` is a string you can match on to pick distro-specific resources. A macOS entry's `system.os` holds no `linux` key, so a plan written for both reads `system.os.type` first. The exact conditional syntax is Rimu's - see [rimu.dev](https://rimu.dev). The simplest portable pattern is to read fields directly:
 
 ```yaml
 setup: (params, system) =>
@@ -65,7 +66,7 @@ setup: (params, system) =>
 
 ## What is held against the machine
 
-- **The OS.** A preview or an apply compares the entry's `os` with the OS of the machine its worker runs on, read from `/etc/os-release`. Where they differ the run ends before any probe, as failed with the kind `Environment` and exit code 2, by a message that names both. A distro lusid does not know ends the run the same way. A check reaches no machine, and compares nothing.
+- **The OS.** A preview or an apply compares the entry's `os` with the OS of the machine its worker runs on, read from `/etc/os-release` on Linux and from Apple's `sw_vers -productVersion` on a Mac, whose major version is the one compared. Where they differ the run ends before any probe, as failed with the kind `Environment` and exit code 2, by a message that names both. A distro lusid does not know, or a reading of `sw_vers` it cannot take a major version of 11 or later from, ends the run the same way. A check reaches no machine, and compares nothing.
 - **The hostname of an entry with no `remote`.** lusid refuses such an entry where its `hostname` is not this machine's, before any worker starts: see [How a machine is reached](./lusid-toml.md#how-a-machine-is-reached). The worker itself holds the hostname against nothing, so one entry can stand for many machines made from one image.
 - **Nothing else.** The architecture picks which worker is sent to a machine reached over SSH. The user is only read.
 

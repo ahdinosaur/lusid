@@ -719,3 +719,108 @@ setup: (params, system) =>
     );
     assert_no_worker_was_started(&project, &run);
 }
+
+/// The entry of a Mac that is not the test's own machine, with the lines
+/// of `keys` as its further keys.
+fn mac_entry(keys: &str) -> String {
+    format!(
+        r#"[machines.mac]
+hostname = "{ANOTHER_HOSTNAME}"
+arch = "aarch64"
+os = {{ type = "macos", macos = 15 }}
+plan = "./{PLAN_NAME}"
+set = "lusid-test"
+{keys}
+"#
+    )
+}
+
+#[test]
+fn a_macos_entry_loads_and_a_check_of_it_exits_0_with_its_plan_read_for_the_declared_os() {
+    let project = ScratchProject::with_config(&mac_entry(""));
+    // The source is named for what the plan reads of `system.os`.
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "facts"
+    params:
+      state: "sourced"
+      source: "./" + system.os.type
+      path: "/etc/lusid-test-facts"
+"#,
+    );
+    project.write_source("macos", "facts\n");
+
+    let run = project.lusid(&["check", "--json"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let report = report(&run);
+    assert_eq!(report["sound"], true, "{run}");
+    assert_eq!(
+        report["machines"][0]["system"]["os"],
+        json!({ "type": "macos", "macos": 15 }),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+
+    // The file named `macos` is what makes the plan sound.
+    fs::remove_file(project.project_dir().join("macos")).expect("remove the source");
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        run.stdout
+            .starts_with(&format!("[mistake] mac (host-path): {PLAN_NAME}:9:15: ")),
+        "{run}"
+    );
+
+    let listed = project.lusid(&["machines", "list"]);
+    assert_eq!(listed.code, Some(0), "{listed}");
+    assert!(listed.stdout.contains("macos-15"), "{listed}");
+}
+
+/// A Mac's description is applied on that Mac alone, so each other way to
+/// one is refused by a message that names the way, with nothing started.
+#[test]
+fn a_macos_entry_with_a_remote_and_one_under_dev_or_root_is_refused_by_name_before_any_worker_starts()
+ {
+    let remote = format!(r#"remote = {{ host = "{NO_SUCH_HOST}", user = "{LOGIN}" }}"#);
+    let root = tempfile::TempDir::new().expect("create a directory to name as a root");
+    let root = root.path().to_str().expect("the path is UTF-8");
+    for (keys, flags, way) in [
+        (
+            remote.as_str(),
+            &[][..],
+            "its entry has a `remote`, where lusid reaches no Mac over SSH",
+        ),
+        ("", &["--dev"][..], "lusid has no dev VM for a Mac"),
+        (
+            remote.as_str(),
+            &["--dev"][..],
+            "lusid has no dev VM for a Mac",
+        ),
+        ("", &["--root", root][..], "lusid builds no root of a Mac"),
+        (
+            remote.as_str(),
+            &["--root", root][..],
+            "lusid builds no root of a Mac",
+        ),
+    ] {
+        let project = ScratchProject::with_config(&mac_entry(keys));
+        project.write_plan(&directory_plan(&project.target()));
+
+        for verb in [&["preview", "mac"][..], &["apply", "mac", "--yes"][..]] {
+            let run = project.lusid(&[verb, flags].concat());
+
+            assert_eq!(run.code, Some(1), "{verb:?} {flags:?}: {run}");
+            let refusal = format!(
+                "machine \"mac\" declares macOS, and {way}: lusid applies a Mac's description \
+                 only on that Mac. Run lusid there, under an entry with no `remote`"
+            );
+            assert!(run.stderr.contains(&refusal), "{verb:?} {flags:?}: {run}");
+            assert_no_worker_was_started(&project, &run);
+        }
+    }
+}

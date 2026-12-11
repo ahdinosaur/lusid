@@ -486,9 +486,10 @@ pub enum ApplyError {
     #[error(transparent)]
     Context(#[from] ContextError),
 
-    /// This machine's OS could not be read from `/etc/os-release`, or is
-    /// a distro lusid does not know, so the declared OS is held against
-    /// nothing and the run goes no further.
+    /// This machine's OS could not be read, from `/etc/os-release` on
+    /// Linux or from `sw_vers` on a Mac, or is one lusid does not know,
+    /// so the declared OS is held against nothing and the run goes no
+    /// further.
     #[error("failed to read this machine's OS, which the declared one is held against: {0}")]
     GetOs(#[from] GetOsError),
 

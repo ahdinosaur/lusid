@@ -48,8 +48,8 @@ use lusid_plan::SelectionName;
 use lusid_ssh::Ssh;
 
 use super::{NoSelectionName, NotStarted, Server, said_its_name, selection_named, worker_end};
-use crate::config::{Config, ConfigError};
-use crate::reach::{Approval, Mode, Session};
+use crate::config::{Config, ConfigError, NoWayToAMac};
+use crate::reach::{self, Approval, Mode, Session};
 use crate::tui::PassedTo;
 use crate::{AppError, DevVm, Renderer, boot_dev, run_in_dev_vm, stage, tui};
 
@@ -530,6 +530,10 @@ impl<V: DevVms> Server<V> {
         let selection = selection_named(select)?;
         let config = self.project().await?;
         let entry = config.get_machine(machine)?;
+        // The tool takes the dev VM's way whatever the entry holds, and
+        // picks it by no `way_in`, so a Mac is refused here: before the
+        // plan is read and before the call waits on any boot.
+        reach::refuses_a_mac(machine, &entry.machine, NoWayToAMac::DevVm)?;
         // Every mode that stages a plan reads it alike, so the read is made
         // as a parse's, and no mode that applies is made outside
         // `start_rehearsal`.

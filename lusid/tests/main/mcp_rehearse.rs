@@ -8,7 +8,7 @@
 
 use serde_json::json;
 
-use crate::harness::{MACHINE, ScratchProject, directory_plan};
+use crate::harness::{MACHINE, PLAN_NAME, ScratchProject, directory_plan};
 use crate::mcp::{call_with, text};
 
 /// Every tool error the tool makes itself ends so.
@@ -146,6 +146,39 @@ fn the_rehearsal_tool_goes_by_the_dev_vm_for_a_machine_that_is_this_one() {
             "{refusal:?}"
         );
     }
+    assert!(!project.has_records_dir(), "no worker ran: {run}");
+    assert!(!project.target().exists(), "{run}");
+}
+
+/// The tool picks no way by the entry, so its refusal of a Mac is made
+/// where the dev VM would be: by name, before any VM and any worker.
+#[test]
+fn the_rehearsal_tool_refuses_a_macos_entry_by_name_before_any_vm() {
+    let project = ScratchProject::with_config(&format!(
+        r#"[machines.mac]
+hostname = "lusid-test-another-machine"
+arch = "aarch64"
+os = {{ type = "macos", macos = 15 }}
+plan = "./{PLAN_NAME}"
+set = "lusid-test"
+"#
+    ));
+    project.write_plan(&directory_plan(&project.target()));
+
+    let (called, run) = project.mcp(&["mcp"], async |client| {
+        call_with(client, "plan_rehearse", json!({ "machine": "mac" })).await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(called.is_error, Some(true), "{called:?}");
+    let refusal = text(&called);
+    assert!(
+        refusal.starts_with(
+            "the project gives no dev VM to rehearse in: machine \"mac\" declares macOS, and \
+             lusid has no dev VM for a Mac: lusid applies a Mac's description only on that Mac"
+        ) && refusal.ends_with(NO_RUN),
+        "{refusal:?}"
+    );
     assert!(!project.has_records_dir(), "no worker ran: {run}");
     assert!(!project.target().exists(), "{run}");
 }

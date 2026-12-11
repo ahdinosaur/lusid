@@ -177,6 +177,61 @@ fn a_worker_handed_another_os_than_its_machine_s_refuses_by_name_before_any_prob
     assert_eq!(scratch.target_holds(), ["made"]);
 }
 
+/// A worker on Linux handed a Mac's system refuses as it does another
+/// Linux, by the message that names both systems.
+// Rests on this machine being a Linux, which the refusal names.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_on_linux_handed_macos_refuses_by_the_names_of_both_systems_before_any_probe() {
+    let scratch = Scratch::new();
+    let plan = probing_plan(&scratch.target());
+    let macos = json!({ "type": "macos", "macos": 15 });
+    let this_os: lusid_system::Os =
+        serde_json::from_value(this_os()).expect("this machine's OS is one lusid knows");
+
+    for args in [&["--preview"][..], &["--yes"][..]] {
+        let refused = run(&scratch.dir, &plan, &system(another_arch(), &macos), args);
+
+        assert_eq!(refused.code, Some(2), "{args:?}: {refused}");
+        let ended = refused.events.last().expect("a final event");
+        let error = &ended["RunEnded"]["Failed"]["error"];
+        assert_eq!(error["kind"], "Environment", "{args:?}: {refused}");
+        let message = error["message"].as_str().expect("an error has a message");
+        assert!(
+            message.contains(&format!(
+                "this machine's OS is {this_os}, and its entry declares macos-15"
+            )),
+            "{args:?}: {refused}"
+        );
+        for event in ["ResourceStatesNodeStart", "ChangeSet", "EpochReady"] {
+            assert_eq!(refused.events_named(event).len(), 0, "{args:?}: {refused}");
+        }
+        assert_eq!(scratch.target_holds(), [] as [&str; 0], "{args:?}");
+    }
+
+    // A run that only parses holds the OS against nothing, and reads the
+    // declared one as `system.os`.
+    let reads_the_os = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "facts"
+    params:
+      state: "present"
+      path: "/srv/" + system.os.type
+"#;
+    let parsed = run(
+        &scratch.dir,
+        reads_the_os,
+        &system(another_arch(), &macos),
+        &["--parse-only"],
+    );
+
+    assert_eq!(parsed.code, Some(0), "{parsed}");
+    assert!(parsed.stdout.contains("/srv/macos"), "{parsed}");
+}
+
 /// A worker started to read a plan reads no fact off its machine where it
 /// was handed none: it names `--system` and writes no stream. One handed
 /// a key it does not know is refused the same way. A read of the records

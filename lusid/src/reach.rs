@@ -31,9 +31,9 @@ use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
 use lusid_ssh::{Ssh, SshVolume};
-use lusid_system::{Hostname, System, User};
+use lusid_system::{Hostname, Os, System, User};
 
-use crate::config::ConfigError;
+use crate::config::{ConfigError, NoWayToAMac};
 use crate::leave::Watched;
 use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -69,6 +69,8 @@ pub(crate) enum WayIn {
 ///   `strict = true` is a strict box, reached by sessions alone.
 /// - An entry with none is this machine, and is refused where its
 ///   `hostname` is not this machine's: nothing says how to reach it.
+/// - An entry that declares macOS has the last way alone: with `dev` or
+///   with a `remote` it is refused ([`refuses_a_mac`]).
 pub(crate) fn way_in(
     machine_id: &str,
     machine: &Machine,
@@ -76,9 +78,11 @@ pub(crate) fn way_in(
     this_hostname: &Hostname,
 ) -> Result<WayIn, ConfigError> {
     if dev {
+        refuses_a_mac(machine_id, machine, NoWayToAMac::DevVm)?;
         return Ok(WayIn::Dev);
     }
     if let Some(remote) = &machine.remote {
+        refuses_a_mac(machine_id, machine, NoWayToAMac::Remote)?;
         return Ok(match remote.strict {
             true => WayIn::Strict,
             false => WayIn::Remote,
@@ -92,6 +96,25 @@ pub(crate) fn way_in(
         });
     }
     Ok(WayIn::Local)
+}
+
+/// Refuse `way` for an entry that declares macOS, before the way is
+/// taken: a Mac's description is applied on that Mac alone, so a run
+/// reaches one by no VM, no root and no SSH. Called where each way is
+/// picked: [`way_in`] for the dev VM's flag and a `remote`, the MCP tool
+/// that rehearses and `dev_vm` for the dev VM, and the read of a root.
+pub(crate) fn refuses_a_mac(
+    machine_id: &str,
+    machine: &Machine,
+    way: NoWayToAMac,
+) -> Result<(), ConfigError> {
+    match machine.os {
+        Os::Macos { .. } => Err(ConfigError::NoWayToAMac {
+            machine_id: machine_id.to_owned(),
+            way,
+        }),
+        _ => Ok(()),
+    }
 }
 
 /// Who the worker of a run in a machine's dev VM is: who the entry's own
@@ -1864,6 +1887,32 @@ strict = false"#,
              use its dev VM in its place, or set its `hostname` to laptop if it is this \
              machine"
         );
+    }
+
+    /// A Mac is applied on that Mac alone: its entry takes the local way,
+    /// and each other way is refused by its own name.
+    #[test]
+    fn a_macos_entry_is_this_machine_or_is_refused_by_the_name_of_the_way_asked_for() {
+        let mac = |remote: &str| -> Machine {
+            let toml = format!(
+                "hostname = \"{THIS_HOSTNAME}\"\narch = \"aarch64\"\n\
+                 os = {{ type = \"macos\", macos = 15 }}\n{remote}\n"
+            );
+            toml::from_str(&toml).expect("the test's entry is one")
+        };
+        let here = mac("");
+        let with_remote = mac(r#"remote = { host = "mac.lan" }"#);
+
+        assert_eq!(way(&here, false).unwrap(), WayIn::Local);
+        // The words of each refusal are held over the binary, in
+        // `lusid/tests/main/check.rs`.
+        let refused_way = |entry: &Machine, dev: bool| match way(entry, dev) {
+            Err(ConfigError::NoWayToAMac { way, .. }) => way,
+            other => panic!("refused as a way to no Mac: {other:?}"),
+        };
+        assert_eq!(refused_way(&with_remote, false), NoWayToAMac::Remote);
+        assert_eq!(refused_way(&here, true), NoWayToAMac::DevVm);
+        assert_eq!(refused_way(&with_remote, true), NoWayToAMac::DevVm);
     }
 
     /// One entry is reached one way from every machine: its `remote` says

@@ -4,6 +4,7 @@
 //! CLI/env overrides have been applied, and defaults filled in.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -24,6 +25,29 @@ use crate::reach::{DevWorker, dev_worker};
 /// The log level where neither `--log`, `LUSID_LOG` nor `lusid.toml` gives
 /// one.
 pub const DEFAULT_LOG: &str = "error";
+
+/// A way in that lusid has for a Linux machine and not for a Mac.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoWayToAMac {
+    /// The machine's dev VM.
+    DevVm,
+
+    /// A build into a root.
+    Root,
+
+    /// The entry's `remote`.
+    Remote,
+}
+
+impl fmt::Display for NoWayToAMac {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            NoWayToAMac::DevVm => "lusid has no dev VM for a Mac",
+            NoWayToAMac::Root => "lusid builds no root of a Mac",
+            NoWayToAMac::Remote => "its entry has a `remote`, where lusid reaches no Mac over SSH",
+        })
+    }
+}
 
 #[derive(Error, Debug)]
 pub enum ConfigError {
@@ -61,6 +85,18 @@ pub enum ConfigError {
         machine_id: String,
         hostname: Hostname,
         this_hostname: Hostname,
+    },
+
+    /// A way in that reaches no Mac was asked for an entry that declares
+    /// macOS. The text serves the command line and the MCP tools alike,
+    /// so it names the way and no flag.
+    #[error(
+        "machine {machine_id:?} declares macOS, and {way}: lusid applies a Mac's description \
+         only on that Mac. Run lusid there, under an entry with no `remote`"
+    )]
+    NoWayToAMac {
+        machine_id: String,
+        way: NoWayToAMac,
     },
 
     /// An entry that names no managed set. The name is the one thing that

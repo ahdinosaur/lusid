@@ -65,10 +65,11 @@ See the [plan syntax reference](../reference/plan-syntax.md#param-schema) for th
 ```text
 system.hostname        # "my-laptop"
 system.arch            # "x86-64" or "aarch64"
-system.os.type         # "linux"
-system.os.linux        # "debian" / "ubuntu" / "arch"
+system.os.type         # "linux" or "macos"
+system.os.linux        # "debian" / "ubuntu" / "arch" - only when type = "linux"
 system.os.debian       # 13 (number) - only when linux = "debian"
 system.os.ubuntu       # "22.04" (string) - only when linux = "ubuntu"
+system.os.macos        # 15 (number) - only when type = "macos"
 system.user.name       # the name of the entry's `user`
 system.user.home       # that user's home
 ```
