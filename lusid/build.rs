@@ -1,30 +1,42 @@
-//! Embed `lusid-apply` binaries for each supported worker arch into the
-//! `lusid` binary at build time.
+//! Embed `lusid-apply` binaries into the `lusid` binary at build time, one
+//! for each system and architecture this build starts a worker on.
 //!
-//! Looks for `lusid-apply-<arch_display>` files in this directory order:
+//! Which those are is read off the build's target ([`wanted`]):
+//!
+//! - A build for Linux embeds the Linux worker of each supported arch: it
+//!   starts one on this machine, and puts one on a machine it reaches over
+//!   SSH, in a dev VM or in a root, each a Linux machine of either arch.
+//! - A build for macOS embeds the macOS worker of its own arch and no
+//!   other: it holds the local mode alone.
+//!
+//! Looks for `lusid-apply-<os>-<arch_display>` files, as
+//! `lusid-apply-linux-x86-64`, in this directory order:
 //!
 //! 1. `$LUSID_APPLY_BINARIES_DIR` if set (used by the release workflow).
-//!    **Strict mode**: missing arch fails the build, so a release never
-//!    silently ships a binary with an arch unembedded.
+//!    **Strict mode**: a missing worker fails the build, so a release never
+//!    silently ships a binary with one unembedded.
 //! 2. `<repo-root>/embed/` (the layout `just build-lusid-apply` stages).
-//!    **Lenient mode**: missing arch emits `cargo:warning=…` and proceeds, so
-//!    a fresh checkout compiles before the worker is built. Runtime then
-//!    errors with `EmbeddedError::NotEmbedded` for that arch.
+//!    **Lenient mode**: a missing worker emits `cargo:warning=…` and
+//!    proceeds, so a fresh checkout compiles before the worker is built.
+//!    Runtime then errors with `EmbeddedError::NotEmbedded`, naming the
+//!    system and the arch.
 //!
-//! Or, with `$LUSID_APPLY_NATIVE_BINARY` set (used by `just test`), embeds
-//! that one file as the worker for the arch `lusid` itself is built for, and
-//! no other arch. That is all an apply on this machine needs, so the suite
-//! runs on a machine that cannot cross-compile. A missing file fails the
-//! build, and so does setting it together with `$LUSID_APPLY_BINARIES_DIR`.
-//! A relative path is read from this crate's directory, where cargo runs
-//! this script.
+//! Or, with `$LUSID_APPLY_NATIVE_BINARY` set (used by `just test` and
+//! `just build-here`), embeds that one file as the worker for the system
+//! and the arch `lusid` itself is built for, and no other. That is all an
+//! apply on this machine needs, so the suite runs on a machine that cannot
+//! cross-compile, and it is all a Mac's build holds. A missing file fails
+//! the build, and so does setting it together with
+//! `$LUSID_APPLY_BINARIES_DIR`. A relative path is read from this crate's
+//! directory, where cargo runs this script.
 //!
 //! For each binary found, copies it into `OUT_DIR` and exports:
 //!
-//! - `cargo:rustc-env=LUSID_APPLY_OUT_<ARCH>=<absolute-path>` - pointed at by
-//!   `include_bytes!` in `src/embedded.rs`.
-//! - `cargo:rustc-cfg=embedded_apply_<arch>` - gates the `include_bytes!`
-//!   call so a lenient-mode build with no binaries staged still compiles.
+//! - `cargo:rustc-env=LUSID_APPLY_OUT_<OS>_<ARCH>=<absolute-path>` - pointed
+//!   at by `include_bytes!` in `src/embedded.rs`.
+//! - `cargo:rustc-cfg=embedded_apply_<os>_<arch>` - gates the
+//!   `include_bytes!` call so a lenient-mode build with no binaries staged
+//!   still compiles.
 //! - `cargo:rustc-cfg=embedded_apply_native` when the worker came from
 //!   `$LUSID_APPLY_NATIVE_BINARY` - read by the tests that run the binary,
 //!   which take no worker staged in a directory: one staged earlier may be
@@ -36,24 +48,22 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process;
 
-/// `(Arch::Display value used for the source filename, Arch::cfg_suffix()
-/// used for cfg names so `target_arch`-style cfgs stay consistent)`.
-///
-/// Source of truth for the variant set lives in `lusid_system::Arch` (see
-/// `Arch::all()` / `Arch::cfg_suffix()`); duplicated here because `build.rs`
-/// can't depend on `lusid-system` without a slow build-dep. Keep these two
-/// strings per variant aligned with the corresponding `Arch` value.
-const ARCHES: &[(&str, &str)] = &[("x86-64", "x86_64"), ("aarch64", "aarch64")];
+// Which workers a build looks for, by its system and arch: in a file of
+// its own, so that the crate's tests read it too (`src/embedded.rs`).
+include!("build/wanted.rs");
 
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=build/wanted.rs");
     println!("cargo:rerun-if-env-changed=LUSID_APPLY_BINARIES_DIR");
     println!("cargo:rerun-if-env-changed=LUSID_APPLY_NATIVE_BINARY");
 
     // Declare the cfgs we conditionally emit so `cargo` doesn't warn about
     // unknown cfg names in `src/embedded.rs`.
-    for (_, cfg_suffix) in ARCHES {
-        println!("cargo:rustc-check-cfg=cfg(embedded_apply_{cfg_suffix})");
+    for os in SYSTEMS {
+        for (_, cfg_suffix) in ARCHES {
+            println!("cargo:rustc-check-cfg=cfg(embedded_apply_{os}_{cfg_suffix})");
+        }
     }
     println!("cargo:rustc-check-cfg=cfg(embedded_apply_native)");
 
@@ -63,6 +73,8 @@ fn main() {
     // local dev fall-back to `<repo-root>/embed/` stays lenient even if a
     // contributor happens to have created that dir.
     let strict = env::var_os("LUSID_APPLY_BINARIES_DIR").is_some();
+    let os = built_for(&env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set"));
+    let native_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH not set");
 
     if let Some(native_binary) = env::var_os("LUSID_APPLY_NATIVE_BINARY") {
         if strict {
@@ -73,7 +85,6 @@ fn main() {
         }
         let source = PathBuf::from(native_binary);
         println!("cargo:rerun-if-changed={}", source.display());
-        let native_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH not set");
         let Some((arch_display, cfg_suffix)) =
             ARCHES.iter().find(|(_, suffix)| *suffix == native_arch)
         else {
@@ -83,12 +94,12 @@ fn main() {
         };
         if !source.is_file() {
             fail(&format!(
-                "lusid-apply for {arch_display} not embedded: {} is missing \
+                "lusid-apply for {os} on {arch_display} not embedded: {} is missing \
                  (LUSID_APPLY_NATIVE_BINARY names it)",
                 source.display()
             ));
         }
-        embed(&source, cfg_suffix, &out_dir);
+        embed(&source, os, cfg_suffix, &out_dir);
         println!("cargo:rustc-cfg=embedded_apply_native");
         return;
     }
@@ -114,24 +125,25 @@ fn main() {
     // nonexistent path here and reruns when it appears.
     println!("cargo:rerun-if-changed={}", binaries_dir.display());
 
-    for (arch_display, cfg_suffix) in ARCHES {
-        let source = binaries_dir.join(format!("lusid-apply-{arch_display}"));
+    for (os, arch_display, cfg_suffix) in wanted(os, &native_arch) {
+        let source = binaries_dir.join(format!("lusid-apply-{os}-{arch_display}"));
         if !source.is_file() {
             if strict {
                 fail(&format!(
-                    "lusid-apply for {arch_display} not embedded: {} is missing \
+                    "lusid-apply for {os} on {arch_display} not embedded: {} is missing \
                      (LUSID_APPLY_BINARIES_DIR is set, so this is a strict-mode build)",
                     source.display()
                 ));
             }
             println!(
-                "cargo:warning=lusid-apply for {arch_display} not embedded: \
-                 {} is missing - run `just build-lusid-apply`",
-                source.display()
+                "cargo:warning=lusid-apply for {os} on {arch_display} not embedded: \
+                 {} is missing - {}",
+                source.display(),
+                how_to_embed(os)
             );
             continue;
         }
-        embed(&source, cfg_suffix, &out_dir);
+        embed(&source, os, cfg_suffix, &out_dir);
         println!("cargo:rerun-if-changed={}", source.display());
     }
 }
@@ -143,9 +155,10 @@ fn fail(message: &str) -> ! {
 }
 
 /// Copy the worker at `source` into `OUT_DIR` and tell `src/embedded.rs`
-/// that the arch `cfg_suffix` names has one, and where.
-fn embed(source: &Path, cfg_suffix: &str, out_dir: &Path) {
-    let dest = out_dir.join(format!("lusid-apply-{cfg_suffix}.bin"));
+/// that the system `os` and the arch `cfg_suffix` names have one, and
+/// where.
+fn embed(source: &Path, os: &str, cfg_suffix: &str, out_dir: &Path) {
+    let dest = out_dir.join(format!("lusid-apply-{os}-{cfg_suffix}.bin"));
     if let Err(err) = atomic_copy(source, &dest) {
         fail(&format!(
             "failed to copy {} to {}: {err}",
@@ -154,11 +167,12 @@ fn embed(source: &Path, cfg_suffix: &str, out_dir: &Path) {
         ));
     }
     println!(
-        "cargo:rustc-env=LUSID_APPLY_OUT_{}={}",
+        "cargo:rustc-env=LUSID_APPLY_OUT_{}_{}={}",
+        os.to_uppercase(),
         cfg_suffix.to_uppercase(),
         dest.display()
     );
-    println!("cargo:rustc-cfg=embedded_apply_{cfg_suffix}");
+    println!("cargo:rustc-cfg=embedded_apply_{os}_{cfg_suffix}");
 }
 
 /// Copy `src` to `dst` via a `.tmp` sibling + atomic rename, to keep

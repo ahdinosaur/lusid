@@ -53,6 +53,26 @@ pub enum OsKind {
     Macos,
 }
 
+impl OsKind {
+    /// The system this build is for, by its target. A build that is no
+    /// Mac's counts as Linux's: lusid and its worker are built for those
+    /// two alone, and a build runs only on the system it was built for.
+    pub const BUILT_FOR: OsKind = if cfg!(target_os = "macos") {
+        OsKind::Macos
+    } else {
+        OsKind::Linux
+    };
+
+    /// Every system, in the order they are declared. For a test that
+    /// holds each system's case. A new system is added here, to
+    /// `SYSTEMS` in `lusid/build/wanted.rs`, which a test of
+    /// `lusid/src/embedded.rs` holds equal to this, and to the workers
+    /// `EMBEDDED` lists there.
+    pub const fn all() -> &'static [OsKind] {
+        &[OsKind::Linux, OsKind::Macos]
+    }
+}
+
 impl Display for OsKind {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         f.write_str(match self {

@@ -9,6 +9,9 @@ mod event_names;
 mod final_event;
 mod harness;
 mod held;
+// Rests on a build for Linux, which holds every command and flag.
+#[cfg(target_os = "linux")]
+mod help;
 mod json_stream;
 mod key_conflict;
 mod local_apply;

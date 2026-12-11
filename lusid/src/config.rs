@@ -4,7 +4,6 @@
 //! CLI/env overrides have been applied, and defaults filled in.
 
 use std::collections::BTreeMap;
-use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -17,7 +16,7 @@ use lusid_apply::{EntryList, List, SetName, SetNameError, Side, SideError};
 use lusid_machine::Machine;
 use lusid_params::{DotDotAfterSymlink, resolve_by_text};
 use lusid_plan::{PlanId, PlanNameError};
-use lusid_system::{Arch, Hostname, Os};
+use lusid_system::{Arch, Hostname, Os, OsKind};
 
 use crate::Cli;
 use crate::reach::{DevWorker, dev_worker};
@@ -27,13 +26,11 @@ use crate::reach::{DevWorker, dev_worker};
 pub const DEFAULT_LOG: &str = "error";
 
 /// A way in that is not the local one: what lusid has for a Linux
-/// machine and not for a Mac, and what an entry whose `side` is the
-/// user's is refused.
-///
-/// Note(cc): named for its first caller. A third would make `OtherWay`
-/// the better name.
+/// machine and not for a Mac, what an entry whose `side` is the user's is
+/// refused, and what a build for macOS does not hold
+/// ([`holds`](crate::holds)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoWayToAMac {
+pub enum OtherWay {
     /// The machine's dev VM.
     DevVm,
 
@@ -44,23 +41,22 @@ pub enum NoWayToAMac {
     Remote,
 }
 
-impl fmt::Display for NoWayToAMac {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            NoWayToAMac::DevVm => "lusid has no dev VM for a Mac",
-            NoWayToAMac::Root => "lusid builds no root of a Mac",
-            NoWayToAMac::Remote => "its entry has a `remote`, where lusid reaches no Mac over SSH",
-        })
+/// Why `way` reaches no Mac, for the refusal to say.
+fn reaches_no_mac(way: OtherWay) -> &'static str {
+    match way {
+        OtherWay::DevVm => "lusid has no dev VM for a Mac",
+        OtherWay::Root => "lusid builds no root of a Mac",
+        OtherWay::Remote => "its entry has a `remote`, where lusid reaches no Mac over SSH",
     }
 }
 
 /// What a `side = "user"` entry meets on `way`, a way that is not the
 /// local one, for the refusal to say.
-fn users_side_meets(way: NoWayToAMac) -> &'static str {
+fn users_side_meets(way: OtherWay) -> &'static str {
     match way {
-        NoWayToAMac::DevVm => "a run in its dev VM is told no side",
-        NoWayToAMac::Root => "a build into a root is the machine's",
-        NoWayToAMac::Remote => "its entry has a `remote`, whose worker is root",
+        OtherWay::DevVm => "a run in its dev VM is told no side",
+        OtherWay::Root => "a build into a root is the machine's",
+        OtherWay::Remote => "its entry has a `remote`, whose worker is root",
     }
 }
 
@@ -106,12 +102,27 @@ pub enum ConfigError {
     /// macOS. The text serves the command line and the MCP tools alike,
     /// so it names the way and no flag.
     #[error(
-        "machine {machine_id:?} declares macOS, and {way}: lusid applies a Mac's description \
-         only on that Mac. Run lusid there, under an entry with no `remote`"
+        "machine {machine_id:?} declares macOS, and {}: lusid applies a Mac's description \
+         only on that Mac. Run lusid there, under an entry with no `remote`",
+        reaches_no_mac(*way)
     )]
-    NoWayToAMac {
+    NoWayToAMac { machine_id: String, way: OtherWay },
+
+    /// A way in that this build of lusid does not hold was asked for
+    /// ([`holds`](crate::holds)). Raised where the way is picked, so
+    /// nothing was reached and nothing was started. The text serves the
+    /// command line and the MCP tools alike, so it names the way and no
+    /// flag.
+    #[error(
+        "machine {machine_id:?} would be reached {}, which this build of lusid does not hold: \
+         {}",
+        crate::holds::reached(*way),
+        crate::holds::holds_the_local_mode_alone(*os)
+    )]
+    NotInThisBuild {
         machine_id: String,
-        way: NoWayToAMac,
+        way: OtherWay,
+        os: OsKind,
     },
 
     /// An entry that names no managed set. The name is the one thing that
@@ -147,10 +158,7 @@ pub enum ConfigError {
         "machine {machine_id:?} has `side = \"user\"`, a run of the user's own on the machine \
          itself, and {}: take `side` out of its entry for such a run", users_side_meets(*way)
     )]
-    UsersSideByAnotherWay {
-        machine_id: String,
-        way: NoWayToAMac,
-    },
+    UsersSideByAnotherWay { machine_id: String, way: OtherWay },
 
     /// An entry whose `side` is `"user"`, asked for its lock: the read of
     /// a machine's lock fetches apt's lists as root, and a user's own run

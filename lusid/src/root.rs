@@ -37,11 +37,10 @@ use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use lusid_apply::RecordError;
 use lusid_cmd::Command;
 use lusid_ctx::{Paths, PathsError};
-use lusid_ssh::SshVolume;
 
 use crate::config::{Config, MachineConfig};
 use crate::reach::{
-    CHANGE_SET_FILE, Job, Mode, Ran, Session, Way, Worker, WorkerCommand, run_worker,
+    CHANGE_SET_FILE, Job, Mode, Ran, Session, Volume, Way, Worker, WorkerCommand, run_worker,
 };
 use crate::tui::{PassedTo, Screen};
 use crate::worker::WorkerEnd;
@@ -839,7 +838,7 @@ impl Entered {
 /// volume names. A directory is copied as an upload copies one: read
 /// through a symlink where it is named, with each symlink inside it left
 /// out.
-fn put_inside(inside: &Path, volume: SshVolume) -> Result<(), RootError> {
+fn put_inside(inside: &Path, volume: Volume) -> Result<(), RootError> {
     use std::os::unix::fs::PermissionsExt;
 
     let place_of = |remote: &str| inside.join(remote.trim_start_matches('/'));
@@ -852,18 +851,18 @@ fn put_inside(inside: &Path, volume: SshVolume) -> Result<(), RootError> {
         None => Ok(()),
     };
     match volume {
-        SshVolume::DirPath { local, remote } => {
+        Volume::DirPath { local, remote } => {
             let place = place_of(&remote);
             copy_dir(&local, &place).map_err(staged(&place))
         }
-        SshVolume::FilePath { local, remote } => {
+        Volume::FilePath { local, remote } => {
             let place = place_of(&remote);
             make_parent(&place)?;
             std::fs::copy(&local, &place)
                 .map(|_| ())
                 .map_err(staged(&place))
         }
-        SshVolume::FileBytes {
+        Volume::FileBytes {
             local,
             permissions,
             remote,
@@ -913,7 +912,7 @@ impl Session for Entered {
     }
 
     /// Written from this machine, through the holder's spaces.
-    async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
+    async fn put(&mut self, volume: Volume) -> Result<(), AppError> {
         let inside = self.inside();
         tokio::task::spawn_blocking(move || put_inside(&inside, volume))
             .await
@@ -990,7 +989,7 @@ impl<S: Session> Way for RootWay<'_, S> {
         let worker = format!("{BROUGHT}/lusid-apply");
         let project = format!("{BROUGHT}/project");
         self.session
-            .put(SshVolume::FileBytes {
+            .put(Volume::FileBytes {
                 local: Cow::Borrowed(self.worker),
                 permissions: Some(0o755),
                 remote: worker.clone(),
@@ -1003,7 +1002,7 @@ impl<S: Session> Way for RootWay<'_, S> {
         if let Some(bytes) = self.job.change_set_file()? {
             let staged = change_set.insert(format!("{BROUGHT}/{CHANGE_SET_FILE}"));
             self.session
-                .put(SshVolume::FileBytes {
+                .put(Volume::FileBytes {
                     local: Cow::Owned(bytes),
                     permissions: Some(0o600),
                     remote: staged.clone(),
@@ -1055,7 +1054,7 @@ where
         list,
         params,
     } = entry;
-    let worker = embedded::embedded_lusid_apply(machine.arch)?;
+    let worker = embedded::embedded_lusid_apply(machine.os.kind(), machine.arch)?;
     let job = Job {
         root: config.root(),
         plan,

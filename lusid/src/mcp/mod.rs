@@ -141,8 +141,14 @@ pub async fn serve(
     identity_path: Option<PathBuf>,
     reading: bool,
 ) -> Result<(), McpError> {
+    #[cfg(not(target_os = "macos"))]
     let vms = rehearse::Qemu {
         identity_path: identity_path.clone(),
+    };
+    // A build for macOS holds no dev VM, and its server boots none.
+    #[cfg(target_os = "macos")]
+    let vms = rehearse::NoVms {
+        os: lusid_system::OsKind::BUILT_FOR,
     };
     let server = Server {
         at_start: config,

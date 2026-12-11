@@ -201,11 +201,13 @@ mod tests {
         for entry in &entries {
             // The dev tool's way, whatever the entry holds: the dev VM,
             // and nobody is asked.
-            let in_the_vm = way_in("web", entry, true, &this).expect("a way in");
+            let in_the_vm =
+                way_in(lusid_system::OsKind::Linux, "web", entry, true, &this).expect("a way in");
             assert_eq!(in_the_vm, WayIn::Dev);
             assert!(!asks(in_the_vm));
             // The other tool's way is never the dev VM's, and asks.
-            let on_the_machine = way_in("web", entry, false, &this).expect("a way in");
+            let on_the_machine =
+                way_in(lusid_system::OsKind::Linux, "web", entry, false, &this).expect("a way in");
             assert_ne!(on_the_machine, WayIn::Dev);
             assert!(asks(on_the_machine), "{on_the_machine:?}");
         }

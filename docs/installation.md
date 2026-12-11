@@ -36,7 +36,7 @@ Use this path on an arch we don't ship, or to track `main`.
 
 - **Rust** (stable toolchain).
 - **[`just`](https://github.com/casey/just)** - runs the build recipes.
-- **aarch64 cross-compile toolchain.** The `lusid-apply` worker builds for both x86-64 and aarch64 (so a host can drive a guest VM of either arch) - you need the cross-tools even if you only care about your host arch.
+- **aarch64 cross-compile toolchain.** The `lusid-apply` worker builds for both x86-64 and aarch64 (so a host can drive a guest VM of either arch), so the build below needs the cross-tools. [Build for this machine alone](#build-for-this-machine-alone) needs none.
 
 #### Cross-compile toolchain
 
@@ -71,9 +71,19 @@ cargo build -p lusid --release   # builds the CLI; picks up ./embed/ by default
 
 You get one binary at `./target/release/lusid`.
 
-The `lusid-apply` worker is **embedded** in the CLI binary at build time. On the first run on this machine it's extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/`. For a run in a dev VM or over SSH it's streamed to the target over SFTP. No path to configure at runtime.
+The `lusid-apply` worker is **embedded** in the CLI binary at build time. On the first run on this machine it's extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/`, and on a Mac to `~/Library/Caches/lusid/lusid-apply/<version>/<arch>/`. For a run in a dev VM or over SSH it's streamed to the target over SFTP. No path to configure at runtime.
 
 The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps for you.
+
+### Build for this machine alone
+
+```sh
+just build-here   # builds the worker for this machine, then the CLI with it embedded
+```
+
+You get `./target/release/lusid` with one worker embedded, the one built for this machine's system and architecture. It needs no cross-compile toolchain.
+
+This is how lusid is built on a Mac. A build for macOS holds the local mode alone: a run on the Mac it runs on. See [A build for macOS](./reference/cli.md#a-build-for-macos) for what it refuses. On Linux the recipe gives a `lusid` that runs a plan on this machine, and has no worker for a machine of the other architecture.
 
 ## For dev VMs (local QEMU)
 

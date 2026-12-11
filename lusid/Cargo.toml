@@ -16,10 +16,8 @@ lusid-render = { path = "../render", version = "0.2" }
 lusid-resource = { path = "../resource", version = "0.2" }
 lusid-tree = { path = "../tree", version = "0.2" }
 lusid-secrets = { path = "../secrets", version = "0.2" }
-lusid-ssh = { path = "../ssh", version = "0.2" }
 lusid-store = { path = "../store", version = "0.2" }
 lusid-system = { path = "../system", version = "0.2" }
-lusid-vm = { path = "../vm", version = "0.2" }
 comfy-table = "7.2.2"
 clap.workspace = true
 crossterm = "0.29"
@@ -51,6 +49,14 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tui-term.workspace = true
 vt100.workspace = true
+
+# The remote mode and the dev VM, which a build for macOS does not hold:
+# it links neither crate. The condition is the build's target and no cargo
+# feature, since `just test` builds with `--all-features`. The code that
+# names either crate is under the same condition (`src/holds.rs`).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+lusid-ssh = { path = "../ssh", version = "0.2" }
+lusid-vm = { path = "../vm", version = "0.2" }
 
 [dev-dependencies]
 lusid-operation = { path = "../operation", version = "0.2" }

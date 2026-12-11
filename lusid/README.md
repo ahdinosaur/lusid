@@ -248,4 +248,14 @@ params = { extra_pkgs = ["ripgrep"] }
 
 CLI flags and env vars (`LUSID_CONFIG`, `LUSID_LOG`) override the corresponding TOML keys.
 
-The `lusid-apply` worker is baked into the binary at build time (see [`build.rs`](./build.rs) and [`src/embedded.rs`](./src/embedded.rs)) - no runtime path to configure.
+The `lusid-apply` worker is baked into the binary at build time (see [`build.rs`](./build.rs) and [`src/embedded.rs`](./src/embedded.rs)) - no runtime path to configure. A worker is embedded for a system and an architecture: a build for Linux embeds the Linux worker of each architecture, and a build for macOS the macOS worker of its own. A run on this machine starts the one for the system and architecture `lusid` itself was built for, written under lusid's cache directory, and where none was embedded the error names both.
+
+## What a build holds
+
+A build for macOS holds the local mode alone, and [`src/holds.rs`](./src/holds.rs) says what each system's build holds.
+
+- **The condition is the build's target**, never a cargo feature: `just test` builds with `--all-features`. `lusid-ssh` and `lusid-vm` are dependencies under `cfg(not(target_os = "macos"))` in `Cargo.toml`, so a Mac's build links neither.
+- **What the target leaves out** is each item that names one of the two crates, and the way into a root, which rests on Linux. Each is under the same condition.
+- **The rest is compiled on every system.** The dev and the remote way are this crate's own code over a `Session`, and a Mac's build has no session to hand them. So the gate on Linux holds every line a Mac's build compiles, but the few arms under `cfg(target_os = "macos")`, each of which gives the refusal or picks the Mac's case. The Mac's build turns off the lints that would call the unreached code unused.
+- **Every command and flag is listed on every system**, and one a build does not hold is refused by name where its way is picked (`holds::refuses`), before anything is reached. The MCP server lists the same tools, and its dev VMs on a Mac are `NoVms`, which refuses each boot.
+- **Each choice is a function of the system** with a test of each system's case, so a Mac's case runs in the gate on Linux. No gate here compiles for a Mac.

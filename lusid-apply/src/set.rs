@@ -109,16 +109,8 @@ use crate::side::Side;
 /// the builder's disk, and the set has to stay in the root.
 ///
 /// It is [`machines_sets_dir`] of the system this worker was built for
-/// ([`BUILT_FOR`]), the one system it runs on.
-pub const SETS_DIR: &str = machines_sets_dir(BUILT_FOR);
-
-/// The system this build is for, by its target. A build that is no Mac's
-/// counts as Linux's: the worker is built for those two alone.
-const BUILT_FOR: OsKind = if cfg!(target_os = "macos") {
-    OsKind::Macos
-} else {
-    OsKind::Linux
-};
+/// ([`OsKind::BUILT_FOR`]), the one system it runs on.
+pub const SETS_DIR: &str = machines_sets_dir(OsKind::BUILT_FOR);
 
 /// Where a machine of the system `os` keeps its sets: `sets` in the
 /// directory that is root's state directory there (`Paths` in
@@ -1972,7 +1964,7 @@ mod tests {
         }
 
         // This build's constant is its own system's case.
-        assert_eq!(SETS_DIR, machines_sets_dir(BUILT_FOR));
+        assert_eq!(SETS_DIR, machines_sets_dir(OsKind::BUILT_FOR));
         assert_eq!(Sets::of_the_machine().dir, Path::new(SETS_DIR));
     }
 

@@ -123,18 +123,19 @@ jobs:
       - name: Strip binary
         run: strip target/${{ matrix.target }}/release/lusid-apply
 
-      - name: Stage artifact with arch-display name
+      - name: Stage artifact with the name build.rs reads
         run: |
-          # Use Arch::Display value as filename so the embed step in
+          # `lusid-apply-<os>-<arch>`, the system as `OsKind`'s Display
+          # gives it and the arch as `Arch`'s, so the embed step in
           # `build-lusid` lays out files exactly where build.rs expects.
           cp target/${{ matrix.target }}/release/lusid-apply \
-             lusid-apply-${{ matrix.arch_display }}
+             lusid-apply-linux-${{ matrix.arch_display }}
 
       - name: Upload artifact
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: lusid-apply-${{ matrix.arch_display }}
-          path: lusid-apply-${{ matrix.arch_display }}
+          name: lusid-apply-linux-${{ matrix.arch_display }}
+          path: lusid-apply-linux-${{ matrix.arch_display }}
           retention-days: 1
           if-no-files-found: error
 

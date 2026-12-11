@@ -45,13 +45,18 @@ use tokio_util::sync::CancellationToken;
 
 use lusid_apply_stdio::RunStart;
 use lusid_plan::SelectionName;
+#[cfg(not(target_os = "macos"))]
 use lusid_ssh::Ssh;
+#[cfg(any(test, target_os = "macos"))]
+use lusid_system::OsKind;
 
 use super::{NoSelectionName, NotStarted, Server, said_its_name, selection_named, worker_end};
-use crate::config::{Config, ConfigError, NoWayToAMac};
+#[cfg(not(target_os = "macos"))]
+use crate::boot_dev;
+use crate::config::{Config, ConfigError, OtherWay};
 use crate::reach::{self, Approval, Mode, Session};
 use crate::tui::PassedTo;
-use crate::{AppError, DevVm, Renderer, boot_dev, run_in_dev_vm, stage, tui};
+use crate::{AppError, DevVm, Renderer, run_in_dev_vm, stage, tui};
 
 /// How long a call waits for its dev VM to be ready for a worker. One
 /// client limits a call to 240 seconds, and what follows the wait is the
@@ -77,12 +82,14 @@ pub(super) trait DevVms: Send + Sync + 'static {
 }
 
 /// The dev VMs lusid keeps on this machine, each a QEMU VM (`lusid_vm`).
+#[cfg(not(target_os = "macos"))]
 pub(super) struct Qemu {
     /// The identity the server reads to open the project's secrets. A VM
     /// that mounts the project is not booted where it lies there.
     pub identity_path: Option<PathBuf>,
 }
 
+#[cfg(not(target_os = "macos"))]
 impl DevVms for Qemu {
     type Session = Ssh;
 
@@ -95,6 +102,63 @@ impl DevVms for Qemu {
     }
 }
 
+/// The dev VMs of a build for `os` that holds none ([`holds`](crate::holds)):
+/// a boot is refused by name, and starts nothing. A tool's call is
+/// refused before it asks for a boot, where its way is picked, so this
+/// stands behind those refusals: a new road that makes none still boots
+/// no VM. Built for a test on every system, and for the server of a
+/// Mac's build.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) struct NoVms {
+    pub os: OsKind,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+impl DevVms for NoVms {
+    type Session = NoSession;
+
+    fn boot(
+        &self,
+        _config: Config,
+        machine_id: String,
+    ) -> impl Future<Output = Result<DevVm<NoSession>, AppError>> + Send + 'static {
+        let (way, os) = (OtherWay::DevVm, self.os);
+        std::future::ready(Err(AppError::Config(ConfigError::NotInThisBuild {
+            machine_id,
+            way,
+            os,
+        })))
+    }
+}
+
+/// The session into a dev VM of [`NoVms`]. There is none, so it has no
+/// value, and no step is taken over it.
+#[cfg(any(test, target_os = "macos"))]
+pub(super) enum NoSession {}
+
+#[cfg(any(test, target_os = "macos"))]
+impl Session for NoSession {
+    async fn run(&mut self, _command: &str) -> Result<reach::Ran, AppError> {
+        match *self {}
+    }
+
+    async fn put(&mut self, _volume: reach::Volume) -> Result<(), AppError> {
+        match *self {}
+    }
+
+    async fn start(&mut self, _command: &reach::WorkerCommand) -> Result<reach::Worker, AppError> {
+        match *self {}
+    }
+
+    async fn hold(&mut self, _command: &reach::WorkerCommand) -> Result<reach::Worker, AppError> {
+        match *self {}
+    }
+
+    async fn close(&mut self) {
+        match *self {}
+    }
+}
+
 /// Boot the dev VM lusid keeps for the machine `machine_id` names, and
 /// wait out the guest's first boot. That wait is made here, and not left
 /// to the run's start, so that the start of a run in a VM this gave is
@@ -103,6 +167,7 @@ impl DevVms for Qemu {
 /// The boot is handed `identity_path`, the server's identity, whatever
 /// the call is: a VM that mounts the project is refused where the
 /// identity lies there, for a read of the records too.
+#[cfg(not(target_os = "macos"))]
 async fn booted_and_ready(
     config: Config,
     machine_id: String,
@@ -531,10 +596,12 @@ impl<V: DevVms> Server<V> {
         let config = self.project().await?;
         let entry = config.get_machine(machine)?;
         // The tool takes the dev VM's way whatever the entry holds, and
-        // picks it by no `way_in`, so a Mac is refused here: before the
-        // plan is read and before the call waits on any boot.
-        reach::refuses_a_mac(machine, &entry.machine, NoWayToAMac::DevVm)?;
-        reach::refuses_a_user_s_side(machine, entry.side, NoWayToAMac::DevVm)?;
+        // picks it by no `way_in`, so a build that holds no dev VM
+        // refuses it here, and so is a Mac: before the plan is read and
+        // before the call waits on any boot.
+        crate::holds::refuses(lusid_system::OsKind::BUILT_FOR, machine, OtherWay::DevVm)?;
+        reach::refuses_a_mac(machine, &entry.machine, OtherWay::DevVm)?;
+        reach::refuses_a_user_s_side(machine, entry.side, OtherWay::DevVm)?;
         // Every mode that stages a plan reads it alike, so the read is made
         // as a parse's, and no mode that applies is made outside
         // `start_rehearsal`.
@@ -656,7 +723,6 @@ mod tests {
     use tokio::sync::watch;
 
     use lusid_apply_stdio::{ChangeSet, STREAM_VERSION};
-    use lusid_ssh::SshKeypair;
 
     use super::super::{
         ApplyArgs, CancelArgs, MachineArgs, NoRun, OperationOutputArgs, PreviewArgs, RehearseArgs,
@@ -711,7 +777,7 @@ mod tests {
                     user: "debian".to_owned(),
                     ready_check: None,
                     worker: b"worker",
-                    keypair: SshKeypair::create()?,
+                    keys: crate::VmKeys::of_a_stand_in(),
                 })
             }
         }
@@ -951,7 +1017,7 @@ setup: (params, system) =>
 
     #[test]
     fn the_description_of_each_tool_that_reaches_a_dev_vm_names_the_wait_a_call_makes_on_a_boot() {
-        let tools = Server::<Qemu>::tool_router().list_all();
+        let tools = Server::<StandInVms>::tool_router().list_all();
         let wait = format!("waits up to {} seconds", BOOT_WAIT.as_secs());
         let reach_a_dev_vm = [
             "plan_tree",
@@ -1900,6 +1966,8 @@ setup: (params, system) =>
     /// The server's boot is handed its identity, whatever the call that
     /// waits on it. The refusal is its first step: nothing of a VM is
     /// made, started or reached on this machine, where the test has none.
+    // Rests on `booted_and_ready`, which a build for macOS leaves out.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn the_server_s_boot_of_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {
@@ -1937,6 +2005,39 @@ os = { type = "linux", linux = "debian", debian = 13 }
         assert!(
             matches!(refused, AppError::IdentityInTheShare { .. }),
             "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_dev_vms_of_a_build_that_holds_none_refuse_a_boot_by_name_and_start_nothing() {
+        let config = Config {
+            path: PathBuf::from("/nowhere/lusid.toml"),
+            machines: BTreeMap::new(),
+            log: "info".to_owned(),
+        };
+        let vms = NoVms { os: OsKind::Macos };
+        let refused = match vms.boot(config, "web".to_owned()).await {
+            Err(refused) => refused,
+            Ok(_) => panic!("a build that holds no dev VM gave one"),
+        };
+        assert!(
+            matches!(
+                &refused,
+                AppError::Config(ConfigError::NotInThisBuild {
+                    machine_id,
+                    way: OtherWay::DevVm,
+                    os: OsKind::Macos,
+                }) if machine_id == "web"
+            ),
+            "{refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(
+            said.starts_with(
+                "machine \"web\" would be reached in its dev VM, which this build of lusid \
+                 does not hold: it was built for macOS"
+            ),
+            "{said}"
         );
     }
 }

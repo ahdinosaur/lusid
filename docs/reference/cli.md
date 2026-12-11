@@ -16,6 +16,34 @@ lusid [--config <path>] <subcommand>
 
 The TOML `log = "..."` in `lusid.toml` is overridden by `--log` / `LUSID_LOG`.
 
+## A build for macOS
+
+A `lusid` built for macOS holds the local mode alone: a run on the Mac it runs on, under an entry with no `remote`. It holds no SSH client and no dev VM, and macOS has no root that is not booted to run a plan in.
+
+Every command and every flag is listed and read as on Linux, so a command line means one thing on every system. What the build does not hold is refused by name, before anything is reached, and lusid exits `1`:
+
+| Asked for | Refused |
+| --- | --- |
+| [`lusid ssh`](#ssh-machine) | As the command, before its machine is looked up. |
+| [`--dev`](#--dev), on `preview`, `apply` and `runs` | As the machine's dev VM. |
+| [`--root <dir>`](#--root-dir), on `preview` and `apply` | As a root that is not booted. |
+| A machine whose entry has a [`remote`](./lusid-toml.md#remote), strict or not | As a machine reached over SSH. |
+
+- A refused way names the machine and the way, and no flag, since an [MCP tool](#mcp) gives the same text in its tool error, where a cancel tool puts its own words before it: one called with `dev` set to `true`, one that names an entry with a `remote`, and every call of `plan_rehearse` and of `dev_run_cancel`. The server lists the same tools on every system.
+
+  ```
+  machine "my-server" would be reached in its dev VM, which this build of lusid does not hold: it was built for macOS, and a build for macOS holds the local mode alone, a run on the machine lusid runs on, under an entry with no `remote`. A build for Linux reaches a machine every way
+  ```
+
+- `lusid ssh` is refused as itself:
+
+  ```
+  the command was refused before its machine was read: `lusid ssh` is not in this build of lusid: it was built for macOS, and a build for macOS holds the local mode alone, a run on the machine lusid runs on, under an entry with no `remote`. A build for Linux reaches a machine every way
+  ```
+
+- `--help` of the build, of `lusid` and of each command, ends with a line that names what it refuses. A build for Linux holds everything, and its help has no such line.
+- The build embeds one worker, the one built for macOS on its own architecture. A build for Linux embeds the Linux worker of each architecture.
+
 ## `machines list`
 
 Print every machine declared in `lusid.toml` as a table, in the order of their ids.
@@ -164,7 +192,7 @@ How the machine is reached is read from its entry, so the command is the same fo
   machine "my-server" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-server and this machine's is laptop. Give its entry a `remote` to reach it from here, use its dev VM in its place, or set its `hostname` to laptop if it is this machine
   ```
 
-- An entry whose [`os`](./lusid-toml.md#os) is macOS has the last row's way alone. With a `remote`, under `--dev` or under `--root` it is refused before anything is reached, and lusid exits `1`. So are `lusid ssh` and `lusid runs` for such an entry with a `remote` or under `--dev`, an MCP tool that names such an entry with a `remote` or with `dev`, and `plan_rehearse` for any macOS entry. The error names the way that was asked for:
+- An entry whose [`os`](./lusid-toml.md#os) is macOS has the last row's way alone. With a `remote`, under `--dev` or under `--root` it is refused before anything is reached, and lusid exits `1`. So are `lusid ssh` and `lusid runs` for such an entry with a `remote` or under `--dev`, an MCP tool that names such an entry with a `remote` or with `dev`, and `plan_rehearse` for any macOS entry. The error names the way that was asked for. A [build for macOS](#a-build-for-macos) refuses each of these ways first, for any entry, with its own text:
 
   ```
   machine "my-mac" declares macOS, and lusid has no dev VM for a Mac: lusid applies a Mac's description only on that Mac. Run lusid there, under an entry with no `remote`
@@ -366,6 +394,8 @@ lusid copies what one run reads onto the run's machine, into a directory of that
 
 ### `--dev`
 
+A build of lusid for macOS [refuses it](#a-build-for-macos).
+
 ```sh
 lusid --config ./lusid.toml preview my-server --dev
 lusid --config ./lusid.toml apply my-server --dev
@@ -413,6 +443,8 @@ The worker in the VM is who the entry's own way would have it be, so that what p
 A change set is of the machine its preview probed. Hand `apply --dev` the stream of a `preview --dev`, and `apply` that of a `preview`.
 
 ### `--root <dir>`
+
+A build of lusid for macOS [refuses it](#a-build-for-macos).
 
 ```sh
 sudo lusid --config ./lusid.toml preview my-server --root /mnt/image
@@ -645,7 +677,7 @@ The records are those of the user the worker runs as: root's over SSH, whatever 
 
 ## `ssh <machine>`
 
-Open an interactive shell on a machine, or with `--dev` in its dev VM.
+Open an interactive shell on a machine, or with `--dev` in its dev VM. A build of lusid for macOS [refuses the command](#a-build-for-macos).
 
 ```sh
 lusid --config ./lusid.toml ssh my-server

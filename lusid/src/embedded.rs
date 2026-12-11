@@ -1,23 +1,27 @@
-//! Embedded `lusid-apply` binaries, keyed by target arch.
+//! Embedded `lusid-apply` binaries, keyed by the system and the
+//! architecture each was built for.
 //!
 //! At build time, [`build.rs`](../../build.rs) copies the prebuilt
-//! `lusid-apply` binaries it finds into `OUT_DIR`, one per worker arch (its
-//! header says where it looks), and emits
-//! `cargo:rustc-cfg=embedded_apply_<arch>` for the arches it found. This
-//! module guards the `include_bytes!` calls behind those cfgs so a dev build
-//! with no env vars set compiles without needing placeholder files.
+//! `lusid-apply` binaries it finds into `OUT_DIR`, one per system and
+//! architecture this build embeds a worker for (its header says which, and
+//! where it looks), and emits `cargo:rustc-cfg=embedded_apply_<os>_<arch>`
+//! for each it found. This module guards the `include_bytes!` calls behind
+//! those cfgs so a dev build with no env vars set compiles without needing
+//! placeholder files.
 //!
 //! Two entry points:
 //!
-//! - [`embedded_lusid_apply`] returns the static bytes for an arch. Used by
-//!   runs in a dev VM and over SSH, which ship the bytes to SFTP via
-//!   [`SshVolume::FileBytes`](lusid_ssh::SshVolume::FileBytes) wrapped in
+//! - [`embedded_lusid_apply`] returns the static bytes for a system and an
+//!   architecture. Used by runs in a dev VM, over SSH and into a root,
+//!   which put the bytes on their machine as
+//!   [`Volume::FileBytes`](crate::reach::Volume::FileBytes) wrapped in
 //!   `Cow::Borrowed` - no copy of the ~10–30 MB blob per apply.
-//! - [`resolve_or_extract_for_arch`] writes the bytes to an XDG-style cache
-//!   path and returns the path. Used by runs on this machine, which spawn
-//!   `lusid-apply` as a subprocess.
+//! - [`resolve_or_extract_here`] writes the worker for the system and the
+//!   architecture `lusid` itself was built for into lusid's cache
+//!   directory and returns the path. Used by runs on this machine, which
+//!   spawn `lusid-apply` as a subprocess.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use displaydoc::Display;
 use thiserror::Error;
@@ -25,21 +29,50 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tracing::{debug, instrument};
 
-use lusid_system::Arch;
+use lusid_ctx::{Paths, PathsError};
+use lusid_system::{Arch, OsKind};
 
-#[cfg(embedded_apply_x86_64)]
-static LUSID_APPLY_X86_64: &[u8] = include_bytes!(env!("LUSID_APPLY_OUT_X86_64"));
+/// A worker this build embeds: the system and the architecture it was
+/// built for, and its bytes.
+type Embedded = (OsKind, Arch, &'static [u8]);
 
-#[cfg(embedded_apply_aarch64)]
-static LUSID_APPLY_AARCH64: &[u8] = include_bytes!(env!("LUSID_APPLY_OUT_AARCH64"));
+/// Every worker this build embeds. `build.rs` says which a build looks
+/// for: a build for Linux those of Linux, and a build for macOS the one
+/// of its own architecture.
+static EMBEDDED: &[Embedded] = &[
+    #[cfg(embedded_apply_linux_x86_64)]
+    (
+        OsKind::Linux,
+        Arch::X86_64,
+        include_bytes!(env!("LUSID_APPLY_OUT_LINUX_X86_64")),
+    ),
+    #[cfg(embedded_apply_linux_aarch64)]
+    (
+        OsKind::Linux,
+        Arch::Aarch64,
+        include_bytes!(env!("LUSID_APPLY_OUT_LINUX_AARCH64")),
+    ),
+    #[cfg(embedded_apply_macos_x86_64)]
+    (
+        OsKind::Macos,
+        Arch::X86_64,
+        include_bytes!(env!("LUSID_APPLY_OUT_MACOS_X86_64")),
+    ),
+    #[cfg(embedded_apply_macos_aarch64)]
+    (
+        OsKind::Macos,
+        Arch::Aarch64,
+        include_bytes!(env!("LUSID_APPLY_OUT_MACOS_AARCH64")),
+    ),
+];
 
 #[derive(Error, Debug, Display)]
 pub enum EmbeddedError {
-    /// no lusid-apply was embedded for {arch}; run `just build-lusid-apply` then rebuild lusid (see lusid/build.rs)
-    NotEmbedded { arch: Arch },
+    /// no lusid-apply was embedded for {os} on {arch}; stage the worker built for that system and architecture, then rebuild lusid (see lusid/build.rs, and the `justfile` for the recipe of each system)
+    NotEmbedded { os: OsKind, arch: Arch },
 
-    /// failed to determine cache directory
-    CacheDir(#[source] std::io::Error),
+    /// failed to determine lusid's cache directory, where the worker of a run on this machine is written: {0}
+    CacheDir(#[source] PathsError),
 
     /// failed to create cache directory at {path}
     CreateCacheDir {
@@ -71,30 +104,36 @@ pub enum EmbeddedError {
     },
 }
 
-/// Return the embedded `lusid-apply` bytes for `arch`, or `NotEmbedded` if
-/// the current build did not include a binary for it.
-pub fn embedded_lusid_apply(arch: Arch) -> Result<&'static [u8], EmbeddedError> {
-    match arch {
-        #[cfg(embedded_apply_x86_64)]
-        Arch::X86_64 => Ok(LUSID_APPLY_X86_64),
-
-        #[cfg(embedded_apply_aarch64)]
-        Arch::Aarch64 => Ok(LUSID_APPLY_AARCH64),
-
-        #[allow(unreachable_patterns)]
-        _ => Err(EmbeddedError::NotEmbedded { arch }),
-    }
+/// Return the embedded `lusid-apply` bytes for the system `os` and the
+/// architecture `arch`, or `NotEmbedded` if the current build did not
+/// include a binary for the two.
+pub fn embedded_lusid_apply(os: OsKind, arch: Arch) -> Result<&'static [u8], EmbeddedError> {
+    picked(EMBEDDED, os, arch)
 }
 
-/// Materialize the embedded `lusid-apply` for `arch` on disk and return its
-/// path. Always overwrites - a ~10 MB rewrite per run on this machine is
-/// negligible, and avoids subtle freshness bugs (a length-only check would
-/// false-match a stale file of the same size, and a content hash adds
-/// complexity for no real win).
+/// The worker among `embedded` that was built for `os` and `arch`: both
+/// are held, so a worker for another system of the same architecture is
+/// never started in its place. Where there is none the error names both.
+fn picked(embedded: &[Embedded], os: OsKind, arch: Arch) -> Result<&'static [u8], EmbeddedError> {
+    embedded
+        .iter()
+        .find(|(for_os, for_arch, _)| (*for_os, *for_arch) == (os, arch))
+        .map(|(_, _, bytes)| *bytes)
+        .ok_or(EmbeddedError::NotEmbedded { os, arch })
+}
+
+/// Materialize on disk the embedded `lusid-apply` for the system and the
+/// architecture `lusid` itself was built for, and return its path: the
+/// worker of a run on this machine. Always overwrites - a ~10 MB rewrite
+/// per run on this machine is negligible, and avoids subtle freshness bugs
+/// (a length-only check would false-match a stale file of the same size,
+/// and a content hash adds complexity for no real win).
 #[instrument(level = "debug")]
-pub async fn resolve_or_extract_for_arch(arch: Arch) -> Result<PathBuf, EmbeddedError> {
-    let bytes = embedded_lusid_apply(arch)?;
-    let target = cache_path(arch)?;
+pub async fn resolve_or_extract_here() -> Result<PathBuf, EmbeddedError> {
+    let (os, arch) = (OsKind::BUILT_FOR, Arch::get());
+    let bytes = embedded_lusid_apply(os, arch)?;
+    let cache = Paths::create_cache_dir().map_err(EmbeddedError::CacheDir)?;
+    let target = cache_path(&cache, arch);
 
     let dir = target.parent().expect("cache_path has a parent");
     fs::create_dir_all(dir)
@@ -123,7 +162,7 @@ pub async fn resolve_or_extract_for_arch(arch: Arch) -> Result<PathBuf, Embedded
             source,
         })?;
 
-    debug!(arch = %arch, path = %target.display(), "extracted embedded lusid-apply");
+    debug!(os = %os, arch = %arch, path = %target.display(), "extracted embedded lusid-apply");
     Ok(target)
 }
 
@@ -163,33 +202,145 @@ async fn write_executable(path: &std::path::Path, bytes: &[u8]) -> Result<(), Em
     Ok(())
 }
 
-/// `${XDG_CACHE_HOME:-$HOME/.cache}/lusid/lusid-apply/<crate-version>/<arch>/lusid-apply`.
+/// `<cache>/lusid-apply/<crate-version>/<arch>/lusid-apply`, where `cache`
+/// is lusid's cache directory on this system, as `Paths::create_cache_dir`
+/// in `lusid-ctx` gives it: `${XDG_CACHE_HOME:-$HOME/.cache}/lusid` on
+/// Linux, and `~/Library/Caches/lusid` on macOS. It is read alone, so a
+/// run on this machine needs no variable that only lusid's data or state
+/// directory is read from.
 ///
 /// Version-keyed so a `lusid` upgrade triggers re-extraction without
-/// fighting any leftover cache from an older version.
-fn cache_path(arch: Arch) -> Result<PathBuf, EmbeddedError> {
-    // `XDG_CACHE_HOME=""` is treated as unset (matches the XDG basedir spec:
-    // "If $XDG_CACHE_HOME is either not set or empty, a default … should be
-    // used."), so we fall through to `$HOME/.cache` rather than rooting the
-    // cache at `/lusid/...`.
-    let cache_root = match std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-        Some(val) => PathBuf::from(val),
-        None => {
-            let home = std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .ok_or_else(|| {
-                    EmbeddedError::CacheDir(std::io::Error::new(
-                        std::io::ErrorKind::NotFound,
-                        "neither XDG_CACHE_HOME nor HOME is set",
-                    ))
-                })?;
-            PathBuf::from(home).join(".cache")
-        }
-    };
-    Ok(cache_root
-        .join("lusid")
+/// fighting any leftover cache from an older version. Named for no
+/// system: a cache directory is one system's.
+fn cache_path(cache: &Path, arch: Arch) -> PathBuf {
+    cache
         .join("lusid-apply")
         .join(env!("CARGO_PKG_VERSION"))
         .join(arch.cfg_suffix())
-        .join("lusid-apply"))
+        .join("lusid-apply")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What `build.rs` reads to say which workers a build looks for.
+    mod build {
+        include!("../build/wanted.rs");
+    }
+
+    #[test]
+    fn a_build_for_linux_looks_for_the_linux_worker_of_each_arch_and_a_build_for_macos_for_its_own_alone()
+     {
+        // The script's names are `lusid-system`'s, which the workers
+        // here are keyed by.
+        let systems: Vec<String> = OsKind::all().iter().map(ToString::to_string).collect();
+        assert_eq!(build::SYSTEMS, systems);
+        let arches: Vec<(String, &str)> = Arch::all()
+            .iter()
+            .map(|arch| (arch.to_string(), arch.cfg_suffix()))
+            .collect();
+        let named: Vec<(String, &str)> = build::ARCHES
+            .iter()
+            .map(|(display, suffix)| ((*display).to_owned(), *suffix))
+            .collect();
+        assert_eq!(named, arches);
+
+        assert_eq!(build::built_for("linux"), "linux");
+        assert_eq!(build::built_for("macos"), "macos");
+        // A target that is no Mac's counts as Linux's.
+        assert_eq!(build::built_for("freebsd"), "linux");
+
+        for native in ["x86_64", "aarch64"] {
+            assert_eq!(
+                build::wanted("linux", native),
+                [
+                    ("linux", "x86-64", "x86_64"),
+                    ("linux", "aarch64", "aarch64")
+                ],
+                "a build for Linux on {native}"
+            );
+        }
+        assert_eq!(
+            build::wanted("macos", "aarch64"),
+            [("macos", "aarch64", "aarch64")]
+        );
+        assert_eq!(
+            build::wanted("macos", "x86_64"),
+            [("macos", "x86-64", "x86_64")]
+        );
+
+        // Each system's warning names what embeds its worker.
+        assert!(build::how_to_embed("linux").contains("just build-lusid-apply"));
+        assert!(build::how_to_embed("macos").contains("just build-here"));
+    }
+
+    #[test]
+    fn a_build_picks_the_worker_of_its_system_and_architecture_and_names_both_where_none_is_embedded()
+     {
+        let every: Vec<Embedded> = OsKind::all()
+            .iter()
+            .flat_map(|os| Arch::all().iter().map(move |arch| (*os, *arch)))
+            .map(|(os, arch)| {
+                let named: &'static str = format!("{os} {arch}").leak();
+                (os, arch, named.as_bytes())
+            })
+            .collect();
+        assert_eq!(every.len(), 4, "two systems of two architectures");
+        for (os, arch, bytes) in &every {
+            assert_eq!(picked(&every, *os, *arch).unwrap(), *bytes, "{os} {arch}");
+        }
+
+        // What a build for Linux embeds holds no worker for a Mac, and a
+        // Mac's build holds the one of its own architecture alone: a
+        // worker of the same architecture and another system is not
+        // taken in its place.
+        let linux: Vec<Embedded> = every
+            .iter()
+            .filter(|(os, _, _)| *os == OsKind::Linux)
+            .copied()
+            .collect();
+        let mac = vec![every[3]];
+        assert_eq!((mac[0].0, mac[0].1), (OsKind::Macos, Arch::Aarch64));
+        for (embedded, os, arch) in [
+            (&linux, OsKind::Macos, Arch::X86_64),
+            (&linux, OsKind::Macos, Arch::Aarch64),
+            (&mac, OsKind::Linux, Arch::Aarch64),
+            (&mac, OsKind::Macos, Arch::X86_64),
+            (&Vec::new(), OsKind::Linux, Arch::X86_64),
+        ] {
+            let refused = picked(embedded, os, arch).unwrap_err();
+            assert!(
+                matches!(refused, EmbeddedError::NotEmbedded { os: named_os, arch: named_arch }
+                    if (named_os, named_arch) == (os, arch)),
+                "{refused:?}"
+            );
+            let said = refused.to_string();
+            let both = format!("no lusid-apply was embedded for {os} on {arch};");
+            assert!(said.starts_with(&both), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_worker_of_a_run_on_this_machine_is_written_under_lusid_s_cache_directory() {
+        let linux = Paths::linux_cache_dir(|name| match name {
+            "XDG_CACHE_HOME" => Ok("/scratch/cache".to_owned()),
+            _ => Err(std::env::VarError::NotPresent),
+        })
+        .unwrap();
+        let mac = Paths::macos_cache_dir(|_| Ok("/Users/ada".to_owned())).unwrap();
+        let version = env!("CARGO_PKG_VERSION");
+        assert_eq!(
+            cache_path(&linux, Arch::X86_64),
+            PathBuf::from(format!(
+                "/scratch/cache/lusid/lusid-apply/{version}/x86_64/lusid-apply"
+            ))
+        );
+        assert_eq!(
+            cache_path(&mac, Arch::Aarch64),
+            PathBuf::from(format!(
+                "/Users/ada/Library/Caches/lusid/lusid-apply/{version}/aarch64/lusid-apply"
+            ))
+        );
+    }
 }

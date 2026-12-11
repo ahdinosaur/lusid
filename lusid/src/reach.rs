@@ -15,6 +15,7 @@
 //! a test with no connection.
 
 use std::{
+    borrow::Cow,
     ffi::OsString,
     fmt::Write as _,
     os::unix::ffi::OsStrExt as _,
@@ -30,10 +31,11 @@ use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
+#[cfg(not(target_os = "macos"))]
 use lusid_ssh::{Ssh, SshVolume};
-use lusid_system::{Hostname, Os, System, User};
+use lusid_system::{Hostname, Os, OsKind, System, User};
 
-use crate::config::{ConfigError, NoWayToAMac};
+use crate::config::{ConfigError, OtherWay};
 use crate::leave::Watched;
 use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -71,18 +73,26 @@ pub(crate) enum WayIn {
 ///   `hostname` is not this machine's: nothing says how to reach it.
 /// - An entry that declares macOS has the last way alone: with `dev` or
 ///   with a `remote` it is refused ([`refuses_a_mac`]).
+/// - A way a build for `os` does not hold is refused
+///   ([`holds::refuses`](crate::holds::refuses)): `os` is the system this
+///   `lusid` was built for. It is refused first, as each road that picks
+///   a way refuses it, so a build says one thing of a way whatever the
+///   entry declares.
 pub(crate) fn way_in(
+    os: OsKind,
     machine_id: &str,
     machine: &Machine,
     dev: bool,
     this_hostname: &Hostname,
 ) -> Result<WayIn, ConfigError> {
     if dev {
-        refuses_a_mac(machine_id, machine, NoWayToAMac::DevVm)?;
+        crate::holds::refuses(os, machine_id, OtherWay::DevVm)?;
+        refuses_a_mac(machine_id, machine, OtherWay::DevVm)?;
         return Ok(WayIn::Dev);
     }
     if let Some(remote) = &machine.remote {
-        refuses_a_mac(machine_id, machine, NoWayToAMac::Remote)?;
+        crate::holds::refuses(os, machine_id, OtherWay::Remote)?;
+        refuses_a_mac(machine_id, machine, OtherWay::Remote)?;
         return Ok(match remote.strict {
             true => WayIn::Strict,
             false => WayIn::Remote,
@@ -106,7 +116,7 @@ pub(crate) fn way_in(
 pub(crate) fn refuses_a_mac(
     machine_id: &str,
     machine: &Machine,
-    way: NoWayToAMac,
+    way: OtherWay,
 ) -> Result<(), ConfigError> {
     match machine.os {
         Os::Macos { .. } => Err(ConfigError::NoWayToAMac {
@@ -126,7 +136,7 @@ pub(crate) fn refuses_a_mac(
 pub(crate) fn refuses_a_user_s_side(
     machine_id: &str,
     side: Option<Side>,
-    way: NoWayToAMac,
+    way: OtherWay,
 ) -> Result<(), ConfigError> {
     match side {
         Some(Side::User) => Err(ConfigError::UsersSideByAnotherWay {
@@ -146,8 +156,8 @@ pub(crate) fn refuses_a_user_s_side_by(
 ) -> Result<(), ConfigError> {
     let way = match way {
         WayIn::Local => return Ok(()),
-        WayIn::Dev => NoWayToAMac::DevVm,
-        WayIn::Remote | WayIn::Strict => NoWayToAMac::Remote,
+        WayIn::Dev => OtherWay::DevVm,
+        WayIn::Remote | WayIn::Strict => OtherWay::Remote,
     };
     refuses_a_user_s_side(machine_id, side, way)
 }
@@ -571,7 +581,7 @@ impl Job<'_> {
     /// file and each directory of [`beside`](Self::beside), then the
     /// machine's lock file where it has one. So the worker finds there
     /// every file of the project the plan read here, and its lock.
-    pub fn staged(&self, project: &str) -> Vec<SshVolume> {
+    pub fn staged(&self, project: &str) -> Vec<Volume> {
         let staged_at = |place: &Path| {
             Path::new(project)
                 .join(place)
@@ -579,19 +589,19 @@ impl Job<'_> {
                 .into_owned()
         };
         let (local, remote) = self.staged_plan_dir(project);
-        let mut volumes = vec![SshVolume::DirPath { local, remote }];
+        let mut volumes = vec![Volume::DirPath { local, remote }];
         volumes.extend(self.beside.iter().map(|beside| match beside {
-            Beside::File(place) => SshVolume::FilePath {
+            Beside::File(place) => Volume::FilePath {
                 local: self.root.join(place),
                 remote: staged_at(place),
             },
-            Beside::Directory(place) => SshVolume::DirPath {
+            Beside::Directory(place) => Volume::DirPath {
                 local: self.root.join(place),
                 remote: staged_at(place),
             },
         }));
         if let Some(place) = &self.lock {
-            volumes.push(SshVolume::FilePath {
+            volumes.push(Volume::FilePath {
                 local: self.root.join(place),
                 remote: staged_at(place),
             });
@@ -1250,6 +1260,59 @@ async fn started_here(mut child: Command) -> Result<Worker, AppError> {
 /// of its stderr.
 pub(crate) type Ran = (Option<u32>, String, String);
 
+/// One of lusid's own files, or a directory of them, and where a
+/// [`Session`] puts it on its machine.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Volume {
+    /// The directory at `local`, as the directory `remote`.
+    DirPath { local: PathBuf, remote: String },
+
+    /// The file at `local`, as the file `remote`.
+    FilePath { local: PathBuf, remote: String },
+
+    /// Bytes held in memory, as the file `remote`. `local` is a `Cow` so
+    /// a caller hands over bytes it built, as a re-encrypted secret, or
+    /// bytes this binary embeds, as the worker, with no copy of them.
+    FileBytes {
+        local: Cow<'static, [u8]>,
+        permissions: Option<u32>,
+        remote: String,
+    },
+}
+
+/// The bytes of a file are not printed: they may be a secret's.
+impl std::fmt::Debug for Volume {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Volume::DirPath { local, remote } | Volume::FilePath { local, remote } => {
+                write!(f, "{}:{}", local.display(), remote)
+            }
+            Volume::FileBytes { local, remote, .. } => {
+                write!(f, "<{} bytes>:{}", local.len(), remote)
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl From<Volume> for SshVolume {
+    fn from(volume: Volume) -> Self {
+        match volume {
+            Volume::DirPath { local, remote } => SshVolume::DirPath { local, remote },
+            Volume::FilePath { local, remote } => SshVolume::FilePath { local, remote },
+            Volume::FileBytes {
+                local,
+                permissions,
+                remote,
+            } => SshVolume::FileBytes {
+                local,
+                permissions,
+                remote,
+            },
+        }
+    }
+}
+
 /// The connection the dev and the remote way reach their machine over,
 /// and the way into a root its root. Every step one of them takes there
 /// is one of these five, so a stand-in for the session sees them all.
@@ -1265,7 +1328,7 @@ pub(crate) trait Session: Send {
 
     /// Put one of lusid's own files, or a directory of them, on the
     /// machine.
-    fn put(&mut self, volume: SshVolume) -> impl Future<Output = Result<(), AppError>> + Send;
+    fn put(&mut self, volume: Volume) -> impl Future<Output = Result<(), AppError>> + Send;
 
     /// Start the worker, through the machine's shell.
     fn start(
@@ -1340,6 +1403,7 @@ pub(crate) fn exit_of(end: &WorkerEnd) -> Option<u32> {
 /// `ssh`. The stdin is taken before the channel moves into the future
 /// that waits for its end, so the renderer keeps a writer for an epoch's
 /// answer while that future owns the channel.
+#[cfg(not(target_os = "macos"))]
 async fn started_over(ssh: &mut Ssh, line: &str) -> Result<Worker, AppError> {
     let handle = ssh.command(line).await?;
     let stdin = Box::pin(handle.channel.stdin());
@@ -1353,13 +1417,14 @@ async fn started_over(ssh: &mut Ssh, line: &str) -> Result<Worker, AppError> {
     })
 }
 
+#[cfg(not(target_os = "macos"))]
 impl Session for Ssh {
     async fn run(&mut self, command: &str) -> Result<Ran, AppError> {
         ran(started_over(self, command).await?).await
     }
 
-    async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
-        self.sync(volume).await?;
+    async fn put(&mut self, volume: Volume) -> Result<(), AppError> {
+        self.sync(volume.into()).await?;
         Ok(())
     }
 
@@ -1579,31 +1644,31 @@ pub(crate) mod stand_in {
             })
         }
 
-        async fn put(&mut self, volume: SshVolume) -> Result<(), AppError> {
-            let (SshVolume::DirPath { remote, .. }
-            | SshVolume::FilePath { remote, .. }
-            | SshVolume::FileBytes { remote, .. }) = &volume;
+        async fn put(&mut self, volume: Volume) -> Result<(), AppError> {
+            let (Volume::DirPath { remote, .. }
+            | Volume::FilePath { remote, .. }
+            | Volume::FileBytes { remote, .. }) = &volume;
             if self.fails_puts_at.is_some_and(|text| remote.contains(text)) {
                 self.steps.push(format!("put that failed at {remote}"));
                 let refused = std::io::Error::other("the stand-in machine took no upload");
-                return Err(AppError::Ssh(lusid_ssh::SshSyncError::Io(refused).into()));
+                return Err(AppError::PutRefused(refused));
             }
             if let (
                 Some(disk),
-                SshVolume::DirPath { local, remote } | SshVolume::FilePath { local, remote },
+                Volume::DirPath { local, remote } | Volume::FilePath { local, remote },
             ) = (&self.disk, &volume)
             {
                 copy_as_an_upload(local, &disk.join(remote.trim_start_matches('/')))
                     .expect("copy what was put onto the stand-in disk");
             }
             self.steps.push(match volume {
-                SshVolume::DirPath { local, remote } => {
+                Volume::DirPath { local, remote } => {
                     format!("put the directory {} at {remote}", local.display())
                 }
-                SshVolume::FilePath { local, remote } => {
+                Volume::FilePath { local, remote } => {
                     format!("put the file {} at {remote}", local.display())
                 }
-                SshVolume::FileBytes {
+                Volume::FileBytes {
                     local,
                     permissions,
                     remote,
@@ -1768,12 +1833,44 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
 
     /// The way in a run of `machine` takes on the machine `THIS_HOSTNAME`.
     fn way(machine: &Machine, dev: bool) -> Result<WayIn, ConfigError> {
-        way_in(
-            "web",
-            machine,
-            dev,
-            &Hostname::from(THIS_HOSTNAME.to_owned()),
-        )
+        way_of_a_build_for(OsKind::Linux, machine, dev)
+    }
+
+    /// As [`way`], for a `lusid` built for `os`.
+    fn way_of_a_build_for(os: OsKind, machine: &Machine, dev: bool) -> Result<WayIn, ConfigError> {
+        let this = Hostname::from(THIS_HOSTNAME.to_owned());
+        way_in(os, "web", machine, dev, &this)
+    }
+
+    #[test]
+    fn a_build_for_macos_takes_the_local_way_and_refuses_the_dev_vm_and_a_remote_where_the_way_is_picked()
+     {
+        let here = entry(THIS_HOSTNAME, false);
+        let with_remote = entry("web-a", true);
+        let mut strict = with_remote.clone();
+        strict.remote.as_mut().expect("a remote").strict = true;
+        let mac = OsKind::Macos;
+
+        assert_eq!(way_of_a_build_for(mac, &here, false).unwrap(), WayIn::Local);
+        for (machine, dev, refused) in [
+            (&here, true, OtherWay::DevVm),
+            (&with_remote, true, OtherWay::DevVm),
+            (&with_remote, false, OtherWay::Remote),
+            (&strict, false, OtherWay::Remote),
+        ] {
+            match way_of_a_build_for(mac, machine, dev) {
+                Err(ConfigError::NotInThisBuild {
+                    machine_id,
+                    way,
+                    os,
+                }) => {
+                    assert_eq!((machine_id.as_str(), way, os), ("web", refused, mac));
+                }
+                other => panic!("{refused:?} was not refused: {other:?}"),
+            }
+            // A build for Linux takes each.
+            assert!(way_of_a_build_for(OsKind::Linux, machine, dev).is_ok());
+        }
     }
 
     #[test]
@@ -1981,9 +2078,9 @@ strict = false"#,
             Err(ConfigError::NoWayToAMac { way, .. }) => way,
             other => panic!("refused as a way to no Mac: {other:?}"),
         };
-        assert_eq!(refused_way(&with_remote, false), NoWayToAMac::Remote);
-        assert_eq!(refused_way(&here, true), NoWayToAMac::DevVm);
-        assert_eq!(refused_way(&with_remote, true), NoWayToAMac::DevVm);
+        assert_eq!(refused_way(&with_remote, false), OtherWay::Remote);
+        assert_eq!(refused_way(&here, true), OtherWay::DevVm);
+        assert_eq!(refused_way(&with_remote, true), OtherWay::DevVm);
     }
 
     /// A user's own run is of the machine `lusid` runs on: the worker of
@@ -2022,9 +2119,9 @@ strict = false"#,
         assert!(no_lock.to_string().contains("is read as root"), "{no_lock}");
 
         for (way, said) in [
-            (NoWayToAMac::DevVm, "dev VM"),
-            (NoWayToAMac::Root, "into a root"),
-            (NoWayToAMac::Remote, "`remote`"),
+            (OtherWay::DevVm, "dev VM"),
+            (OtherWay::Root, "into a root"),
+            (OtherWay::Remote, "`remote`"),
         ] {
             refuses_a_user_s_side("desk", None, way).expect("the machine's run takes any way");
             let refused = refuses_a_user_s_side("desk", Some(Side::User), way)

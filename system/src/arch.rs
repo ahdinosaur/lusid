@@ -9,11 +9,12 @@ use std::fmt::Display;
 
 use serde::{Deserialize, Serialize};
 
-/// Adding a new variant: also update `lusid/build.rs::ARCHES` (the build-time
-/// embed list - separate from this enum because `build.rs` can't depend on
-/// `lusid-system` without a slow build-dep), and the match in
-/// `lusid/src/embedded.rs::embedded_lusid_apply` (exhaustive over `Arch`, so
-/// the compiler flags missing arms).
+/// Adding a new variant: also update `ARCHES` in `lusid/build/wanted.rs`
+/// (the build-time embed list - separate from this enum because `build.rs`
+/// can't depend on `lusid-system` without a slow build-dep; a test of
+/// `lusid/src/embedded.rs` holds the two equal), and the workers
+/// `lusid/src/embedded.rs::EMBEDDED` lists, one for each system of the
+/// arch.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Arch {
     #[serde(rename = "x86-64")]

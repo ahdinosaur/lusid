@@ -29,10 +29,11 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use lusid_apply_stdio::{LINE_MAX, RunEnding, STREAM_VERSION, StreamError, StreamReader};
 use lusid_secrets::ReencryptedSecret;
-use lusid_ssh::SshVolume;
 
 use crate::leave::Watched;
-use crate::reach::{CHANGE_SET_FILE, Job, Ran, Session, Way, Worker, WorkerCommand, end, exit_of};
+use crate::reach::{
+    CHANGE_SET_FILE, Job, Ran, Session, Volume, Way, Worker, WorkerCommand, end, exit_of,
+};
 use crate::{AppError, Forwarding, followed_through_its_record};
 
 /// The request's name among a session's files, the first of them, and the
@@ -303,11 +304,11 @@ impl<'a> Opening<'a> {
 
     /// Send what a way that stages puts on a machine for `volume`, whose
     /// place there is its name in the session.
-    async fn volume(&mut self, volume: SshVolume) -> Result<(), NotSent> {
+    async fn volume(&mut self, volume: Volume) -> Result<(), NotSent> {
         match volume {
-            SshVolume::DirPath { local, remote } => self.directory_at(&local, &remote).await,
-            SshVolume::FilePath { local, remote } => self.file_at(&local, &remote).await,
-            SshVolume::FileBytes {
+            Volume::DirPath { local, remote } => self.directory_at(&local, &remote).await,
+            Volume::FilePath { local, remote } => self.file_at(&local, &remote).await,
+            Volume::FileBytes {
                 local,
                 permissions,
                 remote,
@@ -389,12 +390,12 @@ impl<S: Session> Way for StrictWay<'_, S> {
             }
         };
         let mut files = self.job.staged(PROJECT_DIR);
-        files.extend(secrets.into_iter().map(|secret| SshVolume::FileBytes {
+        files.extend(secrets.into_iter().map(|secret| Volume::FileBytes {
             local: secret.ciphertext.into(),
             permissions: Some(OWNERS_ALONE),
             remote: format!("{SECRETS_DIR}/{}.age", secret.stem),
         }));
-        files.extend(change_set.map(|bytes| SshVolume::FileBytes {
+        files.extend(change_set.map(|bytes| Volume::FileBytes {
             local: bytes.into(),
             permissions: Some(OWNERS_ALONE),
             remote: CHANGE_SET_FILE.to_owned(),
@@ -534,9 +535,9 @@ impl Session for Forced {
         crate::reach::ran(self.started().await?).await
     }
 
-    async fn put(&mut self, _volume: SshVolume) -> Result<(), AppError> {
+    async fn put(&mut self, _volume: Volume) -> Result<(), AppError> {
         let refused = std::io::Error::other("a key held to one command is given no SFTP");
-        Err(AppError::Ssh(lusid_ssh::SshSyncError::Io(refused).into()))
+        Err(AppError::PutRefused(refused))
     }
 
     async fn start(&mut self, _command: &WorkerCommand) -> Result<Worker, AppError> {

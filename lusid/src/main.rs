@@ -1,10 +1,8 @@
-use clap::Parser;
-
 use lusid::{Cli, DEFAULT_LOG, get_config, log, run};
 
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    let cli = Cli::read();
     let config = match get_config(&cli).await {
         Ok(c) => c,
         Err(error) => {

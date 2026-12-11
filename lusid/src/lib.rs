@@ -37,16 +37,32 @@
 //! `lusid runs` starts a worker that runs no plan: it reads the records
 //! its machine keeps of its runs ([`cmd_runs`]). The listing is printed on
 //! stdout, and one run's record is shown as its live run was.
+//!
+//! A build for macOS holds the local mode alone ([`holds`]). What its
+//! target leaves out is each item that names `lusid-ssh` or `lusid-vm`,
+//! and the way into a root (`root`), which rests on Linux. The rest of
+//! the other ways is this crate's own code over a [`reach::Session`], and
+//! is compiled on every system, so that the gate on Linux holds every
+//! line a Mac's build compiles. A Mac's build has no session to hand it,
+//! so it is not reached there, and the lints that would name it as unused
+//! are off for that build alone: the build for Linux still reports them.
+
+#![cfg_attr(
+    target_os = "macos",
+    allow(dead_code, unused_imports, unused_variables)
+)]
 
 mod change_set;
 mod check;
 mod config;
 mod embedded;
+mod holds;
 mod leave;
 mod lock;
 pub mod log;
 mod mcp;
 mod reach;
+#[cfg(not(target_os = "macos"))]
 mod root;
 mod stage;
 mod strict;
@@ -66,7 +82,7 @@ use std::{
     time::Duration,
 };
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, FromArgMatches as _, Parser, Subcommand};
 use comfy_table::Table;
 use lusid_apply::{LockError, Read, Side};
 use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs, StreamReader};
@@ -79,28 +95,31 @@ use lusid_secrets::{
     RecipientsError, ReencryptForTargetError, ReencryptedSecret, reencrypt_for_declared_machine,
     reencrypt_for_target,
 };
+#[cfg(not(target_os = "macos"))]
 use lusid_ssh::{
     HostKeyVerification, Ssh, SshConnectOptions, SshConnectRetry, SshError, SshKeypair,
-    SshKeypairError, SshVolume, load_private_key,
+    SshKeypairError, load_private_key,
 };
-use lusid_system::{Arch, Hostname};
+use lusid_system::{Hostname, OsKind};
+#[cfg(not(target_os = "macos"))]
 use lusid_vm::{FormerId, Vm, VmError, VmOptions};
 use nix::{
     sys::signal::{Signal, kill},
     unistd::Pid,
 };
+use secrecy::zeroize::Zeroizing;
 use thiserror::Error;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc::UnboundedSender;
 
 use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
-use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig, NoWayToAMac};
+use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig, OtherWay};
 use crate::embedded::EmbeddedError;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
-    Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Way, WayIn, Worker,
+    Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Volume, Way, WayIn, Worker,
     WorkerCommand, dev_share, dev_vm_id, dev_worker, run_worker, staged_secrets, start_here,
     start_reader_here, way_in,
 };
@@ -144,6 +163,17 @@ pub struct Cli {
     /// neither.
     #[arg(long = "no-tui", env = "LUSID_NO_TUI", global = true)]
     pub no_tui: bool,
+}
+
+impl Cli {
+    /// The command line this process was given, read as this build reads
+    /// it ([`holds::command_line`]). A line that asks for help, or that
+    /// does not read, is answered and the process exits, as clap has it.
+    pub fn read() -> Self {
+        let mut command = holds::command_line(OsKind::BUILT_FOR);
+        let matches = command.clone().get_matches();
+        Self::from_arg_matches(&matches).unwrap_or_else(|error| error.format(&mut command).exit())
+    }
 }
 
 /// How a command that runs a worker writes what the worker reports. Each
@@ -290,14 +320,21 @@ impl Reached {
     /// VM's flag does, so with one the entry is looked up and neither its
     /// `remote` nor its `hostname` is read: an entry of any Linux machine
     /// is built alike. An entry that declares macOS is refused: lusid
-    /// builds no root of a Mac.
-    fn read(config: &Config, machine: &MachineArgs, root: RootArgs) -> Result<Self, ConfigError> {
+    /// builds no root of a Mac. So is a root in a build that holds no
+    /// way into one: `os` is the system this `lusid` was built for.
+    fn read(
+        os: OsKind,
+        config: &Config,
+        machine: &MachineArgs,
+        root: RootArgs,
+    ) -> Result<Self, ConfigError> {
         match root.root {
             Some(root) => {
+                holds::refuses(os, &machine.machine_id, OtherWay::Root)?;
                 let entry = config.get_machine(&machine.machine_id)?;
-                reach::refuses_a_mac(&machine.machine_id, &entry.machine, NoWayToAMac::Root)?;
+                reach::refuses_a_mac(&machine.machine_id, &entry.machine, OtherWay::Root)?;
                 let id = &machine.machine_id;
-                reach::refuses_a_user_s_side(id, entry.side, NoWayToAMac::Root)?;
+                reach::refuses_a_user_s_side(id, entry.side, OtherWay::Root)?;
                 Ok(Reached::InRoot(root))
             }
             None => machine.way_in(config).map(Reached::By),
@@ -347,9 +384,13 @@ impl Reached {
             }
             // A root holds no key of the machine's to decrypt for, so the
             // identity is not read.
+            #[cfg(not(target_os = "macos"))]
             Reached::InRoot(root) => {
                 root::run_root(root, config, machine_id, secrets_dir, mode, renderer).await
             }
+            // No build for macOS reads a root: `Reached::read` refused it.
+            #[cfg(target_os = "macos")]
+            Reached::InRoot(_) => Err(not_in_this_build(machine_id, OtherWay::Root)),
         }
     }
 }
@@ -364,11 +405,19 @@ impl MachineArgs {
 /// The way in to the machine `machine_id` names, or to its dev VM where
 /// `dev` is set, by its entry in `config` ([`way_in`]). Reaches no
 /// machine: it reads `config` and this machine's hostname. Every command
-/// and every MCP tool that names a machine picks its way there by this.
+/// and every MCP tool that names a machine picks its way there by this,
+/// so a way this build does not hold is refused here, as [`way_in`] has
+/// it of the system this `lusid` was built for.
 fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, ConfigError> {
     let entry = config.get_machine(machine_id)?;
     let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
-    way_in(machine_id, &entry.machine, dev, &this_hostname)
+    way_in(
+        OsKind::BUILT_FOR,
+        machine_id,
+        &entry.machine,
+        dev,
+        &this_hostname,
+    )
 }
 
 impl ApprovalArgs {
@@ -633,9 +682,15 @@ pub enum AppError {
     #[error(transparent)]
     Command(#[from] CommandError),
 
+    /// A command this build of lusid does not hold was given.
+    #[error("the command was refused before its machine was read: {0}")]
+    CommandNotHeld(#[from] holds::CommandNotHeld),
+
+    #[cfg(not(target_os = "macos"))]
     #[error(transparent)]
     Vm(#[from] VmError),
 
+    #[cfg(not(target_os = "macos"))]
     #[error(transparent)]
     Ssh(#[from] SshError),
 
@@ -656,6 +711,7 @@ pub enum AppError {
     #[error("failed to re-encrypt secrets for target: {0}")]
     ReencryptSecrets(#[from] ReencryptForTargetError),
 
+    #[cfg(not(target_os = "macos"))]
     #[error("failed to serialize VM SSH keypair: {0}")]
     SshKeypair(#[from] SshKeypairError),
 
@@ -663,6 +719,7 @@ pub enum AppError {
     Embedded(#[from] EmbeddedError),
 
     /// A run into a root was refused, or went wrong inside the root.
+    #[cfg(not(target_os = "macos"))]
     #[error(transparent)]
     Root(#[from] root::RootError),
 
@@ -674,6 +731,11 @@ pub enum AppError {
     /// `lusid mcp` ended, and not by its client closing stdin.
     #[error("failed to serve MCP: {0}")]
     Mcp(#[source] McpError),
+
+    /// A session did not take a file it was asked to put on its machine:
+    /// one that takes none, or in a test a stand-in told to fail the put.
+    #[error("a file could not be put on the machine: {0}")]
+    PutRefused(#[source] std::io::Error),
 
     #[error("failed to read output from remote SSH command: {0}")]
     ReadSshOutput(#[source] tokio::io::Error),
@@ -737,6 +799,7 @@ pub enum AppError {
     )]
     InvalidSshUser { user: String },
 
+    #[cfg(not(target_os = "macos"))]
     #[error(
         "failed to load operator SSH private key from {}: {source}",
         path.display()
@@ -1243,7 +1306,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             output,
             lock,
         } => {
-            let reached = Reached::read(&config, &machine, root)?;
+            let reached = Reached::read(OsKind::BUILT_FOR, &config, &machine, root)?;
             let renderer = pick(output);
             let id = machine.machine_id;
             if lock.write_lock {
@@ -1269,8 +1332,9 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             output,
         } => {
             // The machine first, so that a name `lusid.toml` does not hold
-            // is refused as that, whatever else the command line holds.
-            let reached = Reached::read(&config, &machine, root)?;
+            // is refused as that, whatever else the command line holds,
+            // but a root in a build that holds no way into one.
+            let reached = Reached::read(OsKind::BUILT_FOR, &config, &machine, root)?;
             let renderer = pick(output);
             match approval.settle(renderer.answers(), select.select).await? {
                 ApplyFlow::Start(approval) => {
@@ -1338,6 +1402,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             .await
         }
         Cmd::Ssh { machine } => {
+            holds::refuses_command(OsKind::BUILT_FOR, "ssh")?;
             let way = machine.way_in(&config)?;
             cmd_ssh(way, config, machine.machine_id, identity_path).await
         }
@@ -1943,6 +2008,7 @@ where
             )
             .await
         }
+        #[cfg(not(target_os = "macos"))]
         WayIn::Dev => {
             run_dev(
                 config,
@@ -1956,6 +2022,7 @@ where
         }
         // The remote way and the way to a strict box are told apart
         // where the entry's `remote` is read.
+        #[cfg(not(target_os = "macos"))]
         WayIn::Remote | WayIn::Strict => {
             run_remote(
                 config,
@@ -1967,7 +2034,26 @@ where
             )
             .await
         }
+        // No build for macOS takes another way: `way_in_to` refused it.
+        #[cfg(target_os = "macos")]
+        WayIn::Dev => Err(not_in_this_build(machine_id, OtherWay::DevVm)),
+        #[cfg(target_os = "macos")]
+        WayIn::Remote | WayIn::Strict => Err(not_in_this_build(machine_id, OtherWay::Remote)),
     }
+}
+
+/// The refusal of `way` for the machine `machine_id` names, where a
+/// build for macOS is asked past [`holds::refuses`] for a way it leaves
+/// out. Each road refuses the way where it picks it, so this stands
+/// behind them all: a new road that refuses nothing still starts nothing.
+#[cfg(target_os = "macos")]
+fn not_in_this_build(machine_id: String, way: OtherWay) -> AppError {
+    let os = OsKind::BUILT_FOR;
+    AppError::Config(ConfigError::NotInThisBuild {
+        machine_id,
+        way,
+        os,
+    })
 }
 
 /// The run of a machine that is this one: run the worker on this machine,
@@ -2225,7 +2311,7 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 impl Way for LocalWay<'_> {
     async fn start(&mut self) -> Result<Worker, AppError> {
-        let worker = embedded::resolve_or_extract_for_arch(Arch::get()).await?;
+        let worker = embedded::resolve_or_extract_here().await?;
         let reads = self.job.mode.reads_the_records();
 
         let mut secrets = Vec::new();
@@ -2783,6 +2869,7 @@ fn secrets_to_forward(
 /// says the box is strict, by the [`StrictWay`](strict::StrictWay). The
 /// secrets are re-encrypted for the target's existing
 /// `/etc/ssh/ssh_host_ed25519_key`, when `--identity` is supplied.
+#[cfg(not(target_os = "macos"))]
 async fn run_remote<Out>(
     config: Config,
     machine_id: String,
@@ -2816,7 +2903,10 @@ where
     // A strict box holds its own worker, and is sent none.
     let worker = match remote.strict {
         true => None,
-        false => Some(embedded::embedded_lusid_apply(machine.arch)?),
+        false => Some(embedded::embedded_lusid_apply(
+            machine.os.kind(),
+            machine.arch,
+        )?),
     };
 
     let job = Job {
@@ -3028,7 +3118,7 @@ impl<S: Session> RemoteWay<'_, S> {
         let forward_secrets = !secrets.is_empty();
         for secret in secrets {
             self.session
-                .put(SshVolume::FileBytes {
+                .put(Volume::FileBytes {
                     local: Cow::Owned(secret.ciphertext),
                     permissions: Some(0o600),
                     remote: format!("{guest_secrets_dir}/{}.age", secret.stem),
@@ -3049,7 +3139,7 @@ impl<S: Session> RemoteWay<'_, S> {
         if let Some(bytes) = self.job.change_set_file()? {
             let staged = change_set.insert(stage.change_set());
             self.session
-                .put(SshVolume::FileBytes {
+                .put(Volume::FileBytes {
                     local: Cow::Owned(bytes),
                     permissions: Some(0o600),
                     remote: staged.clone(),
@@ -3099,13 +3189,21 @@ async fn cmd_ssh(
 ) -> Result<(), AppError> {
     match way {
         WayIn::Local => Err(AppError::SshToThisMachine { machine_id }),
+        #[cfg(not(target_os = "macos"))]
         WayIn::Dev => ssh_dev(config, machine_id, identity_path).await,
+        #[cfg(not(target_os = "macos"))]
         WayIn::Remote => ssh_remote(config, machine_id).await,
         WayIn::Strict => Err(AppError::SshToAStrictBox { machine_id }),
+        // No build for macOS opens a shell: `run` refused the command.
+        #[cfg(target_os = "macos")]
+        WayIn::Dev => Err(not_in_this_build(machine_id, OtherWay::DevVm)),
+        #[cfg(target_os = "macos")]
+        WayIn::Remote => Err(not_in_this_build(machine_id, OtherWay::Remote)),
     }
 }
 
 /// Open an interactive shell on the target over SSH.
+#[cfg(not(target_os = "macos"))]
 async fn ssh_remote(config: Config, machine_id: String) -> Result<(), AppError> {
     let MachineConfig { machine, .. } = config.get_machine(&machine_id)?;
     let remote = machine
@@ -3128,6 +3226,7 @@ async fn ssh_remote(config: Config, machine_id: String) -> Result<(), AppError> 
 // -- helpers of the way over SSH --------------------------------------------
 
 /// Connect to the remote SSH endpoint using the operator's private key.
+#[cfg(not(target_os = "macos"))]
 async fn connect_remote(remote: &Remote) -> Result<Ssh, AppError> {
     let key_path = resolve_ssh_key_path(remote)?;
     // Classify a passphrase-protected key separately from generic load
@@ -3336,7 +3435,7 @@ async fn put_worker_beside<S: Session>(
 ) -> Result<(), AppError> {
     let beside = format!("{path}.{tag}.new");
     session
-        .put(SshVolume::FileBytes {
+        .put(Volume::FileBytes {
             local: Cow::Borrowed(worker),
             permissions: Some(0o755),
             remote: beside.clone(),
@@ -3384,7 +3483,7 @@ async fn put_roots_worker<S: Session>(
     let upload_path = format!("{REMOTE_STAGE}/{login}/lusid-apply.{tag}.upload");
     let beside = format!("{path}.{tag}.new");
     session
-        .put(SshVolume::FileBytes {
+        .put(Volume::FileBytes {
             local: Cow::Borrowed(worker),
             permissions: Some(0o755),
             remote: upload_path.clone(),
@@ -3499,22 +3598,21 @@ async fn vm_secrets(
     identity_path: Option<&Path>,
     secrets_dir: &Path,
     machine_id: &str,
-    vm_keypair: &SshKeypair,
+    vm_keys: &VmKeys,
 ) -> Result<Option<VmSecrets>, AppError> {
     // No --identity supplied: no secrets.
     let Some(identity_path) = identity_path else {
         return Ok(None);
     };
-    let vm_pubkey = vm_keypair.public_openssh()?;
     let secrets = secrets_to_forward(
-        reencrypt_for_target(identity_path, secrets_dir, machine_id, &vm_pubkey).await,
+        reencrypt_for_target(identity_path, secrets_dir, machine_id, &vm_keys.public).await,
     )?;
     // Machine declared but on no [files] entry - nothing to ship.
     if secrets.is_empty() {
         return Ok(None);
     }
     Ok(Some(VmSecrets {
-        identity: vm_keypair.private_openssh()?,
+        identity: vm_keys.private.as_str().to_owned(),
         secrets,
     }))
 }
@@ -3538,7 +3636,39 @@ pub(crate) struct DevVm<S> {
 
     /// The VM's own keypair, which a run's secrets are re-encrypted for.
     /// It lives inside the VM's instance dir (see `lusid_vm`).
-    pub keypair: SshKeypair,
+    pub keys: VmKeys,
+}
+
+/// A dev VM's own keypair, each half in OpenSSH form: the public one is
+/// who a run's secrets are re-encrypted for, and the private one what the
+/// worker in the guest opens them with. Text, so that what runs in a VM
+/// names no type of `lusid-ssh`, which gives the pair.
+pub(crate) struct VmKeys {
+    pub public: String,
+    pub private: Zeroizing<String>,
+}
+
+#[cfg(test)]
+impl VmKeys {
+    /// The keys of a stand-in's VM. No run in a stand-in's VM is handed
+    /// an identity, so it forwards no secret and reads neither half.
+    pub(crate) fn of_a_stand_in() -> Self {
+        Self {
+            public: String::new(),
+            private: Zeroizing::new(String::new()),
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+impl VmKeys {
+    /// Both halves of `keypair`, as OpenSSH writes them.
+    pub fn of(keypair: &SshKeypair) -> Result<Self, SshKeypairError> {
+        Ok(Self {
+            public: keypair.public_openssh()?,
+            private: Zeroizing::new(keypair.private_openssh()?),
+        })
+    }
 }
 
 impl<S: Session> DevVm<S> {
@@ -3610,15 +3740,16 @@ pub(crate) fn share_of_the_dev_vm<'a>(
 ///   that makes none still asks for no VM of a Mac. So is an entry whose
 ///   `side` is the user's, whose worker no dev VM tells a side: an MCP
 ///   tool's run in the dev VM is refused here.
+#[cfg(not(target_os = "macos"))]
 async fn dev_vm(
     config: &Config,
     machine_id: &str,
     machine: &Machine,
     share: Option<&Path>,
 ) -> Result<Vm, AppError> {
-    reach::refuses_a_mac(machine_id, machine, NoWayToAMac::DevVm)?;
+    reach::refuses_a_mac(machine_id, machine, OtherWay::DevVm)?;
     let side = config.get_machine(machine_id)?.side;
-    reach::refuses_a_user_s_side(machine_id, side, NoWayToAMac::DevVm)?;
+    reach::refuses_a_user_s_side(machine_id, side, OtherWay::DevVm)?;
     let project = config.root();
     let mut ctx = Context::create(project).map_err(AppError::DevContext)?;
     let instance_id = dev_vm_id(machine_id, project);
@@ -3629,6 +3760,7 @@ async fn dev_vm(
 /// What [`dev_vm`] asks of `lusid-vm` for the dev VM of the machine
 /// `machine_id` names in the project at `project`, a pure function:
 /// `instance_id` is [`dev_vm_id`] of the two.
+#[cfg(not(target_os = "macos"))]
 fn asked_of_lusid_vm<'a>(
     instance_id: &'a str,
     project: &'a Path,
@@ -3660,6 +3792,7 @@ fn asked_of_lusid_vm<'a>(
 ///
 /// The VM mounts what [`share_of_the_dev_vm`] gives, which refuses
 /// `identity`, the key `lusid` would read, where it lies in the share.
+#[cfg(not(target_os = "macos"))]
 pub(crate) async fn boot_dev(
     config: &Config,
     machine_id: &str,
@@ -3667,7 +3800,7 @@ pub(crate) async fn boot_dev(
 ) -> Result<DevVm<Ssh>, AppError> {
     let share = share_of_the_dev_vm(config, machine_id, identity)?;
     let MachineConfig { machine, .. } = config.get_machine(machine_id)?;
-    let worker = embedded::embedded_lusid_apply(machine.arch)?;
+    let worker = embedded::embedded_lusid_apply(machine.os.kind(), machine.arch)?;
 
     let vm = dev_vm(config, machine_id, &machine, share).await?;
 
@@ -3692,7 +3825,7 @@ pub(crate) async fn boot_dev(
         user: vm.user,
         ready_check: vm.ready_check,
         worker,
-        keypair,
+        keys: VmKeys::of(&keypair)?,
     })
 }
 
@@ -3705,6 +3838,7 @@ pub(crate) async fn boot_dev(
 /// ([`stage::refused_before_the_reach`]). `run_in_dev_vm` reads them
 /// again, as they stand once the VM is up, for where the worker reads the
 /// project and what the way stages.
+#[cfg(not(target_os = "macos"))]
 async fn run_dev<Out>(
     config: Config,
     machine_id: String,
@@ -3773,7 +3907,7 @@ where
         user,
         ready_check,
         worker,
-        keypair,
+        keys,
     } = vm;
 
     let job = Job {
@@ -3805,7 +3939,7 @@ where
             identity_path.as_deref(),
             &secrets_dir,
             &machine_id,
-            &keypair,
+            &keys,
         )),
         tag: start_tag(),
         held: None,
@@ -3996,7 +4130,7 @@ impl<S: Session> DevWay<'_, S> {
         let mut change_set = None;
         if let Some(bytes) = self.job.change_set_file()? {
             let guest_change_set = stage.change_set();
-            volumes.push(SshVolume::FileBytes {
+            volumes.push(Volume::FileBytes {
                 local: Cow::Owned(bytes),
                 permissions: Some(0o600),
                 remote: guest_change_set.clone(),
@@ -4014,13 +4148,13 @@ impl<S: Session> DevWay<'_, S> {
         {
             let guest_identity_path = stage.identity();
             let guest_secrets_dir = stage.secrets();
-            volumes.push(SshVolume::FileBytes {
+            volumes.push(Volume::FileBytes {
                 local: Cow::Owned(identity.into_bytes()),
                 permissions: Some(0o600),
                 remote: guest_identity_path.clone(),
             });
             for secret in reencrypted {
-                volumes.push(SshVolume::FileBytes {
+                volumes.push(Volume::FileBytes {
                     local: Cow::Owned(secret.ciphertext),
                     permissions: None,
                     remote: format!("{guest_secrets_dir}/{}.age", secret.stem),
@@ -4070,6 +4204,7 @@ impl<S: Session> DevWay<'_, S> {
 /// that user ([`DevWorker::login`]), and else the image's own. The VM
 /// mounts what a run's does ([`share_of_the_dev_vm`]), so the shell is
 /// refused as a run is where `identity_path` lies in the share.
+#[cfg(not(target_os = "macos"))]
 async fn ssh_dev(
     config: Config,
     machine_id: String,
@@ -5188,6 +5323,8 @@ mod tests {
 
     /// The refusal is the run's first step: nothing of a VM is made,
     /// started or reached on this machine, where the test has no VM.
+    // Rests on `run_dev`, which a build for macOS leaves out.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {
@@ -5213,6 +5350,8 @@ mod tests {
         );
     }
 
+    // Rests on `ssh_dev`, which a build for macOS leaves out.
+    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn a_shell_in_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {
@@ -5858,6 +5997,8 @@ setup: (params, system) =>
     /// own of `lusid-vm`, and told the id an earlier `lusid` kept the VM
     /// under and its own directory, by which a VM kept there is its own.
     /// That holds for an entry with a `remote`, which mounts nothing.
+    // Rests on `lusid-vm`, which a build for macOS leaves out.
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn two_projects_with_one_machine_id_each_ask_lusid_vm_for_a_vm_of_their_own_and_name_the_machine_s_id_as_its_former_id()
      {
@@ -5968,7 +6109,7 @@ setup: (params, system) =>
             user: "debian".to_owned(),
             ready_check: None,
             worker: b"worker",
-            keypair: SshKeypair::create().expect("make the VM's keypair"),
+            keys: VmKeys::of_a_stand_in(),
         };
         let secrets_dir = config.root().join("secrets");
         let run = run_in_dev_vm(vm, config, "web".to_owned(), secrets_dir, None, mode, PLAIN);
@@ -6005,23 +6146,63 @@ setup: (params, system) =>
         assert_eq!(steps.taken(), [] as [String; 0], "the dev way's steps");
 
         // The entry's host is in a domain that names no machine, and the
-        // refusal comes before the connection, so none is tried.
-        let remote = run_remote(
-            config_of(project, entry),
-            "web".to_owned(),
-            secrets_dir,
-            None,
-            Mode::Parse,
-            PLAIN,
-        );
-        let remote = tokio::time::timeout(STAND_IN_BUDGET, remote)
-            .await
-            .expect("the run returned");
-        match remote {
-            Err(AppError::PlanRefused { error }) => assert_eq!(*error, checked),
-            other => panic!("the remote way was not refused: {other:?}"),
+        // refusal comes before the connection, so none is tried. Rests on
+        // `run_remote`, which a build for macOS leaves out.
+        #[cfg(not(target_os = "macos"))]
+        {
+            let remote = run_remote(
+                config_of(project, entry),
+                "web".to_owned(),
+                secrets_dir,
+                None,
+                Mode::Parse,
+                PLAIN,
+            );
+            let remote = tokio::time::timeout(STAND_IN_BUDGET, remote)
+                .await
+                .expect("the run returned");
+            match remote {
+                Err(AppError::PlanRefused { error }) => assert_eq!(*error, checked),
+                other => panic!("the remote way was not refused: {other:?}"),
+            }
         }
         checked
+    }
+
+    #[test]
+    fn a_root_is_refused_by_name_in_a_build_for_macos_before_its_entry_is_read() {
+        let project = tempfile::TempDir::new().unwrap();
+        let config = config_of(project.path(), web_entry(None));
+        let named = |id: &str| MachineArgs {
+            machine_id: id.to_owned(),
+            dev: false,
+        };
+        let root = || RootArgs {
+            root: Some(PathBuf::from("/mnt/image")),
+        };
+
+        // Before the entry is looked up: a machine no entry names is
+        // refused as the root's way too.
+        for id in ["web", "no-such-machine"] {
+            match Reached::read(OsKind::Macos, &config, &named(id), root()) {
+                Err(ConfigError::NotInThisBuild {
+                    machine_id,
+                    way,
+                    os,
+                }) => {
+                    assert_eq!(
+                        (machine_id.as_str(), way, os),
+                        (id, OtherWay::Root, OsKind::Macos)
+                    );
+                }
+                other => panic!("the root was not refused: {other:?}"),
+            }
+        }
+        // A build for Linux reads it.
+        assert_eq!(
+            Reached::read(OsKind::Linux, &config, &named("web"), root()).unwrap(),
+            Reached::InRoot(PathBuf::from("/mnt/image"))
+        );
     }
 
     /// A plan file that calls `module` as its one item.
@@ -8548,7 +8729,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
             let session = clean_session(Some(0)).failing_puts_at(fails_at);
             let steps = session.steps();
             let error = start(session).await.unwrap_err();
-            assert!(matches!(error, AppError::Ssh(_)), "{label}: {error:?}");
+            assert!(
+                matches!(error, AppError::PutRefused(_)),
+                "{label}: {error:?}"
+            );
             let after = held_then(&steps.taken());
             let failed = after
                 .iter()
@@ -8579,7 +8763,7 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     async fn a_start_that_fails_by_the_dev_or_the_remote_way_closes_its_session_and_fails_with_the_step_s_error()
      {
         type Failed = fn(&AppError) -> bool;
-        let ssh: Failed = |error| matches!(error, AppError::Ssh(_));
+        let put: Failed = |error| matches!(error, AppError::PutRefused(_));
         let bootstrap: Failed = |error| matches!(error, AppError::BootstrapRemoteDir { .. });
         let install: Failed = |error| matches!(error, AppError::InstallApplyBinary { .. });
         let refusing = |text| clean_session(Some(0)).refusing(text);
@@ -8588,9 +8772,9 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         // fails with.
         let cases: [(&str, StandIn, Failed); 4] = [
             ("apply web", refusing("mkdir -p /var/lib/lusid "), bootstrap),
-            ("apply web", failing_puts_at("lusid-apply"), ssh),
+            ("apply web", failing_puts_at("lusid-apply"), put),
             ("apply web", refusing("install -m 0755"), install),
-            ("apply web --dev", failing_puts_at("lusid-apply"), ssh),
+            ("apply web --dev", failing_puts_at("lusid-apply"), put),
         ];
         let remote = remote_as("deploy");
         for (label, session, failed_with) in cases {

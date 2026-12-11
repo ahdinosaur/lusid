@@ -108,6 +108,20 @@ fn home(var: impl Fn(&str) -> Result<String, VarError>) -> Result<PathBuf, Paths
     absolute("HOME", value)
 }
 
+/// The directory the XDG variable `name` gives, as `var` reads it, and
+/// `None` where it is not set or is empty. One that is no absolute path is
+/// refused ([`Paths::linux`] says why).
+fn xdg(
+    var: impl Fn(&str) -> Result<String, VarError>,
+    name: &'static str,
+) -> Result<Option<PathBuf>, PathsError> {
+    match read_var(var, name)? {
+        None => Ok(None),
+        Some(value) if value.is_empty() => Ok(None),
+        Some(value) => absolute(name, value).map(Some),
+    }
+}
+
 impl Paths {
     pub fn new(
         data_dir: PathBuf,
@@ -126,6 +140,29 @@ impl Paths {
     #[cfg(target_os = "linux")]
     pub fn create() -> Result<Paths, PathsError> {
         Self::linux(|name| env::var(name), nix::unistd::getuid().as_raw())
+    }
+
+    /// lusid's cache directory on this system, and no other directory:
+    /// the `cache_dir` of [`Paths::create`], read from what that one
+    /// directory needs. For a caller that keeps nothing elsewhere, so that
+    /// a variable only another directory is read from refuses nothing of
+    /// it.
+    #[cfg(target_os = "linux")]
+    pub fn create_cache_dir() -> Result<PathBuf, PathsError> {
+        Self::linux_cache_dir(|name| env::var(name))
+    }
+
+    /// The Linux cache directory, from the environment `var` reads:
+    /// `XDG_CACHE_HOME` where that is set, and else `$HOME/.cache`, by the
+    /// rules [`Paths::linux`] gives.
+    pub fn linux_cache_dir(
+        var: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<PathBuf, PathsError> {
+        let dir = match xdg(&var, "XDG_CACHE_HOME")? {
+            Some(dir) => dir,
+            None => home(&var)?.join(".cache"),
+        };
+        Ok(dir.join(PROJECT_NAME))
     }
 
     /// The Linux paths, from the environment `var` reads and the process's
@@ -151,22 +188,12 @@ impl Paths {
         var: impl Fn(&str) -> Result<String, VarError>,
         uid: u32,
     ) -> Result<Paths, PathsError> {
-        let xdg = |name: &'static str| -> Result<Option<PathBuf>, PathsError> {
-            match read_var(&var, name)? {
-                None => Ok(None),
-                Some(value) if value.is_empty() => Ok(None),
-                Some(value) => absolute(name, value).map(Some),
-            }
-        };
+        let xdg = |name: &'static str| xdg(&var, name);
         let home_dir = || home(&var);
 
         let data_dirs = match xdg("XDG_DATA_HOME")? {
             Some(dir) => dir,
             None => home_dir()?.join(".local/share"),
-        };
-        let cache_dirs = match xdg("XDG_CACHE_HOME")? {
-            Some(dir) => dir,
-            None => home_dir()?.join(".cache"),
         };
         let runtime_dirs = match xdg("XDG_RUNTIME_DIR")? {
             Some(dir) => dir,
@@ -184,7 +211,7 @@ impl Paths {
 
         Ok(Paths::new(
             data_dirs.join(PROJECT_NAME),
-            cache_dirs.join(PROJECT_NAME),
+            Self::linux_cache_dir(&var)?,
             runtime_dirs.join(PROJECT_NAME),
             state_dirs.join(PROJECT_NAME),
         ))
@@ -193,6 +220,21 @@ impl Paths {
     #[cfg(target_os = "macos")]
     pub fn create() -> Result<Paths, PathsError> {
         Self::macos(|name| env::var(name), nix::unistd::getuid().as_raw())
+    }
+
+    /// As the Linux one, for a build for macOS.
+    #[cfg(target_os = "macos")]
+    pub fn create_cache_dir() -> Result<PathBuf, PathsError> {
+        Self::macos_cache_dir(|name| env::var(name))
+    }
+
+    /// The macOS cache directory, from the environment `var` reads:
+    /// `Library/Caches/lusid` in the home `HOME` names, as
+    /// [`Paths::macos`] has it.
+    pub fn macos_cache_dir(
+        var: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<PathBuf, PathsError> {
+        Ok(home(var)?.join("Library").join("Caches").join(PROJECT_NAME))
     }
 
     /// The macOS paths, from the environment `var` reads and the process's
@@ -221,7 +263,7 @@ impl Paths {
     ) -> Result<Paths, PathsError> {
         let library = home(&var)?.join("Library");
         let support = library.join("Application Support").join(PROJECT_NAME);
-        let caches = library.join("Caches").join(PROJECT_NAME);
+        let caches = Self::macos_cache_dir(&var)?;
         let state_dir = if uid == 0 {
             Path::new(MACOS_SYSTEM_STATE_DIR).join(PROJECT_NAME)
         } else {
@@ -276,6 +318,53 @@ mod tests {
             .map(|(name, value)| (name.to_string(), value.to_string()))
             .collect();
         move |name| vars.get(name).cloned().ok_or(VarError::NotPresent)
+    }
+
+    #[test]
+    fn the_cache_directory_alone_is_the_one_the_paths_give_and_reads_no_variable_of_another_directory()
+     {
+        // Each system's is its paths' own.
+        let linux = [("HOME", "/home/alice"), ("XDG_CACHE_HOME", "/tmp/cache")];
+        for vars in [&linux[..], &linux[..1]] {
+            assert_eq!(
+                Paths::linux_cache_dir(env(vars)).unwrap(),
+                Paths::linux(env(vars), 1000).unwrap().cache_dir()
+            );
+        }
+        let mac = [("HOME", "/Users/alice")];
+        assert_eq!(
+            Paths::macos_cache_dir(env(&mac)).unwrap(),
+            Paths::macos(env(&mac), 501).unwrap().cache_dir()
+        );
+
+        // With `XDG_CACHE_HOME` set, Linux's reads no `HOME`, which the
+        // data and the state directory would be refused for.
+        let cache_alone = [("XDG_CACHE_HOME", "/tmp/cache")];
+        assert_eq!(
+            Paths::linux_cache_dir(env(&cache_alone)).unwrap(),
+            Path::new("/tmp/cache/lusid")
+        );
+        assert!(matches!(
+            Paths::linux(env(&cache_alone), 1000),
+            Err(PathsError::NotSet { name: "HOME" })
+        ));
+
+        // With neither, each is refused by `HOME`'s name.
+        assert!(matches!(
+            Paths::linux_cache_dir(env(&[])),
+            Err(PathsError::NotSet { name: "HOME" })
+        ));
+        assert!(matches!(
+            Paths::macos_cache_dir(env(&[])),
+            Err(PathsError::NotSet { name: "HOME" })
+        ));
+        assert!(matches!(
+            Paths::linux_cache_dir(env(&[("XDG_CACHE_HOME", "cache")])),
+            Err(PathsError::NotAbsolute {
+                name: "XDG_CACHE_HOME",
+                ..
+            })
+        ));
     }
 
     #[test]

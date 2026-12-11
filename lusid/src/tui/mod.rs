@@ -87,6 +87,7 @@ use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Palette as RenderPalette, Render, RenderedNode, render_change};
 use lusid_resource::{AtomKey, Left};
+#[cfg(not(target_os = "macos"))]
 use lusid_ssh::SshError;
 use ratatui::{
     DefaultTerminal, Frame,
@@ -201,6 +202,7 @@ pub enum TuiError {
     #[error("apply command failed: {0}")]
     Command(#[from] CommandError),
 
+    #[cfg(not(target_os = "macos"))]
     #[error("ssh failed: {0}")]
     Ssh(#[from] SshError),
 

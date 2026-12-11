@@ -265,9 +265,9 @@ just build-lusid-apply           # builds lusid-apply, stages under ./embed/
 cargo build -p lusid --release   # picks up ./embed/ by default
 ```
 
-The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps.
+The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps. `just build-here` builds `lusid` for this machine alone, with its one worker embedded and no cross-compile toolchain, which is how a Mac builds it.
 
-You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on the first run on this machine, and streamed over SFTP for a run in a dev VM or over SSH.
+You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on the first run on this machine (`~/Library/Caches/lusid/lusid-apply/<version>/<arch>/` on a Mac), and streamed over SFTP for a run in a dev VM or over SSH.
 
 Run the tests with `just test`. It builds the worker for your machine alone, so it needs no cross-compile toolchain. It runs the tests under nextest.
 
