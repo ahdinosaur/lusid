@@ -208,6 +208,18 @@
 //! preview's change set then holds the selection's names, and marks each
 //! atom that was pulled in.
 //!
+//! A run may be told a side of the description ([`Sided`]). It then
+//! leaves each atom of the other side as a selection leaves an atom out:
+//! in no epoch, never probed and never changed. It says which it leaves
+//! as it opens ([`AppUpdate::RunLeaves`]), after what its selection
+//! covers, and a preview's change set holds the side. A side wins over a
+//! selection: an atom of the other side is left though a name names it
+//! or a named atom requires it. One thing is refused and not left: a
+//! user's run that was asked by name for what needs root
+//! ([`Run::of_a_user`]). No atom waits on one the run leaves: where an
+//! atom of one side requires one of the other, the other side's run goes
+//! first.
+//!
 //! The core addresses an atom by its arena index in the tree, which is its
 //! own address for the atom, and the driver's in a probe and its answer.
 //! Every event the core makes names the atom by its key, and so does the
@@ -244,7 +256,7 @@ use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
 use crate::pinned::Unpinned;
 use crate::set::{Entry, Others};
-use crate::side::NeedsRoot;
+use crate::side::{NeedsRoot, Sided};
 use crate::sources::Source;
 
 /// Whether a run makes the changes it finds, and what approves them.
@@ -654,6 +666,9 @@ pub(crate) struct Run {
     /// The part of the plan the run covers, and `None` for the whole
     /// plan.
     cover: Option<Selected>,
+    /// The side the run was told, with the atoms it leaves for it, and
+    /// `None` for a run told none, which applies both.
+    sided: Option<Sided>,
     /// For each atom, the atoms it requires directly. An atom with no
     /// entry requires none.
     requires: HashMap<usize, BTreeSet<usize>>,
@@ -856,9 +871,12 @@ struct OperationQueue {
 impl Run {
     /// A run of `planned`. `cover` is the part of the plan the run covers, and
     /// `None` for the whole plan: an atom it leaves out is dropped from
-    /// its epoch, which keeps its number. `writes` says whether it is an
-    /// apply or a preview. `redactor` is the run's, which the text of an
-    /// operation's failure goes through before it is in an event.
+    /// its epoch, which keeps its number. `sided` is the side the run was
+    /// told, and `None` for a run told none: an atom of the other side is
+    /// dropped from its epoch too, though the selection covers it.
+    /// `writes` says whether it is an apply or a preview. `redactor` is
+    /// the run's, which the text of an operation's failure goes through
+    /// before it is in an event.
     /// `machine` is whether the machine is booted, as the worker was told.
     /// `owed` are the items of the run's plan file whose handlers the
     /// apply before left owed, which an apply or a preview on a machine
@@ -866,7 +884,8 @@ impl Run {
     /// The run matches each to the plan as it starts
     /// ([`Run::match_carried`]), and holds none after.
     /// Returns the run at its start and the effects that open it: what the
-    /// run covers, where that is a part of the plan, and the items it
+    /// run covers, where that is a part of the plan, what it leaves to
+    /// the other side, where it was told one, and the items it
     /// carried in and drops. It asks for no probe: the run goes on once it
     /// is handed its managed set ([`Run::begin`]).
     ///
@@ -876,6 +895,7 @@ impl Run {
     pub(crate) fn start<F>(
         planned: Planned,
         cover: Option<Selected>,
+        sided: Option<Sided>,
         writes: Writes,
         owed: Vec<Carried>,
         redactor: Redactor,
@@ -911,6 +931,20 @@ impl Run {
                 epoch.retain(|(atom, _)| cover.covers(*atom));
             }
         }
+        // What the side leaves of what the selection covers, for the
+        // event that opens the run.
+        let mut left = Vec::new();
+        if let Some(sided) = &sided {
+            for epoch in &mut epochs {
+                epoch.retain(|(atom, _)| {
+                    let leaves = sided.leaves(*atom);
+                    if leaves {
+                        left.push(*atom);
+                    }
+                    !leaves
+                });
+            }
+        }
         let handler_branches_of = build_handler_branches_of(&tree);
         // Over the atoms the run covers alone, so a handler is due in the
         // last epoch of an atom that can fire it in this run.
@@ -922,6 +956,7 @@ impl Run {
             latest_epoch_by_branch,
             epochs,
             cover,
+            sided,
             requires,
             forget,
             unsettled: BTreeSet::new(),
@@ -965,6 +1000,12 @@ impl Run {
         if let Some(cover) = &run.cover {
             let covered = run.covered(cover);
             effects.push(Effect::Emit(AppUpdate::RunCovers { covered }));
+        }
+        if let Some(sided) = &run.sided {
+            let mut atoms: Vec<AtomKey> = left.into_iter().map(|atom| run.key_of(atom)).collect();
+            atoms.sort();
+            let side = sided.side();
+            effects.push(Effect::Emit(AppUpdate::RunLeaves { side, atoms }));
         }
         run.match_carried(owed, &mut effects);
         run.stage = Stage::Started;
@@ -1027,19 +1068,24 @@ impl Run {
     /// before [`Run::begin`], and never for a run that ended as it
     /// started.
     ///
-    /// Where the run covers what needs root ([`Run::needs_root`]), it
-    /// ends here, with that as the call's one effect: an apply and a
-    /// preview alike, before any probe and before its set is read. Else
-    /// it returns nothing, and the run goes on. Its set may still say
-    /// to remove a thing under `sudo`, which [`Run::begin`] refuses the
-    /// same way.
+    /// The run leaves each atom that needs root, which is the machine's
+    /// side. Where it was asked for what needs root all the same
+    /// ([`Run::asked_for_what_needs_root`]), it ends here, with that as
+    /// the call's one effect: an apply and a preview alike, before any
+    /// probe and before its set is read. Else it returns nothing, and
+    /// the run goes on. Its set may still say to remove a thing under
+    /// `sudo`, which [`Run::begin`] refuses the same way.
     pub(crate) fn of_a_user<F>(&mut self) -> Vec<Effect<F>> {
         debug_assert!(
             matches!(self.stage, Stage::Started),
             "a run is said to be a user's once, after its start and before it begins",
         );
+        debug_assert!(
+            self.sided.as_ref().map(Sided::side) == Some(crate::Side::User),
+            "a user's own run was started as one told the user's side",
+        );
         self.of_a_user = true;
-        let needs = self.needs_root();
+        let needs = self.asked_for_what_needs_root();
         match needs.is_empty() {
             true => Vec::new(),
             false => self.end_as_begun(Ending::NeedsRoot { needs }),
@@ -1819,8 +1865,11 @@ impl Run {
             }
             // Every atom of the branch that the run covers is in an epoch
             // by now diffed, this one the last, so in no epoch still held.
-            let covered =
-                |atom: &usize| self.cover.as_ref().is_none_or(|cover| cover.covers(*atom));
+            let covered = |atom: &usize| {
+                let selected = self.cover.as_ref().is_none_or(|cover| cover.covers(*atom));
+                let left = self.sided.as_ref().is_some_and(|sided| sided.leaves(*atom));
+                selected && !left
+            };
             let atoms: BTreeSet<usize> = self
                 .handler_branches_of
                 .iter()
@@ -2252,23 +2301,46 @@ impl Run {
         refused
     }
 
-    /// What the run covers that needs root, read from the plan alone:
-    /// each atom that is probed or changed under `sudo`
-    /// ([`Resource::under_sudo`]), under each item that declares it, in
-    /// the epochs' order, and after them each `on_change` operation that
-    /// runs under it ([`Operation::under_sudo`]), of the items an atom
-    /// the run covers can fire, in the tree's order. A preview is asked
-    /// as an apply is: it previews an apply that would be refused. An
-    /// atom the run leaves out is not asked.
-    fn needs_root(&self) -> Vec<NeedsRoot> {
+    /// What a user's own run was asked for that needs root, read from
+    /// the plan alone: each atom a name of its selection names that is
+    /// the machine's side, which the run leaves, and each `on_change`
+    /// operation under `sudo` of an item an atom the run covers can
+    /// fire. An atom that needs root and that no name names is left with
+    /// nothing refused: the machine's side is another run's. A preview
+    /// is asked as an apply is: it previews an apply that would be
+    /// refused.
+    fn asked_for_what_needs_root(&self) -> Vec<NeedsRoot> {
+        let named = self.cover.iter().flat_map(|cover| cover.named());
+        let left = |atom: &&usize| {
+            self.sided
+                .as_ref()
+                .is_some_and(|sided| sided.leaves(**atom))
+        };
+        self.needs_root(named.filter(left).copied())
+    }
+
+    /// What a run of the machine's side covers that needs root, for the
+    /// refusal of one that `sudo` granted nothing: each atom it covers
+    /// that is probed or changed under `sudo`, in the epochs' order, and
+    /// each `on_change` operation under it. Read before the run begins,
+    /// which takes its first epoch's atoms.
+    pub(crate) fn covers_what_needs_root(&self) -> Vec<NeedsRoot> {
+        let of_the_machine = |(_, resource): &&(usize, Resource)| {
+            crate::side::side_of(resource) == crate::Side::Machine
+        };
+        let atoms = self.epochs.iter().flatten().filter(of_the_machine);
+        self.needs_root(atoms.map(|(atom, _)| *atom))
+    }
+
+    /// Each of `atoms` under each item that declares it, as a thing that
+    /// needs root, and after them each `on_change` operation that runs
+    /// under `sudo` ([`Operation::under_sudo`]), of the items an atom the
+    /// run covers can fire, in the tree's order.
+    fn needs_root(&self, atoms: impl Iterator<Item = usize>) -> Vec<NeedsRoot> {
         let plan_of = self.plan_of_each_item();
         let mut needs = Vec::new();
-        for (index, resource) in self.epochs.iter().flatten() {
-            let under_sudo = resource.under_sudo();
-            if !under_sudo.probe && !under_sudo.change {
-                continue;
-            }
-            let atom = self.atom_at(*index);
+        for index in atoms {
+            let atom = self.atom_at(index);
             for path in &atom.paths {
                 let plan_id = *plan_of
                     .get(path)
@@ -3183,6 +3255,7 @@ impl Run {
     /// atom would change or whose handlers are owed, those marked as owed.
     /// An apply fires those handlers in each branch's last epoch, and no
     /// others, where the machine is as it was probed.
+    /// The change set of a run that was told a side holds the side.
     /// The change set of a run that covers a part of the plan holds the
     /// names of its selection. It holds the removals the preview found
     /// too, which with a selection are of keys recorded under it
@@ -3199,6 +3272,7 @@ impl Run {
         };
         ChangeSet::of_selection(selection, std::mem::take(&mut self.answers), handlers)
             .with_removals(std::mem::take(&mut self.removals))
+            .of_side(self.sided.as_ref().map(Sided::side))
     }
 }
 
@@ -3751,7 +3825,9 @@ mod tests {
     use lusid_resource::{Did, First};
 
     use super::*;
+    use crate::Side;
     use crate::message::redactor_of;
+    use crate::side::side_of;
 
     /// Why an operation failed, as a test's driver says it: a message alone.
     type Failure = &'static str;
@@ -3773,7 +3849,8 @@ mod tests {
         redactor: Redactor,
         machine: Machine,
     ) -> (Run, Vec<Effect<F>>) {
-        let (mut run, mut effects) = Run::start(planned, cover, writes, owed, redactor, machine);
+        let (mut run, mut effects) =
+            Run::start(planned, cover, None, writes, owed, redactor, machine);
         if !matches!(effects.last(), Some(Effect::End(_))) {
             effects.extend(run.begin(Some(Vec::new()), &Others::default()));
         }
@@ -4174,6 +4251,10 @@ mod tests {
                 });
                 format!("RunCovers: {}", atoms.collect::<Vec<_>>().join(", "))
             }
+            AppUpdate::RunLeaves { side, atoms } => {
+                let left: Vec<String> = atoms.iter().map(AtomKey::to_string).collect();
+                format!("RunLeaves, of the side {side}: {}", left.join(", "))
+            }
             AppUpdate::ResourceStatesNodeStart { atom } => {
                 format!("ResourceStatesNodeStart {atom}")
             }
@@ -4403,6 +4484,7 @@ mod tests {
                 forget,
             },
             cover,
+            None,
             writes,
             Vec::new(),
             Redactor::empty(),
@@ -4964,6 +5046,7 @@ mod tests {
         let (mut run, opening) = Run::start::<Failure>(
             planned,
             None,
+            None,
             asks(),
             Vec::new(),
             Redactor::empty(),
@@ -5080,6 +5163,7 @@ mod tests {
         };
         let (mut run, _) = Run::start::<Failure>(
             planned,
+            None,
             None,
             asks(),
             Vec::new(),
@@ -5388,7 +5472,7 @@ mod tests {
             item("c", vec![], &["/c"]),
         ]));
         let approved =
-            Approved::of(change_set, &tree, None).expect("the change set is of this plan");
+            Approved::of(change_set, &tree, None, None).expect("the change set is of this plan");
         two_epochs_started(Writes::Approved { approved }, &[])
     }
 
@@ -6210,6 +6294,7 @@ mod tests {
                 forget: BTreeSet::new(),
             },
             None,
+            None,
             writes,
             Vec::new(),
             Redactor::empty(),
@@ -6481,6 +6566,7 @@ mod tests {
                 requires: HashMap::new(),
                 forget: BTreeSet::new(),
             },
+            None,
             None,
             writes,
             Vec::new(),
@@ -6860,6 +6946,7 @@ mod tests {
                 forget: BTreeSet::new(),
             },
             cover,
+            None,
             writes,
             Vec::new(),
             Redactor::empty(),
@@ -8465,7 +8552,7 @@ mod tests {
 
     /// [`conf_then_c`], as an apply held to `change_set`.
     fn conf_then_c_held_to(change_set: &ChangeSet, owed: &[&str]) -> (Run, Vec<Effect<Failure>>) {
-        let approved = Approved::of(change_set, &conf_then_c_tree(), None)
+        let approved = Approved::of(change_set, &conf_then_c_tree(), None, None)
             .expect("the change set is of this plan");
         conf_then_c(held_to(approved), owed)
     }
@@ -8598,7 +8685,7 @@ mod tests {
             (1, "file:/b")
         );
 
-        let approved = Approved::of(&change_set, &tree(), None).expect("of this plan");
+        let approved = Approved::of(&change_set, &tree(), None, None).expect("of this plan");
         let applied = |atom| probed(atom, if atom == 2 { absent() } else { present() });
         let effects = stepped_to_its_end(start(held_to(approved)), applied);
 
@@ -8942,7 +9029,7 @@ mod tests {
             item("c", vec![], &["/c"]),
         ]));
         let approved =
-            Approved::of(change_set, &tree, None).expect("the change set is of this plan");
+            Approved::of(change_set, &tree, None, None).expect("the change set is of this plan");
         two_epochs_with(held_to(approved))
     }
 
@@ -9100,7 +9187,7 @@ mod tests {
 
         let preview = stepped_to_its_end(run(Writes::Off), |atom| probed(atom, not_sourced(None)));
         let held = || {
-            let approved = Approved::of(&change_set_of(&preview), &tree(), None);
+            let approved = Approved::of(&change_set_of(&preview), &tree(), None, None);
             run(held_to(approved.expect("the change set is of this plan"))).0
         };
 
@@ -9183,7 +9270,7 @@ mod tests {
         };
         let preview = stepped_to_its_end(run(Writes::Off, &["conf"]), found("old"));
         let held = |owed: &[&str]| {
-            let approved = Approved::of(&change_set_of(&preview), &tree(), None);
+            let approved = Approved::of(&change_set_of(&preview), &tree(), None, None);
             run(held_to(approved.expect("of this plan")), owed)
         };
 
@@ -9324,7 +9411,7 @@ mod tests {
         };
         let preview = three_epochs_on(machine, three_epochs_tree(), Writes::Off);
         let preview = stepped_to_its_end(preview, found);
-        let approved = Approved::of(&change_set_of(&preview), &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set_of(&preview), &three_epochs_tree(), None, None)
             .expect("the change set is of this plan");
         let (mut run, _) = three_epochs_on(machine, three_epochs_tree(), held_to(approved));
         // Epoch 0 is as approved, and is applied.
@@ -9646,7 +9733,7 @@ mod tests {
             };
             let preview = three_epochs_on(Machine::Offline, three_epochs_tree(), Writes::Off);
             let change_set = change_set_of(&stepped_to_its_end(preview, found));
-            let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+            let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
                 .expect("the change set is of this plan");
             let (mut run, _) =
                 three_epochs_on(Machine::Offline, three_epochs_tree(), held_to(approved));
@@ -9697,7 +9784,7 @@ mod tests {
             _ => probed(atom, absent()),
         };
         let change_set = change_set_of(&stepped_to_its_end(three_epochs_with(Writes::Off), found));
-        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
             .expect("the change set is of this plan");
         let (mut run, _) = three_epochs_with(Writes::Approved { approved });
         step(&mut run, probed(2, absent()));
@@ -9772,7 +9859,7 @@ mod tests {
         };
         let before = three_epochs_of(three_epochs_tree_with(vec![]), Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(before, found));
-        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
             .expect("the change set is of this plan's atoms");
         let (mut run, _) = three_epochs_with(Writes::Approved { approved });
         step(&mut run, probed(2, absent()));
@@ -9818,7 +9905,7 @@ mod tests {
             _ => probed(atom, absent()),
         };
         let preview = stepped_to_its_end(start(Writes::Off), found);
-        let approved = Approved::of(&change_set_of(&preview), &tree(), None)
+        let approved = Approved::of(&change_set_of(&preview), &tree(), None, None)
             .expect("the change set is of this plan");
         let (mut run, _) = start(Writes::Approved { approved });
         step(&mut run, probed(2, absent()));
@@ -9931,7 +10018,8 @@ mod tests {
                     "previewed {previewed:?}, applied to {applied:?}, answered: {answered}, \
                      the change to /a makes /c right: {a_makes_c_right}"
                 );
-                let approved = Approved::of(&change_set, &handlers_tree(), None).expect(&said);
+                let approved =
+                    Approved::of(&change_set, &handlers_tree(), None, None).expect(&said);
                 let held = Writes::Approved { approved };
                 // The apply's machine: `/c` is there once an operation for
                 // `/a` has run, where that makes it right.
@@ -10072,7 +10160,7 @@ mod tests {
         let preview = started(conf(), epochs(), requires(&[]), None, Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
 
-        let approved = Approved::of(&change_set, &conf(), None).expect("its atoms");
+        let approved = Approved::of(&change_set, &conf(), None, None).expect("its atoms");
         let (mut run, _) = started(conf(), epochs(), requires(&[]), None, held_to(approved));
         step(&mut run, probed(2, present()));
         assert_eq!(
@@ -10112,7 +10200,7 @@ mod tests {
                 vec!["file:/b".to_string(), "file:/c".to_string()]
             )],
         );
-        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
             .expect("the change set is of this plan");
         let (mut run, _) = three_epochs_with(held_to(approved));
         step(&mut run, probed(2, absent()));
@@ -10173,7 +10261,7 @@ mod tests {
             _ => probed(atom, absent()),
         };
         let change_set = change_set_of(&stepped_to_its_end(three_epochs_with(Writes::Off), found));
-        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
             .expect("the change set is of this plan");
         let (mut run, _) = three_epochs_with(held_to(approved));
         step(&mut run, probed(2, absent()));
@@ -10237,7 +10325,7 @@ mod tests {
         };
         let preview = web_across_two_epochs(three_epochs_tree(), Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, previewed));
-        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
             .expect("the change set is of this plan");
         let applied = |atom| match atom {
             5 => probed(5, c()),
@@ -10308,7 +10396,7 @@ mod tests {
      {
         let preview = web_across_two_epochs(three_epochs_tree_with(vec![]), Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
-        let approved = Approved::of(&change_set, &three_epochs_tree(), None)
+        let approved = Approved::of(&change_set, &three_epochs_tree(), None, None)
             .expect("the change set is of this plan's atoms");
         let run = web_across_two_epochs(three_epochs_tree(), held_to(approved));
         let effects = stepped_to_its_end(run, |atom| probed(atom, absent()));
@@ -10359,7 +10447,7 @@ mod tests {
         let a = || item("a", vec![handler_op()], &["/a"]);
         let change_set = change_set_of_plan(plan(vec![a()]), vec![vec![(2, file("/a"))]]);
         let refused = |tree: PlanTree<Atom>| {
-            let refusal = Approved::of(&change_set, &tree, None).expect_err("another plan");
+            let refusal = Approved::of(&change_set, &tree, None, None).expect_err("another plan");
             refusal.to_string()
         };
 
@@ -10385,7 +10473,7 @@ mod tests {
             "the change set holds `on_change` operations for the item a, and the plan declares \
              others for it, or none",
         );
-        assert!(Approved::of(&change_set, &plan(vec![a()]), None).is_ok());
+        assert!(Approved::of(&change_set, &plan(vec![a()]), None, None).is_ok());
     }
 
     /// The part of [`handlers_tree`] that the names of `selection` cover,
@@ -10485,7 +10573,7 @@ mod tests {
         let cover = || part_of_two_epochs(&["c"]);
         let preview = two_epochs_covering(cover(), Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
-        let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover()))
+        let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover()), None)
             .expect("the change set is of this plan and this selection");
 
         for writes in [asks(), held_to(approved), Writes::Off] {
@@ -10507,7 +10595,7 @@ mod tests {
         let cover = part_of_two_epochs(&["c"]);
         let preview = two_epochs_covering(cover.clone(), Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
-        let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover))
+        let approved = Approved::of(&change_set, &handlers_tree(), Some(&cover), None)
             .expect("the change set is of this plan and this selection");
 
         let run = two_epochs_covering(cover, held_to(approved));
@@ -10544,7 +10632,7 @@ mod tests {
         let preview = two_epochs_covering(part_of_two_epochs(&["c"]), Writes::Off);
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| probed(atom, absent())));
         let refused = |cover: Option<&Selected>| {
-            Approved::of(&change_set, &handlers_tree(), cover)
+            Approved::of(&change_set, &handlers_tree(), cover, None)
                 .expect_err("the change set covers another part")
                 .to_string()
         };
@@ -10903,53 +10991,225 @@ mod tests {
         assert!(!preview.has_privileged_step());
     }
 
-    /// A user's own run starts no `sudo`. One that covers an atom probed
-    /// or changed under it, or an item whose `on_change` runs under it,
-    /// ends as it is said to be a user's, before it is handed its set: a
-    /// preview as an apply, each thing named by its item. One that
-    /// covers none goes on, and is refused a removal its set says to
-    /// make under `sudo`, with nothing forgotten.
-    #[test]
-    fn a_user_s_run_is_refused_each_thing_it_covers_that_needs_root_before_it_begins_and_a_removal_its_set_says_to_make_under_sudo()
-     {
-        let said_of = |wanted: Resource, writes: Writes| -> Vec<String> {
-            let epochs = vec![vec![(2, file("/a")), (4, wanted.clone())]];
-            let planned = Planned {
-                tree: with_a_unit_tree(wanted),
+    /// A plan of two items of one file each, in one epoch, as a run told
+    /// `side` that covers what `names` name, and the whole plan with
+    /// none: `conf`, whose file `/a` (2) needs no root, and `unit`, whose
+    /// file `/etc/a` (4) is under `sudo: true`. `handlers` are those of
+    /// `conf`. The run is started, and waits on its set.
+    fn of_two_sides(
+        side: Option<Side>,
+        names: &[&str],
+        handlers: Vec<Operation>,
+        writes: Writes,
+    ) -> (Run, Vec<Effect<Failure>>) {
+        of_two_sides_where(side, names, handlers, writes, false)
+    }
+
+    /// [`of_two_sides`], where `conf_requires_unit` says that `/a`
+    /// requires `/etc/a`, which is then in the epoch before it.
+    fn of_two_sides_where(
+        side: Option<Side>,
+        names: &[&str],
+        handlers: Vec<Operation>,
+        writes: Writes,
+        conf_requires_unit: bool,
+    ) -> (Run, Vec<Effect<Failure>>) {
+        let PlanTree::Branch { meta, .. } = item("unit", vec![], &[]) else {
+            unreachable!("an item is a branch");
+        };
+        let unit = PlanTree::Branch {
+            meta,
+            children: vec![PlanTree::Leaf {
+                meta: PlanMeta::default(),
+                node: file_under_sudo(),
+            }],
+        };
+        let tree = atoms(plain_branch(vec![item("conf", handlers, &["/a"]), unit]));
+        let (epochs, requires) = match conf_requires_unit {
+            true => (
+                vec![vec![(4, file_under_sudo())], vec![(2, file("/a"))]],
+                requires(&[(2, 4)]),
+            ),
+            false => (
+                vec![vec![(2, file("/a")), (4, file_under_sudo())]],
+                requires(&[]),
+            ),
+        };
+        let names: Vec<SelectionName> = names
+            .iter()
+            .map(|name| name.parse().expect("the test's name is one"))
+            .collect();
+        let cover = (!names.is_empty())
+            .then(|| select(&tree, &requires, &names).expect("each name names an atom"));
+        let sided = side.map(|side| Sided::of(side, &epochs));
+        Run::start(
+            Planned {
+                tree,
                 epochs,
-                requires: requires(&[]),
+                requires,
                 forget: BTreeSet::new(),
-            };
-            let (mut run, _): (Run, Vec<Effect<Failure>>) = Run::start(
-                planned,
-                None,
-                writes,
-                Vec::new(),
-                Redactor::empty(),
-                Machine::Live,
-            );
-            let said: Vec<Effect<Failure>> = run.of_a_user();
-            told(&said)
+            },
+            cover,
+            sided,
+            writes,
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        )
+    }
+
+    /// A run told a side leaves each atom of the other: it says which as
+    /// it opens, before any probe, and asks no probe and no operation
+    /// for one, an apply and a preview alike. The machine's side is what
+    /// is probed or changed under `sudo`, and the user's the rest. A run
+    /// told no side says nothing and probes both. A preview's change set
+    /// holds the side and no answer for an atom that was left.
+    #[test]
+    fn a_run_of_a_side_leaves_each_atom_of_the_other_with_no_probe_and_says_so_before_its_first_probe()
+     {
+        let opened = |side: Option<Side>, writes: Writes| {
+            let (mut run, mut effects) = of_two_sides(side, &[], vec![], writes);
+            if side == Some(Side::User) {
+                let refused: Vec<Effect<Failure>> = run.of_a_user();
+                assert_eq!(told(&refused), [] as [&str; 0], "nothing is refused");
+            }
+            let privileged = run.has_privileged_step();
+            effects.extend(run.begin(Some(Vec::new()), &Others::default()));
+            (told(&effects), privileged, run)
         };
         for writes in [asks(), Writes::Off] {
+            let (machine_s, privileged, _) = opened(Some(Side::Machine), writes);
             assert_eq!(
-                said_of(file_under_sudo(), writes),
+                machine_s,
                 [
-                    "-> end: needs root: unit in test.lusid (file:/etc/a); conf in test.lusid \
-                  (its on_change operation Systemd::Restart(nginx.service))"
+                    "RunLeaves, of the side machine: file:/a",
+                    "-> probe, of epoch 0: 4 (ResourceStatesNodeStart file:/etc/a)",
+                ],
+            );
+            assert!(privileged, "the machine's side starts sudo");
+        }
+        for writes in [asks(), Writes::Off] {
+            let (user_s, privileged, _) = opened(Some(Side::User), writes);
+            assert_eq!(
+                user_s,
+                [
+                    "RunLeaves, of the side user: file:/etc/a",
+                    "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a)",
+                ],
+            );
+            assert!(!privileged, "the user's side starts no sudo");
+        }
+        let (both, _, _) = opened(None, asks());
+        assert_eq!(
+            both,
+            [
+                "-> probe, of epoch 0: 2 (ResourceStatesNodeStart file:/a), \
+                 4 (ResourceStatesNodeStart file:/etc/a)"
+            ],
+        );
+
+        let (_, _, mut preview) = opened(Some(Side::User), Writes::Off);
+        let ended: Vec<Effect<Failure>> = preview.step(probed(2, present()));
+        let change_set = change_set_of(&ended);
+        assert_eq!(change_set.side(), Some(Side::User));
+        let answered: Vec<String> = change_set
+            .answers()
+            .iter()
+            .map(|answer| answer.atom.to_string())
+            .collect();
+        assert_eq!(answered, ["file:/a"]);
+    }
+
+    /// A side wins over a selection: an atom of the other side is left
+    /// though a name names it, and the run says what its selection
+    /// covers and then what its side leaves of that. One thing is
+    /// refused and not left: a user's own run that a name asks for what
+    /// needs root, before it is handed its set, a preview as an apply.
+    #[test]
+    fn a_side_wins_over_a_selection_and_a_user_s_run_asked_by_name_for_what_needs_root_is_refused_before_it_begins()
+     {
+        let (mut machine_s, mut opened) =
+            of_two_sides(Some(Side::Machine), &["conf"], vec![], asks());
+        opened.extend(machine_s.begin(Some(Vec::new()), &Others::default()));
+        let opened = told(&opened);
+        assert_eq!(
+            opened[..2],
+            [
+                "RunCovers: file:/a",
+                "RunLeaves, of the side machine: file:/a"
+            ],
+        );
+        assert!(
+            opened.iter().all(|effect| !effect.contains("-> probe")),
+            "{opened:?}"
+        );
+
+        for writes in [asks(), Writes::Off] {
+            let (mut user_s, opened) =
+                of_two_sides(Some(Side::User), &["unit", "conf"], vec![], writes);
+            assert_eq!(
+                told(&opened),
+                [
+                    "RunCovers: file:/a, file:/etc/a",
+                    "RunLeaves, of the side user: file:/etc/a"
+                ],
+            );
+            let refused: Vec<Effect<Failure>> = user_s.of_a_user();
+            assert_eq!(
+                told(&refused),
+                ["-> end: needs root: unit in test.lusid (file:/etc/a)"],
+            );
+        }
+
+        // An atom of the machine's side that a named atom requires, and
+        // that no name names, is left with nothing refused: the user's
+        // atom is probed with no wait on it.
+        let (mut user_s, mut opened) =
+            of_two_sides_where(Some(Side::User), &["conf"], vec![], asks(), true);
+        assert_eq!(told(&user_s.of_a_user()), [] as [&str; 0]);
+        opened.extend(user_s.begin(Some(Vec::new()), &Others::default()));
+        let opened = told(&opened);
+        assert_eq!(
+            opened[..2],
+            [
+                "RunCovers: file:/a, file:/etc/a (pulled in)",
+                "RunLeaves, of the side user: file:/etc/a"
+            ],
+        );
+        let probes: Vec<&String> = opened.iter().filter(|e| e.contains("-> probe")).collect();
+        assert_eq!(probes.len(), 1, "{opened:?}");
+        assert!(
+            probes[0].contains("2 (ResourceStatesNodeStart file:/a)"),
+            "{opened:?}"
+        );
+        assert!(!probes[0].contains("file:/etc/a"), "{opened:?}");
+    }
+
+    /// A user's own run starts no `sudo`. An atom that needs root is the
+    /// machine's side, which the run leaves with nothing refused. An
+    /// item of the user's side whose `on_change` runs under `sudo` is of
+    /// both sides at once, and ends the run as it is said to be a
+    /// user's, before it is handed its set: a preview as an apply, the
+    /// operation named by its item. A run that holds none goes on, and
+    /// is refused a removal its set says to make under `sudo`, with
+    /// nothing forgotten.
+    #[test]
+    fn a_user_s_run_is_refused_an_on_change_under_sudo_of_an_item_it_covers_before_it_begins_and_a_removal_its_set_says_to_make_under_sudo()
+     {
+        for writes in [asks(), Writes::Off] {
+            let handlers = vec![restarts_nginx(), handler_op()];
+            let (mut run, _) = of_two_sides(Some(Side::User), &[], handlers, writes);
+            let refused: Vec<Effect<Failure>> = run.of_a_user();
+            assert_eq!(
+                told(&refused),
+                [
+                    "-> end: needs root: conf in test.lusid (its on_change operation \
+                     Systemd::Restart(nginx.service))"
                 ],
             );
         }
-        // A unit of the system's is probed as the user and changed
-        // under `sudo`: a preview of it is refused too.
-        let system_unit = said_of(unit("nginx.service", false), Writes::Off);
-        assert!(
-            system_unit[0].contains("unit in test.lusid (systemd:nginx.service)"),
-            "{system_unit:?}"
-        );
 
-        // A plan of files with no `sudo: true` and no handler.
-        let mut run = two_epochs_started(asks(), &[]);
+        let (mut run, _) = of_two_sides(Some(Side::User), &[], vec![], asks());
         assert_eq!(told(&run.of_a_user()), [] as [&str; 0]);
         let set = vec![
             held("file:/a", "a", MADE),
@@ -10961,6 +11221,31 @@ mod tests {
             told(&begun),
             ["-> end: needs root: file:/etc/gone, which the run's set says to remove under sudo"],
         );
+    }
+
+    /// The refusal of a run of the machine's side that `sudo` granted
+    /// nothing names each thing of that side the run covers, and nothing
+    /// of the user's.
+    #[test]
+    fn a_run_of_the_machine_s_side_names_each_thing_it_covers_that_needs_root() {
+        let handlers = vec![restarts_nginx(), handler_op()];
+        let (run, _) = of_two_sides(Some(Side::Machine), &[], handlers, asks());
+        let needs: Vec<String> = run
+            .covers_what_needs_root()
+            .iter()
+            .map(NeedsRoot::to_string)
+            .collect();
+        assert_eq!(needs, ["unit in test.lusid (file:/etc/a)"]);
+    }
+
+    /// A side is what needs root, and not the mark `sudo: true` alone: a
+    /// unit of the system's, which is probed as the user and changed
+    /// under `sudo`, is the machine's with no mark, and a unit of a
+    /// user's own instance is the user's.
+    #[test]
+    fn an_atom_that_is_changed_under_sudo_with_no_mark_is_the_machine_s_side() {
+        assert_eq!(side_of(&unit("nginx.service", false)), Side::Machine);
+        assert_eq!(side_of(&unit("syncthing.service", true)), Side::User);
     }
 
     const NOT_STARTED: &str = "ResourceLeftOffline systemd:nginx.service: \
@@ -11076,7 +11361,7 @@ mod tests {
         // An apply held to that change set goes on with nothing asked,
         // and starts the one operation the change set says it would.
         let approved =
-            Approved::of(&change_set, &with_a_unit_tree(nginx()), None).expect("of the plan");
+            Approved::of(&change_set, &with_a_unit_tree(nginx()), None, None).expect("of the plan");
         let (mut run, _) = with_a_unit(Machine::Offline, nginx(), held_to(approved));
         step(&mut run, probed(4, unit_found(true, None)));
         let diffed = run.step(probed(2, absent()));
@@ -11541,7 +11826,7 @@ mod tests {
             item("b", vec![], &["/b"]),
             item("c", vec![], &["/c"]),
         ]));
-        let approved = Approved::of(&change_set, &tree, None).expect("of this plan");
+        let approved = Approved::of(&change_set, &tree, None, None).expect("of this plan");
         let (_, effects) = two_epochs_listed(held_to(approved), list.clone(), Some(&change_set));
         assert_eq!(
             told(&effects),
@@ -11574,7 +11859,7 @@ mod tests {
             item("b", vec![], &["/b"]),
             item("c", vec![], &["/c"]),
         ]));
-        let approved = Approved::of(&change_set, &tree, None).expect("of this plan");
+        let approved = Approved::of(&change_set, &tree, None, None).expect("of this plan");
         let apply = two_epochs_listed(held_to(approved), list.clone(), Some(&change_set));
         let effects = stepped_to_its_end(apply, a_and_c_absent);
         assert_eq!(operated_for(&effects), [["file:/a"], ["file:/c"]]);
@@ -11607,6 +11892,7 @@ mod tests {
                 forget: BTreeSet::new(),
             },
             None,
+            None,
             writes,
             carried(owed),
             Redactor::empty(),
@@ -11635,7 +11921,8 @@ mod tests {
         let change_set = change_set_of(&stepped_to_its_end(preview, |atom| {
             probed(atom, if atom == 2 { absent() } else { present() })
         }));
-        let approved = Approved::of(&change_set, &conf_then_c_tree(), None).expect("of this plan");
+        let approved =
+            Approved::of(&change_set, &conf_then_c_tree(), None, None).expect("of this plan");
         let (_, effects) = conf_then_c_listed(
             held_to(approved),
             every_change.clone(),
@@ -11702,6 +11989,7 @@ mod tests {
                 requires: HashMap::new(),
                 forget: BTreeSet::new(),
             },
+            None,
             None,
             writes,
             Vec::new(),
@@ -11803,7 +12091,7 @@ mod tests {
             item("b", vec![], &["/b"]),
             item("c", vec![], &["/c"]),
         ]));
-        let approved = Approved::of(&change_set, &tree, None).expect("of this plan");
+        let approved = Approved::of(&change_set, &tree, None, None).expect("of this plan");
         let apply = two_epochs_listed(held_to(approved), list.clone(), Some(&change_set));
         let effects = stepped_to_its_end(apply, a_and_c_absent);
         assert_eq!(operated_for(&effects), [["file:/a"]]);

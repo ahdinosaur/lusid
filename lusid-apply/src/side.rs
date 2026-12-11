@@ -1,67 +1,73 @@
-//! Whose a run is: the machine's, or one user's own.
+//! The side of a description a run applies: the machine's, a user's, or
+//! both.
 //!
 //! A worker is told, by `--side`, and reads it off nothing: as `sudo`
 //! is built, a machine does not say without a password whether its
-//! `sudo` grants a user anything. A
-//! run told nothing is the machine's, and keeps the machine's set, which
-//! is root's. A run told it is a user's keeps a set of that user's own,
-//! under their state directory ([`Sets::of_a_user`](crate::Sets)),
-//! starts no `sudo`, and is refused each thing it holds that needs root,
-//! before any probe ([`Run::of_a_user`](crate::run::Run::of_a_user)).
+//! `sudo` grants a user anything. A run told nothing applies the whole
+//! description as the machine's, and keeps the machine's set, which is
+//! root's.
+//!
+//! A run told a side applies the atoms of that side and leaves each atom
+//! of the other, with no probe and no operation ([`Sided`]). An atom is
+//! the machine's where it is probed or changed under `sudo`
+//! ([`side_of`]), and the user's where it is neither.
+//!
+//! - The machine's side keeps the machine's set, as a run told nothing
+//!   does.
+//! - The user's side keeps a set of that user's own, under their state
+//!   directory ([`Sets::of_a_user`](crate::Sets)), and starts no `sudo`.
+//!   It is refused, before any probe, each thing it was asked for that
+//!   needs root ([`Run::of_a_user`](crate::run::Run::of_a_user)).
 
-use std::{fmt, str::FromStr};
+use std::collections::BTreeSet;
+use std::fmt;
 
-use thiserror::Error;
-
+pub use lusid_apply_stdio::{Side, SideError};
 use lusid_plan::ItemPlace;
-use lusid_resource::AtomKey;
+use lusid_resource::{AtomKey, Resource};
 
 use crate::offline::RefusedPart;
 
-/// The side of a description a run was told is its own. A run told none
-/// applies the whole description as the machine's.
-///
-/// Note(cc): one word today. How a person who applies a description's
-/// two sides in two runs says the machine's is not chosen yet.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    /// The user's: what needs no root, kept in a set of the user's own.
-    User,
-}
-
-impl Side {
-    /// The word a machine's entry and the worker's `--side` write.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Side::User => "user",
-        }
+/// The side an atom of `resource` is of, read from the plan alone: the
+/// machine's where it is probed or changed under `sudo`
+/// ([`Resource::under_sudo`]), and the user's where it is neither.
+pub(crate) fn side_of(resource: &Resource) -> Side {
+    let under_sudo = resource.under_sudo();
+    match under_sudo.probe || under_sudo.change {
+        true => Side::Machine,
+        false => Side::User,
     }
 }
 
-impl fmt::Display for Side {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+/// The side a run was told, and the atoms of the plan it leaves for it:
+/// each atom of the other side, by its arena index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Sided {
+    side: Side,
+    left: BTreeSet<usize>,
+}
+
+impl Sided {
+    /// A run told `side`, of the plan whose atoms `epochs` hold: it
+    /// leaves each atom of the other side.
+    pub(crate) fn of(side: Side, epochs: &[Vec<(usize, Resource)>]) -> Self {
+        let left = epochs
+            .iter()
+            .flatten()
+            .filter(|(_, resource)| side_of(resource) != side)
+            .map(|(atom, _)| *atom)
+            .collect();
+        Self { side, left }
     }
-}
 
-/// A word that names no side.
-#[derive(Error, Debug, Clone, PartialEq, Eq)]
-#[error("the side {word:?} is none lusid knows: the one side a run is told is \"user\"")]
-pub struct SideError {
-    /// The word as it was written.
-    pub word: String,
-}
+    /// The side the run was told.
+    pub(crate) fn side(&self) -> Side {
+        self.side
+    }
 
-impl FromStr for Side {
-    type Err = SideError;
-
-    fn from_str(word: &str) -> Result<Self, Self::Err> {
-        match word {
-            "user" => Ok(Side::User),
-            _ => Err(SideError {
-                word: word.to_owned(),
-            }),
-        }
+    /// Whether the run leaves the atom at `atom` to the other side.
+    pub(crate) fn leaves(&self, atom: usize) -> bool {
+        self.left.contains(&atom)
     }
 }
 
@@ -108,24 +114,64 @@ impl fmt::Display for NeedsRoot {
 pub(crate) fn format_needs_root(needs: &[NeedsRoot]) -> String {
     let named: Vec<String> = needs.iter().map(NeedsRoot::to_string).collect();
     format!(
-        "this run is a user's own (`--side user`), which starts no sudo, and it holds what \
-         needs root: {}. Nothing was probed. Leave each to a run of the machine's side: take \
-         it out of this description, or name the rest of the plan with `--select`",
+        "this run is the user's side (`--side user`), which starts no sudo, and it was asked \
+         for what needs root: {}. Nothing was probed. An item that needs root is the machine's \
+         side, which this run leaves unless `--select` names it: take it out of those names. \
+         An `on_change` operation under sudo is of no run of the user's side: take it off \
+         the item",
+        named.join("; ")
+    )
+}
+
+/// The message of a run of the machine's side that `sudo` granted
+/// nothing: `needs` is each thing of that side the run covers, and
+/// `error` what came of `sudo`.
+pub(crate) fn format_machines_side_not_granted(needs: &[NeedsRoot], error: &str) -> String {
+    let named: Vec<String> = needs.iter().map(NeedsRoot::to_string).collect();
+    format!(
+        "this run was told to apply the machine's side (`--side machine`), which needs root, \
+         and sudo did not grant it: {}. Nothing was probed. The machine's side is an \
+         administrator's to apply. A user with no admin rights applies the user's side, by \
+         `side = \"user\"` in the machine's entry. What came of sudo: {error}",
         named.join("; ")
     )
 }
 
 #[cfg(test)]
 mod tests {
+    use lusid_operation::operations::file::FilePath;
+    use lusid_resource::file::FileResource;
+
     use super::*;
 
+    fn file(path: &str, sudo: bool) -> Resource {
+        Resource::File(FileResource::Present {
+            mode: None,
+            owner: Default::default(),
+            path: FilePath::new(path),
+            sudo,
+        })
+    }
+
+    /// An atom's side is read from what its resource says of `sudo`, and
+    /// a run of one side leaves each atom of the other.
     #[test]
-    fn a_side_reads_from_its_word_and_any_other_word_is_refused_by_name() {
-        assert_eq!("user".parse(), Ok(Side::User));
-        assert_eq!(Side::User.to_string(), "user");
-        for word in ["", "User", "machine", "root"] {
-            let error = word.parse::<Side>().expect_err("no side");
-            assert!(error.to_string().contains(&format!("{word:?}")), "{error}");
-        }
+    fn an_atom_under_sudo_is_the_machine_s_and_any_other_the_user_s_and_a_run_of_a_side_leaves_the_other_s()
+     {
+        assert_eq!(side_of(&file("/etc/motd", true)), Side::Machine);
+        assert_eq!(side_of(&file("/home/ada/.profile", false)), Side::User);
+
+        let epochs = vec![
+            vec![
+                (2, file("/etc/motd", true)),
+                (3, file("/home/ada/a", false)),
+            ],
+            vec![(5, file("/home/ada/b", false))],
+        ];
+        let machine_s = Sided::of(Side::Machine, &epochs);
+        assert_eq!(machine_s.side(), Side::Machine);
+        let left = |sided: &Sided| [2, 3, 5].map(|atom| sided.leaves(atom));
+        assert_eq!(left(&machine_s), [false, true, true]);
+        assert_eq!(left(&Sided::of(Side::User, &epochs)), [true, false, false]);
     }
 }

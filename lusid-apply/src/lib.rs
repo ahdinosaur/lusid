@@ -116,8 +116,8 @@ pub use crate::set::{
     Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, SecretsWrote, Set, SetError,
     SetName, SetNameError, Sets, keep_until_let_go, say_secrets_wrote, starts_as_root_for_a_worker,
 };
-use crate::side::format_needs_root;
 pub use crate::side::{NeedsRoot, Side, SideError};
+use crate::side::{Sided, format_machines_side_not_granted, format_needs_root};
 pub use crate::sources::{Source, SourcesError};
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
@@ -220,12 +220,14 @@ pub struct ApplyOptions {
     /// every run a way in starts: the machine's sets are then its own,
     /// in [`SETS_DIR`], which is root's.
     pub sets: Option<PathBuf>,
-    /// The side the worker was told the run is, as `--side`, which the
-    /// local way hands on from the machine's entry. `None` for the
-    /// machine's run, which keeps its set among the machine's sets. A
+    /// The side of the description the worker was told to apply, as
+    /// `--side`, which the local way hands on from the machine's entry.
+    /// `None` for a run that applies both, and keeps its set among the
+    /// machine's sets. A run told a side leaves each atom of the other.
+    /// The machine's keeps its set among the machine's sets too. A
     /// user's keeps a set of the user's own, under the worker's state
-    /// directory, starts no `sudo`, and is refused what needs root
-    /// ([`ApplyError::NeedsRoot`]).
+    /// directory, starts no `sudo`, and is refused what it was asked for
+    /// that needs root ([`ApplyError::NeedsRoot`]).
     pub side: Option<Side>,
     /// The machine's lock file, which every way in hands the worker of a
     /// locked machine as `--lock`. `None` for a machine that floats.
@@ -682,11 +684,13 @@ pub enum ApplyError {
     RefusedOffline { refused: Vec<RefusedOffline> },
 
     /// The run is a user's own ([`Side::User`]), which starts no `sudo`,
-    /// and it holds what needs root: `needs`, never empty, each item the
-    /// run covers with what of it is under `sudo`, or the removals the
-    /// run's set says to make under it. Raised before any probe, an
-    /// apply and a preview alike, and before an apply becomes its set's
-    /// writer: the set is as it was.
+    /// and it was asked for what needs root: `needs`, never empty, each
+    /// atom of the machine's side a name of its selection names, each
+    /// `on_change` operation under `sudo` of an item it covers, or the
+    /// removals the run's set says to make under it. An atom that needs
+    /// root and that no name asks for is left, and refuses nothing.
+    /// Raised before any probe, an apply and a preview alike, and before
+    /// an apply becomes its set's writer: the set is as it was.
     #[error("{}", format_needs_root(needs))]
     NeedsRoot { needs: Vec<NeedsRoot> },
 
@@ -739,6 +743,16 @@ pub enum ApplyError {
         key: AtomKey,
         #[source]
         error: OperationApplyError,
+    },
+
+    /// The run was told to apply the machine's side ([`Side::Machine`]),
+    /// and `sudo` did not grant it: `needs`, never empty, is each thing
+    /// of that side the run covers. Nothing was probed or changed.
+    #[error("{}", format_machines_side_not_granted(needs, &error.to_string()))]
+    MachinesSideNotGranted {
+        needs: Vec<NeedsRoot>,
+        #[source]
+        error: Box<ApplyError>,
     },
 
     /// The run's one step that needs root is a removal, and `sudo` did
@@ -1486,6 +1500,7 @@ fn error_ending(
         | ApplyError::SudoNotStarted(_)
         | ApplyError::SudoNotGranted { .. }
         | ApplyError::RemovalNotGrantedRoot { .. }
+        | ApplyError::MachinesSideNotGranted { .. }
         | ApplyError::SudoPasswordNotHeld(_)
         | ApplyError::Answers(_)
         | ApplyError::Set(_)
@@ -2111,6 +2126,9 @@ async fn run(
     // A listed machine's apply with no change set is held whole by a
     // first pass, a preview of what it covers, which is handed the plan
     // as the apply is.
+    // A run told a side leaves each atom of the other, whatever its
+    // selection covers.
+    let sided = side.map(|side| Sided::of(side, &atom_epochs));
     let first_pass_of = |cover: &Option<Selected>| {
         list.as_ref().map(|_| FirstPass {
             planned: Planned {
@@ -2120,6 +2138,7 @@ async fn run(
                 forget: forget.clone(),
             },
             cover: cover.clone(),
+            sided: sided.clone(),
             owed: owed.clone(),
         })
     };
@@ -2145,7 +2164,7 @@ async fn run(
         } => {
             let read = change_set.expect("an apply held to a change set read it as it began");
             let approved = read.and_then(|change_set| {
-                let approved = approved_by(&change_set, &atoms, &requires)?;
+                let approved = approved_by(&change_set, &atoms, &requires, sided.as_ref())?;
                 Ok((approved, change_set))
             });
             match approved {
@@ -2181,6 +2200,7 @@ async fn run(
             forget,
         },
         cover,
+        sided,
         writes,
         owed,
         redactor.clone(),
@@ -2189,6 +2209,13 @@ async fn run(
             false => Machine::Live,
         },
     );
+    // What a run of the machine's side names where `sudo` grants it
+    // nothing, read before the run takes its first epoch, and nothing
+    // for any other run.
+    let of_the_machine_s_side = match side {
+        Some(Side::Machine) => run.covers_what_needs_root(),
+        Some(Side::User) | None => Vec::new(),
+    };
     // A run that only parses has returned above, and every other run was
     // given both as it began.
     let listener = listener.expect("a run that steps its epochs listens on its road");
@@ -2210,8 +2237,9 @@ async fn run(
         nix::unistd::geteuid().as_raw(),
         offline,
     )?;
-    // A user's run starts no `sudo`: the core refuses one that covers
-    // what needs root, before its lock, its list and its set are read.
+    // A user's run starts no `sudo`: the core refuses one that was asked
+    // for what needs root, before its lock, its list and its set are
+    // read.
     if side == Some(Side::User) && !refused_as_it_started {
         opening.extend(run.of_a_user());
     }
@@ -2420,6 +2448,16 @@ async fn run(
                     error: Box::new(error),
                 });
             }
+            // A run told to apply the machine's side names what it has
+            // no rights for: each thing of that side it covers.
+            Err(error @ (ApplyError::SudoNotStarted(_) | ApplyError::SudoNotGranted { .. }))
+                if !of_the_machine_s_side.is_empty() =>
+            {
+                return Err(ApplyError::MachinesSideNotGranted {
+                    needs: of_the_machine_s_side,
+                    error: Box::new(error),
+                });
+            }
             authenticated => authenticated?,
         };
         run.redact_with(redactor.clone());
@@ -2446,6 +2484,7 @@ async fn run(
         let (mut pass, mut opening) = Run::start(
             first.planned,
             first.cover,
+            first.sided,
             Writes::Off,
             first.owed,
             redactor.clone(),
@@ -2552,7 +2591,7 @@ async fn run(
         Ending::NeedsRoot { needs } => {
             info!(
                 things = needs.len(),
-                "refused: the run is a user's own, and it holds what needs root"
+                "refused: the run is the user's side, and it was asked for what needs root"
             );
             Err(ApplyError::NeedsRoot { needs })
         }
@@ -2921,7 +2960,8 @@ async fn read_change_set(path: &Path) -> Result<ChangeSet, ChangeSetRefusal> {
 }
 
 /// What `change_set` approves of a run of `atoms`, whose edges `requires`
-/// holds. A change set approves only the plan it was made of, and none
+/// holds, told the side `sided` holds. A change set approves only the
+/// plan it was made of, by a run told the side its preview was, and none
 /// where its preview went on past a probe that failed. The approval
 /// is returned with the part of the plan it covers: what the change set's
 /// selection covers in `atoms`, and `None` for a change set of the whole
@@ -2930,7 +2970,15 @@ fn approved_by(
     change_set: &ChangeSet,
     atoms: &PlanTree<Atom>,
     requires: &HashMap<usize, BTreeSet<usize>>,
+    sided: Option<&Sided>,
 ) -> Result<(Approved, Option<Selected>), ChangeSetRefusal> {
+    let side = sided.map(Sided::side);
+    if change_set.side() != side {
+        return Err(ChangeSetRefusal::OtherPlan(OtherPlan::OtherSide {
+            change_set: change_set.side(),
+            run: side,
+        }));
+    }
     let mut failed = change_set
         .answers()
         .iter()
@@ -2944,8 +2992,8 @@ fn approved_by(
     let cover = covered(atoms, requires, change_set.selection()).map_err(|nothing_named| {
         ChangeSetRefusal::OtherPlan(OtherPlan::NothingNamed(nothing_named))
     })?;
-    let approved =
-        Approved::of(change_set, atoms, cover.as_ref()).map_err(ChangeSetRefusal::OtherPlan)?;
+    let approved = Approved::of(change_set, atoms, cover.as_ref(), sided)
+        .map_err(ChangeSetRefusal::OtherPlan)?;
     Ok((approved, cover))
 }
 
@@ -3509,11 +3557,12 @@ struct Driven<'a> {
 }
 
 /// What the first pass of a listed machine's apply with no change set
-/// is started with: the plan, what the apply covers, and what it
-/// carries in, each as the apply's own run is handed it.
+/// is started with: the plan, what the apply covers, the side it was
+/// told, and what it carries in, each as the apply's own run is handed it.
 struct FirstPass {
     planned: Planned,
     cover: Option<Selected>,
+    sided: Option<Sided>,
     owed: Vec<Carried>,
 }
 

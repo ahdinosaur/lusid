@@ -601,7 +601,7 @@ impl<V: DevVms> Server<V> {
         // before the call waits on any boot.
         crate::holds::refuses(lusid_system::OsKind::BUILT_FOR, machine, OtherWay::DevVm)?;
         reach::refuses_a_mac(machine, &entry.machine, OtherWay::DevVm)?;
-        reach::refuses_a_user_s_side(machine, entry.side, OtherWay::DevVm)?;
+        reach::refuses_a_side(machine, entry.side, OtherWay::DevVm)?;
         // Every mode that stages a plan reads it alike, so the read is made
         // as a parse's, and no mode that applies is made outside
         // `start_rehearsal`.

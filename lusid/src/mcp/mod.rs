@@ -2390,7 +2390,14 @@ fn covers(change_set: &ChangeSet) -> String {
         .iter()
         .map(ToString::to_string)
         .collect();
-    let part = if names.is_empty() {
+    let part = if let (true, Some(side)) = (names.is_empty(), change_set.side()) {
+        // A change set of a side answers for that side's atoms alone.
+        format!(
+            "The plan's atoms of {}: an answer for each of those {} atom(s).",
+            side.words(),
+            counts.atoms
+        )
+    } else if names.is_empty() {
         format!(
             "The whole plan: an answer for each of its {} atom(s).",
             counts.atoms
@@ -2404,6 +2411,15 @@ fn covers(change_set: &ChangeSet) -> String {
             names.join(", "),
             counts.atoms
         )
+    };
+    let part = match change_set.side() {
+        Some(side) => format!(
+            "{part} It is of {} alone: it holds no answer for an atom of {}, which an apply \
+             of it leaves.",
+            side.words(),
+            side.other().words()
+        ),
+        None => part,
     };
     format!(
         "{part} {found} The digest and the counts are of the whole change set, \
@@ -4482,6 +4498,39 @@ mod tests {
              1 of them pulled in because a selected atom requires them. \
              1 atom(s) would change. The digest and the counts are of the whole change set, \
              whatever was cut from the list."
+        );
+    }
+
+    /// A change set of a run told a side answers for that side alone, and
+    /// what it covers says so, with a selection and with none.
+    #[test]
+    fn what_a_change_set_of_a_side_covers_names_the_side_and_what_it_leaves() {
+        use lusid_apply_stdio::Side;
+        let answer = || {
+            AtomAnswer::new(
+                &absent("/srv/base/conf", "conf"),
+                false,
+                Some(remove("/srv/base/conf")),
+            )
+        };
+        let whole = ChangeSet::new(vec![answer()], Vec::new()).of_side(Some(Side::Machine));
+        assert_eq!(
+            covers(&whole),
+            "The plan's atoms of the machine's side: an answer for each of those 1 atom(s). \
+             It is of the machine's side alone: it holds no answer for an atom of the user's \
+             side, which an apply of it leaves. \
+             1 atom(s) would change. The digest and the counts are of the whole change set, \
+             whatever was cut from the list."
+        );
+        let names = vec!["conf".parse().expect("a path")];
+        let part =
+            ChangeSet::of_selection(names, vec![answer()], Vec::new()).of_side(Some(Side::User));
+        let covers = covers(&part);
+        assert!(
+            covers.contains(
+                "pulled in because a selected atom requires them. It is of the user's side alone"
+            ),
+            "{covers}"
         );
     }
 

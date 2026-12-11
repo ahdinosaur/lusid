@@ -31,7 +31,7 @@ use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
     ListCheck, ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding,
-    RunErrorKind, RunName, Sequenced, ToldBy, Unapproved, WhyLeft, WrittenLock, fold_owed,
+    RunErrorKind, RunName, Sequenced, Side, ToldBy, Unapproved, WhyLeft, WrittenLock, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -451,6 +451,13 @@ enum EventEntry {
         atoms_pulled_in: usize,
     },
 
+    /// What a run told a side leaves: the side it applies, and how many
+    /// atoms it leaves to the other.
+    RunLeaves {
+        side: Side,
+        atoms_left: usize,
+    },
+
     ResourceStatesNodeStart {
         atom: AtomKey,
     },
@@ -777,6 +784,10 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
                 atoms_pulled_in: pulled_in,
             }
         }
+        AppUpdate::RunLeaves { side, atoms } => EventEntry::RunLeaves {
+            side,
+            atoms_left: atoms.len(),
+        },
         AppUpdate::ResourceStatesNodeStart { atom } => EventEntry::ResourceStatesNodeStart { atom },
         AppUpdate::ResourceStatesNodeComplete { atom, state } => {
             let state = state.render().to_plain_string();
@@ -1864,12 +1875,14 @@ mod tests {
     }
 
     /// The entry of what a run of a selection covers counts the atoms its
-    /// names name apart from those they pulled in, and each entry that
+    /// names name apart from those they pulled in, the entry of what a
+    /// run told a side leaves names the side and counts them, and each
+    /// entry that
     /// names an epoch counts it from 1, where the stream counts from 0.
     #[test]
-    fn the_entry_of_what_a_run_covers_counts_the_named_atoms_apart_from_those_pulled_in_and_each_entry_of_an_epoch_counts_it_from_1()
+    fn the_entry_of_what_a_run_covers_counts_the_named_atoms_apart_from_those_pulled_in_and_that_of_what_a_side_leaves_names_the_side_and_each_entry_of_an_epoch_counts_it_from_1()
      {
-        use lusid_apply_stdio::{AskToken, Covered, EpochSummary, STREAM_VERSION};
+        use lusid_apply_stdio::{AskToken, Covered, EpochSummary, STREAM_VERSION, Side};
         let covered = |name: &str, pulled_in| Covered {
             atom: key(name),
             pulled_in,
@@ -1893,6 +1906,10 @@ mod tests {
                     covered("/c", false),
                     covered("/d", false),
                 ],
+            },
+            AppUpdate::RunLeaves {
+                side: Side::Machine,
+                atoms: vec![key("/a"), key("/d")],
             },
             AppUpdate::EpochReady {
                 resource_epoch: 2,
@@ -1923,13 +1940,17 @@ mod tests {
         assert_eq!(covers["event"], "RunCovers", "{read}");
         assert_eq!(covers["atoms_selected"], 3, "{read}");
         assert_eq!(covers["atoms_pulled_in"], 1, "{read}");
+        let leaves = &entries[2];
+        assert_eq!(leaves["event"], "RunLeaves", "{read}");
+        assert_eq!(leaves["side"], "machine", "{read}");
+        assert_eq!(leaves["atoms_left"], 2, "{read}");
         let of_an_epoch = [
             "EpochReady",
             "OperationsApplyEpochAdded",
             "OperationsLeftOffline",
             "UnknownsAppliedOffline",
         ];
-        for (entry, event) in entries[2..6].iter().zip(of_an_epoch) {
+        for (entry, event) in entries[3..7].iter().zip(of_an_epoch) {
             assert_eq!(entry["event"], event, "{read}");
             assert_eq!(entry["epoch"], 3, "{entry}");
         }

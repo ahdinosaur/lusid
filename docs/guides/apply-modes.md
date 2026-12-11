@@ -14,7 +14,43 @@ You name the machine by its id. An entry with no `remote` is the machine lusid r
 
 Use this for the machine in front of you - laptop dotfiles, dev workstation, the box you're SSH'd into for a one-off change.
 
-An apply here keeps the machine's managed set as root, so it takes `sudo` whatever the plan holds. With no admin rights on the machine, or to keep only your own home, give the entry [`side = "user"`](../reference/lusid-toml.md#side): its runs start no `sudo`, keep a set of your own under your state directory, and manage only what needs no root.
+An apply here keeps the machine's managed set as root, so it takes `sudo` whatever the plan holds. With no admin rights on the machine, or to keep only your own home, give the entry [`side = "user"`](../reference/lusid-toml.md#side): its runs start no `sudo`, keep a set of your own under your state directory, and apply only what needs no root.
+
+### A machine with two accounts
+
+A machine with an administrator and a user who has no admin rights is applied twice from one description. Write two entries that differ in their id and their `side`:
+
+```toml
+# lusid.toml
+[machines.desk-machine]
+hostname = "desk"
+arch = "aarch64"
+os = { type = "linux", linux = "debian", debian = 13 }
+plan = "./desk.lusid"
+set = "desk"
+side = "machine"
+
+[machines.desk]
+hostname = "desk"
+arch = "aarch64"
+os = { type = "linux", linux = "debian", debian = 13 }
+plan = "./desk.lusid"
+set = "desk"
+side = "user"
+```
+
+```sh
+lusid --config ./lusid.toml apply desk-machine   # as the administrator
+lusid --config ./lusid.toml apply desk           # as the user
+```
+
+- The administrator's run applies the machine's side: each item that needs root, such as a package, a system unit or a file with `sudo: true`. It leaves the rest.
+- The user's run applies the user's side: everything else. It starts no `sudo` and leaves what needs root.
+- Each run says what it leaves before it probes anything, as `[side] the machine's side: 3 atom(s) left to the user's side, of the plan's 7`, and the terminal UI marks each such atom `left to the user's side`.
+- Apply the machine's side first where the user's items rest on it, as dotfiles for a program a package installs. A run does not wait on the other side.
+- Each keeps a set of its own, so each removes only what it made. A second apply of either side changes nothing.
+
+On a machine of your own, where you have `sudo`, write one entry with no `side`: one run applies both sides. [The reference](../reference/lusid-toml.md#side) has the rest.
 
 Once a run here has started it goes to its end, whatever becomes of lusid: a terminal that closes leaves it running, and so does `q` in the TUI. lusid says which run it left, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it. Ctrl-C stops the run: the step in flight ends, nothing more is started, and lusid stays to the run's end and exits `130` for a run stopped so. A second Ctrl-C leaves it.
 

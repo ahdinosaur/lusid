@@ -58,7 +58,7 @@ its version and not misread: version 38 has no `OperationApplyOutputWithheld`,
 which said that the stream held nothing of what an operation printed, and no
 `ResourcePrepare`. A line back to the producer that a producer of the
 version before would misread raises it too, though no event changes: version
-39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. Version 47 has, in that event, the keys another set of the machine holds, `held_by_others`: a reader of 46 would show a run that dropped such a key as one that said nothing of it. Version 48 has a removal: `removing` in that event, the event `Removal`, the ask `Removals`, the phase `Removal` and the error kind `Removal`. A reader of 47 refuses the event, the phase and the kind, and would show the removals' ask as an epoch's. Version 49 has a change set that holds a removal, under `removals`, which its digest covers, and the three differences of a removal in a `NotAsApproved`: a reader of 48 skips the field, works out another digest than the one the change set states and refuses it, and refuses the differences. Version 52 has a removal that left its thing, `Left` in a `Removal`, which a preview sends too: a reader of 51 refuses the event. Version 53 has an ask that gives up ten minutes after it is written, whoever is watching, and no beat: a producer of 53 reads the beat a front end of 52 writes as a no. Version 54 has the `version` of a git clone's change: a reader of 53 skips the field, works out another digest for a change set that holds such a change than the one it states, and refuses it. Version 55 has a preview that goes on past a probe that fails: the answer `Failed`, the kind `Probes` of the ending, and `waits_on` in an `Unknown` answer. A reader of 54 knows neither the answer nor the kind, and reads another digest for a change set whose unknown answer names what it waits on. Version 56 has `ends_processes` in the change that removes a user, and the operation `EndProcesses` of a user ahead of its removal: a reader of 55 skips the field, works out another digest for a change set that holds such a change than the one it states, and refuses it, and it refuses the operation. Version 57 has a removal that leaves a directory, `NotEmpty` and `NotADirectory` as the `why` of a `Removal` that came as `Left`, and the directory change and operation `RemoveEmpty`: a reader of 56 knows none of them, and refuses the line. Version 58 has an apt atom that says whether it wants its package installed or gone, `Present` and `Absent`, an apt state that holds the packages an install would add or a removal would take, and the apt change and operation `Remove`: a reader of 57 refuses each. Version 59 has an apt-repo atom that is `Present`, `Absent` or `Unmade`, the apt-repo states `There`, `NotAsWritten` and `NothingRecorded`, the apt-repo change and operation `Remove`, and a unit's atom whose `enabled` or `active` may be `null`: a reader of 58 refuses each. Version 60 has a flatpak-remote atom that is `Unmade`, the flatpak-remote states `Shipped`, `ShippedThere` and `InUse`, a removal that came as `InUse`, and `Shipped` as the `why` of a `Removal` that came as `Left`: a reader of 59 refuses each. Version 61 has a pacman and an aur atom that are each `Present` or `Absent`, a pacman state `NotInstalled` that holds the packages an install would add, a state of either that is `Removable`, the change `Remove` of either and the pacman operation `Remove`: a reader of 60 refuses each. Version 62 has a locked machine's apt atoms, `PresentAt` and `Held`, the second under the key `apt.lock:packages` with no path, the apt state `Behind` and the apt change `Upgrade`: a reader of 61 refuses each. Version 63 has a locked machine's install as the apt change `InstallAt`, and the three apt operations a locked machine's change lowers to, `Download`, `Compare` and `InstallCompared`: a reader of 62 refuses each. Version 64 has `LockWritten`, the lock a preview that writes its machine's lock read off the machine: a reader of 63 refuses it. Version 65 has the kind of error `OffTheList`, of a run its machine's list refused: a reader of 64 refuses it. Version 66 has the session a worker started with `--session` takes on its stdin, and the kind of error `Session`, of a session refused in its opening: a reader of 65 refuses the kind, and the two ends of a session are held to one version, so the number rises with any change to a session's opening or to a key of its request (`lusid-apply/README.md`, "A session"). The version is the one
+39 has the beat, which a producer of 38 reads as a no. Version 40 has the password's ask, `SudoAsks`, with the line that answers it and the two words an ending holds for it, `SudoAsk` and `Sudo`: a reader of 39 refuses the event, and a producer of 39 reads a password's line as a no. Version 41 has that ask sent again after a wrong password, with `after_wrong_password` in each `SudoAsks`: a reader of 40 holds that a run asks once, and would show the second ask as the first. Version 42 has what an apply carries in, `HandlersCarriedIn` and `HandlersDropped`: a reader of 41 refuses both, and would not count what a run carried in as owed. Version 43 has a change set that holds a handler as owed: a reader of 42 would take the `atoms` of such a handler as atoms that would change, and a producer of 42 held to such a change set would not fire it. Version 44 has a state changed: the state of a link that is not as wanted, `NotLinked` of a file and of a directory, says whether the path held nothing, and a reader of 43 refuses it. Version 45 has the word that a run's managed set names another plan file than the run's own, `SetNamesAnotherPlan`: a reader of 44 refuses the event. Version 46 has what a run's managed set holds that the plan stopped naming, `SetHoldsUnnamed`: a reader of 45 refuses the event. Version 47 has, in that event, the keys another set of the machine holds, `held_by_others`: a reader of 46 would show a run that dropped such a key as one that said nothing of it. Version 48 has a removal: `removing` in that event, the event `Removal`, the ask `Removals`, the phase `Removal` and the error kind `Removal`. A reader of 47 refuses the event, the phase and the kind, and would show the removals' ask as an epoch's. Version 49 has a change set that holds a removal, under `removals`, which its digest covers, and the three differences of a removal in a `NotAsApproved`: a reader of 48 skips the field, works out another digest than the one the change set states and refuses it, and refuses the differences. Version 52 has a removal that left its thing, `Left` in a `Removal`, which a preview sends too: a reader of 51 refuses the event. Version 53 has an ask that gives up ten minutes after it is written, whoever is watching, and no beat: a producer of 53 reads the beat a front end of 52 writes as a no. Version 54 has the `version` of a git clone's change: a reader of 53 skips the field, works out another digest for a change set that holds such a change than the one it states, and refuses it. Version 55 has a preview that goes on past a probe that fails: the answer `Failed`, the kind `Probes` of the ending, and `waits_on` in an `Unknown` answer. A reader of 54 knows neither the answer nor the kind, and reads another digest for a change set whose unknown answer names what it waits on. Version 56 has `ends_processes` in the change that removes a user, and the operation `EndProcesses` of a user ahead of its removal: a reader of 55 skips the field, works out another digest for a change set that holds such a change than the one it states, and refuses it, and it refuses the operation. Version 57 has a removal that leaves a directory, `NotEmpty` and `NotADirectory` as the `why` of a `Removal` that came as `Left`, and the directory change and operation `RemoveEmpty`: a reader of 56 knows none of them, and refuses the line. Version 58 has an apt atom that says whether it wants its package installed or gone, `Present` and `Absent`, an apt state that holds the packages an install would add or a removal would take, and the apt change and operation `Remove`: a reader of 57 refuses each. Version 59 has an apt-repo atom that is `Present`, `Absent` or `Unmade`, the apt-repo states `There`, `NotAsWritten` and `NothingRecorded`, the apt-repo change and operation `Remove`, and a unit's atom whose `enabled` or `active` may be `null`: a reader of 58 refuses each. Version 60 has a flatpak-remote atom that is `Unmade`, the flatpak-remote states `Shipped`, `ShippedThere` and `InUse`, a removal that came as `InUse`, and `Shipped` as the `why` of a `Removal` that came as `Left`: a reader of 59 refuses each. Version 61 has a pacman and an aur atom that are each `Present` or `Absent`, a pacman state `NotInstalled` that holds the packages an install would add, a state of either that is `Removable`, the change `Remove` of either and the pacman operation `Remove`: a reader of 60 refuses each. Version 62 has a locked machine's apt atoms, `PresentAt` and `Held`, the second under the key `apt.lock:packages` with no path, the apt state `Behind` and the apt change `Upgrade`: a reader of 61 refuses each. Version 63 has a locked machine's install as the apt change `InstallAt`, and the three apt operations a locked machine's change lowers to, `Download`, `Compare` and `InstallCompared`: a reader of 62 refuses each. Version 64 has `LockWritten`, the lock a preview that writes its machine's lock read off the machine: a reader of 63 refuses it. Version 65 has the kind of error `OffTheList`, of a run its machine's list refused: a reader of 64 refuses it. Version 66 has the session a worker started with `--session` takes on its stdin, and the kind of error `Session`, of a session refused in its opening: a reader of 65 refuses the kind, and the two ends of a session are held to one version, so the number rises with any change to a session's opening or to a key of its request (`lusid-apply/README.md`, "A session"). Version 67 has a run told a side: `RunLeaves`, the `to` of a leaf that is left out, and the `side` of a change set, which its digest covers. A reader of 66 refuses the event, and works out another digest for such a change set than the one it states. The version is the one
 word the two ends exchange before a front end writes anything, so a front end
 that refuses a stream by it writes no line its producer cannot read. The
 stream may still
@@ -320,6 +320,26 @@ Outline:
    - A run of the whole plan sends none. Neither does a run that ends
      before it has worked the part out, as one whose selection names
      nothing does.
+   `RunLeaves { side, atoms }` - what a run told a side leaves to the
+   other, sent once, after `RunCovers` where there is one and before the
+   first probe:
+
+   ```json
+   {"RunLeaves":{"side":"machine","atoms":["file:/home/ada/.profile"]}}
+   ```
+
+   - `side` is the side the run applies, `"machine"` or `"user"`. An atom
+     is the machine's where it is probed or changed under `sudo`, and the
+     user's where it is neither.
+   - `atoms` holds the key of each atom of the other side, in the order of
+     the keys: the run neither probes nor changes it, and no later event
+     names it. A run of a part lists only the atoms its selection covers.
+     It is empty where the run leaves nothing.
+   - The fold moves each such atom from `Planned` to `LeftOut`, with the
+     side it is left to under `to`, which is `null` for an atom a
+     selection left out.
+   - An apply and a preview that were told a side send it, and a run told
+     none, which applies both, sends none.
    `SudoAsks { token, prompt, after_wrong_password }` - the password's ask, sent after `PipelineInfo` and before `RunCovers` and the first probe, by an apply or a preview that has a step under `sudo` on a machine whose `sudo` wants a password:
 
    ```json
@@ -642,11 +662,17 @@ of it that the run's selection covers would.
 a key or a path, each once: `["apt:curl","web"]`. Every key comes first,
 in the order of the keys, then every path, in the order of the paths.
 It is empty for a preview of the whole plan. The change set covers each
-atom a name names and every atom those require.
+atom a name names and every atom those require, less each atom of the
+other side where it holds a `side`.
+
+`side` is there only in the change set of a run that was told a side:
+`"side":"machine"` or `"side":"user"`, before `selection`. Such a change
+set answers for no atom of the other side, and the side is under the
+digest. A change set of a run told none has no such key.
 
 `answers` holds one entry for every atom the change set covers, in the
 order of the keys. Those are the atoms of the tree where `selection` is
-empty:
+empty, or those of its side where it holds a `side`:
 
 ```json
 {"atom":"directory:/srv/data","paths":["data"],"resource_type":"directory","follows_a_change":false,"pulled_in":false,"answer":{"Change":{"kind":"Added","change":{"Directory":{"Create":{"path":"/srv/data"}}}}},"left_offline":null}
@@ -713,16 +739,18 @@ An atom that is unknown fires nothing here: whether its item's handlers fire is 
 - An apply held to the change set makes exactly these, with nothing asked, in the order its set gives, a thing before what it required. It compares each `change` as it compares an atom's, and stops before any removal where they differ: see `NotAsApproved` under [Events](#events).
 
 `digest` names the change set, as `sha256:` and 64 hex digits. It is a
-function of `selection`, `answers`, `handlers` and `removals` and of nothing else: two
-previews of one selection that found the same give one digest, and it
-differs where a name differs, the answer of any atom, any handler, or any removal. A
+function of `side`, `selection`, `answers`, `handlers` and `removals` and of nothing else: two
+previews of one side and one selection that found the same give one digest, and it
+differs where the side differs, a name, the answer of any atom, any handler, or any removal. A
 change and a handler's operation hold a source by its name ([Events](#events)),
 so the digest holds nothing of where the project stood on the worker's
 machine: two previews of one project give one digest from two
 directories, as two starts in a dev VM or over SSH read it. It
 is the SHA-256 of the JSON object
 `{"selection":[...],"answers":[...],"handlers":[...],"removals":[...]}`, written with no
-space between its parts, as [`ChangeSet`](src/change_set.rs) writes it.
+space between its parts, as [`ChangeSet`](src/change_set.rs) writes it. A
+change set that holds a side has `"side":"machine"` or `"side":"user"` as
+that object's first key, and one that holds none has no such key.
 
 A `ChangeSet` is checked as it is read: one whose digest is not that of
 what it holds does not read, and nor does one that answers twice for an
@@ -838,10 +866,10 @@ it is folded. Both of these are terminal and only reachable from `Probing`:
 
 A preview's `ChangeSet` ends a probe too. An atom it answers `Unknown` for goes from `Probing` to `Unknown`, which is terminal: no state was read. An atom it answers `Failed` for goes from `Probing` to `ProbeFailed`, with the answer's message. In a change set that holds a failed probe, an atom answered `Unknown` may be `Planned`, since an atom behind a failed probe is not probed, and goes to `Unknown` from there. A change set that answers `Unknown` or `Failed` for an atom in any other state is an invalid transition.
 
-`RunCovers` marks what a run of a part of the plan leaves out. Every atom it does not name goes from `Planned` to `LeftOut`, which is terminal: the run neither probes nor changes it, so it waits for nothing.
+`RunCovers` marks what a run of a part of the plan leaves out. Every atom it does not name goes from `Planned` to `LeftOut`, which is terminal: the run neither probes nor changes it, so it waits for nothing. `RunLeaves` marks what a run told a side leaves to the other: every atom it names goes from `Planned` to `LeftOut`, with that side under `to`. One that names an atom in any other state is an invalid transition.
 
 - A reader reads that an atom is left out from its leaf, in a live run and in one folded from its record, in an apply and in a preview. No reader works it out from the selection's names or from a change set.
-- The view of a run of the whole plan holds no `LeftOut` leaf.
+- The view of a run of the whole plan that was told no side holds no `LeftOut` leaf.
 - A `RunCovers` comes before the first probe. One that comes with an atom past `Planned`, one it covers or one it leaves out, is refused as `CoveredTooLate`, which names that atom and its state: after a probe has started, or after an earlier `RunCovers` left an atom out.
 - After it, an event that moves an atom that was left out is an invalid transition: the events of a probe, a change and an operation. So is a change set that answers for such an atom, or holds a handler that one fires.
 - The states, changes and operations projections hold no node for a leaf that is left out.

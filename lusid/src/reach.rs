@@ -127,29 +127,30 @@ pub(crate) fn refuses_a_mac(
     }
 }
 
-/// Refuse `way`, one that is not the local way, for an entry whose
-/// `side` is the user's: such a run is of the machine `lusid` runs on,
-/// as that user, and the local way alone tells its worker a side. Called
+/// Refuse `way`, one that is not the local way, for an entry that says
+/// a `side`: such a run is of the machine `lusid` runs on, by one of its
+/// two accounts, and the local way alone tells its worker a side. Called
 /// where each other way is taken: the run of a `preview` or an `apply`,
 /// the MCP tool that rehearses, the read of a root, and `dev_vm`, behind
 /// every road to the dev VM.
-pub(crate) fn refuses_a_user_s_side(
+pub(crate) fn refuses_a_side(
     machine_id: &str,
     side: Option<Side>,
     way: OtherWay,
 ) -> Result<(), ConfigError> {
     match side {
-        Some(Side::User) => Err(ConfigError::UsersSideByAnotherWay {
+        Some(side) => Err(ConfigError::SideByAnotherWay {
             machine_id: machine_id.to_owned(),
+            side,
             way,
         }),
         None => Ok(()),
     }
 }
 
-/// [`refuses_a_user_s_side`], for the way a run takes: the local way is
-/// a user's own run's, and every other is refused it.
-pub(crate) fn refuses_a_user_s_side_by(
+/// [`refuses_a_side`], for the way a run takes: the local way is that
+/// of a run of one side, and every other is refused it.
+pub(crate) fn refuses_a_side_by(
     machine_id: &str,
     side: Option<Side>,
     way: WayIn,
@@ -159,12 +160,14 @@ pub(crate) fn refuses_a_user_s_side_by(
         WayIn::Dev => OtherWay::DevVm,
         WayIn::Remote | WayIn::Strict => OtherWay::Remote,
     };
-    refuses_a_user_s_side(machine_id, side, way)
+    refuses_a_side(machine_id, side, way)
 }
 
 /// Refuse a `preview --write-lock` of an entry whose `side` is the
 /// user's, before anyone is asked about the write and before any way in
 /// is taken: the read of a machine's lock fetches apt's lists as root.
+/// An entry of the machine's side writes its lock, by a worker told no
+/// side ([`WorkerCommand::of_the_local_way`]).
 pub(crate) fn refuses_a_user_s_lock(
     machine_id: &str,
     side: Option<Side>,
@@ -173,7 +176,18 @@ pub(crate) fn refuses_a_user_s_lock(
         Some(Side::User) => Err(ConfigError::UsersSideWritesNoLock {
             machine_id: machine_id.to_owned(),
         }),
-        None => Ok(()),
+        Some(Side::Machine) | None => Ok(()),
+    }
+}
+
+/// The side the local way tells the worker of a run in `mode`, for an
+/// entry that says `side`: the entry's, but for a preview that writes
+/// the machine's lock, whose worker is told none, since a lock is read
+/// of the whole description.
+pub(crate) fn side_told(mode: &Mode, side: Option<Side>) -> Option<Side> {
+    match mode {
+        Mode::WriteLock { .. } => None,
+        Mode::Apply { .. } | Mode::Preview { .. } | Mode::Parse | Mode::Runs(_) => side,
     }
 }
 
@@ -1052,11 +1066,11 @@ impl WorkerCommand {
     }
 
     /// The same command, as the local way starts it: with the worker of
-    /// a run told the side its run is, where the machine's entry says
-    /// one, as `--side`, and handed `sets` for the machine's sets, where
-    /// a test asked for it ([`LOCAL_SETS`]). `reads` says the worker
-    /// reads the records, which keeps no set and is told neither. No
-    /// other way gives either.
+    /// a run told the side of the description it applies, where the
+    /// machine's entry says one, as `--side`, and handed `sets` for the
+    /// machine's sets, where a test asked for it ([`LOCAL_SETS`]).
+    /// `reads` says the worker reads the records, which keeps no set and
+    /// is told neither. No other way gives either.
     pub fn of_the_local_way(self, side: Option<Side>, sets: Option<OsString>, reads: bool) -> Self {
         if reads {
             return self;
@@ -2083,21 +2097,23 @@ strict = false"#,
         assert_eq!(refused_way(&with_remote, true), OtherWay::DevVm);
     }
 
-    /// A user's own run is of the machine `lusid` runs on: the worker of
+    /// A run of one side is of the machine `lusid` runs on: the worker of
     /// the local way is told the entry's side, and each other way
     /// refuses such an entry by its own name.
     #[test]
-    fn a_user_s_side_is_handed_to_the_worker_as_an_argument_and_is_refused_by_the_name_of_any_way_but_the_local_one()
+    fn an_entry_s_side_is_handed_to_the_worker_as_an_argument_and_is_refused_by_the_name_of_any_way_but_the_local_one()
      {
         let command = || WorkerCommand::new("lusid-apply", vec!["--yes".to_owned()]);
         let user_s = Some(Side::User);
         let told = command().of_the_local_way(user_s, None, false);
         assert_eq!(told.args, ["--yes", "--side", "user"]);
+        let machine_s = command().of_the_local_way(Some(Side::Machine), None, false);
+        assert_eq!(machine_s.args, ["--yes", "--side", "machine"]);
         let beside_sets = command().of_the_local_way(user_s, Some("/tmp/sets".into()), false);
         let args = ["--yes", "--sets", "/tmp/sets", "--side", "user"];
         assert_eq!(beside_sets.args, args);
-        // A read of the records keeps no set, and the machine's run is
-        // told no side.
+        // A read of the records keeps no set, and a run of both sides
+        // is told none.
         let reads = command().of_the_local_way(user_s, Some("/tmp/sets".into()), true);
         assert_eq!(reads.args, ["--yes"]);
         assert_eq!(
@@ -2105,16 +2121,29 @@ strict = false"#,
             ["--yes"]
         );
 
-        refuses_a_user_s_side_by("desk", user_s, WayIn::Local).expect("the local way is its own");
-        for way in [WayIn::Dev, WayIn::Remote, WayIn::Strict] {
-            refuses_a_user_s_side_by("desk", None, way).expect("the machine's run takes any way");
-            let refused = refuses_a_user_s_side_by("desk", user_s, way);
-            assert!(
-                matches!(refused, Err(ConfigError::UsersSideByAnotherWay { .. })),
-                "{way:?}"
-            );
+        for side in [Side::Machine, Side::User] {
+            refuses_a_side_by("desk", Some(side), WayIn::Local).expect("the local way is its own");
+            for way in [WayIn::Dev, WayIn::Remote, WayIn::Strict] {
+                refuses_a_side_by("desk", None, way).expect("a run of both sides takes any way");
+                let refused = refuses_a_side_by("desk", Some(side), way);
+                assert!(
+                    matches!(refused, Err(ConfigError::SideByAnotherWay { .. })),
+                    "{way:?}"
+                );
+            }
         }
-        refuses_a_user_s_lock("desk", None).expect("the machine's run reads its lock");
+        for side in [None, Some(Side::Machine)] {
+            refuses_a_user_s_lock("desk", side).expect("the machine's side reads its lock");
+        }
+        // The worker that writes a lock is told no side, and any other
+        // the entry's.
+        let writes_lock = Mode::WriteLock { answers: false };
+        assert_eq!(side_told(&writes_lock, Some(Side::Machine)), None);
+        assert_eq!(
+            side_told(&Mode::Parse, Some(Side::Machine)),
+            Some(Side::Machine)
+        );
+        assert_eq!(side_told(&Mode::Parse, None), None);
         let no_lock = refuses_a_user_s_lock("desk", user_s).expect_err("a user's run reads none");
         assert!(no_lock.to_string().contains("is read as root"), "{no_lock}");
 
@@ -2123,12 +2152,17 @@ strict = false"#,
             (OtherWay::Root, "into a root"),
             (OtherWay::Remote, "`remote`"),
         ] {
-            refuses_a_user_s_side("desk", None, way).expect("the machine's run takes any way");
-            let refused = refuses_a_user_s_side("desk", Some(Side::User), way)
-                .expect_err("a user's run takes the local way alone");
-            let message = refused.to_string();
-            for named in ["\"desk\"", "side = \"user\"", said] {
-                assert!(message.contains(named), "{named:?} is named: {message}");
+            refuses_a_side("desk", None, way).expect("a run of both sides takes any way");
+            for (side, word) in [
+                (Side::User, "side = \"user\""),
+                (Side::Machine, "side = \"machine\""),
+            ] {
+                let refused = refuses_a_side("desk", Some(side), way)
+                    .expect_err("a run of one side takes the local way alone");
+                let message = refused.to_string();
+                for named in ["\"desk\"", word, said] {
+                    assert!(message.contains(named), "{named:?} is named: {message}");
+                }
             }
         }
     }

@@ -11,7 +11,7 @@ use lusid_operation::{Left, Operation};
 use lusid_plan::{Atom, PlanPath, SelectionName};
 use lusid_resource::{AtomKey, ChangeKind, ResourceChange, ResourceChangeTrait};
 
-use crate::RunName;
+use crate::{RunName, Side};
 
 /// What a plan would change on a machine: for every atom it covers whether
 /// the atom would change, or that the preview could not know, every
@@ -30,7 +30,12 @@ use crate::RunName;
 /// atom, a handler, or a removal. So a digest names one change set, and an
 /// approval can name the digest.
 ///
-/// The digest is the SHA-256 of the change set's `selection`, `answers`,
+/// A change set of a run that was told a side holds the side, and
+/// answers for no atom of the other. One of a run told none holds no
+/// `side`.
+///
+/// The digest is the SHA-256 of the change set's `side`, where it holds
+/// one, and its `selection`, `answers`,
 /// `handlers` and `removals`, written as one JSON object with no space in
 /// it, the names in their order, every key before every path, the answers
 /// in the order of their keys, the handlers in the order of their items'
@@ -51,6 +56,8 @@ use crate::RunName;
 #[serde(try_from = "Stated")]
 pub struct ChangeSet {
     digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    side: Option<Side>,
     selection: Vec<SelectionName>,
     answers: Vec<AtomAnswer>,
     handlers: Vec<FiredHandler>,
@@ -295,6 +302,8 @@ pub enum ChangeSetError {
 #[derive(Deserialize)]
 struct Stated {
     digest: String,
+    #[serde(default)]
+    side: Option<Side>,
     selection: Vec<SelectionName>,
     answers: Vec<AtomAnswer>,
     handlers: Vec<FiredHandler>,
@@ -311,10 +320,12 @@ impl TryFrom<Stated> for ChangeSet {
         if let Some(error) = repeated(&answers, &handlers, &removals) {
             return Err(error);
         }
-        let digest = digest_of(&selection, &answers, &handlers, &removals);
+        let side = stated.side;
+        let digest = digest_of(side, &selection, &answers, &handlers, &removals);
         if digest == stated.digest {
             Ok(Self {
                 digest,
+                side,
                 selection,
                 answers,
                 handlers,
@@ -356,7 +367,8 @@ impl ChangeSet {
             "a change set of the whole plan pulls no atom in",
         );
         Self {
-            digest: digest_of(&selection, &answers, &handlers, &[]),
+            digest: digest_of(None, &selection, &answers, &handlers, &[]),
+            side: None,
             selection,
             answers,
             handlers,
@@ -376,10 +388,39 @@ impl ChangeSet {
             "a key names one thing, which a preview removes once and answers for never",
         );
         Self {
-            digest: digest_of(&self.selection, &self.answers, &self.handlers, &removals),
+            digest: digest_of(
+                self.side,
+                &self.selection,
+                &self.answers,
+                &self.handlers,
+                &removals,
+            ),
             removals,
             ..self
         }
+    }
+
+    /// This change set as that of a run told `side`, and the digest of
+    /// the whole. With `None`, the run was told no side and the change
+    /// set is as it was.
+    pub fn of_side(self, side: Option<Side>) -> Self {
+        Self {
+            digest: digest_of(
+                side,
+                &self.selection,
+                &self.answers,
+                &self.handlers,
+                &self.removals,
+            ),
+            side,
+            ..self
+        }
+    }
+
+    /// The side the change set's run was told, and `None` for a run told
+    /// none, which applies both.
+    pub fn side(&self) -> Option<Side> {
+        self.side
     }
 
     /// The digest of what the change set holds, as `sha256:` and 64 hex
@@ -742,9 +783,11 @@ fn repeated(
     })
 }
 
-/// The digest of a change set that holds `selection`, `answers`,
-/// `handlers` and `removals`, each in its order.
+/// The digest of a change set that holds `side`, `selection`, `answers`,
+/// `handlers` and `removals`, each in its order. A change set of no side
+/// has the digest of one that holds no such key.
 fn digest_of(
+    side: Option<Side>,
     selection: &[SelectionName],
     answers: &[AtomAnswer],
     handlers: &[FiredHandler],
@@ -752,6 +795,8 @@ fn digest_of(
 ) -> String {
     #[derive(Serialize)]
     struct Content<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        side: Option<Side>,
         selection: &'a [SelectionName],
         answers: &'a [AtomAnswer],
         handlers: &'a [FiredHandler],
@@ -761,6 +806,7 @@ fn digest_of(
     // Every type in a change set goes on the wire in an event of its own
     // too, so each is one that JSON can hold.
     let content = serde_json::to_vec(&Content {
+        side,
         selection,
         answers,
         handlers,
@@ -1055,6 +1101,47 @@ mod tests {
         let read: ChangeSet = serde_json::from_value(wire).expect("a change set decodes");
         assert_eq!(read.digest(), change_set.digest());
         assert!(read.answers()[1].is_failed());
+    }
+
+    /// A change set holds the side its run was told, and its digest
+    /// differs with the side: one of the user's side approves nothing of
+    /// the machine's. A change set of no side is written with no such
+    /// key, and its digest is that of what it holds without one. One
+    /// that is read keeps its side, held to its digest.
+    #[test]
+    fn a_change_set_holds_its_run_s_side_and_its_digest_differs_with_the_side() {
+        let of = |side| ChangeSet::new(vec![stands("/a", "a")], Vec::new()).of_side(side);
+        let (both, machine_s, user_s) = (of(None), of(Some(Side::Machine)), of(Some(Side::User)));
+        assert_eq!(both.side(), None);
+        assert_eq!(user_s.side(), Some(Side::User));
+        let plain = ChangeSet::new(vec![stands("/a", "a")], Vec::new());
+        assert_eq!(both.digest(), plain.digest());
+        let digests = [both.digest(), machine_s.digest(), user_s.digest()];
+        assert_eq!(
+            std::collections::BTreeSet::from(digests).len(),
+            3,
+            "{digests:?}"
+        );
+
+        let written = serde_json::to_value(&both).unwrap();
+        assert!(written.get("side").is_none(), "{written}");
+        let written = serde_json::to_value(&user_s).unwrap();
+        assert_eq!(written["side"], "user", "{written}");
+        let read: ChangeSet = serde_json::from_value(written.clone()).unwrap();
+        assert_eq!(read.side(), Some(Side::User));
+        assert_eq!(read.digest(), user_s.digest());
+
+        // The side is under the digest: one edited after is refused.
+        let mut edited = written;
+        edited["side"] = "machine".into();
+        let refused = serde_json::from_value::<ChangeSet>(edited).unwrap_err();
+        assert!(
+            refused.to_string().contains("states the digest"),
+            "{refused}"
+        );
+        // And the removals keep the side.
+        let with_removals = of(Some(Side::User)).with_removals(vec![removes("/old", "old", false)]);
+        assert_eq!(with_removals.side(), Some(Side::User));
     }
 
     #[test]

@@ -178,6 +178,8 @@ lusid --config ./lusid.toml apply my-server
 
 `preview` shows what the machine's plan would change there and changes nothing a plan manages: see [`preview`](#preview). `apply` applies the plan. On a terminal it previews first, shows the whole preview and asks once: see [Approving an apply](#approving-an-apply).
 
+An entry may say a [`side`](./lusid-toml.md#side), for a machine with two accounts. A preview and an apply of such an entry are told its side alike: each covers the items of that side, leaves each item of the other with no probe, and [says so](#output) before its first probe. The preview's change set holds the side, so an apply is held only to a preview of its own side. No flag tells a run a side: the entry does.
+
 How the machine is reached is read from its entry, so the command is the same for a machine wherever it is:
 
 | The entry | The run |
@@ -305,10 +307,17 @@ run failed (environment): the run's managed set cannot be read or kept: the set 
 me is not in the sudoers file.
 ```
 
-**A user's own run starts no `sudo`.** An entry with [`side = "user"`](./lusid-toml.md#side) keeps its set under the user's own state directory, so nothing of such a run is raised to root and nobody is asked for a password. One that holds an item of the list above is refused before anything is probed, a preview and an apply alike, and lusid exits `1`:
+**A run of the user's side starts no `sudo`.** An entry with [`side = "user"`](./lusid-toml.md#side) keeps its set under the user's own state directory, so nothing of such a run is raised to root and nobody is asked for a password. It leaves each item of the list above, which is the machine's side, and says so. One that `--select` asks by name for such an item is refused before anything is probed, a preview and an apply alike, and lusid exits `1`:
 
 ```text
-run failed (plan): plan.lusid: this run is a user's own (`--side user`), which starts no sudo, and it holds what needs root: tools/curl in plan.lusid (apt:curl). Nothing was probed. Leave each to a run of the machine's side: take it out of this description, or name the rest of the plan with `--select`
+run failed (plan): plan.lusid: this run is the user's side (`--side user`), which starts no sudo, and it was asked for what needs root: tools/curl in plan.lusid (apt:curl). Nothing was probed. An item that needs root is the machine's side, which this run leaves unless `--select` names it: take it out of those names. An `on_change` operation under sudo is of no run of the user's side: take it off the item
+```
+
+**A run of the machine's side names what `sudo` did not grant.** An entry with [`side = "machine"`](./lusid-toml.md#side) applies what needs root. Where `sudo` grants the run nothing, as for a person with no admin rights or a wrong password, an apply ends before anything is probed, and lusid exits `2`. So does a preview that has a probe under `sudo`, as of a file with `sudo: true`. A preview whose probes all run as the user starts no `sudo`, and runs:
+
+```text
+run failed (environment): this run was told to apply the machine's side (`--side machine`), which needs root, and sudo did not grant it: tools/curl in plan.lusid (apt:curl). Nothing was probed. The machine's side is an administrator's to apply. A user with no admin rights applies the user's side, by `side = "user"` in the machine's entry. What came of sudo: the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo asked for the password once and granted nothing: the password was wrong, or this user may not run a command as root. sudo said:
+me is not in the sudoers file.
 ```
 
 A preview keeps no set, and runs, but where the description stopped naming a secret's file lusid made: it reads what lusid wrote of the secret as root, and where `sudo` grants nothing it is refused by a message that names the file that holds it, `/var/lib/lusid/sets/<name>.secrets`.
@@ -708,7 +717,7 @@ For a person on a terminal, a preview draws the terminal UI. Once the change set
 
 - **The header** says that a preview ended and what it found, as `preview ended: 2 of 5 atom(s) would change, 1 unknown`. It never reads `complete`, which is what an apply that made a change ends on. After a preview that went on past [a probe that failed](#a-probe-that-fails) it reads `failed (probes)` and the start of the run's message, and the rows show the change set all the same.
 - **The pane above the pages** holds the digest, then the counts and that nothing was changed, as `2 of 5 atom(s) would change, 1 unknown, 1 handler(s) would fire, and nothing was changed`. For a preview of a selection it also says what the selection covers, in the words of the plain log's `[selection]` line.
-- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, `unknown` with the keys it waits on, or `probe failed` with the first line of the probe's message. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`, from before the first probe on. The atom's detail shows the change with its diff.
+- **Each atom's row in the tree** starts with its answer: `would change: added`, `removed` or `modified`, `would not change`, `unknown` with the keys it waits on, or `probe failed` with the first line of the probe's message. A change that is a prediction is marked `follows a change`, and an atom that was pulled in `pulled in`, as in the plain log. An atom the selection does not cover reads `left out`, from before the first probe on, and one a run of [a side](./lusid-toml.md#side) leaves reads `left to the user's side`, or `the machine's`. The atom's detail shows the change with its diff.
 - **The row of each plan item whose handlers would fire** says so, with its operations, as `would fire: Command(echo reloaded)`. The item's detail names the atoms whose change fires them.
 - **A handler [left owed](#canceling-a-run)** fires though no atom changes, and the screen says so: its item's row reads `would fire: Command(echo reloaded), left owed by the run <run>`, its detail `Would fire, left owed by the run <run>, for` and the atoms it would run for, and the header counts it, as `preview ended: 0 of 2 atom(s) would change, 1 handler(s) owed`.
 - The selection starts at the top of the tree. `n` and `N` step through the changes, and `q` or Ctrl-C ends the UI.
@@ -834,6 +843,7 @@ The run covers each selected atom, and every atom a covered atom requires, howev
 - The epochs keep their numbers. An epoch whose atoms are all left out has nothing to probe and nothing to apply.
 - An apply of a selection is approved as any apply is, see [Approving an apply](#approving-an-apply).
 - [`check`](#check) takes no `--select`. The MCP tool [`plan_preview`](#tools) takes the names as `select`.
+- A [side](./lusid-toml.md#side) wins over a selection. A run told a side covers what its selection covers of that side, and leaves an atom of the other side though a name names it or a named atom requires it. Its `[selection]` line counts what the names cover, and its `[side]` line after it what the side leaves of that. One thing is refused and not left: a run of the user's side that a name asks for an item that needs root.
 
 A name that selects nothing fails the run before anything is probed. The run ends as failed with the kind `selection`, and lusid exits `2`. The final line names each such name, where several names are given too:
 
@@ -1458,6 +1468,7 @@ It sets `readOnlyHint` to `false` and leaves `destructiveHint` unset, as `plan_t
   | `ResourceParams`, `ResourcesNode` | A count in place of the tree: the plan's `items_total`, and its `atoms_total`. `plan_tree` returns a plan's tree. |
   | `PipelineInfo` | `epochs_total`, how many resource epochs the plan has. |
   | `RunCovers` | How many atoms the run's selection names, `atoms_selected`, and how many more were pulled in, `atoms_pulled_in`. |
+  | `RunLeaves` | The `side` a run was told, `machine` or `user`, and how many atoms it leaves to the other, `atoms_left`. |
   | `ResourceStatesNodeStart`, `ResourceStatesNodeComplete` | The `atom` whose probe started or ended, and for the second its `state`, as the plain log shows it. |
   | `ResourceChangesNode` | The `atom`, and the `kind` and the `change` as `plan_preview` shows them. Both are `null` for an atom that is as the plan wants it. |
   | `ResourceLeftOffline` | The `atom`, and under `left` what it wants that the run leaves, since its machine is [not booted](./resources.md#offline), as the plain log says it. It comes ahead of the atom's `ResourceChangesNode`. |
@@ -1880,6 +1891,16 @@ An operation is named by its epoch and its place in it, as `op 0.1`, and an epoc
 
 A run of [a part of the plan](#selecting-a-part-of-a-plan) has a `[selection]` line before its first probe, which names the selection and counts what it covers.
 
+A run told [a side](./lusid-toml.md#side) has a `[side]` line before its first probe, an apply as a preview does. It names the side the run applies, and counts the atoms it leaves to the other and those of the plan:
+
+```
+scheduled 2 resource epoch(s)
+[side] the machine's side: 3 atom(s) left to the user's side, of the plan's 7
+[probe] apt:curl Apt(curl)
+```
+
+No atom that is left has a line after it. The terminal UI shows each as `left to the user's side`, or `left to the machine's side`, from before the first probe on, and its detail says which side the run applies. A run told no side has no such line.
+
 A run says which `on_change` handlers it owes, each by its item's path:
 
 ```
@@ -2089,6 +2110,7 @@ For a program that reads it:
 - The second line is the event `RunStarted`, which says what the run is: its name, under `run`, which [its record](#the-record-of-a-run) is kept under; its `kind`, `Apply`, `Preview` or `Parse`; its `plan` file; its `selection`, the names `--select` gave, empty for the whole plan; and `change_set`, the digest of the change set an apply is held to, `null` for every other run. A run whose record cannot be begun has no such line: the final event follows the version.
 - An event names an atom by its [key](./resources.md#keys): under `atom`, under `atoms` for a list, and as a key of `atom_epoch` in the event `PipelineInfo`. The tree of atoms, the event `ResourcesNode`, holds each atom's key with its paths. A key is the same on every run of one plan, and no event holds an atom's place in the tree.
 - A run of [a part of the plan](#selecting-a-part-of-a-plan) says which atoms it covers, in the event `RunCovers`, after `PipelineInfo` and before its first probe: under `covered`, each atom's key under `atom`, and `pulled_in`, which is `true` where no name selects the atom and a selected atom requires it. Every other atom of the tree is left out. A run of the whole plan has no such line.
+- A run told [a side](./lusid-toml.md#side) says which atoms it leaves to the other, in the event `RunLeaves`, after `RunCovers` where there is one and before its first probe: the `side` it applies, `machine` or `user`, and under `atoms` the key of each atom it leaves, which no later event names. A preview's `ChangeSet` then holds the `side` too. A run told no side has neither.
 - The last line is the final event, `RunEnded`, which says how the run ended: succeeded and whether anything changed, failed with the error, aborted, or needing an approval nobody was there to give. A failed operation names its atoms, a failed probe its atom, each by its key, a key conflict its key and the items that declare it, a selection that selects nothing its names, and a plan error its file, and its place there where the error points at one. It carries the highest sequence number.
 - A stream that ends on any other line is a failed run: the worker panicked or was killed before it could say how it ended. The exit code is not `0`, even where the worker's own was.
 - An empty stream with an exit code that is not `0` is a run that failed in lusid itself, before the worker wrote a line: a config that does not load, a machine that is not in it, no worker embedded for the target, a connection that fails. The error is on stderr.
@@ -2114,6 +2136,8 @@ For a program that reads it:
 | `6` | lusid left a run before the run had ended, by any way in but [the one into a root](#--root-dir): a signal ended lusid, which the first Ctrl-C of an `apply` or a `preview` [does not](#a-run-goes-on-without-lusid), the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with neither an exit status nor a signal of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |
 | `128 + n` | Signal `n` ended the worker, on this machine, in a dev VM or over SSH, e.g. `137` for `SIGKILL`. The worker of an apply or a preview takes `SIGTERM` and `SIGINT` as a cancel, and exits `130` with its final event written. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
+
+A run told [a side](./lusid-toml.md#side) adds three causes to these. A run of the user's side that was asked for what needs root exits `1`. A run of the machine's side that `sudo` grants nothing exits `2`. An apply held to the change set of another side's preview exits `3`.
 
 A front end that drives a preview and then an apply reads four of these to pick its next step:
 

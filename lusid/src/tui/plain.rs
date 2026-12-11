@@ -15,7 +15,8 @@ use lusid_apply::{Gone, reader_gone};
 use lusid_apply_stdio::{
     AbortedAt, Answer, AppUpdate, AppView, AtomAnswer, Carried, CarriedOn, ChangeKind, ChangeSet,
     Covered, EpochAsk, EpochSummary, FiredHandler, LeafState, ListedRun, OutputStream, Phase,
-    RecordNotRead, RunEnding, RunErrorKind, RunKind, RunName, StreamError, StreamReader, ToldBy,
+    RecordNotRead, RunEnding, RunErrorKind, RunKind, RunName, Side, StreamError, StreamReader,
+    ToldBy,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::Render;
@@ -297,6 +298,9 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             "scheduled {resource_epochs_total} resource epoch(s)"
         )),
         AppUpdate::RunCovers { covered } => Some(format!("[selection] {}", covers(covered, app))),
+        AppUpdate::RunLeaves { side, atoms } => {
+            Some(format!("[side] {}", leaves(*side, atoms, app)))
+        }
         AppUpdate::ResourceStatesNodeStart { atom } => {
             Some(format!("[probe] {}", atom_name(app, atom)))
         }
@@ -816,6 +820,24 @@ fn covers(covered: &[Covered], app: &AppView) -> String {
     };
     let pulled_in = covered.iter().filter(|entry| entry.pulled_in).count();
     part_covered(&names, covered.len(), pulled_in, app)
+}
+
+/// What a run told a side leaves, as its `[side]` line says it: the side
+/// it applies, how many atoms it leaves to the other, and how many atoms
+/// the plan has. A run says so before its first probe, an apply as a
+/// preview does, and where it leaves nothing too. No atom that is left
+/// has a line after it.
+fn leaves(side: Side, left: &[AtomKey], app: &AppView) -> String {
+    let of_the_plan = match &app.resources {
+        Some(tree) => format!(", of the plan's {}", tree.leaves().count()),
+        None => String::new(),
+    };
+    format!(
+        "{}: {} atom(s) left to {}{of_the_plan}",
+        side.words(),
+        left.len(),
+        side.other().words(),
+    )
 }
 
 /// The names of a selection, as a `[selection]` line lists them.
@@ -2053,6 +2075,35 @@ mod tests {
         assert_eq!(
             digest(&covers, &AppView::default()).as_deref(),
             Some("[selection] names not given: 1 atom(s) selected and 2 pulled in")
+        );
+    }
+
+    /// A run told a side says what it leaves before its first probe, and
+    /// its line names the side it applies and counts the atoms it leaves
+    /// to the other and those of the plan. An apply's line is a
+    /// preview's.
+    #[test]
+    fn digest_what_a_run_of_a_side_leaves_names_the_side_and_counts_what_is_left_to_the_other() {
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: ["/a", "/b", "/c"].map(resource_leaf).into(),
+        };
+        let app = folded(vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { tree },
+        ]);
+        let leaves = |side| AppUpdate::RunLeaves {
+            side,
+            atoms: vec![key("/a"), key("/c")],
+        };
+
+        assert_eq!(
+            digest(&leaves(Side::Machine), &app).as_deref(),
+            Some("[side] the machine's side: 2 atom(s) left to the user's side, of the plan's 3"),
+        );
+        assert_eq!(
+            digest(&leaves(Side::User), &AppView::default()).as_deref(),
+            Some("[side] the user's side: 2 atom(s) left to the machine's side"),
         );
     }
 

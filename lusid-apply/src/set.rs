@@ -515,13 +515,16 @@ pub enum SetError {
     )]
     UsersRunAsRoot,
 
-    /// The run was told it is a user's own, and that its machine is not
-    /// booted: a build into a root is the machine's, and its set lies
-    /// in the root.
+    /// The run was told a side, and that its machine is not booted: a
+    /// build into a root applies the whole description as the
+    /// machine's, and its set lies in the root.
     #[error(
-        "this run was told it is a user's own (`--side user`) and that its machine is not booted (`--offline`): a run into a root is the machine's, and no user's"
+        "this run was told a side (`--side {side}`) and that its machine is not booted (`--offline`): a run into a root applies the whole description, and is told no side"
     )]
-    UsersRunOffline,
+    SideOffline {
+        /// The side the run was told.
+        side: Side,
+    },
 
     /// The worker is not root, and writes the machine's sets itself:
     /// it was told its machine is not booted, where nothing runs under
@@ -845,13 +848,16 @@ impl Sets {
     }
 
     /// The sets of a run told `side`, by a worker that runs as `uid`
-    /// and was told `offline`: the machine's for a run told no side,
-    /// and a user's own for a user's ([`Sets::of_a_user`]). `handed` is
+    /// and was told `offline`: the machine's for a run told no side and
+    /// for one told the machine's, and a user's own for a user's
+    /// ([`Sets::of_a_user`]). `handed` is
     /// the directory a test handed the worker in place of the machine's
     /// own, and `state_dir` the worker's state directory.
     ///
-    /// A user's run is refused, by name, a worker that is root and one
-    /// told its machine is not booted: each of those is the machine's.
+    /// Two runs are refused by name. A user's run is refused a worker
+    /// that is root, whose run is the machine's. A run told either side
+    /// is refused a worker told its machine is not booted, which applies
+    /// the whole description.
     pub fn of_a_run(
         side: Option<Side>,
         handed: Option<PathBuf>,
@@ -863,7 +869,8 @@ impl Sets {
         match side {
             None => Ok(machines),
             Some(Side::User) if uid == 0 => Err(SetError::UsersRunAsRoot),
-            Some(Side::User) if offline => Err(SetError::UsersRunOffline),
+            Some(side) if offline => Err(SetError::SideOffline { side }),
+            Some(Side::Machine) => Ok(machines),
             Some(Side::User) => Ok(Sets::of_a_user(state_dir, machines)),
         }
     }
@@ -2005,7 +2012,16 @@ mod tests {
         let as_root = of(Some(Side::User), None, 0, false).unwrap_err();
         assert!(matches!(as_root, SetError::UsersRunAsRoot), "{as_root}");
         let offline = of(Some(Side::User), None, 1000, true).unwrap_err();
-        assert!(matches!(offline, SetError::UsersRunOffline), "{offline}");
+        assert!(matches!(offline, SetError::SideOffline { .. }), "{offline}");
+        // The machine's side keeps the machine's sets, as a run told no
+        // side does, by root and by any other user, and is refused a
+        // machine that is not booted too.
+        for uid in [0, 1000] {
+            let machine_s = of(Some(Side::Machine), None, uid, false).unwrap();
+            assert_eq!(machine_s, Sets::of_the_machine());
+            let offline = of(Some(Side::Machine), None, uid, true).unwrap_err();
+            assert!(offline.to_string().contains("--side machine"), "{offline}");
+        }
     }
 
     /// A user's run reads every set of the machine's beside the other

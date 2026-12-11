@@ -81,7 +81,7 @@ use lusid_apply_stdio::{
     ASK_LIMIT, AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
     AtomAnswer, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LINE_MAX,
     LeafState, OperationView, OutputStream, Phase, RemovedChange, ResourcesNode, RunEnding,
-    RunError, RunErrorKind, RunKind, StreamError, StreamReader, SudoPassword, Unapproved,
+    RunError, RunErrorKind, RunKind, Side, StreamError, StreamReader, SudoPassword, Unapproved,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -1740,10 +1740,10 @@ impl TuiApp {
     /// The resource epoch the run is in, where `update` names an atom or an
     /// operation of it. `None` for any other event.
     ///
-    /// `RunCovers` names atoms of every epoch, before the run is in one,
-    /// and gives `None`. So do two events more that name atoms. Each may
-    /// name an atom of an earlier epoch, and comes after an event that
-    /// named the epoch the run is in:
+    /// `RunCovers` and `RunLeaves` name atoms of every epoch, before the
+    /// run is in one, and give `None`. So do two events more that name
+    /// atoms. Each may name an atom of an earlier epoch, and comes after
+    /// an event that named the epoch the run is in:
     /// - `ResourceApplyFailed` names each atom that fired a failed
     ///   `on_change` handler, after the failed operation.
     /// - The final event of an operation that failed names the same atoms.
@@ -1779,6 +1779,7 @@ impl TuiApp {
             | AppUpdate::ResourcesNode { .. }
             | AppUpdate::ResourcesComplete {}
             | AppUpdate::RunCovers { .. }
+            | AppUpdate::RunLeaves { .. }
             | AppUpdate::HandlersOwed { .. }
             | AppUpdate::HandlersSettled { .. }
             | AppUpdate::HandlersCarriedIn { .. }
@@ -3194,8 +3195,10 @@ enum Found<'a> {
 
     /// The run covers a part of the plan that does not hold the atom, so
     /// the atom is not probed. A preview and an apply both say so as they
-    /// open, and the fold marks the atom.
-    LeftOut,
+    /// open, and the fold marks the atom. It holds the side the atom is
+    /// left to, where the run was told a side and the atom is of the
+    /// other, and `None` where the run's selection left it out.
+    LeftOut(Option<Side>),
 }
 
 impl<'a> Found<'a> {
@@ -3205,8 +3208,8 @@ impl<'a> Found<'a> {
     /// run covers with no change set: in every run but a preview, and in
     /// a preview until its change set comes.
     fn of(state: &LeafState, change_set: Option<&'a ChangeSet>, key: &AtomKey) -> Option<Self> {
-        if let LeafState::LeftOut { .. } = state {
-            return Some(Found::LeftOut);
+        if let LeafState::LeftOut { to, .. } = state {
+            return Some(Found::LeftOut(*to));
         }
         change_set?.answer(key).map(Found::Answered)
     }
@@ -3223,7 +3226,8 @@ impl<'a> Found<'a> {
                 let kind = plain::kind_of_change(removed.kind);
                 return format!("would be removed, as lusid made it: {kind}");
             }
-            Found::LeftOut => return "left out".to_string(),
+            Found::LeftOut(None) => return "left out".to_string(),
+            Found::LeftOut(Some(side)) => return format!("left to {}", side.words()),
         };
         let mut words = match &answer.answer {
             Answer::NoChange {} => "would not change".to_string(),
@@ -4421,9 +4425,15 @@ fn detail_for_leaf(
             lines.push(blank_line());
             lines.push(status_line("Planned (not started)"));
         }
-        LeafState::LeftOut { .. } => {
+        LeafState::LeftOut { to: None, .. } => {
             lines.push(blank_line());
             lines.push(status_line("Left out (the selection does not cover it)"));
+        }
+        LeafState::LeftOut { to: Some(side), .. } => {
+            lines.push(blank_line());
+            let applies = side.other().words();
+            let status = format!("Left to {} (this run applies {applies})", side.words());
+            lines.push(status_line(&status));
         }
         LeafState::Probing { .. } => {
             lines.push(blank_line());
@@ -9891,7 +9901,14 @@ mod tests {
         let planned = LeafState::Planned {
             resource: resource.clone(),
         };
-        let left_out = LeafState::LeftOut { resource };
+        let left_out = LeafState::LeftOut {
+            resource: resource.clone(),
+            to: None,
+        };
+        let left_to_the_user = LeafState::LeftOut {
+            resource,
+            to: Some(Side::User),
+        };
 
         assert!(Found::of(&planned, Some(&part), &key("/b")).is_none());
         assert!(matches!(
@@ -9901,8 +9918,10 @@ mod tests {
         for change_set in [Some(&part), None] {
             assert!(matches!(
                 Found::of(&left_out, change_set, &key("/b")),
-                Some(Found::LeftOut)
+                Some(Found::LeftOut(None))
             ));
+            let left = Found::of(&left_to_the_user, change_set, &key("/b")).expect("left");
+            assert_eq!(left.words(), "left to the user's side");
         }
     }
 
@@ -10018,6 +10037,42 @@ mod tests {
             "{said}:\n{screen}"
         );
         screen
+    }
+
+    /// A run told a side leaves each atom of the other. Its row says the
+    /// side it is left to, and so does its detail, with the side the run
+    /// applies: it is not shown as one that waits for its probe. The run
+    /// says what it leaves as it opens, so the screen shows this before
+    /// any change set is in, in an apply as in a preview.
+    #[test]
+    fn an_atom_a_run_of_a_side_leaves_is_shown_as_left_to_the_other_side() {
+        let mut events = preview_begins(Vec::new(), parts_tree(), PARTS_EPOCHS);
+        events.push(AppUpdate::RunLeaves {
+            side: Side::Machine,
+            atoms: vec![key("/a/2"), key("/c/1")],
+        });
+        events.extend(probed("/a/1", None));
+
+        let mut app = TuiApp::new("preview web".into());
+        for line in stream_of(events) {
+            app.read_line(&line).expect("the line is folded");
+        }
+        let screen = draw_screen(&mut app);
+
+        let waiting = Badge::Planned.glyph();
+        for left in ["FilePresent(/a/2)", "FilePresent(/c/1)"] {
+            let row = row_of(&screen, left);
+            assert!(row.contains("left to the user's side"), "{left}: {row}");
+            assert!(!row.contains(waiting), "{left} does not wait: {row}");
+        }
+        app.follow = false;
+        app.tree.selected = app.app_view.index_of_atom(&key("/a/2"));
+        let screen = draw_screen(&mut app);
+        assert!(
+            screen.contains("Left to the user's side (this run applies the machine's side)"),
+            "the atom's detail:\n{screen}"
+        );
+        assert!(!screen.contains("Planned (not started)"), "{screen}");
     }
 
     /// The preview of a selection covers a part of the plan: the atoms its

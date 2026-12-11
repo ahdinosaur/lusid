@@ -334,7 +334,7 @@ impl Reached {
                 let entry = config.get_machine(&machine.machine_id)?;
                 reach::refuses_a_mac(&machine.machine_id, &entry.machine, OtherWay::Root)?;
                 let id = &machine.machine_id;
-                reach::refuses_a_user_s_side(id, entry.side, OtherWay::Root)?;
+                reach::refuses_a_side(id, entry.side, OtherWay::Root)?;
                 Ok(Reached::InRoot(root))
             }
             None => machine.way_in(config).map(Reached::By),
@@ -1993,9 +1993,9 @@ where
     // reached and no worker started.
     let entry = config.get_machine(&machine_id)?;
     reach::held_lock(config.root(), entry.lock, &mode)?;
-    // Before any other way in is taken too: an entry of a user's own
-    // side has the local way alone.
-    reach::refuses_a_user_s_side_by(&machine_id, entry.side, way)?;
+    // Before any other way in is taken too: an entry that says a side
+    // has the local way alone.
+    reach::refuses_a_side_by(&machine_id, entry.side, way)?;
     match way {
         WayIn::Local => {
             run_local(
@@ -2386,12 +2386,14 @@ impl LocalWay<'_> {
             change_set,
             None,
         )?;
-        // A test's door, for the worker of a run alone: a read of the
-        // records keeps no set.
         // The entry's side, and a test's door, for the worker of a run
         // alone: a read of the records keeps no set.
         let sets = env::var_os(reach::LOCAL_SETS);
-        let command = command.of_the_local_way(self.side, sets, reads);
+        // A lock is read of the whole description: the worker that
+        // writes one is told no side. An entry of the user's side was
+        // refused its lock before this.
+        let side = reach::side_told(&self.job.mode, self.side);
+        let command = command.of_the_local_way(side, sets, reads);
         if reads {
             let worker = if self.job.mode.cancels() {
                 start_reader_here(&command).await?
@@ -3737,8 +3739,8 @@ pub(crate) fn share_of_the_dev_vm<'a>(
 ///   by name where it runs.
 /// - An entry that declares macOS is refused here too, behind the
 ///   refusal each road makes as it picks the dev VM, so that a new road
-///   that makes none still asks for no VM of a Mac. So is an entry whose
-///   `side` is the user's, whose worker no dev VM tells a side: an MCP
+///   that makes none still asks for no VM of a Mac. So is an entry that
+///   says a `side`, whose worker no dev VM tells one: an MCP
 ///   tool's run in the dev VM is refused here.
 #[cfg(not(target_os = "macos"))]
 async fn dev_vm(
@@ -3749,7 +3751,7 @@ async fn dev_vm(
 ) -> Result<Vm, AppError> {
     reach::refuses_a_mac(machine_id, machine, OtherWay::DevVm)?;
     let side = config.get_machine(machine_id)?.side;
-    reach::refuses_a_user_s_side(machine_id, side, OtherWay::DevVm)?;
+    reach::refuses_a_side(machine_id, side, OtherWay::DevVm)?;
     let project = config.root();
     let mut ctx = Context::create(project).map_err(AppError::DevContext)?;
     let instance_id = dev_vm_id(machine_id, project);

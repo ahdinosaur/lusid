@@ -36,6 +36,8 @@
 //!    A run of a part of the plan then says which atoms it covers,
 //!    [`AppUpdate::RunCovers`], before its first probe. It sends no event
 //!    more for an atom it leaves out.
+//!    A run told a side then says which atoms it leaves to the other,
+//!    [`AppUpdate::RunLeaves`], before its first probe too.
 //!    An apply with no change set whose managed set gives removals makes
 //!    them here, ahead of the first epoch: one ask,
 //!    [`AppUpdate::EpochReady`] with [`EpochAsk::Removals`], then for
@@ -113,6 +115,7 @@ mod change_set;
 mod off_the_list;
 mod reader;
 mod runs;
+mod side;
 mod started;
 mod unapproved;
 
@@ -123,6 +126,7 @@ pub use change_set::{
 pub use off_the_list::{ListCheck, OffTheList};
 pub use reader::{StreamError, StreamReader};
 pub use runs::{Ended, ListedRun, Runs};
+pub use side::{Side, SideError};
 pub use started::{NoLaterName, RunKind, RunName, RunNameError, RunStart, RunStartError};
 pub use unapproved::{Difference, Unapproved};
 
@@ -233,7 +237,11 @@ pub use unapproved::{Difference, Unapproved};
 /// the kind `Session`, for which the worker exits 2. The number rises with
 /// any change to a session too: a part of its opening, a key of its
 /// request, or what either means.
-pub const STREAM_VERSION: u32 = 66;
+///
+/// From 67 on a run told a side says which atoms it leaves to the other,
+/// `RunLeaves`, a leaf that is left out says the side it is left to, and
+/// a change set of such a run holds its `side`.
+pub const STREAM_VERSION: u32 = 67;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -402,6 +410,23 @@ pub enum AppUpdate {
     /// [`AppUpdate::RunStarted`] holds the selection's names.
     RunCovers {
         covered: Vec<Covered>,
+    },
+
+    /// The run was told a side of the description, `side`, and leaves
+    /// each atom of the other: `atoms`, each by its key, in the order of
+    /// the keys. An atom is the machine's where it is probed or changed
+    /// under `sudo`, and the user's where it is neither. The run neither
+    /// probes nor changes an atom it leaves, and no later event names
+    /// one.
+    ///
+    /// A run told a side sends it once, after `RunCovers` where it sends
+    /// one and before its first probe, an apply and a preview alike, and
+    /// where it leaves nothing too, with `atoms` empty. A run of a part
+    /// lists only the atoms its selection covers. A run told no side
+    /// applies both and sends none.
+    RunLeaves {
+        side: Side,
+        atoms: Vec<AtomKey>,
     },
 
     /// Per-leaf state-probe lifecycle events. `Start` fires when the probe
@@ -2011,6 +2036,9 @@ impl OperationView {
 /// its own. [`AppUpdate::RunCovers`] names the atoms the run covers, and
 /// moves every other atom from `Planned` to `LeftOut`. It comes before any
 /// probe, so it is refused where an atom is past `Planned`.
+/// [`AppUpdate::RunLeaves`] names the atoms a run of one side leaves to
+/// the other, and moves each from `Planned` to `LeftOut`, with the side
+/// it is left to.
 ///
 /// An atom that cannot be probed yet has no event of its own either. A
 /// preview's [`AppUpdate::ChangeSet`] answers unknown for it, and that
@@ -2087,9 +2115,14 @@ pub enum LeafState {
     },
     /// The run covers a part of the plan, and the atom is not of it: no
     /// name of the selection names it, and no selected atom requires it.
-    /// The run neither probes nor changes it, so it waits for nothing.
+    /// Or the run was told a side, and the atom is of the other. The run
+    /// neither probes nor changes it, so it waits for nothing.
     LeftOut {
         resource: Resource,
+        /// The side the atom is left to, where the run's side left it
+        /// ([`AppUpdate::RunLeaves`]), and `None` where its selection
+        /// did.
+        to: Option<Side>,
     },
 }
 
@@ -2122,7 +2155,7 @@ impl LeafState {
             | LeafState::ProbeFailed { resource, .. }
             | LeafState::ProbeCut { resource }
             | LeafState::Unknown { resource }
-            | LeafState::LeftOut { resource } => resource,
+            | LeafState::LeftOut { resource, .. } => resource,
         }
     }
 }
@@ -2594,6 +2627,18 @@ impl AppView {
                 self.leave_out_all_but(&kept)?;
             }
 
+            RunLeaves { side, atoms } => {
+                for atom in &atoms {
+                    self.transition_leaf("RunLeaves", atom, |state| match state {
+                        LeafState::Planned { resource } => Ok(LeafState::LeftOut {
+                            resource: resource.clone(),
+                            to: Some(side.other()),
+                        }),
+                        other => Err(other.name()),
+                    })?;
+                }
+            }
+
             ResourceStatesNodeStart { atom } => {
                 self.transition_leaf("ResourceStatesNodeStart", &atom, |state| match state {
                     LeafState::Planned { resource } => Ok(LeafState::Probing {
@@ -2957,6 +3002,7 @@ impl AppView {
             if !kept.contains(&index) {
                 *state = LeafState::LeftOut {
                     resource: resource.clone(),
+                    to: None,
                 };
             }
         }
@@ -5163,6 +5209,66 @@ mod tests {
                 "event ChangeSet names the atom file:/b, which is in state LeftOut; transition not allowed"
             );
         }
+    }
+
+    /// A run told a side says which atoms it leaves to the other, each by
+    /// its key, and the fold marks each as left out, to the other side,
+    /// in the middle of the run and after its final event. It comes
+    /// before any probe and names atoms of the tree, and after it a
+    /// probe of an atom that was left is refused. An atom a selection
+    /// left out is left to no side.
+    #[test]
+    fn the_fold_marks_each_atom_a_run_of_a_side_leaves_as_left_to_the_other_side_and_refuses_the_event_out_of_its_place()
+     {
+        const LEAVES_B: &str = r#"{"RunLeaves":{"side":"machine","atoms":["file:/b"]}}"#;
+        let leaves = AppUpdate::RunLeaves {
+            side: Side::Machine,
+            atoms: vec![key("/b")],
+        };
+        assert_eq!(serde_json::to_string(&leaves).unwrap(), LEAVES_B);
+        let leaves: AppUpdate = serde_json::from_str(LEAVES_B).unwrap();
+        let left_to = |view: &AppView, leaf: usize| match leaf_state(view, leaf) {
+            LeafState::LeftOut { to, .. } => Some(*to),
+            _ => None,
+        };
+
+        let before_any_probe = app_view_with_two_leaves().update(leaves.clone()).unwrap();
+        assert!(matches!(
+            leaf_state(&before_any_probe, 1),
+            LeafState::Planned { .. }
+        ));
+        assert_eq!(left_to(&before_any_probe, 2), Some(Some(Side::User)));
+        let ended = run_that_probes_a(vec![leaves.clone()]);
+        assert!(matches!(leaf_state(&ended, 1), LeafState::NoChange { .. }));
+        assert_eq!(left_to(&ended, 2), Some(Some(Side::User)));
+        let by_a_selection = app_view_with_two_leaves()
+            .update(serde_json::from_str(COVERS_A).unwrap())
+            .unwrap();
+        assert_eq!(left_to(&by_a_selection, 2), Some(None));
+
+        let refused = |view: AppView, event: AppUpdate| view.update(event).unwrap_err().to_string();
+        let leaves_z = AppUpdate::RunLeaves {
+            side: Side::User,
+            atoms: vec![key("/z")],
+        };
+        assert_eq!(
+            refused(app_view_with_two_leaves(), leaves_z),
+            "event RunLeaves names the atom file:/z, but the resources tree holds no atom of that key"
+        );
+        let late = app_view_with_two_leaves()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/b") })
+            .unwrap();
+        assert_eq!(
+            refused(late, leaves.clone()),
+            "event RunLeaves names the atom file:/b, which is in state Probing; transition not allowed"
+        );
+        assert_eq!(
+            refused(
+                before_any_probe,
+                AppUpdate::ResourceStatesNodeStart { atom: key("/b") }
+            ),
+            "event ResourceStatesNodeStart names the atom file:/b, which is in state LeftOut; transition not allowed"
+        );
     }
 
     /// The wire shape of each ending, as a reader of the stream sees it.

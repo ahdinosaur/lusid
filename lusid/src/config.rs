@@ -26,7 +26,7 @@ use crate::reach::{DevWorker, dev_worker};
 pub const DEFAULT_LOG: &str = "error";
 
 /// A way in that is not the local one: what lusid has for a Linux
-/// machine and not for a Mac, what an entry whose `side` is the user's is
+/// machine and not for a Mac, what an entry that says a `side` is
 /// refused, and what a build for macOS does not hold
 /// ([`holds`](crate::holds)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +50,13 @@ fn reaches_no_mac(way: OtherWay) -> &'static str {
     }
 }
 
-/// What a `side = "user"` entry meets on `way`, a way that is not the
-/// local one, for the refusal to say.
-fn users_side_meets(way: OtherWay) -> &'static str {
+/// What an entry that says a `side` meets on `way`, a way that is not
+/// the local one, for the refusal to say.
+fn side_meets(way: OtherWay) -> &'static str {
     match way {
         OtherWay::DevVm => "a run in its dev VM is told no side",
-        OtherWay::Root => "a build into a root is the machine's",
-        OtherWay::Remote => "its entry has a `remote`, whose worker is root",
+        OtherWay::Root => "a build into a root applies the whole description",
+        OtherWay::Remote => "its entry has a `remote`, whose worker is root and is told no side",
     }
 }
 
@@ -151,22 +151,27 @@ pub enum ConfigError {
         source: SideError,
     },
 
-    /// An entry whose `side` is `"user"`, asked for by another way than
-    /// the local one: a user's own run is of the machine `lusid` runs
-    /// on, as that user, and no other way tells its worker a side.
+    /// An entry that says a `side`, asked for by another way than the
+    /// local one: a run of one side is of the machine `lusid` runs on,
+    /// by one of its two accounts, and no other way tells its worker a
+    /// side.
     #[error(
-        "machine {machine_id:?} has `side = \"user\"`, a run of the user's own on the machine \
-         itself, and {}: take `side` out of its entry for such a run", users_side_meets(*way)
+        "machine {machine_id:?} has `side = \"{side}\"`, a run of one side of its description \
+         on the machine itself, and {}: take `side` out of its entry for such a run", side_meets(*way)
     )]
-    UsersSideByAnotherWay { machine_id: String, way: OtherWay },
+    SideByAnotherWay {
+        machine_id: String,
+        side: Side,
+        way: OtherWay,
+    },
 
     /// An entry whose `side` is `"user"`, asked for its lock: the read of
     /// a machine's lock fetches apt's lists as root, and a user's own run
     /// starts no `sudo`.
     #[error(
         "machine {machine_id:?} has `side = \"user\"`, a run of the user's own, which starts no \
-         sudo, and a machine's lock is read as root: write the lock by an entry of the \
-         machine's side"
+         sudo, and a machine's lock is read as root: write the lock by an entry that says \
+         `side = \"machine\"`, or no side"
     )]
     UsersSideWritesNoLock { machine_id: String },
 
@@ -319,9 +324,10 @@ struct MachineConfigToml {
 
 /// Per-machine entry. `plan` is the plan file's name in the project (see
 /// [`Config::plan_name`]); `set` is the name of the managed set its runs
-/// keep on the machine, handed to `lusid-apply --set`; `side` is whose
-/// its runs are where they are not the machine's, `"user"`, handed to
-/// the worker of the local way as `--side`; `lock` is the
+/// keep on the machine, handed to `lusid-apply --set`; `side` is the
+/// side of the description its runs apply where they do not apply both,
+/// `"machine"` or `"user"`, handed to the worker of the local way as
+/// `--side`; `lock` is the
 /// place in the project of the machine's lock file, named as a plan file
 /// is, and `None` for a machine that floats; `list` is what the entry
 /// says of the machine's list, its `listed` and its `kinds`, handed to
@@ -731,28 +737,33 @@ plan = "./plan.lusid"
         }
     }
 
-    /// An entry says whose its runs are by `side`, and one that says
-    /// nothing is the machine's. A word that is no side does not load.
+    /// An entry says which side of its description its runs apply by
+    /// `side`, and one that says nothing applies both. A word that is no
+    /// side does not load.
     #[tokio::test]
-    async fn an_entry_s_side_is_the_user_s_or_none_and_any_other_word_does_not_load_and_the_error_names_the_entry()
+    async fn an_entry_s_side_is_the_machine_s_the_user_s_or_none_and_any_other_word_does_not_load_and_the_error_names_the_entry()
      {
         let config = load_entry("web", "set = \"web\"\nside = \"user\"")
             .await
             .expect("the entry loads");
         assert_eq!(config.machines["web"].side, Some(Side::User));
+        let config = load_entry("web", "set = \"web\"\nside = \"machine\"")
+            .await
+            .expect("the entry loads");
+        assert_eq!(config.machines["web"].side, Some(Side::Machine));
         let config = load_entry("web", "set = \"web\"")
             .await
             .expect("the entry loads");
         assert_eq!(config.machines["web"].side, None);
 
-        let error = load_entry("web", "set = \"web\"\nside = \"machine\"")
+        let error = load_entry("web", "set = \"web\"\nside = \"both\"")
             .await
             .expect_err("no side");
         assert!(
             matches!(&error, ConfigError::SideNotASide { machine_id, .. } if machine_id == "web"),
             "{error}"
         );
-        assert!(error.to_string().contains("\"machine\""), "{error}");
+        assert!(error.to_string().contains("\"both\""), "{error}");
     }
 
     #[tokio::test]

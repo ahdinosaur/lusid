@@ -36,12 +36,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use thiserror::Error;
 
 use lusid_apply_stdio::{
-    Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, RemovedChange, written_alike,
+    Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, RemovedChange, Side, written_alike,
 };
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
 use lusid_resource::{AtomKey, ResourceChange, UndoReach};
 use lusid_tree::Tree;
+
+use crate::side::Sided;
 
 /// A change set that is of the run's plan: it answers for each atom of the
 /// plan that it covers and for no other, and each handler it holds is one
@@ -90,6 +92,17 @@ pub enum OtherPlan {
     )]
     NotCovered { atom: AtomKey },
 
+    /// The change set is of a run told another side than this run was:
+    /// each is the side, and `None` for a run told none, which applies
+    /// both.
+    #[error(
+        "the change set is of {}, and this run was told to apply {}", side_words(*change_set), side_words(*run)
+    )]
+    OtherSide {
+        change_set: Option<Side>,
+        run: Option<Side>,
+    },
+
     /// A name of the change set's selection names no atom of the plan.
     #[error("in the change set's selection, {0}")]
     NothingNamed(#[source] NothingNamed),
@@ -107,10 +120,20 @@ pub enum OtherPlan {
     OtherHandlers { item: PlanPath },
 }
 
+/// What a run told `side` applies, in the words of a refusal.
+fn side_words(side: Option<Side>) -> &'static str {
+    match side {
+        Some(side) => side.words(),
+        None => "both sides",
+    }
+}
+
 impl Approved {
     /// `change_set` as the approval of a run of `tree`, where it is of
     /// that plan. `cover` is the part of `tree` that the change set's
     /// selection covers, and `None` for a change set of the whole plan.
+    /// `sided` is the side the run and the change set's preview were
+    /// both told, whose atoms of the other side neither covers.
     ///
     /// The change set holds no failed probe: one that does approves no
     /// run, and is refused before this (`approved_by`).
@@ -118,6 +141,7 @@ impl Approved {
         change_set: &ChangeSet,
         tree: &PlanTree<Atom>,
         cover: Option<&Selected>,
+        sided: Option<&Sided>,
     ) -> Result<Self, OtherPlan> {
         debug_assert_eq!(
             change_set.count_failed(),
@@ -129,6 +153,7 @@ impl Approved {
         let atoms: BTreeMap<&AtomKey, &Vec<PlanPath>> = leaves
             .iter()
             .filter(|leaf| cover.is_none_or(|cover| cover.covers(leaf.index)))
+            .filter(|leaf| sided.is_none_or(|sided| !sided.leaves(leaf.index)))
             .map(|leaf| (&leaf.node.key, &leaf.node.paths))
             .collect();
         let mut declared = BTreeMap::new();

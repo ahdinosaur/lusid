@@ -272,14 +272,20 @@ struct Cli {
     #[arg(long = "sets", value_name = "DIR")]
     sets: Option<PathBuf>,
 
-    /// Whose the run is, where it is not the machine's: `user`, the
-    /// `side` of the machine's entry in `lusid.toml`, which the local
-    /// way hands on. A user's run keeps its set under the worker's own
-    /// state directory, in `sets/<NAME>.json`, starts no `sudo`, and is
-    /// refused each thing it holds that needs root, before any probe.
-    /// It reads the machine's sets and writes none. Refused of a worker
-    /// that is root and beside `--offline`: each is the machine's. Not
-    /// taken beside `--write-lock`, which fetches apt's lists as root.
+    /// The side of the description the run applies, where it is not
+    /// both: `machine` or `user`, the `side` of the machine's entry in
+    /// `lusid.toml`, which the local way hands on. A run of a side
+    /// leaves each atom of the other, with no probe and no operation,
+    /// and says so before its first probe. An atom is the machine's
+    /// where it is probed or changed under `sudo`, and the user's where
+    /// it is neither. The machine's side keeps its set among the
+    /// machine's sets, as a run told no side does. A user's run keeps
+    /// its set under the worker's own state directory, in
+    /// `sets/<NAME>.json`, starts no `sudo`, and is refused each thing
+    /// it was asked for that needs root, before any probe. It reads the
+    /// machine's sets and writes none. `user` is refused of a worker
+    /// that is root, and either side beside `--offline`. Not taken
+    /// beside `--write-lock`, which reads the whole description.
     #[arg(long = "side", value_name = "SIDE", conflicts_with = "write_lock")]
     side: Option<Side>,
 

@@ -64,6 +64,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
 - **A name that names nothing.** The run ends as failed with the kind `Selection`, which holds each such name, once the epochs are computed and before any probe. The worker exits 2.
 - **In a preview.** The change set holds the selection's names, answers for the atoms the run covers and for no other, and marks each atom that was pulled in: one that no name names, which a named atom requires.
 - **In an apply held to a change set.** The change set holds the selection of its own preview, and the run covers what those names cover in the plan as it is now. See [An approved change set](#an-approved-change-set).
+- **Beside a side.** A run told `--side` leaves each atom of the other side, as a selection leaves an atom out, and the side wins: an atom of the other side is left though a name names it or a named atom requires it. `RunCovers` holds what the names cover, and `RunLeaves`, after it, what the side leaves of that. A user's run that a name asks for an atom that needs root is refused and not left. See [A side of a description](#the-managed-set).
 - **Beside other flags.** `--select` is refused beside `--change-set` and beside `--parse-only`.
 
 ## An approved change set
@@ -101,6 +102,7 @@ A preview applies nothing, so a probe must write nothing a plan manages. One pro
   - Neither of these: an earlier change of the run did other than the preview predicted, or the machine or the plan has changed, and the worker cannot tell which.
   - A fresh preview gives a change set that fits what is there now.
 - **A change set of a selection.** It approves the part of the plan its names cover. The worker works that part out again, from the names and the plan as it is now, and the run covers it and no other atom. Where it is not exactly the atoms the change set answers for, or a name names nothing now, the change set is of another plan.
+- **A change set of a side.** A preview told `--side` holds the side in its change set, under its digest, and answers for no atom of the other side. An apply is held to it only where it was told the same side: one told another, or none where the change set holds one, is refused before any probe as of another plan, by a message that says both.
 - **What is refused.** A file that cannot be read, one that is no change set, one whose digest is not that of what it holds, and a change set of another plan: one that does not answer for exactly the atoms it covers, the plan's or its selection's, each declared by the same items, or that holds handlers the plan does not declare so. And a change set that holds a [failed probe](#a-failed-probe), which approves no run: nothing says what an apply would do to that atom. The refusal names the first such atom by its key, and how many more there are (`ChangeSetRefusal::FailedProbe`). Each ends the run as failed with the kind `ChangeSet`, once the tree of atoms is built and before any probe, and the worker exits 3.
 - **What a refusal calls it.** The file at `--change-set`, or with `--change-set-name <name>` that name. `lusid` stages a copy of the change set for the worker, which is gone once the run has ended, so it gives a name the person knows the change set by: the file they handed over, which is still there, or for the change set of the preview that `lusid apply` shows on a terminal, which no file holds, `the preview shown before this apply`. Where the worker's own file cannot be read, the message holds that file's path beside the name.
 - **Beside other flags.** `--change-set` is refused beside `--yes`, which would approve what the change set does not hold, beside `--select`, since it holds a selection of its own, and beside `--preview` and `--parse-only`. `--change-set-name` is refused without `--change-set`.
@@ -635,9 +637,14 @@ An apply leaves a file on its machine that says which managed set this is, the s
   - **One writer at a time holds between the two.** The start as root takes the lock an apply by root takes, on the same directory.
   - The binary is named as the helper `sudo` asks is (`askpass::helper`): on Linux by the link the system keeps to the worker's own program, `/proc/<pid>/exe`, since a newer worker renamed over the worker's path mid-run is another version's, and on macOS by the path the worker was started from. That start is no helper of `sudo`'s, whatever `sudo` hands on of the worker's environment: `main` asks whether its first argument is `--keep-set` before it reads the helper's mark. The same holds for the start that says a set's secrets, `--secrets-of`.
   - On a machine that is not booted nothing runs under `sudo`, and the worker there is root. One that is not root is refused by name (`SetError::NotRoot`), before any probe.
-- **A user's own set.** A run told it is a user's, by `--side user`, keeps its set in `sets/<name>.json` under the worker's state directory (`Paths::state_dir`, `Sets::of_a_user`), as the worker's own user, and starts no `sudo`. On a Mac that is `~/Library/Application Support/lusid/state/sets/<name>.json`. The worker is told, and reads it off nothing: as `sudo` is built, a machine does not say without a password whether its `sudo` grants a user anything (`sudoers(5)`, `listpw`). `Sets::of_a_run` is the one place that picks a run's sets, and it refuses a user's run of a worker that is root, or that was told `--offline`: each is the machine's.
+- **A side of a description.** A run told `--side` applies one side of its description and leaves the other (`Sided` in `src/side.rs`). An atom is the machine's where it is probed or changed under `sudo` (`side_of`, read from `Resource::under_sudo`), and the user's where it is neither. A run told none applies both, and keeps the machine's set.
+  - The core drops each atom of the other side from its epoch as it starts (`Run::start`), so no probe and no operation is asked for one, and says which it left before its first probe: `RunLeaves`, after `RunCovers`, which the fold reads as `LeafState::LeftOut` with the side the atom is left to. A preview's change set holds the side, and `approved_by` refuses a change set of another side as of another plan (`OtherPlan::OtherSide`).
+  - No atom waits on one the run leaves. Where an atom of one side requires one of the other, the other side's run goes first, and a probe that needs what is not there yet fails.
+  - The machine's side keeps the machine's set, as a run told nothing does. Where `sudo` grants it nothing, the refusal names each thing of that side the run covers (`ApplyError::MachinesSideNotGranted`), of the kind `Environment`, and the worker exits 2.
+  - A removal follows the set that recorded the thing, whatever the run's side: the machine's side records in the machine's set and a user's in the user's own, so neither removes what the other made.
+- **A user's own set.** A run told the user's side, by `--side user`, keeps its set in `sets/<name>.json` under the worker's state directory (`Paths::state_dir`, `Sets::of_a_user`), as the worker's own user, and starts no `sudo`. On a Mac that is `~/Library/Application Support/lusid/state/sets/<name>.json`. The worker is told, and reads it off nothing: as `sudo` is built, a machine does not say without a password whether its `sudo` grants a user anything (`sudoers(5)`, `listpw`). `Sets::of_a_run` is the one place that picks a run's sets, and it refuses a user's run of a worker that is root, whose run is the machine's, and a run told either side beside `--offline`, which applies the whole description.
   - The directory and each set in it are held to the three things above with the user in root's place, as a directory a test hands the worker is. One that fails is refused by name, before any probe, and never read as no set. The lock of the one writer is on that directory, so it holds two runs of one user apart, and no run of the machine's.
-  - The core refuses such a run what needs root, before any probe and before its set is read (`Run::of_a_user`, `Ending::NeedsRoot`): each atom it covers that is probed or changed under `sudo`, and each `on_change` operation that runs under it, read from `Resource::under_sudo`, `Operation::under_sudo` and the plan alone. A preview is refused as an apply is. `Run::begin` refuses it the same way where its set says to remove a thing under `sudo`, which no user's run records. The error is `ApplyError::NeedsRoot`, of the kind `Plan` with no span, and the worker exits 1.
+  - It leaves each atom that needs root, which is the machine's side. The core refuses it what it was asked for that needs root all the same, before any probe and before its set is read (`Run::of_a_user`, `Ending::NeedsRoot`): each atom of the machine's side that a name of its selection names, and each `on_change` operation under `sudo` of an item it covers, read from `Resource::under_sudo`, `Operation::under_sudo` and the plan alone. A preview is refused as an apply is. `Run::begin` refuses it the same way where its set says to remove a thing under `sudo`, which no user's run records. The error is `ApplyError::NeedsRoot`, of the kind `Plan` with no span, and the worker exits 1.
   - It reads every set of the machine's beside the other sets of its own directory (`Sets::others`), the machine's set of its own name among them, each said as `<name> (the machine's)`, and writes none of them. A set of the machine's that does not read refuses it, as another set of its own does. It holds no lock on the machine's sets: a removal reads them again as it reads its own, and a key the machine's run records after that is not seen.
   - A run of the machine's side reads no user's set: no worker can list every user's state directory. So a thing both hold, which the machine's description drops, is removed by the machine's run, and the user's next apply makes it again where their description still names it.
   - Nothing moves a set between the two places. A user's first run finds no set of its own and reads each thing as found, and what a set of the machine's still holds it never removes.
@@ -699,7 +706,7 @@ A session here is one start of the forced command, with its stdin, stdout and st
 **The opening** is four parts, in this order:
 
 ```
-{"version":66}
+{"version":67}
 {"put":"request.json","mode":"0600","bytes":412}
 <412 bytes>
 {"put":"project/plans/web.lusid","mode":"0644","bytes":1093}
@@ -743,7 +750,7 @@ The run's keys: `plan`, the plan file's place in the project; `system`, the decl
 **What a session writes.** Stdout opens with one line, the worker's own `StreamVersion`, written as the worker starts and before it has read anything, in a read too:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":66}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":67}}}
 ```
 
 After that line, stdout and stderr are what the start writes with no session, each byte of it: a run's stream, which opens with its own version line and goes as far as the line that names the run, the listing, or a record's lines, and the log. So a sender reads one line, holds it to its own version, and reads the rest as it reads a start today. The exit code is the start's own.
@@ -768,7 +775,7 @@ A test hands the worker another directory than `/run/lusid` by its environment, 
 
 ```
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
-             [--lock <file>] [--listed] [--kinds '<json>'] [--sets <dir>] [--side user] [--carry-on]
+             [--lock <file>] [--listed] [--kinds '<json>'] [--sets <dir>] [--side machine|user] [--carry-on]
              [--stage-of <user> --staged <name>] [--offline] [--yes] [--answers] [--select <name>]...
 lusid-apply --root <path> --plan <path.lusid> --system '<json>' --set <name> [--params '{"k":"v"}'] [--log info]
              [--carry-on] [--stage-of <user> --staged <name>] --parse-only
@@ -815,7 +822,7 @@ An apply asks before each epoch that has something to do, and `--yes` answers ea
 
 `--write-lock`, beside `--preview`, has the run read the machine's lock off the machine and send it, in place of a preview's probes and its change set: see [Writing the lock](#writing-the-lock). It is refused beside `--lock` and beside `--select`.
 
-`--side user` says the run is a user's own, which the local way hands on from the `side` of the machine's entry: see [A user's own set](#the-managed-set). A preview and an apply held to a change set take it too. `--write-lock` does not, and neither does a read of the records.
+`--side machine` and `--side user` say which side of the description the run applies, which the local way hands on from the `side` of the machine's entry: see [A side of a description](#the-managed-set). A preview and an apply held to a change set take it too, and a change set of another side is refused as of another plan. `--write-lock` does not take it, since a lock is read of the whole description, and neither does a read of the records. A run told none applies both sides.
 
 `--sets <dir>` is a test's door, which no way in passes, and each kind of run above takes it: `<dir>` holds the machine's sets, in place of the machine's own `/var/lib/lusid/sets`. The worker reads and writes `<dir>` as itself, makes it where it is missing, and holds it and each set in it to being its own user's, in place of root's. A read of the records, a cancel and `--hold-staged` keep no set, and are refused it.
 

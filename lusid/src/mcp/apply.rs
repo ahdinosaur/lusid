@@ -320,6 +320,13 @@ pub fn asking(
             selection.join(", ")
         ));
     }
+    if let Some(side) = change_set.side() {
+        lines.push(format!(
+            "It is of {} alone: the apply leaves each atom of {}.",
+            side.words(),
+            side.other().words()
+        ));
+    }
     if change_set.count_unknown() > 0 {
         lines.push(
             "An unknown atom that turns out to change is not in this approval: \
@@ -541,6 +548,25 @@ mod tests {
             ask.contains(
                 "0 of 1 atom(s) would change, 0 handler(s) would fire.\n\
                  It covers the part of the plan that www selects, and what that requires.\n\
+                 A yes starts the apply"
+            ),
+            "{ask}"
+        );
+    }
+
+    #[test]
+    fn the_ask_of_a_change_set_of_a_side_names_the_side_and_what_the_apply_leaves() {
+        let answers = vec![AtomAnswer::new(&absent("/srv/a"), false, None)];
+        let change_set =
+            ChangeSet::new(answers, Vec::new()).of_side(Some(lusid_apply_stdio::Side::Machine));
+
+        let ask = asking("web", false, HERE, &change_set).expect("the ask encodes");
+
+        assert!(
+            ask.contains(
+                "0 of 1 atom(s) would change, 0 handler(s) would fire.\n\
+                 It is of the machine's side alone: the apply leaves each atom of the user's \
+                 side.\n\
                  A yes starts the apply"
             ),
             "{ask}"
