@@ -128,6 +128,7 @@ pub(crate) fn kind_word(kind: &RunErrorKind) -> &'static str {
         RunErrorKind::Environment => "environment",
         RunErrorKind::ApplyInFlight { .. } => "apply-in-flight",
         RunErrorKind::OffTheList { .. } => "off-the-list",
+        RunErrorKind::Session { .. } => "session",
     }
 }
 

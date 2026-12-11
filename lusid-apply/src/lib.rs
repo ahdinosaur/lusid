@@ -50,7 +50,8 @@ use jiff::Timestamp;
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, Carried, ChangeSet, ConflictPlace, Difference, EpochAsk,
     ListCheck, OffTheList, OutputStream, RunEnding, RunError, RunErrorKind, RunKind, RunName,
-    RunStart, STREAM_VERSION, Sequenced, SourcePosition, SourceSpan, ToldBy, Unapproved,
+    RunStart, STREAM_VERSION, Sequenced, SessionPart, SourcePosition, SourceSpan, ToldBy,
+    Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
@@ -89,6 +90,7 @@ pub use crate::approval::OtherPlan;
 use crate::askpass::{Authenticating, HeldPassword, Step, no_core_dump};
 pub use crate::check::{CheckOptions, Reads, Sound, Unread, check, reads};
 pub use crate::gone::{Gone, reader_gone};
+pub use crate::landed::{Landed, LandedError, SESSIONS_DIR, SESSIONS_VARIABLE};
 pub use crate::list::{
     EntryList, HeldBy, LIST_PATH, LIST_VERSION, List, ListError, NotAList, NotKinds,
 };
@@ -96,6 +98,10 @@ pub use crate::lock::{LOCK_VERSION, Lock, LockError, LockedPackage, LockedSource
 use crate::message::message_for_stream;
 use crate::offline::{Machine, format_refused_offline};
 pub use crate::offline::{RefusedOffline, RefusedPart};
+pub use crate::opening::{
+    OpeningError, Request, RequestError, RequestedApproval, RunRequest, What, read_rest,
+    read_version,
+};
 use crate::output::{OUTPUT_BOUND, Written, read_output};
 use crate::owed::{Before, left_by_the_apply_before};
 pub use crate::pinned::Unpinned;
@@ -118,10 +124,12 @@ mod approval;
 pub mod askpass;
 mod check;
 mod gone;
+mod landed;
 mod list;
 mod lock;
 mod message;
 mod offline;
+mod opening;
 mod output;
 mod owed;
 mod pinned;
@@ -1203,6 +1211,50 @@ pub async fn apply(options: ApplyOptions) -> Result<(), RunNotSucceeded> {
             ending: error_ending(&error, &root, &plan_id, read_plan_source, &redactor),
         }),
     }
+}
+
+/// The line a worker started with `--session` opens its stdout with, its
+/// newline included: its own version of the stream, as a stream's first
+/// line says it. The worker writes it as it starts, before it has read
+/// anything, so a sender reads which version the box speaks whatever
+/// becomes of the session. Everything after it is what the start writes
+/// with no session: a run's stream, the listing, or a record's lines.
+pub fn session_version_line() -> Vec<u8> {
+    let version = AppUpdate::StreamVersion {
+        version: STREAM_VERSION,
+    };
+    let mut line = serde_json::to_vec(&Sequenced::at(0, Timestamp::now(), version))
+        .expect("a version's line is JSON");
+    line.push(b'\n');
+    line
+}
+
+/// End a session that is refused in its opening: write the stream of a
+/// run that never began, its version and its final event, to stdout
+/// alone, and return what the worker exits by. The final event is a
+/// failure of the kind [`RunErrorKind::Session`], which holds `part`, the
+/// part that was refused, and `message`. No record is begun.
+///
+/// A stdout that takes neither line is a sender that has gone, and no
+/// failure: the worker's log and its exit code say the same.
+pub async fn refuse_session(part: SessionPart, message: String) -> RunNotSucceeded {
+    let ending = RunEnding::Failed {
+        error: RunError {
+            kind: RunErrorKind::Session { part },
+            message: message.clone(),
+        },
+    };
+    let written = emit_together(vec![
+        AppUpdate::StreamVersion {
+            version: STREAM_VERSION,
+        },
+        AppUpdate::RunEnded(ending.clone()),
+    ])
+    .await;
+    if let Err(error) = written {
+        debug!(%error, "the sender of a refused session does not read its refusal");
+    }
+    RunNotSucceeded { message, ending }
 }
 
 /// A run that did not succeed: the message of the error it ended on, and

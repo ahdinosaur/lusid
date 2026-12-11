@@ -113,19 +113,38 @@
 //! `--cancel-run` asks a run in flight to stop, and runs no plan either.
 //! It exits `0` once the cancel is written to the run, and does not wait
 //! for the run's end.
+//!
+//! `--session` is how a box that takes sessions alone starts its own
+//! worker, under sshd's forced command: the start is told nothing on its
+//! command line, and reads which start it is from its stdin, the
+//! session's opening. Stdout opens with one line, this worker's version of
+//! the stream, and after it holds what the start writes with no session:
+//! a run's stream as far as the line that names the run, since such a run
+//! always carries on, the listing, or a record's lines. Each exits as it
+//! does with no session. A session refused in its opening exits `2`, and
+//! its stdout holds the stream of a run that never began: the version and
+//! a final event of the kind `Session`. See the crate README, "A
+//! session".
 
 use clap::{ArgGroup, Parser};
 use lusid_plan::SelectionName;
-use std::{io::Write, path::PathBuf};
+use std::{
+    fs::File,
+    io::Write,
+    os::fd::AsFd,
+    path::{Path, PathBuf},
+};
 use tracing::{debug, error, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Holder, Mode, Project, Read, ReadError, RunNotSucceeded, SetName,
-    Staged, apply, keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records,
-    say_secrets_wrote, starts_as_root_for_a_worker,
+    ApplyOptions, Approval, Hold, Holder, Landed, Mode, Project, Read, ReadError, Request,
+    RunNotSucceeded, RunRequest, SESSIONS_DIR, SESSIONS_VARIABLE, SetName, Staged, apply,
+    keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records, read_rest,
+    read_version, refuse_session, say_secrets_wrote, session_version_line,
+    starts_as_root_for_a_worker,
 };
-use lusid_apply_stdio::RunName;
+use lusid_apply_stdio::{RunName, SessionPart};
 use lusid_ctx::{Paths, PathsError};
 use lusid_system::System;
 
@@ -159,6 +178,46 @@ const OF_A_RUN: [&str; 23] = [
     "staged",
 ];
 
+/// Every argument a worker started with `--session` takes none of: all
+/// but `--sets`, a test's door, and `--log`. What each of them says comes
+/// in the session's request, or is the box's own to say.
+const NOT_OF_A_SESSION: [&str; 34] = [
+    "root_path",
+    "plan_path",
+    "system",
+    "set",
+    "lock",
+    "listed",
+    "kinds",
+    "offline",
+    "params_json",
+    "identity_path",
+    "secrets_dir",
+    "project_secrets_dir",
+    "guest_mode",
+    "parse_only",
+    "preview",
+    "write_lock",
+    "yes",
+    "change_set",
+    "change_set_name",
+    "select",
+    "carry_on",
+    "staged",
+    "stage_of",
+    "hold_staged",
+    "keep_set",
+    "of_plan",
+    "secrets_of",
+    "list_runs",
+    "cancel_run",
+    "show_run",
+    "follow",
+    "from",
+    "within",
+    "answers",
+];
+
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
 #[command(group = ArgGroup::new("a_staged_directory").args(["staged", "hold_staged"]).multiple(true))]
@@ -166,7 +225,7 @@ struct Cli {
     /// Absolute or relative path to the project's directory on this
     /// machine: the one that holds `lusid.toml`, or where its plan files
     /// were staged. Every run takes it, and a read of the records does not.
-    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set", "secrets_of"])]
+    #[arg(long = "root", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set", "secrets_of", "session"])]
     root_path: Option<PathBuf>,
 
     /// Absolute or relative path to the .lusid plan file, which lies in
@@ -175,7 +234,7 @@ struct Cli {
     /// same way, by its `module` string resolved against the name of the
     /// file that calls it. Every run takes it, and a read of the records
     /// does not.
-    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set", "secrets_of"])]
+    #[arg(long = "plan", required_unless_present_any = ["list_runs", "show_run", "cancel_run", "hold_staged", "keep_set", "secrets_of", "session"])]
     plan_path: Option<PathBuf>,
 
     /// What the plan reads as `system`, as JSON: what the machine's entry
@@ -566,6 +625,27 @@ struct Cli {
     #[arg(long = "within", value_name = "BYTES", conflicts_with_all = ["follow", "answers"])]
     within: Option<u64>,
 
+    /// Take this start whole on stdin, as a box that takes sessions alone
+    /// starts its own worker under sshd's forced command: a run, a read
+    /// of the records or a cancel, which the session's request says. No
+    /// word of whoever opened the session is on this command line, which
+    /// is the box's own.
+    ///
+    /// Stdin opens with the sender's version of the stream, as
+    /// `{"version":<number>}`, then the request, then each file, each behind a
+    /// header that holds its name, its mode and its count of bytes, then
+    /// `{"begin":true}`. After that line stdin is where answers are
+    /// written. A sender of another version than this worker's is
+    /// refused by both numbers, before anything else is read.
+    ///
+    /// The files land in a directory of the session's own under
+    /// `/run/lusid`, which is this worker's user's alone and is removed
+    /// at the session's end. A run started so carries on always, and is
+    /// never told it is offline. Takes `--sets` and `--log`, where the
+    /// request gives no level, and no other argument.
+    #[arg(long = "session", conflicts_with_all = NOT_OF_A_SESSION)]
+    session: bool,
+
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
     log: String,
@@ -624,17 +704,175 @@ fn main() {
         }
         lusid_cmd::told_offline();
     }
+    // A session's opening is read here, on the one thread there is: the
+    // read waits on whoever opened the session, and on nothing of a run.
+    let opened = cli.session.then(open_session);
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .expect("the worker's runtime starts")
-        .block_on(start(cli, paths));
+        .block_on(start(cli, paths, opened));
+}
+
+/// What a session's opening came to: the directory its files landed in
+/// with what it asks, or the part of it that was refused with why, and
+/// the directory where one was made by then.
+type Opened = Result<(Landed, Request), (SessionPart, String, Option<Landed>)>;
+
+/// Open the session this worker was started for: write the worker's own
+/// version on stdout, then read the opening from stdin, as far as the
+/// line that begins and no further, with each file written into a
+/// directory made for the session.
+///
+/// Stdin is read through a descriptor of its own with no buffer, so
+/// nothing after the line that begins is taken from whoever reads the
+/// answers there.
+fn open_session() -> Opened {
+    let mut stdout = std::io::stdout().lock();
+    // A sender that does not take the line has gone, and its opening
+    // ends with it.
+    let _ = stdout
+        .write_all(&session_version_line())
+        .and_then(|()| stdout.flush());
+    drop(stdout);
+    let mut stdin = match std::io::stdin().as_fd().try_clone_to_owned() {
+        Ok(stdin) => File::from(stdin),
+        Err(error) => {
+            let message = format!("the session's stdin cannot be read: {error}");
+            return Err((SessionPart::Version, message, None));
+        }
+    };
+    read_version(&mut stdin).map_err(|error| (error.part(), error.to_string(), None))?;
+    let base = std::env::var_os(SESSIONS_VARIABLE)
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(SESSIONS_DIR));
+    let landed =
+        Landed::make(&base).map_err(|error| (SessionPart::Directory, error.to_string(), None))?;
+    match read_rest(&mut stdin, landed.dir()) {
+        Ok(request) => Ok((landed, request)),
+        Err(error) => Err((error.part(), error.to_string(), Some(landed))),
+    }
+}
+
+/// Do what the session `opened` asks, and return the code the worker
+/// exits with. `sets` and `log` are the command line's, which is the
+/// box's own: a test's door, and the log's level where the request gives
+/// none.
+///
+/// The session's directory is given back on every way out from here. A
+/// read needs nothing of it, and a run reads it to its end.
+async fn session(
+    opened: Opened,
+    sets: Option<PathBuf>,
+    log: &str,
+    paths: Result<Paths, PathsError>,
+) -> i32 {
+    let (landed, request) = match opened {
+        Ok(opened) => opened,
+        Err((part, message, landed)) => {
+            install_tracing(log);
+            if let Some(landed) = landed {
+                landed.clear_left();
+                landed.give_back();
+            }
+            let refused = refuse_session(part, message).await;
+            error!("{}", refused.message);
+            return refused.ending.exit_code();
+        }
+    };
+    match request {
+        Request::Read { read, log: asked } => {
+            install_tracing(asked.as_deref().unwrap_or(log));
+            landed.clear_left();
+            landed.give_back();
+            match read_records(read).await {
+                Ok(()) => 0,
+                Err(err) => {
+                    error!("{err}");
+                    read_exit_code(&err)
+                }
+            }
+        }
+        Request::Run(request) => {
+            install_tracing(request.log.as_deref().unwrap_or(log));
+            landed.clear_left();
+            let code = session_s_run(*request, landed.dir(), sets, paths).await;
+            landed.give_back();
+            code
+        }
+    }
+}
+
+/// Run the plan a session asks for over its files in `dir`, to the run's
+/// end, and return the code the worker exits with. The run carries on,
+/// as every run of a session does: whoever opened the session reads its
+/// name, and follows it by a session of its own.
+async fn session_s_run(
+    request: RunRequest,
+    dir: &Path,
+    sets: Option<PathBuf>,
+    paths: Result<Paths, PathsError>,
+) -> i32 {
+    if let Err(code) = carry_on() {
+        return code;
+    }
+    if let Err(err) = lusid_apply::askpass::name_helper() {
+        error!("{err}");
+        return 2;
+    }
+    let Ok(hold) = hold_of_a_test() else {
+        return 2;
+    };
+    // A request's plan is a relative place, so it lies in the project.
+    // Where the path cannot be built all the same, as with a working
+    // directory that cannot be read, the session is refused and no
+    // record is begun.
+    let options = match request.options(dir, sets, hold, paths) {
+        Ok(options) => options,
+        Err(err) => {
+            let refused = refuse_session(SessionPart::Request, err.to_string()).await;
+            error!("{}", refused.message);
+            return refused.ending.exit_code();
+        }
+    };
+    ended(options).await
+}
+
+/// Make this worker's run its own, as `--carry-on` asks: a session of the
+/// system's of its own, with no terminal, and no write to stdout or to
+/// the log that waits on a reader. The code to exit with where the worker
+/// cannot leave its terminal.
+fn carry_on() -> Result<(), i32> {
+    if let Err(err) = own_session() {
+        error!("{err}");
+        return Err(2);
+    }
+    // Whoever started the run may live and read nothing. The log goes
+    // on where the flag could not be set, and such a run may wait.
+    for (name, set) in [
+        ("stdout", never_wait_on(std::io::stdout())),
+        ("stderr", never_wait_on(std::io::stderr())),
+    ] {
+        if let Err(error) = set {
+            warn!(%error, stream = name, "a write to this stream may wait on whoever reads it: it could not be told not to");
+        }
+    }
+    Ok(())
 }
 
 /// Do what `cli` says, in the runtime. The process's environment is as
 /// every command it starts is to find it, and `paths` is what `main` read
 /// of this user's directories before it made it so.
-async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
+async fn start(cli: Cli, paths: Result<Paths, PathsError>, opened: Option<Opened>) {
+    // A session installs the log itself, once it has read the level its
+    // request asks for.
+    if let Some(opened) = opened {
+        let code = session(opened, cli.sets, &cli.log, paths).await;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return;
+    }
     install_tracing(&cli.log);
     debug!(cli = ?cli, "parsed cli");
 
@@ -642,21 +880,10 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>) {
     // still reach the run is as short as it can be. A worker that cannot
     // leave its terminal ends as a command line that does not read: with
     // no stream.
-    if cli.carry_on {
-        if let Err(err) = own_session() {
-            error!("{err}");
-            std::process::exit(2);
-        }
-        // Whoever started the run may live and read nothing. The log goes
-        // on where the flag could not be set, and such a run may wait.
-        for (name, set) in [
-            ("stdout", never_wait_on(std::io::stdout())),
-            ("stderr", never_wait_on(std::io::stderr())),
-        ] {
-            if let Err(error) = set {
-                warn!(%error, stream = name, "a write to this stream may wait on whoever reads it: it could not be told not to");
-            }
-        }
+    if cli.carry_on
+        && let Err(code) = carry_on()
+    {
+        std::process::exit(code);
     }
 
     // `--follow`, `--from` and `--within` say how one run's record is
@@ -838,22 +1065,8 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
             return 2;
         }
     };
-    // A test's hold, which nothing but the environment asks for. One that
-    // does not read ends the start as a command line that does not: with
-    // no stream.
-    let hold = match std::env::var(Hold::VARIABLE) {
-        Ok(value) => match Hold::parse(&value) {
-            Ok(hold) => Some(hold),
-            Err(err) => {
-                error!("{err}");
-                return 2;
-            }
-        },
-        Err(std::env::VarError::NotPresent) => None,
-        Err(err) => {
-            error!("{} cannot be read: {err}", Hold::VARIABLE);
-            return 2;
-        }
+    let Ok(hold) = hold_of_a_test() else {
+        return 2;
     };
     let options = ApplyOptions {
         carry_on: cli.carry_on,
@@ -897,6 +1110,32 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
         },
     };
 
+    ended(options).await
+}
+
+/// A test's hold, which nothing but the environment asks for. One that
+/// does not read is logged, and ends the start as a command line that
+/// does not: with no stream.
+fn hold_of_a_test() -> Result<Option<Hold>, ()> {
+    match std::env::var(Hold::VARIABLE) {
+        Ok(value) => match Hold::parse(&value) {
+            Ok(hold) => Ok(Some(hold)),
+            Err(err) => {
+                error!("{err}");
+                Err(())
+            }
+        },
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(err) => {
+            error!("{} cannot be read: {err}", Hold::VARIABLE);
+            Err(())
+        }
+    }
+}
+
+/// Run the plan as `options` say, to the run's end, and return the code
+/// the worker exits with: the one its final event's ending gives.
+async fn ended(options: ApplyOptions) -> i32 {
     match apply(options).await {
         Ok(()) => 0,
         Err(RunNotSucceeded { message, ending }) => {
@@ -952,4 +1191,29 @@ fn install_tracing(level: &str) {
         .with_ansi(true)
         .with_writer(std::io::stderr)
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory;
+
+    use super::*;
+
+    #[test]
+    fn a_worker_started_with_session_takes_its_sets_and_its_log_and_no_other_argument() {
+        let command = Cli::command();
+        let mut refused: Vec<&str> = command
+            .get_arguments()
+            .map(|argument| argument.get_id().as_str())
+            .filter(|id| !["session", "sets", "log", "help", "version"].contains(id))
+            .collect();
+        refused.sort_unstable();
+        let mut listed = NOT_OF_A_SESSION.to_vec();
+        listed.sort_unstable();
+
+        assert_eq!(
+            refused, listed,
+            "every argument but the two a session takes is refused beside --session"
+        );
+    }
 }

@@ -24,6 +24,7 @@ mod preview;
 mod read;
 mod record;
 mod removal;
+mod session;
 mod set;
 mod sources;
 mod staged;

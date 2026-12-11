@@ -227,7 +227,13 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 65 on a run on a machine that holds a list may end as failed with
 /// the kind `OffTheList`, for which the worker exits 5.
-pub const STREAM_VERSION: u32 = 65;
+///
+/// From 66 on a worker started with `--session` takes each start whole on
+/// its stdin, and a session it refuses in its opening ends as failed with
+/// the kind `Session`, for which the worker exits 2. The number rises with
+/// any change to a session too: a part of its opening, a key of its
+/// request, or what either means.
+pub const STREAM_VERSION: u32 = 66;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -816,10 +822,10 @@ impl RunEnding {
     /// `0` for a run that succeeded, `130` for one that was aborted,
     /// `4` for one that needs approval, and for a failed run the code of
     /// its error's kind: `1` where the plan or what it targets is wrong,
-    /// `2` where the environment is, a selection names nothing, or an
-    /// apply is in flight, `3` where the run's change set was not
-    /// applied in full, and `5` where the machine's list does not allow
-    /// the run.
+    /// `2` where the environment is, a selection names nothing, an
+    /// apply is in flight, or a session was refused in its opening, `3`
+    /// where the run's change set was not applied in full, and `5` where
+    /// the machine's list does not allow the run.
     ///
     /// This is the one table of a run's code: the worker reads its own
     /// exit code off the ending it made for the final event, here. An
@@ -843,7 +849,8 @@ impl RunEnding {
 
                 RunErrorKind::Selection { .. }
                 | RunErrorKind::Environment
-                | RunErrorKind::ApplyInFlight { .. } => 2,
+                | RunErrorKind::ApplyInFlight { .. }
+                | RunErrorKind::Session { .. } => 2,
 
                 RunErrorKind::ChangeSet | RunErrorKind::NotAsApproved { .. } => 3,
 
@@ -1016,6 +1023,41 @@ pub enum RunErrorKind {
         check: ListCheck,
         off: Vec<OffTheList>,
     },
+
+    /// The worker was started with `--session`, and refused the session
+    /// in its opening: `part` is the part it refused. Nothing of the
+    /// opening after that part was read, no run began and no record is
+    /// kept, and the
+    /// directory the session's files landed in is removed. The message
+    /// names what was refused: for a sender of another version, both
+    /// versions.
+    Session { part: SessionPart },
+}
+
+/// A part of a session's opening, in the order a session sends them, with
+/// the one thing the worker makes between two of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SessionPart {
+    /// The first line: the sender's version of the stream, which is not
+    /// the worker's, or a line that holds none.
+    Version,
+
+    /// The directory the session's files land in, which the worker makes
+    /// once the version is read: it is not the worker's own alone, or
+    /// cannot be made.
+    Directory,
+
+    /// The request, the first file: it is not first, does not read, holds
+    /// a key the worker does not know, or names what the files do not
+    /// hold.
+    Request,
+
+    /// A file after the request: its header does not read, its name is no
+    /// place under the run's directory, or it cannot be written.
+    Files,
+
+    /// The line that begins: the session ended before it.
+    Begin,
 }
 
 /// One item of a [`RunErrorKind::KeyConflict`]: its path, and the plan

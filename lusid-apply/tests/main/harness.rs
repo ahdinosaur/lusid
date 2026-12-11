@@ -2,7 +2,7 @@
 
 use std::{
     fmt, fs,
-    io::{PipeReader, PipeWriter, Read},
+    io::{PipeReader, PipeWriter, Read, Write},
     os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Output, Stdio},
@@ -776,6 +776,16 @@ impl Listed {
     /// Run the worker over `plan` on this machine, with its stdin closed.
     pub(crate) fn run(&self, plan: &str, args: &[&str]) -> Run {
         self.run_with(plan, args, &[], &[])
+    }
+
+    /// Open a session on this machine, as [`session`] does: the worker
+    /// behind the overlay, started with `--session`, sent `opening`.
+    pub(crate) fn session(&self, opening: &[u8]) -> Session {
+        let dir = self.scratch.dir.path();
+        let mut command = self.over_etc();
+        command.arg(built_worker());
+        as_a_session(&mut command, dir);
+        Session::sent(Worker::start(command.into_std()), opening)
     }
 
     /// Panics, by name, unless this machine lets the test mount an
@@ -2009,4 +2019,217 @@ impl Run {
             stderr,
         }
     }
+}
+
+/// A session's opening, as a sender writes it on the stdin of a worker
+/// started with `--session`: the version, the request, each file behind
+/// its header, and the line that begins.
+pub(crate) struct Opening(Vec<u8>);
+
+impl Opening {
+    /// An opening that says its sender speaks `version` of the stream.
+    pub(crate) fn of_version(version: u32) -> Self {
+        Self(format!("{{\"version\":{version}}}\n").into_bytes())
+    }
+
+    /// An opening of this worker's own version, with `request` as its
+    /// first file.
+    pub(crate) fn asking(request: &Value) -> Self {
+        Self::of_version(STREAM_VERSION).file(
+            "request.json",
+            "0600",
+            request.to_string().as_bytes(),
+        )
+    }
+
+    /// The opening with the file `name` after it, of the mode `mode`.
+    pub(crate) fn file(mut self, name: &str, mode: &str, content: &[u8]) -> Self {
+        let header = json!({ "put": name, "mode": mode, "bytes": content.len() });
+        self.0.extend(format!("{header}\n").into_bytes());
+        self.0.extend(content);
+        self
+    }
+
+    /// The opening with the plan file `plan.lusid` of the project after
+    /// it, which holds `plan`.
+    pub(crate) fn plan(self, plan: &str) -> Self {
+        self.file("project/plan.lusid", "0644", plan.as_bytes())
+    }
+
+    /// The whole opening: the line that begins is its last.
+    pub(crate) fn begins(mut self) -> Vec<u8> {
+        self.0.extend(b"{\"begin\":true}\n");
+        self.0
+    }
+
+    /// The opening as far as it goes, with no line that begins.
+    pub(crate) fn cut(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+/// A request for a run of the plan file `plan.lusid`, with the facts and
+/// the set every worker here is handed: `request` is what the run is, and
+/// `more` each key beside those.
+pub(crate) fn asks_for(request: &str, more: Value) -> Value {
+    let system: Value = serde_json::from_str(&declared()).expect("the declared facts are JSON");
+    let mut asked = json!({
+        "request": request,
+        "plan": "plan.lusid",
+        "system": system,
+        "set": SET,
+    });
+    for (key, value) in more.as_object().expect("the keys are an object") {
+        asked[key] = value.clone();
+    }
+    asked
+}
+
+/// The directory a session in `dir` is handed for its files, in place of
+/// `/run/lusid`: inside `dir`.
+pub(crate) fn sessions_dir(dir: &Path) -> PathBuf {
+    dir.join("run-lusid")
+}
+
+/// The directory of each session in `dir` that is there now, by its path.
+pub(crate) fn sessions_in(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(sessions_dir(dir).join("sessions")) else {
+        return Vec::new();
+    };
+    entries
+        .map(|entry| entry.expect("read a session's entry").path())
+        .collect()
+}
+
+/// Give `command`, which names the worker, what a box's forced command
+/// gives it: `--session`, with the sets and the sessions' directory of a
+/// worker in `dir`, each a test's door. The sessions' directory is made
+/// as the worker's own alone where it is missing, as a box's image makes
+/// it.
+fn as_a_session(command: &mut Command, dir: &Path) {
+    use std::os::unix::fs::DirBuilderExt;
+
+    let sessions = sessions_dir(dir);
+    if !sessions.exists() {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&sessions)
+            .expect("make the sessions' directory");
+    }
+    command.arg("--session").arg("--sets").arg(sets_dir(dir));
+    in_scratch(command, dir, Stdio::piped());
+    command.env(lusid_apply::SESSIONS_VARIABLE, sessions);
+}
+
+/// A worker started in `dir` as a box starts its own, with `--session`
+/// and nothing of a sender's on its command line, with `env` added to its
+/// environment, and not waited on. The test holds its stdin, which is the
+/// session's.
+pub(crate) fn start_session(dir: &Path, env: &[(&str, String)]) -> Worker {
+    let mut command = Command::new(built_worker());
+    as_a_session(&mut command, dir);
+    let mut command = command.into_std();
+    command.envs(env.iter().map(|(name, value)| (name, value)));
+    Worker::start(command)
+}
+
+/// Write `bytes` on the stdin of `worker`, which stays open. A worker
+/// that has ended takes none, which is no failure of the test: a session
+/// that is refused reads nothing after what it refused.
+pub(crate) fn send(worker: &mut Worker, bytes: &[u8]) {
+    let stdin = worker.stdin.as_mut().expect("the stdin is a pipe");
+    match stdin.write_all(bytes).and_then(|()| stdin.flush()) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(error) => panic!("write on the session's stdin: {error}"),
+    }
+}
+
+/// How a session ended and what its worker wrote.
+pub(crate) struct Session {
+    pub(crate) code: Option<i32>,
+    /// Stdout after its first line, which is the worker's version: what
+    /// the start writes with no session.
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+}
+
+impl fmt::Display for Session {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "lusid-apply --session exited with {:?}\n--- stdout after its version ---\n{}\n--- stderr ---\n{}",
+            self.code, self.stdout, self.stderr
+        )
+    }
+}
+
+impl Session {
+    /// Send `opening` to `worker`, close the session's stdin and wait for
+    /// the worker's end.
+    pub(crate) fn sent(mut worker: Worker, opening: &[u8]) -> Self {
+        send(&mut worker, opening);
+        Self::ended(worker)
+    }
+
+    /// Close the stdin of `worker` and wait for its end. Panics unless
+    /// its stdout opens with the worker's own version of the stream, as
+    /// the first line of a stream says it.
+    pub(crate) fn ended(worker: Worker) -> Self {
+        let (code, stdout, stderr) = wait_for(worker);
+        let (first, rest) = stdout.split_once('\n').unwrap_or((&stdout, ""));
+        let first: Value = serde_json::from_str(first).unwrap_or_else(|_| {
+            panic!("a session's stdout opens with one JSON line:\n{stdout}\n{stderr}")
+        });
+        assert_eq!(
+            (&first["seq"], &first["event"]),
+            (
+                &json!(0),
+                &json!({ "StreamVersion": { "version": STREAM_VERSION } })
+            ),
+            "a session's stdout opens with the worker's version:\n{stdout}\n{stderr}"
+        );
+        Self {
+            code,
+            stdout: rest.to_owned(),
+            stderr,
+        }
+    }
+
+    /// The stream the session's stdout holds after its first line, as a
+    /// [`Run`]: a run's as far as the line that names it, or the whole of
+    /// a refused session's.
+    pub(crate) fn stream(&self) -> Run {
+        Run::of(self.code, self.stdout.clone(), self.stderr.clone())
+    }
+
+    /// The error of a session that was refused in its opening: the
+    /// worker exited 2, and its stdout holds the stream of a run that
+    /// never began, the version and a final event of the kind `Session`.
+    pub(crate) fn refused(&self) -> Value {
+        assert_eq!(self.code, Some(2), "{self}");
+        let stream = self.stream();
+        assert_eq!(
+            stream.events.len(),
+            2,
+            "a version and a final event: {self}"
+        );
+        let error = stream.events[1]["RunEnded"]["Failed"]["error"].clone();
+        assert_eq!(error["kind"], "Session", "{self}");
+        error
+    }
+}
+
+/// Open a session in `dir`: start the worker as a box starts its own,
+/// send it `opening`, close its stdin and wait for its end.
+pub(crate) fn session(dir: &Path, opening: &[u8]) -> Session {
+    Session::sent(start_session(dir, &[]), opening)
+}
+
+/// The one run `dir` keeps a record of, once its worker has ended with
+/// `code`: its whole stream, as its record holds it.
+pub(crate) fn recorded(dir: &Path, code: Option<i32>) -> Run {
+    let kept = records(dir);
+    assert_eq!(kept.len(), 1, "one record: {kept:?}");
+    Run::of(code, kept[0].1.clone(), String::new())
 }

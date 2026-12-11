@@ -413,7 +413,7 @@ The worker owns its run. Whoever started it only watches: a watcher may go, or l
 - **No write waits.** With `--carry-on` the worker sets `O_NONBLOCK` on its stdout and on its stderr as it starts, where each is a pipe or a socket (`never_wait_on` in `src/session.rs`). A write the reader does not take now fails, and is not waited on. A terminal and a file are left as they are.
 - **Its log.** The worker's stderr is its starter's. A line that stderr does not take is dropped, with no word of it, and no log line fails the run or holds it: where nobody reads the log, or whoever reads it falls behind by more than a pipe holds, what the worker logs meanwhile is lost. A line longer than `PIPE_BUF`, 4096 bytes, may be cut on a pipe, and a line of any length on a socket.
 - **An ask.** A run that asks is answered by a front end that is attached as one that answers: see [Who answers an ask](#who-answers-an-ask). A watcher that went is nobody there, so a run that asks about a change after it went, with no other front end attached, ends as one that needs approval. One that asks for the password waits first, for a person to attach.
-- **What starts it.** `lusid`, by every way in but the one into a root, with `--carry-on` ([`lusid`](../lusid/README.md#a-run-outlives-lusid)). A worker inside a root is started without it: that run is `lusid`'s, and ends with it. By its local way the worker is a child of `lusid`, started in `lusid`'s own process group, so it can make its session. By the dev and the remote way it is started over SSH, and goes on when that session closes, or goes quiet: it writes nothing of a run in flight into the session but its log, which it does not wait on. At an ask it waits for its starter, which answers on the worker's own stdin, and that stdin stays open until the server gives a quiet connection up, or the close of the `lusid` that gave it up gets through. The run gives the ask up sooner where ten minutes have passed since it asked: [Who answers an ask](#who-answers-an-ask) ([`cli.md`](../docs/reference/cli.md#a-run-goes-on-without-lusid), "A connection that goes quiet").
+- **What starts it.** A worker started with `--session` carries on always, with no word for it ([A session](#a-session)). Else `lusid`, by every way in but the one into a root, with `--carry-on` ([`lusid`](../lusid/README.md#a-run-outlives-lusid)). A worker inside a root is started without it: that run is `lusid`'s, and ends with it. By its local way the worker is a child of `lusid`, started in `lusid`'s own process group, so it can make its session. By the dev and the remote way it is started over SSH, and goes on when that session closes, or goes quiet: it writes nothing of a run in flight into the session but its log, which it does not wait on. At an ask it waits for its starter, which answers on the worker's own stdin, and that stdin stays open until the server gives a quiet connection up, or the close of the `lusid` that gave it up gets through. The run gives the ask up sooner where ten minutes have passed since it asked: [Who answers an ask](#who-answers-an-ask) ([`cli.md`](../docs/reference/cli.md#a-run-goes-on-without-lusid), "A connection that goes quiet").
 - **What was staged for it.** A run that outlives whoever staged its files gives them back itself: see [What was staged for a run](#what-was-staged-for-a-run).
 - **In flight.** A run holds a lock on its record, `flock`'s, from the record's first moment to the end of its process (`src/record.rs`). A record whose lock is held is a run in flight. One with no final event and no lock is a run that did not end: its worker was killed, its machine went down while it ran, or it could not write its record to the end. Nothing is written to mark a run in flight, so a killed run leaves no such mark to clear.
 - **How a run ended, with no exit to read.** A reader that did not start the worker reads the record alone: the final event, and where there is none, whether the record is held. The worker's exit code says nothing the final event does not, since it is read off the ending that event holds (`RunNotSucceeded` in `src/lib.rs`). One run parts from that: a run that succeeded whose final event could not be written, to its record or to stdout, or could not be synced to the disk in its record, exits 2, by the error of that write or sync. Its record may then say it succeeded, where the line was written and its sync failed. A listing has both, as `ended` and `in_flight`.
@@ -434,8 +434,9 @@ The worker owns its run. Whoever started it only watches: a watcher may go, or l
 The dev and the remote way of `lusid` stage what they put on the machine for one run in a directory of that run's own: its copy of the project, its secrets and its change set. The run may outlive the `lusid` that staged them, so the worker gives the directory back itself (`src/staged.rs`).
 
 - **A run that is staged no project.** The dev VM of an entry with no `remote` mounts the project, read-only, at the path it has on the operator's machine, and `lusid` stages no copy of it. The worker of a run there is told the mount as `--root`, and the run's directory as for any staged run: it holds the secrets and the change set. The worker removes that directory at the run's end, and nothing under `--root`, which lies outside it. So a `linked` item's link, which leads to its source under `--root`, holds once the run has ended. The test `a_worker_told_a_root_outside_its_run_s_directory_removes_that_directory_at_the_run_s_end_and_leaves_every_file_under_the_root` holds it.
-- **Telling the two apart.** A run was staged a copy of the project exactly where its `--root` lies in the directory `--stage-of` and `--staged` name. The worker reads that, with each path as the disk has it (`Staged::project_at`), and no flag says it.
-- **A `linked` item in a staged copy is refused.** Its link would lead into the copy, which the worker removes at the run's end. A run over such a copy, an apply, a preview or a parse, ends as failed once the plan is read and before any probe: the error's kind is `HostPath`, placed where the plan writes the item's `source`, and its message names the item's `path` and `state: "sourced"`. It is the first `linked` item in the order of the items, whatever the run's selection covers. A run told of nothing staged, and one whose `--root` is a mount, make the link. The tests in `tests/main/staged.rs` whose names hold `linked` hold the refusal and the run told of nothing staged, and the test named above holds the mount.
+- **Whatever modes it holds.** The removal, at the run's end and of a directory nobody holds, opens a directory its owner cannot write or search to its owner first, where the system refuses the removal for it (`remove_whole` in `src/staged.rs`). So a worker that is not root removes a copy that holds a read-only directory.
+- **Telling the two apart.** A run was staged a copy of the project exactly where its `--root` lies in the directory `--stage-of` and `--staged` name. The worker reads that, with each path as the disk has it (`Staged::project_at`), and no flag says it. A run started by a [session](#a-session) is told neither name: its project is the copy its session sent, always.
+- **A `linked` item in a staged copy is refused.** Its link would lead into the copy, which the worker removes at the run's end. A run over such a copy, an apply, a preview or a parse, ends as failed once the plan is read and before any probe: the error's kind is `HostPath`, placed where the plan writes the item's `source`, and its message names the item's `path` and `state: "sourced"`. It is the first `linked` item in the order of the items, whatever the run's selection covers. A run told of nothing staged with no session, and one whose `--root` is a mount, make the link. The tests in `tests/main/staged.rs` whose names hold `linked` hold the refusal and the run told of nothing staged, and the test named above holds the mount.
 
 - **Being told.** `--staged <name>` gives the one name of the directory, and `--stage-of <user>` whose part of the stage it is in: the user that staged the run. Neither is ever a path. Each of the two flags that name a directory is refused without `--stage-of`, and `--stage-of` without one of the two, as a command line that does not read: exit 2 and no stream, and nothing made or removed. The worker takes the directory before it begins its record or reads anything of the plan.
 - **Which directory.** One of the stage beside the worker's own file: `stage/<user>/runs/<name>` in the directory the worker's file is in, as the system says where that file is (`staged_for`).
@@ -670,6 +671,80 @@ A machine that holds a [list](../docs/reference/list.md) at `/etc/lusid/list.tom
   - The message of a refusal says which the run was held to (`HeldBy`). The stream's error does not: it is as it was.
   - Neither is read under `--offline`, kinds that do not read among them.
 
+## A session
+
+A box that takes sessions alone starts its own worker, from its image, under sshd's forced command: `lusid-apply --session`. No word of a sender's reaches that command line, and nothing is staged by the sender. The start reads which start it is from its stdin, the session's **opening**. `src/opening.rs` reads an opening, and `src/landed.rs` holds the directory its files land in.
+
+A session here is one start of the forced command, with its stdin, stdout and stderr: one session channel of sshd's. It is not the session of the system's that a run that carries on makes itself (`src/session.rs`). A run, a read of the records and a cancel are each a session of their own, as each is a start of its own with no session.
+
+**The opening** is four parts, in this order:
+
+```
+{"version":66}
+{"put":"request.json","mode":"0600","bytes":412}
+<412 bytes>
+{"put":"project/plans/web.lusid","mode":"0644","bytes":1093}
+<1093 bytes>
+{"put":"change-set.json","mode":"0600","bytes":20481}
+<20481 bytes>
+{"begin":true}
+```
+
+- **The version** is the sender's `STREAM_VERSION`, on one line. One that is not the worker's own is refused, and the refusal holds both numbers. Nothing after the line is read. An exact match asks for no promise that a session stays the same between versions, so the number rises with any change to a session: a part of the opening, a key of the request, or what either means ([`apply-stdio`](../apply-stdio/README.md#version)).
+- **The request** is the first file, `request.json`: one JSON object that stands where the command line stood. It is read from its file once that has landed. The table below has its keys.
+- **The files** are what a way that stages puts in a run's directory, under the names that directory gives them: `project/<place>` for each file of the project the plan reads, the lock among them, `secrets/<stem>.age` for each secret, re-encrypted for the box's host key, and `change-set.json`. A read sends none, and one that does is refused.
+- **The line that begins**, `{"begin":true}`, ends the opening. After it, stdin is where answers are written.
+
+The version is first, so nothing is read from a sender of another. The request is ahead of the files, so a request the worker refuses takes no file. The line that begins is last, so a session that is cut short begins nothing.
+
+**A file's header** holds its name, its mode and its count of bytes, and nothing else: a header with another key is refused.
+
+- `put` is the file's place under the run's directory: relative, with no `..`, no `.` and no empty part, and under `project/` or `secrets/` unless it is `change-set.json`. Any other name is refused by name, and no file after it is written. A name that is taken is refused too, so no file is written twice.
+- A name that ends in `/` is a directory, with a mode and no `bytes`, so a directory of the project with no file in it arrives. A directory's header may come after the files in it: the worker makes the directories a file's name passes through, and the header sets the mode. A header that takes the owner's write or search bit away has to come after them: a worker that is not root cannot write a file into such a directory, and refuses the session there by the system's error.
+- `mode` is the nine permission bits in octal, as `"0755"`, so a `sourced` script keeps its execute bit. A mode with a setuid, a setgid or a sticky bit is refused. A header holds no owner: each file is the worker's user's.
+
+**The request** says what it is under `request`, and holds the keys of that kind alone. A key the worker does not know for that kind is refused by the key's name.
+
+| `request` | Its keys |
+| --- | --- |
+| `"apply"` | The run's keys, `approval`, one of `"asked"`, `"yes"` and `"change-set"`, and `answers`. `select` beside `"asked"` and `"yes"`, and `change_set_name` beside `"change-set"`, whose change set is the file `change-set.json`. |
+| `"preview"` | The run's keys, `select` and `answers`. |
+| `"write-lock"` | The run's keys but `lock`, and `answers`. |
+| `"parse"` | The run's keys. |
+| `"list"` | `log`. |
+| `"show"` | `run`, `from`, `within`, `follow`, `answers` and `log`, each as the flag of its name. `answers` takes `follow` and no `from`, and `within` takes neither, as on the command line. |
+| `"cancel"` | `run` and `log`. |
+
+The run's keys: `plan`, the plan file's place in the project; `system`, the declared facts, as `--system` takes them; `set`, the set's name; `params`, an object; `listed` and `kinds`, an array, what the machine's entry says of its list; `lock` and `secrets`, the place in the project of the lock and of the secrets directory; and `log`. `plan`, `system` and `set` are required, and so is an apply's `approval`.
+
+- **A request has no key for a place on the box**: none for the root, for where the sets lie, or for the key that decrypts the secrets, which is the box's `/etc/ssh/ssh_host_ed25519_key` (`HOST_KEY`). `plan`, `lock` and `secrets` are each a relative place, held to the rule on a file's name.
+- **A request has no key for `--offline`**, so a session that says its run is offline is refused, and the worker reads the box's list wherever it is there ([A listed machine](#a-listed-machine)). No sender widens the list: a sender that leaves `listed` and `kinds` out is held to the box's list alone.
+- **A run started so always carries on**, with no word for it ([A run outlives its watcher](#a-run-outlives-its-watcher)). Its project is a copy that goes at the run's end, so a `linked` item is refused ([What was staged for a run](#what-was-staged-for-a-run)).
+
+**What a session writes.** Stdout opens with one line, the worker's own `StreamVersion`, written as the worker starts and before it has read anything, in a read too:
+
+```json
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":66}}}
+```
+
+After that line, stdout and stderr are what the start writes with no session, each byte of it: a run's stream, which opens with its own version line and goes as far as the line that names the run, the listing, or a record's lines, and the log. So a sender reads one line, holds it to its own version, and reads the rest as it reads a start today. The exit code is the start's own.
+
+**A session refused in its opening** ends as a failed run of the kind `Session`, which holds the part that was refused: `Version`, `Directory`, `Request`, `Files` or `Begin`. Its stdout holds the stream of a run that never began, the version and the final event, and the worker exits 2. Nothing of the opening after the refused part is read, no record is begun, and the session's directory is removed. A session whose files do not hold the plan file its request names begins its run, which ends as the run of a plan that cannot be read does.
+
+**Who answers.** The starter writes its answers on the session that started the run, after the line that begins, where `answers` is true in its request. Stdout of that session ends at the line that names the run, so the starter reads each ask by a second session, whose request is a `show` with `follow`. A front end that came later opens a session whose request is a `show` with `follow` and `answers`: each line after its opening is passed onto the run's road. A cancel is a session of its own, or the cancel's line on either of those ([Canceling a run](#canceling-a-run)). The road stays a FIFO of the worker's user's alone: a sender reaches it only through the box's worker.
+
+The opening is read through a descriptor of stdin with no buffer, a line a byte at a time and a file by its count, so nothing after the line that begins is taken from whoever reads the answers.
+
+**What bounds a session's cost** is where its bytes land and what the worker holds, and nothing refuses a session for its size.
+
+- **The files land in memory**: in a directory of the session's own under `/run/lusid` (`SESSIONS_DIR`), `sessions/<name>` there, whoever the worker is. The machine's own file system in memory bounds it, and so bounds every session's files together. A write it refuses ends the opening by the system's own error. Nothing of a session reaches the box's disk.
+- **`/run/lusid` is the worker's user's alone.** Root makes it where it is missing. A worker that is not root finds it made by the box's image, as its own and with the mode 0700, and refuses the session by name, as `Directory`, where it is another user's, is open to others, is a link or is missing.
+- **The worker holds one line at a time**, of 4096 bytes at most, the bound an answer's line has (`LINE_MAX`), and copies a file's bytes through to its file. That one constant bounds a line, never what a session carries. The request is the one file the worker then holds whole, to read it: it is read from its file once that has landed, so the file system in memory bounds it as it bounds every file.
+- **An opening holds nothing another run waits on**: no record, no lock and no set. The run begins at the line that begins.
+- **The directory goes at the session's end**, however that came: once the request of a read is read, at the end of a run, and where the opening is refused or cut. One whose worker was killed is held by nobody, which a lock says, as it does of a run's directory in the stage, and the next worker that makes a session's directory removes it (`Landed::clear_left`): every session's but one refused for its version or for `/run/lusid` itself. The removal holds whatever modes a session gave its directories: one its owner cannot write or search is opened to its owner first (`remove_whole` in `src/staged.rs`).
+
+A test hands the worker another directory than `/run/lusid` by its environment, `LUSID_SESSIONS_DIR`, and its sets by `--sets` on the command line, which is the box's own. No word of a sender's reaches a forced command's line, and sshd hands on a variable of a sender's only where its configuration names it (`sshd_config(5)`, `AcceptEnv`): an image names none that the worker reads. Not built here: the sender, sshd's own configuration, and a run under a real sshd.
+
 ## CLI
 
 ```
@@ -691,6 +766,7 @@ lusid-apply [--log info] --show-run <run> [--from <seq>] --within <bytes>
 lusid-apply [--log info] --show-run <run> --follow --answers
 lusid-apply [--log info] --cancel-run <run>
 lusid-apply [--log info] --stage-of <user> --hold-staged <name>
+lusid-apply [--log info] [--sets <dir>] --session
 lusid-apply --keep-set <name> --of-plan <plan file's name>
 lusid-apply --secrets-of <name>
 ```

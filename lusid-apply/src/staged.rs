@@ -32,7 +32,7 @@ use std::{
     ffi::OsStr,
     fs::{self, DirBuilder, File, TryLockError},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -372,7 +372,7 @@ impl Holder {
                 return;
             }
         }
-        match fs::remove_dir_all(&self.dir) {
+        match remove_whole(&self.dir) {
             Ok(()) => debug!(%dir, "removed what a start staged for a run that never began"),
             Err(error) => warn!(%error, %dir, "what a start staged cannot be removed"),
         }
@@ -445,6 +445,33 @@ impl Staged {
         match fs::canonicalize(root) {
             Ok(root) if root.starts_with(&self.dir) => Project::StagedForOneRun,
             _ => Project::Stays,
+        }
+    }
+
+    /// Make the directory `name` in `runs`, for the user this is run as
+    /// alone, and hold it: a directory a worker makes for itself, which no
+    /// start staged, as the one a session's files land in. Made and held
+    /// under the lock of `runs`, as a start's is ([`Holder::make`]), so
+    /// no worker that begins finds it made and not yet held.
+    pub(crate) fn make_in(runs: &Path, name: &str) -> io::Result<Self> {
+        let stage = lock_stage(runs)?;
+        let dir = runs.join(name);
+        DirBuilder::new().mode(0o700).create(&dir)?;
+        let held = hold(&dir, File::open(&dir)?, &stage)?;
+        Ok(Staged { dir, held })
+    }
+
+    /// The directory this run holds.
+    pub(crate) fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Remove each directory beside this one that nobody holds: what a
+    /// killed worker left where this one was made. As
+    /// [`clear_left`](Self::clear_left), it logs what goes wrong.
+    pub(crate) fn clear_left_beside(&self) {
+        if let Some(runs) = self.dir.parent() {
+            self.clear_left_in(runs);
         }
     }
 
@@ -521,7 +548,7 @@ impl Staged {
     /// ending is already written, so it logs what goes wrong: the next run
     /// to begin on the machine then removes it.
     pub fn give_back(self) {
-        if let Err(error) = fs::remove_dir_all(&self.dir) {
+        if let Err(error) = remove_whole(&self.dir) {
             warn!(%error, dir = %self.dir.display(), "what was staged for this run cannot be removed");
         }
         drop(self.held);
@@ -545,8 +572,40 @@ fn clear_if_unheld(dir: &Path, _stage: &StageLock) -> io::Result<bool> {
     if !leads_to(dir, &held)? {
         return Ok(false);
     }
-    fs::remove_dir_all(dir)?;
+    remove_whole(dir)?;
     Ok(true)
+}
+
+/// Remove the run's directory `dir`, with all that is in it, whatever
+/// modes its directories have. A file is removed through the directory
+/// that holds it, so a directory its owner cannot write or search keeps
+/// its files from a worker that is not root: a project may hold one, and
+/// a session's header may give one any of the nine bits. Where the
+/// removal is refused for that, each directory under `dir` is opened to
+/// its owner first, and the removal is tried once more.
+fn remove_whole(dir: &Path) -> io::Result<()> {
+    match fs::remove_dir_all(dir) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+        removed => return removed,
+    }
+    open_to_owner(dir)?;
+    fs::remove_dir_all(dir)
+}
+
+/// Give the owner of `dir`, and of each directory under it, every bit of
+/// its own. A link is not walked into, and a file is left as it is.
+fn open_to_owner(dir: &Path) -> io::Result<()> {
+    let mode = fs::symlink_metadata(dir)?.mode() & 0o7777;
+    if mode & 0o700 != 0o700 {
+        fs::set_permissions(dir, fs::Permissions::from_mode(mode | 0o700))?;
+    }
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            open_to_owner(&entry.path())?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
