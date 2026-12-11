@@ -10,6 +10,7 @@ use lusid_resource::{
     apt::{AptChange, AptParams, AptResource, AptState},
     apt_repo::{AptRepoChange, AptRepoParams, AptRepoResource, AptRepoState},
     aur::{AurChange, AurParams, AurResource, AurState},
+    brew::{BrewChange, BrewParams, BrewResource, BrewState},
     command::{CommandChange, CommandParams, CommandResource, CommandState},
     directory::{DirectoryChange, DirectoryParams, DirectoryResource, DirectoryState},
     file::{FileChange, FileParams, FileResource, FileState},
@@ -56,9 +57,13 @@ display_render!(FileResource);
 display_render!(FileState);
 display_render!(FileChange);
 
+display_render!(BrewParams);
 display_render!(FlatpakParams);
+display_render!(BrewResource);
 display_render!(FlatpakResource);
+display_render!(BrewState);
 display_render!(FlatpakState);
+display_render!(BrewChange);
 display_render!(FlatpakChange);
 
 display_render!(FlatpakRemoteParams);

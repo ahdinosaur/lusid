@@ -28,6 +28,7 @@ use crate::operations::{
     apt::{Apt, AptOperation},
     apt_repo::{AptRepo, AptRepoOperation},
     aur::{Aur, AurOperation},
+    brew::{Brew, BrewOperation},
     command::{Command, CommandOperation},
     directory::{Directory, DirectoryOperation},
     file::{File, FileOperation},
@@ -89,6 +90,7 @@ pub enum Operation {
     Aur(AurOperation),
     Pacman(PacmanOperation),
     Podman(PodmanOperation),
+    Brew(BrewOperation),
     Flatpak(FlatpakOperation),
     File(FileOperation),
     Directory(DirectoryOperation),
@@ -109,6 +111,7 @@ impl Operation {
             Operation::Aur(operation) => Aur::offline(operation),
             Operation::Pacman(operation) => Pacman::offline(operation),
             Operation::Podman(operation) => Podman::offline(operation),
+            Operation::Brew(operation) => Brew::offline(operation),
             Operation::Flatpak(operation) => Flatpak::offline(operation),
             Operation::File(operation) => File::offline(operation),
             Operation::Directory(operation) => Directory::offline(operation),
@@ -133,7 +136,7 @@ impl Operation {
             | Operation::Pacman(_)
             | Operation::User(_)
             | Operation::Group(_) => true,
-            Operation::Git(_) => false,
+            Operation::Brew(_) | Operation::Git(_) => false,
             Operation::Command(operation) => operation.sudo,
             Operation::Podman(operation) => operation.under_sudo(),
             Operation::Flatpak(operation) => operation.under_sudo(),
@@ -155,6 +158,7 @@ impl Operation {
             aur,
             pacman,
             podman,
+            brew,
             flatpak,
             file,
             directory,
@@ -171,6 +175,7 @@ impl Operation {
             .chain(Aur::merge(aur).into_iter().map(Operation::Aur))
             .chain(Pacman::merge(pacman).into_iter().map(Operation::Pacman))
             .chain(Podman::merge(podman).into_iter().map(Operation::Podman))
+            .chain(Brew::merge(brew).into_iter().map(Operation::Brew))
             .chain(Flatpak::merge(flatpak).into_iter().map(Operation::Flatpak))
             .chain(File::merge(file).into_iter().map(Operation::File))
             .chain(
@@ -204,6 +209,9 @@ pub enum OperationApplyError {
 
     #[error("podman operation failed: {0}")]
     Podman(<Podman as OperationType>::ApplyError),
+
+    #[error("brew operation failed: {0}")]
+    Brew(<Brew as OperationType>::ApplyError),
 
     #[error("flatpak operation failed: {0}")]
     Flatpak(<Flatpak as OperationType>::ApplyError),
@@ -239,6 +247,7 @@ pub enum OperationApplyOutput {
     Aur(#[pin] <Aur as OperationType>::ApplyOutput),
     Pacman(#[pin] <Pacman as OperationType>::ApplyOutput),
     Podman(#[pin] <Podman as OperationType>::ApplyOutput),
+    Brew(#[pin] <Brew as OperationType>::ApplyOutput),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyOutput),
     File(#[pin] <File as OperationType>::ApplyOutput),
     Directory(#[pin] <Directory as OperationType>::ApplyOutput),
@@ -260,6 +269,7 @@ impl Future for OperationApplyOutput {
             Aur(fut) => fut.poll(cx).map_err(OperationApplyError::Aur),
             Pacman(fut) => fut.poll(cx).map_err(OperationApplyError::Pacman),
             Podman(fut) => fut.poll(cx).map_err(OperationApplyError::Podman),
+            Brew(fut) => fut.poll(cx).map_err(OperationApplyError::Brew),
             Flatpak(fut) => fut.poll(cx).map_err(OperationApplyError::Flatpak),
             File(fut) => fut.poll(cx).map_err(OperationApplyError::File),
             Directory(fut) => fut.poll(cx).map_err(OperationApplyError::Directory),
@@ -281,6 +291,7 @@ pub enum OperationApplyStdout {
     Aur(#[pin] <Aur as OperationType>::ApplyStdout),
     Pacman(#[pin] <Pacman as OperationType>::ApplyStdout),
     Podman(#[pin] <Podman as OperationType>::ApplyStdout),
+    Brew(#[pin] <Brew as OperationType>::ApplyStdout),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStdout),
     File(#[pin] <File as OperationType>::ApplyStdout),
     Directory(#[pin] <Directory as OperationType>::ApplyStdout),
@@ -304,6 +315,7 @@ impl AsyncRead for OperationApplyStdout {
             Aur(stream) => stream.poll_read(cx, buf),
             Pacman(stream) => stream.poll_read(cx, buf),
             Podman(stream) => stream.poll_read(cx, buf),
+            Brew(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
             Directory(stream) => stream.poll_read(cx, buf),
@@ -325,6 +337,7 @@ pub enum OperationApplyStderr {
     Aur(#[pin] <Aur as OperationType>::ApplyStderr),
     Pacman(#[pin] <Pacman as OperationType>::ApplyStderr),
     Podman(#[pin] <Podman as OperationType>::ApplyStderr),
+    Brew(#[pin] <Brew as OperationType>::ApplyStderr),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStderr),
     File(#[pin] <File as OperationType>::ApplyStderr),
     Directory(#[pin] <Directory as OperationType>::ApplyStderr),
@@ -348,6 +361,7 @@ impl AsyncRead for OperationApplyStderr {
             Aur(stream) => stream.poll_read(cx, buf),
             Pacman(stream) => stream.poll_read(cx, buf),
             Podman(stream) => stream.poll_read(cx, buf),
+            Brew(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
             Directory(stream) => stream.poll_read(cx, buf),
@@ -424,6 +438,16 @@ impl Operation {
                     OperationApplyOutput::Podman(output),
                     OperationApplyStdout::Podman(stdout),
                     OperationApplyStderr::Podman(stderr),
+                ))
+            }
+            Operation::Brew(op) => {
+                let (output, stdout, stderr) = Brew::apply(ctx, op)
+                    .await
+                    .map_err(OperationApplyError::Brew)?;
+                Ok((
+                    OperationApplyOutput::Brew(output),
+                    OperationApplyStdout::Brew(stdout),
+                    OperationApplyStderr::Brew(stderr),
                 ))
             }
             Operation::Flatpak(op) => {
@@ -519,6 +543,7 @@ impl Display for Operation {
             Aur(op) => Display::fmt(op, f),
             Pacman(op) => Display::fmt(op, f),
             Podman(op) => Display::fmt(op, f),
+            Brew(op) => Display::fmt(op, f),
             Flatpak(op) => Display::fmt(op, f),
             File(op) => Display::fmt(op, f),
             Directory(op) => Display::fmt(op, f),
@@ -539,6 +564,7 @@ pub struct OperationsByType {
     aur: Vec<AurOperation>,
     pacman: Vec<PacmanOperation>,
     podman: Vec<PodmanOperation>,
+    brew: Vec<BrewOperation>,
     flatpak: Vec<FlatpakOperation>,
     file: Vec<FileOperation>,
     directory: Vec<DirectoryOperation>,
@@ -556,6 +582,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
     let mut aur: Vec<AurOperation> = Vec::new();
     let mut pacman: Vec<PacmanOperation> = Vec::new();
     let mut podman: Vec<PodmanOperation> = Vec::new();
+    let mut brew: Vec<BrewOperation> = Vec::new();
     let mut flatpak: Vec<FlatpakOperation> = Vec::new();
     let mut file: Vec<FileOperation> = Vec::new();
     let mut directory: Vec<DirectoryOperation> = Vec::new();
@@ -571,6 +598,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
             Operation::Aur(op) => aur.push(op),
             Operation::Pacman(op) => pacman.push(op),
             Operation::Podman(op) => podman.push(op),
+            Operation::Brew(op) => brew.push(op),
             Operation::Flatpak(op) => flatpak.push(op),
             Operation::File(op) => file.push(op),
             Operation::Directory(op) => directory.push(op),
@@ -587,6 +615,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         aur,
         pacman,
         podman,
+        brew,
         flatpak,
         file,
         directory,

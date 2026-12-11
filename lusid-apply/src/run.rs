@@ -256,7 +256,7 @@ use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
 use crate::pinned::Unpinned;
 use crate::set::{Entry, Others};
-use crate::side::{NeedsRoot, Sided};
+use crate::side::{NeedsRoot, NeverAsRoot, Sided};
 use crate::sources::Source;
 
 /// Whether a run makes the changes it finds, and what approves them.
@@ -2330,6 +2330,39 @@ impl Run {
         };
         let atoms = self.epochs.iter().flatten().filter(of_the_machine);
         self.needs_root(atoms.map(|(atom, _)| *atom))
+    }
+
+    /// What the run covers that a worker that is root never probes or
+    /// changes, read from the plan alone: each such atom
+    /// ([`Resource::never_as_root`]), under each item that declares it, in
+    /// the epochs' order. An atom a selection or a side leaves out is not
+    /// asked. Read before the run begins, which takes its first epoch's
+    /// atoms.
+    ///
+    /// Note(cc): a removal is not asked. A root worker's run whose set
+    /// holds a `brew` thing the plan dropped probes its undo, and fails
+    /// there by Homebrew's own word. Trigger: a set of a machine whose
+    /// runs are root's and that holds a `brew` entry.
+    pub(crate) fn covers_what_never_runs_as_root(&self) -> Vec<NeverAsRoot> {
+        let plan_of = self.plan_of_each_item();
+        let atoms = self.epochs.iter().flatten();
+        let mut refused = Vec::new();
+        for (index, _) in atoms.filter(|(_, resource)| resource.never_as_root()) {
+            let atom = self.atom_at(*index);
+            for path in &atom.paths {
+                let plan_id = *plan_of
+                    .get(path)
+                    .expect("each path of an atom is that of a plan item in the tree");
+                refused.push(NeverAsRoot {
+                    item: ItemPlace {
+                        path: path.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    key: atom.key.clone(),
+                });
+            }
+        }
+        refused
     }
 
     /// Each of `atoms` under each item that declares it, as a thing that
@@ -10835,6 +10868,95 @@ mod tests {
             opened.iter().any(|line| line.contains("podman@user:web")),
             "the container is probed: {opened:?}"
         );
+    }
+
+    /// A run of a plan of two items in one epoch: `conf`, a file at
+    /// `/a`, and `tools`, a Homebrew formula and a cask. It covers the
+    /// items `names` name, or the whole plan with none, of `side` where
+    /// it is told one.
+    fn started_with_brew(names: &[&str], side: Option<Side>) -> Run {
+        use lusid_resource::brew::{BrewKind, BrewResource};
+
+        let brew = |package: &str, kind| {
+            let package = package.to_owned();
+            Resource::Brew(BrewResource::Present { package, kind })
+        };
+        let (formula, cask) = (
+            brew("wget", BrewKind::Formula),
+            brew("docker", BrewKind::Cask),
+        );
+        let PlanTree::Branch { meta, .. } = item("tools", vec![], &[]) else {
+            unreachable!("an item is a branch");
+        };
+        let leaf = |node: &Resource| PlanTree::Leaf {
+            meta: PlanMeta::default(),
+            node: node.clone(),
+        };
+        let tools = PlanTree::Branch {
+            meta,
+            children: vec![leaf(&formula), leaf(&cask)],
+        };
+        let tree = atoms(plain_branch(vec![item("conf", vec![], &["/a"]), tools]));
+        let epochs = vec![vec![(2, file("/a")), (4, formula), (5, cask)]];
+        let requires = requires(&[]);
+        let cover = (!names.is_empty()).then(|| {
+            let names: Vec<SelectionName> = names
+                .iter()
+                .map(|name| name.parse().expect("a name"))
+                .collect();
+            select(&tree, &requires, &names).expect("each name names an atom")
+        });
+        let sided = side.map(|side| Sided::of(side, &epochs));
+        let planned = Planned {
+            tree,
+            epochs,
+            requires,
+            forget: BTreeSet::new(),
+        };
+        let (run, _) = Run::start::<Failure>(
+            planned,
+            cover,
+            sided,
+            asks(),
+            Vec::new(),
+            Redactor::empty(),
+            Machine::Live,
+        );
+        run
+    }
+
+    /// Homebrew refuses root, so a worker that is root is refused each
+    /// `brew` atom its run covers, by its item and its key. A worker
+    /// that is not root is refused nothing, and neither is a root
+    /// worker's run that leaves the `brew` item out, by its selection or
+    /// as a run of the machine's side. The driver asks as the run
+    /// starts, before it asks for a probe (`run` in `lib.rs`).
+    #[test]
+    fn a_worker_that_is_root_is_refused_each_brew_atom_its_run_covers_by_its_item_and_its_key() {
+        let run = started_with_brew(&[], None);
+        let refused = crate::never_as_root(true, &run);
+        let error = crate::ApplyError::NeverAsRoot { refused };
+        assert_eq!(
+            error.to_string(),
+            "this run's worker is root, and the plan holds what never runs as root: tools in \
+             test.lusid (brew:formula/wget); tools in test.lusid (brew:cask/docker). Nothing \
+             was probed. Homebrew refuses root, so a `brew` item is applied by a run as the \
+             user who owns Homebrew: start lusid as that user, or name the rest of the plan \
+             with `--select`"
+        );
+
+        let refused = |worker_is_root, names: &[&str], side| {
+            let run = started_with_brew(names, side);
+            let refused = crate::never_as_root(worker_is_root, &run);
+            let keys = refused.iter().map(|refused| refused.key.to_string());
+            keys.collect::<Vec<String>>()
+        };
+        let both = ["brew:formula/wget", "brew:cask/docker"];
+        assert_eq!(refused(false, &[], None), [] as [&str; 0]);
+        assert_eq!(refused(true, &["conf"], None), [] as [&str; 0]);
+        assert_eq!(refused(true, &[], Some(Side::Machine)), [] as [&str; 0]);
+        assert_eq!(refused(true, &["tools"], None), both);
+        assert_eq!(refused(true, &[], Some(Side::User)), both);
     }
 
     fn restarts_nginx() -> Operation {

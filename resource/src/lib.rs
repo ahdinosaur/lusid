@@ -36,6 +36,7 @@ use crate::resources::apt_repo::{
     AptRepo, AptRepoChange, AptRepoParams, AptRepoResource, AptRepoState,
 };
 use crate::resources::aur::{Aur, AurChange, AurParams, AurResource, AurState};
+use crate::resources::brew::{Brew, BrewChange, BrewParams, BrewResource, BrewState};
 use crate::resources::command::{
     Command, CommandChange, CommandParams, CommandResource, CommandState,
 };
@@ -253,6 +254,7 @@ pub enum ResourceParams {
     Aur(AurParams),
     File(FileParams),
     Directory(DirectoryParams),
+    Brew(BrewParams),
     Flatpak(FlatpakParams),
     FlatpakRemote(FlatpakRemoteParams),
     Pacman(PacmanParams),
@@ -274,6 +276,7 @@ impl Display for ResourceParams {
             Aur(params) => params.fmt(f),
             File(params) => params.fmt(f),
             Directory(params) => params.fmt(f),
+            Brew(params) => params.fmt(f),
             Flatpak(params) => params.fmt(f),
             FlatpakRemote(params) => params.fmt(f),
             Pacman(params) => params.fmt(f),
@@ -306,6 +309,7 @@ pub enum Resource {
     Aur(AurResource),
     File(FileResource),
     Directory(DirectoryResource),
+    Brew(BrewResource),
     Flatpak(FlatpakResource),
     FlatpakRemote(FlatpakRemoteResource),
     Pacman(PacmanResource),
@@ -326,6 +330,7 @@ impl Display for Resource {
             Aur(aur) => aur.fmt(f),
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
+            Brew(brew) => brew.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
@@ -360,6 +365,7 @@ pub enum ResourceState {
     Aur(AurState),
     File(FileState),
     Directory(DirectoryState),
+    Brew(BrewState),
     Flatpak(FlatpakState),
     FlatpakRemote(FlatpakRemoteState),
     Pacman(PacmanState),
@@ -380,6 +386,7 @@ impl Display for ResourceState {
             Aur(aur) => aur.fmt(f),
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
+            Brew(brew) => brew.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
@@ -411,6 +418,9 @@ pub enum ResourceStateError {
 
     #[error("directory state error: {0}")]
     Directory(#[from] <Directory as ResourceType>::StateError),
+
+    #[error("brew state error: {0}")]
+    Brew(#[from] <Brew as ResourceType>::StateError),
 
     #[error("flatpak state error: {0}")]
     Flatpak(#[from] <Flatpak as ResourceType>::StateError),
@@ -451,6 +461,7 @@ impl ResourceStateError {
             ResourceStateError::Aur(error) => Aur::cannot_probe_yet(error),
             ResourceStateError::File(error) => File::cannot_probe_yet(error),
             ResourceStateError::Directory(error) => Directory::cannot_probe_yet(error),
+            ResourceStateError::Brew(error) => Brew::cannot_probe_yet(error),
             ResourceStateError::Flatpak(error) => Flatpak::cannot_probe_yet(error),
             ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
             ResourceStateError::Pacman(error) => Pacman::cannot_probe_yet(error),
@@ -471,6 +482,7 @@ pub enum ResourceChange {
     Aur(AurChange),
     File(FileChange),
     Directory(DirectoryChange),
+    Brew(BrewChange),
     Flatpak(FlatpakChange),
     FlatpakRemote(FlatpakRemoteChange),
     Pacman(PacmanChange),
@@ -491,6 +503,7 @@ impl Display for ResourceChange {
             Aur(aur) => aur.fmt(f),
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
+            Brew(brew) => brew.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
@@ -513,6 +526,7 @@ impl ResourceChangeTrait for ResourceChange {
             Aur(c) => c.kind(),
             File(c) => c.kind(),
             Directory(c) => c.kind(),
+            Brew(c) => c.kind(),
             Flatpak(c) => c.kind(),
             FlatpakRemote(c) => c.kind(),
             Pacman(c) => c.kind(),
@@ -555,6 +569,7 @@ impl ResourceParams {
                 .map(|tree| tree.map(|r| mark_file_secret_source(r, root, secrets_dir)))
                 .collect(),
             ResourceParams::Directory(params) => typed::<Directory>(params, Resource::Directory),
+            ResourceParams::Brew(params) => typed::<Brew>(params, Resource::Brew),
             ResourceParams::Flatpak(params) => typed::<Flatpak>(params, Resource::Flatpak),
             ResourceParams::FlatpakRemote(params) => {
                 typed::<FlatpakRemote>(params, Resource::FlatpakRemote)
@@ -668,6 +683,9 @@ impl Resource {
                 )
                 .await
             }
+            Resource::Brew(resource) => {
+                typed::<Brew>(ctx, resource, ResourceState::Brew, ResourceStateError::Brew).await
+            }
             Resource::Flatpak(resource) => {
                 typed::<Flatpak>(
                     ctx,
@@ -769,6 +787,9 @@ impl Resource {
             (Resource::Directory(resource), ResourceState::Directory(state)) => {
                 typed::<Directory>(resource, state, ResourceChange::Directory)
             }
+            (Resource::Brew(resource), ResourceState::Brew(state)) => {
+                typed::<Brew>(resource, state, ResourceChange::Brew)
+            }
             (Resource::Flatpak(resource), ResourceState::Flatpak(state)) => {
                 typed::<Flatpak>(resource, state, ResourceChange::Flatpak)
             }
@@ -809,6 +830,7 @@ impl Resource {
             Resource::Aur(resource) => Aur::offline(resource),
             Resource::File(resource) => File::offline(resource),
             Resource::Directory(resource) => Directory::offline(resource),
+            Resource::Brew(resource) => Brew::offline(resource),
             Resource::Flatpak(resource) => Flatpak::offline(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
             Resource::Pacman(resource) => Pacman::offline(resource),
@@ -831,6 +853,7 @@ impl Resource {
             Resource::Aur(resource) => Aur::fetch(resource),
             Resource::File(resource) => File::fetch(resource),
             Resource::Directory(resource) => Directory::fetch(resource),
+            Resource::Brew(resource) => Brew::fetch(resource),
             Resource::Flatpak(resource) => Flatpak::fetch(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::fetch(resource),
             Resource::Pacman(resource) => Pacman::fetch(resource),
@@ -860,6 +883,7 @@ impl Resource {
             (Resource::Directory(resource), ResourceState::Directory(state)) => {
                 Directory::first(resource, state)
             }
+            (Resource::Brew(resource), ResourceState::Brew(state)) => Brew::first(resource, state),
             (Resource::Flatpak(resource), ResourceState::Flatpak(state)) => {
                 Flatpak::first(resource, state)
             }
@@ -897,6 +921,7 @@ impl Resource {
             Aur::ID => Aur::undo(made).map(Resource::Aur),
             File::ID => File::undo(made).map(Resource::File),
             Directory::ID => Directory::undo(made).map(Resource::Directory),
+            Brew::ID => Brew::undo(made).map(Resource::Brew),
             Flatpak::ID => Flatpak::undo(made).map(Resource::Flatpak),
             FlatpakRemote::ID => FlatpakRemote::undo(made).map(Resource::FlatpakRemote),
             Pacman::ID => Pacman::undo(made).map(Resource::Pacman),
@@ -926,6 +951,7 @@ impl Resource {
             (R::Aur(resource), S::Aur(state)) => Aur::wrote(resource, state),
             (R::File(resource), S::File(state)) => File::wrote(resource, state),
             (R::Directory(resource), S::Directory(state)) => Directory::wrote(resource, state),
+            (R::Brew(resource), S::Brew(state)) => Brew::wrote(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::wrote(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
                 FlatpakRemote::wrote(resource, state)
@@ -1056,6 +1082,7 @@ impl Resource {
             (R::Aur(resource), S::Aur(state)) => Aur::left(resource, state),
             (R::File(resource), S::File(state)) => File::left(resource, state),
             (R::Directory(resource), S::Directory(state)) => Directory::left(resource, state),
+            (R::Brew(resource), S::Brew(state)) => Brew::left(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::left(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
                 FlatpakRemote::left(resource, state)
@@ -1137,7 +1164,8 @@ impl Resource {
     /// worker's user and changed under `sudo`, always. An AUR package is
     /// one of them: its helper calls `sudo` itself. A unit and a flatpak
     /// are, but the user's own. An item with `sudo: true` is probed and
-    /// changed under `sudo`.
+    /// changed under `sudo`. A Homebrew package is neither, though it is
+    /// a package: `brew` runs as the worker's user.
     pub fn under_sudo(&self) -> UnderSudo {
         let both = |sudo: bool| UnderSudo {
             probe: sudo,
@@ -1154,7 +1182,8 @@ impl Resource {
             | Resource::Pacman(_)
             | Resource::User(_)
             | Resource::Group(_) => change(true),
-            Resource::Git(_) => change(false),
+            // Never: Homebrew refuses root ([`Resource::never_as_root`]).
+            Resource::Brew(_) | Resource::Git(_) => change(false),
             Resource::Systemd(resource) => change(!resource.user),
             Resource::Flatpak(
                 FlatpakResource::Present { user, .. } | FlatpakResource::Absent { user, .. },
@@ -1171,6 +1200,15 @@ impl Resource {
         }
     }
 
+    /// Whether this atom is one a worker that is root never probes or
+    /// changes: its tool refuses root, so a run as root would fail at its
+    /// probe, and the run refuses it by name before any
+    /// (`lusid-apply`'s `ApplyError::NeverAsRoot`). Read from the atom
+    /// alone. A `brew` atom is the one such: Homebrew refuses root.
+    pub fn never_as_root(&self) -> bool {
+        matches!(self, Resource::Brew(_))
+    }
+
     /// This atom's key: what it is on the machine. `path` is the written
     /// path of the item that declared it, which keys an atom of a type
     /// that nothing on the machine names.
@@ -1181,6 +1219,7 @@ impl Resource {
             Resource::Aur(resource) => Aur::key(resource, path),
             Resource::File(resource) => File::key(resource, path),
             Resource::Directory(resource) => Directory::key(resource, path),
+            Resource::Brew(resource) => Brew::key(resource, path),
             Resource::Flatpak(resource) => Flatpak::key(resource, path),
             Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
             Resource::Pacman(resource) => Pacman::key(resource, path),
@@ -1475,6 +1514,7 @@ pub fn is_key_type(found: &str) -> bool {
         Aur::ID,
         File::ID,
         Directory::ID,
+        Brew::ID,
         Flatpak::ID,
         FlatpakRemote::ID,
         Pacman::ID,
@@ -1525,6 +1565,7 @@ impl ResourceChange {
             Change::Aur(_) => Aur::undo_reach(),
             Change::File(_) => File::undo_reach(),
             Change::Directory(_) => Directory::undo_reach(),
+            Change::Brew(_) => Brew::undo_reach(),
             Change::Flatpak(_) => Flatpak::undo_reach(),
             Change::FlatpakRemote(_) => FlatpakRemote::undo_reach(),
             Change::Pacman(_) => Pacman::undo_reach(),
@@ -1546,10 +1587,9 @@ impl ResourceChange {
         use ResourceChange::*;
         match self {
             File(change) => File(change.less_what_it_replaces()),
-            Apt(_) | AptRepo(_) | Aur(_) | Directory(_) | Flatpak(_) | FlatpakRemote(_)
-            | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => {
-                self.clone()
-            }
+            Apt(_) | AptRepo(_) | Aur(_) | Brew(_) | Directory(_) | Flatpak(_)
+            | FlatpakRemote(_) | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_)
+            | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -1562,6 +1602,7 @@ impl ResourceChange {
             ResourceChange::Aur(change) => Aur::operations(change),
             ResourceChange::File(change) => File::operations(change),
             ResourceChange::Directory(change) => Directory::operations(change),
+            ResourceChange::Brew(change) => Brew::operations(change),
             ResourceChange::Flatpak(change) => Flatpak::operations(change),
             ResourceChange::FlatpakRemote(change) => FlatpakRemote::operations(change),
             ResourceChange::Pacman(change) => Pacman::operations(change),
@@ -2029,6 +2070,7 @@ mod tests {
         };
         for (key, first) in [
             (AtomKey::new("systemd", "nginx.service"), unit),
+            (AtomKey::new("brew", "cask/firefox"), made),
             (AtomKey::new("flatpak", "org.gnome.Maps"), made),
             (AtomKey::new("flatpak-remote", "flathub"), made),
             (AtomKey::new("podman", "web"), made),
@@ -2125,6 +2167,8 @@ mod dispatch_tests {
             json!({ "Podman": { "Absent": { "name": "redis" } } }),
             json!({ "Command": { "status": "Install", "is_installed": "false", "install": "true", "uninstall": null } }),
             json!({ "Git": { "repo": "https://example.com/app.git", "path": "/srv/app", "version": null, "update": false, "force": false } }),
+            json!({ "Brew": { "Present": { "package": "wget", "kind": "Formula" } } }),
+            json!({ "Brew": { "Absent": { "package": "docker", "kind": "Cask" } } }),
             json!({ "Systemd": { "name": "syncthing.service", "enabled": true, "active": true, "user": true } }),
             json!({ "Flatpak": { "Absent": { "name": "org.gimp.GIMP", "user": true, "delete_data": false } } }),
             json!({ "FlatpakRemote": { "Absent": { "name": "flathub", "user": true } } }),

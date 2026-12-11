@@ -41,8 +41,8 @@ pub enum NotPinned {
     /// with no fingerprint to hold it to.
     KeyWithNoFingerprints,
 
-    /// A package of a type no lock holds yet: a pacman or an AUR
-    /// package.
+    /// A package of a type no lock holds yet: a pacman, an AUR or a
+    /// Homebrew package.
     PackageOfNoLock,
 }
 

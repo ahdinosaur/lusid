@@ -39,7 +39,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - Give it its line in `each_type_says_the_systems_it_is_for` in [`src/catalog.rs`](./src/catalog.rs), and its row in the table of the [resources reference](../docs/reference/resources.md#systems).
 4. Give its atoms a key in `ResourceType::key`, with a test beside it that holds the key of each kind of atom the type makes:
    - The name is what names the thing on the machine, and nothing the item only asks of it.
-   - A name that can be two things on one machine takes a `Scope`.
+   - A name that can be two things on one machine takes a `Scope`, where the two are the machine's and the user's. Where they are two kinds of thing, as a Homebrew formula and a cask, the kind opens the name: `brew:cask/docker`.
    - Each atom beyond the thing itself takes an aspect.
    - A location comes from a `target-path` field, which is spelled one way.
 5. Derive `PartialEq` and `Eq` on its atom, with a test beside the key's that holds when two atoms of one key agree. Two atoms of one key that are not equal are a key conflict, so an atom holds only what its item asks and how the thing is reached.
@@ -82,7 +82,8 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 13. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.
 14. Add a variant to each of: `ResourceParams`, `Resource`, `ResourceState`, `ResourceStateError`, `ResourceChange`.
 15. Thread it through the match arms in `src/lib.rs`, `Resource::key`, `Resource::offline`, `Resource::fetch`, `Resource::first`, `Resource::undo` and `ResourceStateError::cannot_probe_yet` among them. A type that reads a `host-path` holds it as the `SourceName` its `StructFields` gives, in its params, its atom, its change and its operation, and joins the name to the project's directory only where it reads the source (`SourceName::location`, with `Context::root` in a probe or an operation): a path on the worker's machine in any of those would make the change another change in the next start. It checks the source in `ResourceParams::validate_host_paths` and lists it in `ResourceParams::host_sources`, as a file or as a directory: a run in a dev VM or over SSH is staged the sources listed there, and finds no other.
-16. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
+16. Say where its atom starts `sudo`, in `Resource::under_sudo`, and its operations in `Operation::under_sudo`. That is the atom's side too. A type whose tool refuses root, as `brew` does, answers neither there and says so in `Resource::never_as_root`: a worker that is root then refuses the atom by name before any probe.
+17. Register the module in [`lusid-plan`](../plan) so plans can reference `@resource/<id>`.
 
 ## Notes
 

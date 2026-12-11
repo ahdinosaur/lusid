@@ -241,7 +241,11 @@ pub use unapproved::{Difference, Unapproved};
 /// From 67 on a run told a side says which atoms it leaves to the other,
 /// `RunLeaves`, a leaf that is left out says the side it is left to, and
 /// a change set of such a run holds its `side`.
-pub const STREAM_VERSION: u32 = 67;
+///
+/// From 68 on an atom, a state, a change and an operation may each be a
+/// `Brew`: a Homebrew formula or cask, of a machine whose entry declares
+/// macOS.
+pub const STREAM_VERSION: u32 = 68;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

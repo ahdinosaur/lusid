@@ -639,6 +639,7 @@ An apply leaves a file on its machine that says which managed set this is, the s
   - On a machine that is not booted nothing runs under `sudo`, and the worker there is root. One that is not root is refused by name (`SetError::NotRoot`), before any probe.
 - **A side of a description.** A run told `--side` applies one side of its description and leaves the other (`Sided` in `src/side.rs`). An atom is the machine's where it is probed or changed under `sudo` (`side_of`, read from `Resource::under_sudo`), and the user's where it is neither. A run told none applies both, and keeps the machine's set.
   - The core drops each atom of the other side from its epoch as it starts (`Run::start`), so no probe and no operation is asked for one, and says which it left before its first probe: `RunLeaves`, after `RunCovers`, which the fold reads as `LeafState::LeftOut` with the side the atom is left to. A preview's change set holds the side, and `approved_by` refuses a change set of another side as of another plan (`OtherPlan::OtherSide`).
+  - A `brew` atom is the user's side, and no run by a worker that is root covers one: Homebrew refuses root. Such a run is refused by name before any probe and before its set is read (`never_as_root` in `src/lib.rs`, `ApplyError::NeverAsRoot`), of the kind `Plan`, and the worker exits 1.
   - No atom waits on one the run leaves. Where an atom of one side requires one of the other, the other side's run goes first, and a probe that needs what is not there yet fails.
   - The machine's side keeps the machine's set, as a run told nothing does. Where `sudo` grants it nothing, the refusal names each thing of that side the run covers (`ApplyError::MachinesSideNotGranted`), of the kind `Environment`, and the worker exits 2.
   - A removal follows the set that recorded the thing, whatever the run's side: the machine's side records in the machine's set and a user's in the user's own, so neither removes what the other made.
@@ -706,7 +707,7 @@ A session here is one start of the forced command, with its stdin, stdout and st
 **The opening** is four parts, in this order:
 
 ```
-{"version":67}
+{"version":68}
 {"put":"request.json","mode":"0600","bytes":412}
 <412 bytes>
 {"put":"project/plans/web.lusid","mode":"0644","bytes":1093}
@@ -750,7 +751,7 @@ The run's keys: `plan`, the plan file's place in the project; `system`, the decl
 **What a session writes.** Stdout opens with one line, the worker's own `StreamVersion`, written as the worker starts and before it has read anything, in a read too:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":67}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":68}}}
 ```
 
 After that line, stdout and stderr are what the start writes with no session, each byte of it: a run's stream, which opens with its own version line and goes as far as the line that names the run, the listing, or a record's lines, and the log. So a sender reads one line, holds it to its own version, and reads the rest as it reads a start today. The exit code is the start's own.

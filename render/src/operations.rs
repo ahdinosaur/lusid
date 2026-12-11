@@ -7,7 +7,7 @@ use crate::display_render;
 use lusid_operation::{
     Operation,
     operations::{
-        apt::AptOperation, apt_repo::AptRepoOperation, aur::AurOperation,
+        apt::AptOperation, apt_repo::AptRepoOperation, aur::AurOperation, brew::BrewOperation,
         command::CommandOperation, directory::DirectoryOperation, file::FileOperation,
         flatpak::FlatpakOperation, git::GitOperation, group::GroupOperation,
         pacman::PacmanOperation, podman::PodmanOperation, systemd::SystemdOperation,
@@ -21,6 +21,7 @@ display_render!(AurOperation);
 display_render!(CommandOperation);
 display_render!(DirectoryOperation);
 display_render!(FileOperation);
+display_render!(BrewOperation);
 display_render!(FlatpakOperation);
 display_render!(GitOperation);
 display_render!(GroupOperation);

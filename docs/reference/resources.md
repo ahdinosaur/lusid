@@ -23,6 +23,7 @@ A preview and an apply end with the same error, before any probe.
 | `apt` | linux |
 | `apt-repo` | linux |
 | `aur` | linux |
+| `brew` | macos |
 | `command` | linux, macos |
 | `directory` | linux, macos |
 | `file` | linux, macos |
@@ -71,7 +72,7 @@ command:web/migrate
 - The head starts with the resource type, as a plan names it after `@resource/`.
 - `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container. With no `@user`, the thing is the machine's own.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
-- The name is everything after the first `:`, as the plan gives it.
+- The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`.
 
 A key with an aspect is a key of its own: a preview answers for it apart, and a machine's [list](./list.md) names it apart. A list that takes a file's content and its mode holds `file:<path>` and `file.mode:<path>`, each with the change it takes.
 
@@ -82,6 +83,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `apt` | `apt:<package>`, one for each package. On a [locked machine](#on-a-locked-machine) there is one key more, `apt.lock:packages`, which no item declares. |
 | `apt-repo` | `apt-repo:<name>`. |
 | `aur` | `aur:<package>`, one for each package. |
+| `brew` | `brew:formula/<package>` for a formula and `brew:cask/<package>` for a cask, one for each package. A formula and a cask of one name are two things on one machine, so the kind is in the name. |
 | `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
 | `directory` | `directory:<path>`, then `directory.keep-only:<path>`, `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`, one for each of those fields the item sets. |
 | `file` | `file:<path>`, then `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`, one for each of those fields the item sets. |
@@ -107,7 +109,7 @@ Two items whose atoms have one key manage one thing, and [must agree on it](#two
 A key goes by the plan's text and its type, so it does not tell that two keys are one thing in these cases:
 
 - Two types that manage one thing: a `file` and a `directory` at one location, a `pacman` and an `aur` item for one package, an `apt-repo` and a `file` at its sources file.
-- A name the machine reads two ways: a unit's alias, as `sshd.service` for `ssh.service` on Debian 13, and a package with its architecture, as `curl:amd64` for `curl`.
+- A name the machine reads two ways: a unit's alias, as `sshd.service` for `ssh.service` on Debian 13, a package with its architecture, as `curl:amd64` for `curl`, and a Homebrew package by another of its names, as `python` for `python@3.13`.
 - A run as root, where the user's own containers are root's.
 - Two locations that reach one file through a symlink.
 
@@ -132,7 +134,7 @@ What the atoms of each type compare:
 
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
-| `apt`, `aur`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
+| `apt`, `aur`, `brew`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `directory` | `directory:<path>`: `state`, and `source` where it has one. `directory.keep-only:<path>`: the list. `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`: the value. Each of them: `sudo`. |
@@ -176,6 +178,7 @@ What each type's probe does where what it rests on is not there:
 | `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
+| `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
@@ -198,7 +201,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `flatpak`, `flatpak-remote`, `pacman`, `podman` | A plan error. |
+| `aur`, `brew`, `flatpak`, `flatpak-remote`, `pacman`, `podman` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -219,7 +222,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
-| `aur`, `pacman` | Not pinned: a lock holds no package of either yet. |
+| `aur`, `brew`, `pacman` | Not pinned: a lock holds no package of any of them yet. |
 | `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
 
 - **An atom that wants its thing gone fetches nothing**, whatever its type. So an item with `state: "absent"` is never refused.
@@ -242,7 +245,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
-| `apt`, `aur`, `pacman` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
+| `apt`, `aur`, `brew`, `pacman` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `directory` | Nothing is at the path, for `state: "present"`, `state: "sourced"` and `state: "linked"`. | The directory is `state: "linked"` and the path holds something that is not the wanted link: see below. Its `keep_only`, `mode`, `user` and `group`, each an atom of its own, differ. |
@@ -280,6 +283,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `apt` | The package is removed, with the packages its install added that nothing left needs. Their configuration files stay: it is a remove and no purge. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
 | `pacman` | The package is removed, with the packages its install added that nothing left needs. A configuration file that was changed is kept beside its place, as `<file>.pacsave`: the removal never runs with `--nosave`. The run is refused where the removal would take a package the description still wants installed, or one another set of the machine holds. |
 | `aur` | As a `pacman` package, by pacman's own remove. The set holds the package alone, so what its helper installed with it stays. |
+| `brew` | The formula or the cask is uninstalled, and nothing with it. The formulae its install pulled in stay, since the set does not hold them: `brew autoremove` takes those nothing needs. What a cask's application wrote for the user stays: the uninstall is never a `--zap`. Where an installed formula or cask depends on the package, `brew` refuses and the removal fails. A cask whose uninstall needs root fails where `sudo` asks, as its install does. A package pinned with `brew pin` stays, and its entry is dropped all the same: see [`@resource/brew`](#resourcebrew). |
 | `apt-repo` | The sources file and the key file are deleted, where the sources file is still what lusid last wrote. Where it is not, both files are left. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
@@ -343,7 +347,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -518,6 +522,48 @@ Install Arch User Repository packages (requires an AUR helper on the target), or
 With `state: "absent"` each package is removed where it is installed, by pacman's own remove under `sudo` and with no helper, as a [`pacman`](#resourcepacman) item with the word does.
 
 lusid runs `paru` as the run's user, never as root: `makepkg` refuses to build as root. `paru` starts `sudo` itself to install what it built, so the user needs a `sudo` that grants what `paru` asks of it, `pacman` among it. Where that `sudo` asks for a password, the run asks you once, as it starts, and `paru`'s `sudo` is given the password the run holds: lusid starts `paru` with `--sudoflags -A` and its own askpass helper named, and with `--sudoloop=true`, so `paru`'s `sudo` before the build and through it runs the command the run authenticates with, and a `sudo` that grants nothing ends the install before the build. Where `sudo` asks nothing, nobody is asked. See [A step that needs root](./cli.md#a-step-that-needs-root).
+
+---
+
+## `@resource/brew`
+
+Install Homebrew formulae or casks on a Mac, or uninstall them. Homebrew itself is the person's to install: lusid does not install it, and a machine without `brew` fails the item's probe.
+
+```yaml
+- module: "@resource/brew"
+  id: "tools"
+  params:
+    packages: ["wget", "jq"]
+# or casks
+- module: "@resource/brew"
+  id: "apps"
+  params:
+    packages: ["firefox", "iterm2"]
+    cask: true
+# or, to have a package gone
+- module: "@resource/brew"
+  id: "no-docker-desktop"
+  params:
+    package: "docker"
+    cask: true
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `package` | string | one-of | A single formula or cask, by the name `brew info` gives it. |
+| `packages` | list of string | one-of | Multiple packages, all formulae or all casks. |
+| `cask` | boolean | no | `true` where the names are casks. `false`, which it is where the field is left out, where they are formulae. |
+| `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` uninstalls each. |
+
+- **A formula and a cask of one name are two things.** `docker` is a formula, the command line client, and a cask, the desktop application. An item says which it means with `cask`, and the two have two [keys](#keys).
+- **A package is installed or it is not.** No version is read or held: an installed package that Homebrew calls outdated is as wanted. So an install takes the version Homebrew serves that day, and a [locked machine](#what-an-atom-fetches) refuses the item.
+- **A package is found by any name Homebrew gives it**: a formula's name, its full name with its tap, an alias or an old name, and a cask's token or an old token. So `python` finds `python@3.13` where that is what the alias names. Name one package one way throughout a description: two items that name it by two names have two keys, so they are no [key conflict](#two-items-one-key) where one wants it gone, and an item renamed from one name to the other has lusid uninstall the package it made and install it again. Name a package of a tap the machine does not hold by its full name, as `hashicorp/tap/terraform`: `brew install` then adds the tap. A tap is no resource of its own.
+- **`brew` never runs as root, and never under `sudo`**: Homebrew refuses root. The item is of the user's [side](./lusid-toml.md#side). A run whose worker is root is refused each `brew` item it covers, by name, before any probe.
+- **Same-epoch atoms merge** into one `brew install --formula -- ...` and one `brew install --cask -- ...`, and those that uninstall into one `brew uninstall` of each kind, which run first, the casks' before the formulae's.
+- **Every `brew` asks nothing.** lusid starts each with `HOMEBREW_NO_ASK`, `HOMEBREW_NO_AUTO_UPDATE`, `HOMEBREW_NO_ANALYTICS`, `HOMEBREW_NO_ENV_HINTS`, `HOMEBREW_NO_INSTALL_CLEANUP` and `HOMEBREW_NO_AUTOREMOVE` set, so it asks for no yes, does not update Homebrew first, sends no analytics, and uninstalls the packages named and cleans up no other. An install may still change a package nobody named: Homebrew upgrades an installed formula that depends on what it installs where that one is outdated, and reinstalls one whose linkage broke. Homebrew's formulae are then as fresh as the machine's last `brew update`.
+- **A cask whose installer needs root asks `sudo` itself, and lusid hands it no password.** Some casks run a `.pkg` installer, which Homebrew starts under `sudo`. The run has no terminal, and lusid takes `SUDO_ASKPASS` out of `brew`'s environment and names its own helper to no `brew`, so that `sudo` fails where it wants a password, and the install with it. Such a cask needs a `sudo` that asks the user nothing, as a hosted runner's does, or an install by hand before the run, which lusid then finds. Its uninstall runs under `sudo` too, so `state: "absent"` and the removal of one lusid installed need the same. Not verified on a Mac: what `sudo` does there with no terminal where Touch ID is set up for it.
+- **An uninstall takes the package alone.** With `state: "absent"` a formula goes with `brew uninstall --formula`, and a cask with `brew uninstall --cask`, never with `--zap`, `--force` or `--ignore-dependencies`. Where an installed formula or cask depends on it, `brew` refuses, uninstalls none of the packages the command names, and the run fails there. A package pinned with `brew pin` is not uninstalled, and `brew` exits as if it were: the run reads the uninstall as done. An item with `state: "absent"` finds the package still there at its next probe. The removal of a package lusid installed drops its entry all the same, so the package stays and lusid tracks it no longer. Unpin it first. Not verified on a Mac.
 
 ---
 

@@ -32,6 +32,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/apt` | Install Debian/Ubuntu packages. |
 | `@resource/apt-repo` | Manage `/etc/apt/sources.list.d/` repository definitions and signing keys. |
 | `@resource/aur` | Install AUR packages on Arch (via an AUR helper), or remove them. |
+| `@resource/brew` | Install or uninstall Homebrew formulae and casks on a Mac. |
 | `@resource/command` | Idempotent shell commands with an `is_installed` probe. |
 | `@resource/directory` | Create / source / link directories on the target. |
 | `@resource/file` | Create / source / link / remove files on the target. |

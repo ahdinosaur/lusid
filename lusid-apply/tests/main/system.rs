@@ -242,10 +242,10 @@ setup: (params, system) =>
 
 /// A resource type says which systems it is for, and the worker reads a
 /// plan as a check does: a plan that names a type its declared system is
-/// not for ends the read with the mistake, at the item. Every type is for
-/// Linux, and a worker that probes is refused a system that is not its
-/// machine's before it reads the plan, so the read that holds a Mac's
-/// plan here is the one that only parses.
+/// not for ends the read with the mistake, at the item. A worker that
+/// probes is refused a system that is not its machine's before it reads
+/// the plan, so the read that holds a Mac's plan here is the one that
+/// only parses.
 #[test]
 fn a_worker_that_reads_a_plan_naming_apt_for_a_declared_mac_ends_with_the_mistake_at_the_item() {
     let scratch = Scratch::new();
@@ -283,6 +283,54 @@ fn a_worker_that_reads_a_plan_naming_apt_for_a_declared_mac_ends_with_the_mistak
         assert_eq!(ended.events_named(event).len(), 0, "{ended}");
     }
     assert_eq!(scratch.target_holds(), [] as [&str; 0]);
+}
+
+/// `brew` is for macOS alone, so a worker on Linux is handed a type its
+/// system is not for: a preview and an apply of a plan that names it,
+/// handed this machine's own OS, each end with the mistake at the item,
+/// before any probe. The directory comes first, so a run that went on
+/// would probe it, and an apply would make it.
+// Rests on this machine being a Linux, which `brew` is not for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_preview_and_an_apply_of_a_plan_that_names_brew_handed_this_machine_s_linux_each_end_with_the_mistake_at_the_item_before_any_probe()
+ {
+    let scratch = Scratch::new();
+    let plan = format!(
+        r#"{}
+  - module: "@resource/brew"
+    id: "tools"
+    params:
+      package: "wget"
+"#,
+        probing_plan(&scratch.target()).trim_end()
+    );
+    let handed = system(another_arch(), &this_os());
+
+    for args in [&["--preview"][..], &["--yes"][..]] {
+        let ended = run(&scratch.dir, &plan, &handed, args);
+
+        assert_eq!(ended.code, Some(1), "{args:?}: {ended}");
+        let last = ended.events.last().expect("a final event");
+        let error = &last["RunEnded"]["Failed"]["error"];
+        assert_eq!(error["kind"], "Plan", "{args:?}: {ended}");
+        assert_eq!(error["span"]["start"]["line"], 10, "{args:?}: {ended}");
+        assert_eq!(error["span"]["start"]["column"], 13, "{args:?}: {ended}");
+        let message = error["message"].as_str().expect("an error has a message");
+        assert!(
+            message.contains("`@resource/brew` is not for linux: it is for macos"),
+            "{args:?}: {ended}"
+        );
+        for event in [
+            "ResourcesNode",
+            "ResourceStatesNodeStart",
+            "ChangeSet",
+            "EpochReady",
+        ] {
+            assert_eq!(ended.events_named(event).len(), 0, "{args:?}: {ended}");
+        }
+        assert_eq!(scratch.target_holds(), [] as [&str; 0], "{args:?}");
+    }
 }
 
 /// A worker started to read a plan reads no fact off its machine where it

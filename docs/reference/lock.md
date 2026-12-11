@@ -159,7 +159,7 @@ Every preview and apply of a locked machine is refused, before anything is probe
   - A `deb-src` entry is a source as a `deb` one is.
   - The message names each source by its archive and suite. The two roads out: write the source into the lock, or take it off the machine.
   - It is the machine's error and not the plan's: the run ends with the kind `Environment`.
-- **A fetch of the plan that is not pinned**: a git item whose `version` is no commit's full id, an apt-repo item with no `key_fingerprints`, and a pacman or an aur item that installs. [What an atom fetches](./resources.md#what-an-atom-fetches) has each resource type's answer. The message names each item, and it is a plan error.
+- **A fetch of the plan that is not pinned**: a git item whose `version` is no commit's full id, an apt-repo item with no `key_fingerprints`, and a pacman, an aur or a brew item that installs. [What an atom fetches](./resources.md#what-an-atom-fetches) has each resource type's answer. The message names each item, and it is a plan error.
 - **A source an apt-repo item adds is on the machine from the apply that adds it.** That apply is not refused for it: the source is read before the item is applied. The next run is, unless the lock holds the source. Until then, every package is held to the lock all the same, so nothing the lock does not hold is installed from it.
 
 A machine whose entry names no lock is refused none of these.

@@ -324,6 +324,16 @@ impl Command {
         self.stderr
     }
 
+    /// Each variable the command's environment is given, with its value,
+    /// and each it is denied, with none: what [`env`](Self::env),
+    /// [`envs`](Self::envs) and [`env_remove`](Self::env_remove) said.
+    pub fn get_envs(&self) -> Vec<(String, Option<String>)> {
+        let text = |word: &OsStr| word.to_string_lossy().into_owned();
+        let envs = self.cmd.as_std().get_envs();
+        envs.map(|(key, value)| (text(key), value.map(text)))
+            .collect()
+    }
+
     /// Rewrap this command as `sudo -A <program> <args>`, preserving explicitly-set
     /// env vars (passed as `KEY=VALUE` args so sudo forwards them) and the working
     /// directory. With `-A` sudo reads no terminal: where it wants a password it

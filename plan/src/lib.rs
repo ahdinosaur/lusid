@@ -851,6 +851,46 @@ setup: (params, system) =>
             assert!(!not_for(&module, macos()).await, "{module}");
             assert!(!not_for(&module, debian()).await, "{module}");
         }
+        // A type for a Mac alone is for no Linux.
+        let module = "@resource/brew";
+        assert!(!not_for(module, macos()).await);
+        assert!(not_for(module, debian()).await);
+        assert!(not_for(module, arch()).await);
+    }
+
+    /// A plan that names `@resource/brew` for a Linux entry is refused by
+    /// name, at the item's `module`, though its params are a brew item's.
+    #[tokio::test]
+    async fn a_plan_that_names_brew_for_a_linux_entry_is_refused_by_the_resource_and_both_systems()
+    {
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/brew"
+    id: "tools"
+    params:
+      packages: ["wget", "jq"]
+"#;
+        let system = System {
+            os: Os::Linux(Linux::Debian { version: 13 }),
+            ..scratch_system()
+        };
+        let error = planned_on(&[("plan.lusid", plan)], None, &system)
+            .await
+            .expect_err("a brew item is not for Linux");
+        let PlanError::PlanItemToResource(error) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            error.to_string(),
+            "`@resource/brew` is not for linux: it is for macos"
+        );
+        let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+            panic!("{error}");
+        };
+        // The item's `module` value, on the plan's fifth line.
+        assert_eq!(&plan[span.start()..span.end()], "\"@resource/brew\"");
     }
 
     #[test]

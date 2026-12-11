@@ -123,6 +123,35 @@ pub(crate) fn format_needs_root(needs: &[NeedsRoot]) -> String {
     )
 }
 
+/// An item of the plan a run covers whose atom a worker that is root
+/// never probes or changes ([`Resource::never_as_root`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NeverAsRoot {
+    /// The item: its path, and its plan file.
+    pub item: ItemPlace,
+
+    /// The key of the item's atom.
+    pub key: AtomKey,
+}
+
+impl fmt::Display for NeverAsRoot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} ({})", self.item, self.key)
+    }
+}
+
+/// The message of a run by a worker that is root that `refused` ended.
+pub(crate) fn format_never_as_root(refused: &[NeverAsRoot]) -> String {
+    let named: Vec<String> = refused.iter().map(NeverAsRoot::to_string).collect();
+    format!(
+        "this run's worker is root, and the plan holds what never runs as root: {}. Nothing \
+         was probed. Homebrew refuses root, so a `brew` item is applied by a run as the user \
+         who owns Homebrew: start lusid as that user, or name the rest of the plan with \
+         `--select`",
+        named.join("; ")
+    )
+}
+
 /// The message of a run of the machine's side that `sudo` granted
 /// nothing: `needs` is each thing of that side the run covers, and
 /// `error` what came of `sudo`.

@@ -116,8 +116,10 @@ pub use crate::set::{
     Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, SecretsWrote, Set, SetError,
     SetName, SetNameError, Sets, keep_until_let_go, say_secrets_wrote, starts_as_root_for_a_worker,
 };
-pub use crate::side::{NeedsRoot, Side, SideError};
-use crate::side::{Sided, format_machines_side_not_granted, format_needs_root};
+pub use crate::side::{NeedsRoot, NeverAsRoot, Side, SideError};
+use crate::side::{
+    Sided, format_machines_side_not_granted, format_needs_root, format_never_as_root,
+};
 pub use crate::sources::{Source, SourcesError};
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
@@ -693,6 +695,13 @@ pub enum ApplyError {
     /// an apply becomes its set's writer: the set is as it was.
     #[error("{}", format_needs_root(needs))]
     NeedsRoot { needs: Vec<NeedsRoot> },
+
+    /// The worker is root, and the run covers what never runs as root:
+    /// `refused`, never empty, each `brew` atom it covers, since Homebrew
+    /// refuses root. Raised before any probe, an apply and a preview
+    /// alike, and before the run's set is read: the set is as it was.
+    #[error("{}", format_never_as_root(refused))]
+    NeverAsRoot { refused: Vec<NeverAsRoot> },
 
     /// The plan names none of the keys the run's managed set records as
     /// made: `dropped`, never empty. A description emptied by mistake
@@ -1541,6 +1550,14 @@ fn error_ending(
                 .unwrap_or_else(|| plan_id.name()),
             span: None,
         },
+        // The plan's, with no span: the message names each item, and the
+        // kind the plan file of the first.
+        ApplyError::NeverAsRoot { refused } => RunErrorKind::Plan {
+            file: refused
+                .first()
+                .map_or_else(|| plan_id.name(), |refused| refused.item.file()),
+            span: None,
+        },
         // The plan's too, and it points at no span: what it stopped
         // naming is in no file. The message names each key.
         ApplyError::EveryMadeDropped { .. } => RunErrorKind::Plan {
@@ -2209,6 +2226,14 @@ async fn run(
             false => Machine::Live,
         },
     );
+    // A worker that is root goes no further with what never runs as
+    // root, before any probe and before its set is read. On a machine
+    // that is not booted the worker is root by design, and such an atom
+    // is refused there as what cannot be applied offline.
+    let refused = never_as_root(!offline && nix::unistd::geteuid().is_root(), &run);
+    if !refused.is_empty() {
+        return Err(ApplyError::NeverAsRoot { refused });
+    }
     // What a run of the machine's side names where `sudo` grants it
     // nothing, read before the run takes its first epoch, and nothing
     // for any other run.
@@ -4000,6 +4025,17 @@ async fn write_stdout(line: &[u8]) -> Result<(), ApplyError> {
         .await
         .map_err(ApplyError::WriteStdout)?;
     stdout.flush().await.map_err(ApplyError::FlushStdout)
+}
+
+/// What a run by a worker that is root is refused: each atom it covers
+/// that never runs as root, a `brew` atom, since Homebrew refuses root
+/// and the atom's probe would fail there. Empty for a worker that is not
+/// root, and for a run that covers no such atom.
+fn never_as_root(worker_is_root: bool, run: &Run) -> Vec<NeverAsRoot> {
+    match worker_is_root {
+        true => run.covers_what_never_runs_as_root(),
+        false => Vec::new(),
+    }
 }
 
 #[cfg(test)]

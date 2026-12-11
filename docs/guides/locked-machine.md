@@ -61,7 +61,7 @@ Once the entry names a lock that is there, every preview and apply of the machin
 
 - **The comparison.** Each run reads what dpkg holds as installed and holds it against the lock. A package behind the lock is a change, to the lock's version. A package the plan installs is installed at the lock's version. Nothing is fetched to compare.
 - **The download and its check.** An apply downloads every package file first, holds each to the lock's SHA-256, and only then installs the files it compared. What an install pulls in is held to the lock too. A file that differs refuses the install, by the package's name, and nothing of that download is installed.
-- **A fetch that is not pinned is refused**, before anything is probed: a git item that follows a branch or a tag, an apt-repo item whose key has no `key_fingerprints`, a pacman or an aur item that installs. Pin it, or take it out of a locked machine's plan.
+- **A fetch that is not pinned is refused**, before anything is probed: a git item that follows a branch or a tag, an apt-repo item whose key has no `key_fingerprints`, a pacman, an aur or a brew item that installs. Pin it, or take it out of a locked machine's plan.
 
 [What a locked install is held to](../reference/lock.md#what-a-locked-install-is-held-to) and [What a locked machine refuses](../reference/lock.md#what-a-locked-machine-refuses) have each rule.
 
