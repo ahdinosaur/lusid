@@ -116,6 +116,8 @@ pub use crate::set::{
     Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, SecretsWrote, Set, SetError,
     SetName, SetNameError, Sets, keep_until_let_go, say_secrets_wrote, starts_as_root_for_a_worker,
 };
+use crate::side::format_needs_root;
+pub use crate::side::{NeedsRoot, Side, SideError};
 pub use crate::sources::{Source, SourcesError};
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
@@ -138,6 +140,7 @@ mod record;
 mod run;
 mod session;
 mod set;
+mod side;
 mod sources;
 mod staged;
 
@@ -212,11 +215,18 @@ pub struct ApplyOptions {
     /// entry in `lusid.toml` writes, which every way in hands the worker
     /// as `--set`.
     pub set: SetName,
-    /// The sets' directory a test handed the worker, as `--sets`, which
-    /// the worker reads and writes as itself. `None` for every run a way
-    /// in starts: the set is then the machine's own, in [`SETS_DIR`],
-    /// which is root's.
+    /// The directory a test handed the worker for the machine's sets, as
+    /// `--sets`, which the worker reads and writes as itself. `None` for
+    /// every run a way in starts: the machine's sets are then its own,
+    /// in [`SETS_DIR`], which is root's.
     pub sets: Option<PathBuf>,
+    /// The side the worker was told the run is, as `--side`, which the
+    /// local way hands on from the machine's entry. `None` for the
+    /// machine's run, which keeps its set among the machine's sets. A
+    /// user's keeps a set of the user's own, under the worker's state
+    /// directory, starts no `sudo`, and is refused what needs root
+    /// ([`ApplyError::NeedsRoot`]).
+    pub side: Option<Side>,
     /// The machine's lock file, which every way in hands the worker of a
     /// locked machine as `--lock`. `None` for a machine that floats.
     pub lock: Option<PathBuf>,
@@ -670,6 +680,15 @@ pub enum ApplyError {
     /// probe. An item a selection leaves out raises none.
     #[error("{}", format_refused_offline(refused))]
     RefusedOffline { refused: Vec<RefusedOffline> },
+
+    /// The run is a user's own ([`Side::User`]), which starts no `sudo`,
+    /// and it holds what needs root: `needs`, never empty, each item the
+    /// run covers with what of it is under `sudo`, or the removals the
+    /// run's set says to make under it. Raised before any probe, an
+    /// apply and a preview alike, and before an apply becomes its set's
+    /// writer: the set is as it was.
+    #[error("{}", format_needs_root(needs))]
+    NeedsRoot { needs: Vec<NeedsRoot> },
 
     /// The plan names none of the keys the run's managed set records as
     /// made: `dropped`, never empty. A description emptied by mistake
@@ -1494,6 +1513,19 @@ fn error_ending(
                 .map_or_else(|| plan_id.name(), |refused| refused.item.file()),
             span: None,
         },
+        // The plan's too, with no span: the message names each item, and
+        // the kind the plan file of the first, or the run's own where a
+        // removal is all that needs root.
+        ApplyError::NeedsRoot { needs } => RunErrorKind::Plan {
+            file: needs
+                .iter()
+                .find_map(|needs| match needs {
+                    NeedsRoot::Item { item, .. } => Some(item.file()),
+                    NeedsRoot::Removal { .. } => None,
+                })
+                .unwrap_or_else(|| plan_id.name()),
+            span: None,
+        },
         // The plan's too, and it points at no span: what it stopped
         // naming is in no file. The message names each key.
         ApplyError::EveryMadeDropped { .. } => RunErrorKind::Plan {
@@ -1912,6 +1944,7 @@ async fn run(
         mode,
         set,
         sets,
+        side,
         lock,
         listed,
         kinds,
@@ -2168,7 +2201,24 @@ async fn run(
     let refused_as_it_started = opening
         .iter()
         .any(|effect| matches!(effect, Effect::End(Ending::RefusedOffline { .. })));
-    let sets = sets.map_or_else(Sets::of_the_machine, Sets::handed);
+    // A run told it is a user's own keeps a set of that user's, under
+    // the worker's state directory, and one told nothing the machine's.
+    let sets = Sets::of_a_run(
+        side,
+        sets,
+        ctx.paths().state_dir(),
+        nix::unistd::geteuid().as_raw(),
+        offline,
+    )?;
+    // A user's run starts no `sudo`: the core refuses one that covers
+    // what needs root, before its lock, its list and its set are read.
+    if side == Some(Side::User) && !refused_as_it_started {
+        opening.extend(run.of_a_user());
+    }
+    let refused_as_it_started = refused_as_it_started
+        || opening
+            .iter()
+            .any(|effect| matches!(effect, Effect::End(Ending::NeedsRoot { .. })));
     let keeps = !previews && !refused_as_it_started;
     // The machine's sets are root's. An apply by a worker that is not
     // root keeps its set as root, under `sudo`: a privileged step of the
@@ -2284,7 +2334,8 @@ async fn run(
     // the set as it was: to become its writer is to write it. Two
     // endings of `Run::begin` are read so: a plan that names nothing its
     // set records as made, and an apply held to a change set that holds
-    // a removal its set does not give. No other of that call is: a run
+    // a removal its set does not give. A user's run whose set says to
+    // remove a thing under `sudo` is a third. No other of that call is: a run
     // of no epochs ends there too, and keeps its set.
     //
     // A run the core ended on what its lock holds (`Run::pinned_to` and
@@ -2296,6 +2347,7 @@ async fn run(
             Effect::End(
                 Ending::EveryMadeDropped { .. }
                     | Ending::RemovalsNotAsApproved { .. }
+                    | Ending::NeedsRoot { .. }
                     | Ending::AheadOfLock { .. }
                     | Ending::NotPinned { .. }
                     | Ending::OffTheList { .. }
@@ -2329,6 +2381,12 @@ async fn run(
     // The password the run holds for its later `sudo`s, where it was
     // asked for one, from here to the end of its effects.
     let mut held = None;
+    debug_assert!(
+        side != Some(Side::User)
+            || refused_by_its_set
+            || !(run.has_privileged_step() || as_root || reads_as_root),
+        "a user's own run starts no sudo: the core refused what needs root, and its sets are its own",
+    );
     if !refused_by_its_set && (run.has_privileged_step() || as_root || reads_as_root) {
         let took = match authenticate(&mut stops, epochs_count, again, redactor).await {
             // An apply whose set cannot be kept does not go on. Where the
@@ -2490,6 +2548,13 @@ async fn run(
                 "refused: the machine is not booted, and the run covers what cannot be applied to one"
             );
             Err(ApplyError::RefusedOffline { refused })
+        }
+        Ending::NeedsRoot { needs } => {
+            info!(
+                things = needs.len(),
+                "refused: the run is a user's own, and it holds what needs root"
+            );
+            Err(ApplyError::NeedsRoot { needs })
         }
         Ending::EveryMadeDropped { dropped } => {
             info!(

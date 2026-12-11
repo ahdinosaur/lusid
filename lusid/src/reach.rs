@@ -25,7 +25,7 @@ use std::{
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use lusid_apply::{EntryList, Lock, Project, Read, SetName};
+use lusid_apply::{EntryList, Lock, Project, Read, SetName, Side};
 use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
@@ -114,6 +114,56 @@ pub(crate) fn refuses_a_mac(
             way,
         }),
         _ => Ok(()),
+    }
+}
+
+/// Refuse `way`, one that is not the local way, for an entry whose
+/// `side` is the user's: such a run is of the machine `lusid` runs on,
+/// as that user, and the local way alone tells its worker a side. Called
+/// where each other way is taken: the run of a `preview` or an `apply`,
+/// the MCP tool that rehearses, the read of a root, and `dev_vm`, behind
+/// every road to the dev VM.
+pub(crate) fn refuses_a_user_s_side(
+    machine_id: &str,
+    side: Option<Side>,
+    way: NoWayToAMac,
+) -> Result<(), ConfigError> {
+    match side {
+        Some(Side::User) => Err(ConfigError::UsersSideByAnotherWay {
+            machine_id: machine_id.to_owned(),
+            way,
+        }),
+        None => Ok(()),
+    }
+}
+
+/// [`refuses_a_user_s_side`], for the way a run takes: the local way is
+/// a user's own run's, and every other is refused it.
+pub(crate) fn refuses_a_user_s_side_by(
+    machine_id: &str,
+    side: Option<Side>,
+    way: WayIn,
+) -> Result<(), ConfigError> {
+    let way = match way {
+        WayIn::Local => return Ok(()),
+        WayIn::Dev => NoWayToAMac::DevVm,
+        WayIn::Remote | WayIn::Strict => NoWayToAMac::Remote,
+    };
+    refuses_a_user_s_side(machine_id, side, way)
+}
+
+/// Refuse a `preview --write-lock` of an entry whose `side` is the
+/// user's, before anyone is asked about the write and before any way in
+/// is taken: the read of a machine's lock fetches apt's lists as root.
+pub(crate) fn refuses_a_user_s_lock(
+    machine_id: &str,
+    side: Option<Side>,
+) -> Result<(), ConfigError> {
+    match side {
+        Some(Side::User) => Err(ConfigError::UsersSideWritesNoLock {
+            machine_id: machine_id.to_owned(),
+        }),
+        None => Ok(()),
     }
 }
 
@@ -989,6 +1039,27 @@ impl WorkerCommand {
         self.args.push("--sets".to_owned());
         self.args.push(dir.to_string_lossy().into_owned());
         self
+    }
+
+    /// The same command, as the local way starts it: with the worker of
+    /// a run told the side its run is, where the machine's entry says
+    /// one, as `--side`, and handed `sets` for the machine's sets, where
+    /// a test asked for it ([`LOCAL_SETS`]). `reads` says the worker
+    /// reads the records, which keeps no set and is told neither. No
+    /// other way gives either.
+    pub fn of_the_local_way(self, side: Option<Side>, sets: Option<OsString>, reads: bool) -> Self {
+        if reads {
+            return self;
+        }
+        let mut command = match sets {
+            Some(sets) => self.keeping_sets_in(sets),
+            None => self,
+        };
+        if let Some(side) = side {
+            command.args.push("--side".to_owned());
+            command.args.push(side.to_string());
+        }
+        command
     }
 
     /// The same command, with the worker told that its machine is not
@@ -1913,6 +1984,56 @@ strict = false"#,
         assert_eq!(refused_way(&with_remote, false), NoWayToAMac::Remote);
         assert_eq!(refused_way(&here, true), NoWayToAMac::DevVm);
         assert_eq!(refused_way(&with_remote, true), NoWayToAMac::DevVm);
+    }
+
+    /// A user's own run is of the machine `lusid` runs on: the worker of
+    /// the local way is told the entry's side, and each other way
+    /// refuses such an entry by its own name.
+    #[test]
+    fn a_user_s_side_is_handed_to_the_worker_as_an_argument_and_is_refused_by_the_name_of_any_way_but_the_local_one()
+     {
+        let command = || WorkerCommand::new("lusid-apply", vec!["--yes".to_owned()]);
+        let user_s = Some(Side::User);
+        let told = command().of_the_local_way(user_s, None, false);
+        assert_eq!(told.args, ["--yes", "--side", "user"]);
+        let beside_sets = command().of_the_local_way(user_s, Some("/tmp/sets".into()), false);
+        let args = ["--yes", "--sets", "/tmp/sets", "--side", "user"];
+        assert_eq!(beside_sets.args, args);
+        // A read of the records keeps no set, and the machine's run is
+        // told no side.
+        let reads = command().of_the_local_way(user_s, Some("/tmp/sets".into()), true);
+        assert_eq!(reads.args, ["--yes"]);
+        assert_eq!(
+            command().of_the_local_way(None, None, false).args,
+            ["--yes"]
+        );
+
+        refuses_a_user_s_side_by("desk", user_s, WayIn::Local).expect("the local way is its own");
+        for way in [WayIn::Dev, WayIn::Remote, WayIn::Strict] {
+            refuses_a_user_s_side_by("desk", None, way).expect("the machine's run takes any way");
+            let refused = refuses_a_user_s_side_by("desk", user_s, way);
+            assert!(
+                matches!(refused, Err(ConfigError::UsersSideByAnotherWay { .. })),
+                "{way:?}"
+            );
+        }
+        refuses_a_user_s_lock("desk", None).expect("the machine's run reads its lock");
+        let no_lock = refuses_a_user_s_lock("desk", user_s).expect_err("a user's run reads none");
+        assert!(no_lock.to_string().contains("is read as root"), "{no_lock}");
+
+        for (way, said) in [
+            (NoWayToAMac::DevVm, "dev VM"),
+            (NoWayToAMac::Root, "into a root"),
+            (NoWayToAMac::Remote, "`remote`"),
+        ] {
+            refuses_a_user_s_side("desk", None, way).expect("the machine's run takes any way");
+            let refused = refuses_a_user_s_side("desk", Some(Side::User), way)
+                .expect_err("a user's run takes the local way alone");
+            let message = refused.to_string();
+            for named in ["\"desk\"", "side = \"user\"", said] {
+                assert!(message.contains(named), "{named:?} is named: {message}");
+            }
+        }
     }
 
     /// One entry is reached one way from every machine: its `remote` says

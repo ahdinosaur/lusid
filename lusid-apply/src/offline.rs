@@ -23,7 +23,8 @@ pub(crate) enum Machine {
     Offline,
 }
 
-/// What of an item cannot be applied offline.
+/// What of an item cannot be applied: offline, or by a user's own run
+/// ([`NeedsRoot`](crate::NeedsRoot)).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefusedPart {
     /// An atom of the item, by its key.

@@ -272,8 +272,14 @@ Every step of a run that lusid itself raises to root is `sudo -A`: a probe or a 
 **An apply whose set cannot be kept does not go on.** Where `sudo` grants a worker that is not root nothing, as for a user who may not use it, or does not grant the start that keeps the set, the apply ends as failed before anything is probed or changed, and lusid exits `2`. Where the set is all the run wanted root for, the error names `/var/lib/lusid/sets` and holds what `sudo` said:
 
 ```text
-run failed (environment): the run's managed set cannot be read or kept: the set /var/lib/lusid/sets/dotfiles.json cannot be kept: the sets' directory /var/lib/lusid/sets is root's alone to write, and this worker (uid 1000) did not come to write there as root under sudo: the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo asked for the password once and granted nothing: the password was wrong, or this user may not run a command as root. sudo said:
+run failed (environment): the run's managed set cannot be read or kept: the set /var/lib/lusid/sets/dotfiles.json cannot be kept: the sets' directory /var/lib/lusid/sets is root's alone to write, and this worker (uid 1000) did not come to write there as root under sudo. A user with no admin rights keeps a set of their own, of what needs no root, by `side = "user"` in the machine's entry. What came of sudo: the run has a step that needs root, and sudo did not grant it, before anything was probed or changed. sudo asked for the password once and granted nothing: the password was wrong, or this user may not run a command as root. sudo said:
 me is not in the sudoers file.
+```
+
+**A user's own run starts no `sudo`.** An entry with [`side = "user"`](./lusid-toml.md#side) keeps its set under the user's own state directory, so nothing of such a run is raised to root and nobody is asked for a password. One that holds an item of the list above is refused before anything is probed, a preview and an apply alike, and lusid exits `1`:
+
+```text
+run failed (plan): plan.lusid: this run is a user's own (`--side user`), which starts no sudo, and it holds what needs root: tools/curl in plan.lusid (apt:curl). Nothing was probed. Leave each to a run of the machine's side: take it out of this description, or name the rest of the plan with `--select`
 ```
 
 A preview keeps no set, and runs, but where the description stopped naming a secret's file lusid made: it reads what lusid wrote of the secret as root, and where `sudo` grants nothing it is refused by a message that names the file that holds it, `/var/lib/lusid/sets/<name>.secrets`.
@@ -1909,6 +1915,7 @@ A preview or an apply also says what the machine's set holds that the descriptio
 [set] the description stopped naming 1 thing(s) lusid made, which an apply removes once that is approved, in this order: file:/etc/old.conf (web/old)
 ```
 
+- **A user's own run reads the machine's sets too.** For an entry with [`side = "user"`](./lusid-toml.md#side) the set is the user's own, and a thing a set in `/var/lib/lusid/sets` still holds is listed as held by that set, as `held by the set wormfarm (the machine's)`, and never removed.
 - **A thing lusid found or changed is never removed.** An apply forgets it: it drops the thing from the set, and the thing stays as lusid last left it. A preview lists what an apply would forget, and writes nothing.
 - **A file or a directory lusid made is removed by an apply, once that is approved**: by a yes to its ask, by `--yes`, or by the change set it is held to. Its type's [undo](./resources.md#a-types-undo) removes it. The apply makes each removal before its first probe of the plan, so before every addition, and its log has a line for the ask, for the removal's operations and for what came of it:
 

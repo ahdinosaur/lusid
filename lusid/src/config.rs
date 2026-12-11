@@ -13,7 +13,7 @@ use thiserror::Error;
 use tokio::fs::read_to_string;
 use toml::Value;
 
-use lusid_apply::{EntryList, List, SetName, SetNameError};
+use lusid_apply::{EntryList, List, SetName, SetNameError, Side, SideError};
 use lusid_machine::Machine;
 use lusid_params::{DotDotAfterSymlink, resolve_by_text};
 use lusid_plan::{PlanId, PlanNameError};
@@ -26,7 +26,12 @@ use crate::reach::{DevWorker, dev_worker};
 /// one.
 pub const DEFAULT_LOG: &str = "error";
 
-/// A way in that lusid has for a Linux machine and not for a Mac.
+/// A way in that is not the local one: what lusid has for a Linux
+/// machine and not for a Mac, and what an entry whose `side` is the
+/// user's is refused.
+///
+/// Note(cc): named for its first caller. A third would make `OtherWay`
+/// the better name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoWayToAMac {
     /// The machine's dev VM.
@@ -46,6 +51,16 @@ impl fmt::Display for NoWayToAMac {
             NoWayToAMac::Root => "lusid builds no root of a Mac",
             NoWayToAMac::Remote => "its entry has a `remote`, where lusid reaches no Mac over SSH",
         })
+    }
+}
+
+/// What a `side = "user"` entry meets on `way`, a way that is not the
+/// local one, for the refusal to say.
+fn users_side_meets(way: NoWayToAMac) -> &'static str {
+    match way {
+        NoWayToAMac::DevVm => "a run in its dev VM is told no side",
+        NoWayToAMac::Root => "a build into a root is the machine's",
+        NoWayToAMac::Remote => "its entry has a `remote`, whose worker is root",
     }
 }
 
@@ -116,6 +131,36 @@ pub enum ConfigError {
         #[source]
         source: SetNameError,
     },
+
+    /// An entry whose `side` is no side lusid knows.
+    #[error("machine {machine_id:?}: {source}")]
+    SideNotASide {
+        machine_id: String,
+        #[source]
+        source: SideError,
+    },
+
+    /// An entry whose `side` is `"user"`, asked for by another way than
+    /// the local one: a user's own run is of the machine `lusid` runs
+    /// on, as that user, and no other way tells its worker a side.
+    #[error(
+        "machine {machine_id:?} has `side = \"user\"`, a run of the user's own on the machine \
+         itself, and {}: take `side` out of its entry for such a run", users_side_meets(*way)
+    )]
+    UsersSideByAnotherWay {
+        machine_id: String,
+        way: NoWayToAMac,
+    },
+
+    /// An entry whose `side` is `"user"`, asked for its lock: the read of
+    /// a machine's lock fetches apt's lists as root, and a user's own run
+    /// starts no `sudo`.
+    #[error(
+        "machine {machine_id:?} has `side = \"user\"`, a run of the user's own, which starts no \
+         sudo, and a machine's lock is read as root: write the lock by an entry of the \
+         machine's side"
+    )]
+    UsersSideWritesNoLock { machine_id: String },
 
     /// An entry that gives its dev VM's login a password, where the worker
     /// in that VM is root: the login starts that worker under `sudo -n`,
@@ -245,6 +290,9 @@ struct MachineConfigToml {
     /// Read as a string, so that an entry with none, or with a name that
     /// is not one, is refused with the entry's id.
     pub set: Option<String>,
+    /// Read as a string, so that a word that is no side is refused with
+    /// the entry's id.
+    pub side: Option<String>,
     pub lock: Option<PathBuf>,
     /// Whether the entry says the machine is listed. `false` is as an
     /// entry that does not say.
@@ -263,7 +311,9 @@ struct MachineConfigToml {
 
 /// Per-machine entry. `plan` is the plan file's name in the project (see
 /// [`Config::plan_name`]); `set` is the name of the managed set its runs
-/// keep on the machine, handed to `lusid-apply --set`; `lock` is the
+/// keep on the machine, handed to `lusid-apply --set`; `side` is whose
+/// its runs are where they are not the machine's, `"user"`, handed to
+/// the worker of the local way as `--side`; `lock` is the
 /// place in the project of the machine's lock file, named as a plan file
 /// is, and `None` for a machine that floats; `list` is what the entry
 /// says of the machine's list, its `listed` and its `kinds`, handed to
@@ -275,6 +325,7 @@ pub struct MachineConfig {
     pub machine: Machine,
     pub plan: PlanId,
     pub set: SetName,
+    pub side: Option<Side>,
     pub lock: Option<PathBuf>,
     pub list: EntryList,
     pub params: Option<Value>,
@@ -353,6 +404,7 @@ impl Config {
                     machine,
                     plan,
                     set: _,
+                    side: _,
                     lock: _,
                     list: _,
                     params: _,
@@ -433,11 +485,19 @@ impl Config {
                     machine,
                     plan,
                     set,
+                    side,
                     lock,
                     listed,
                     kinds,
                     params,
                 } = config;
+                let side = side
+                    .map(|side| side.parse())
+                    .transpose()
+                    .map_err(|source| ConfigError::SideNotASide {
+                        machine_id: name.clone(),
+                        source,
+                    })?;
                 let set = set
                     .ok_or_else(|| ConfigError::NoSet {
                         machine_id: name.clone(),
@@ -483,6 +543,7 @@ impl Config {
                     machine,
                     plan,
                     set,
+                    side,
                     lock,
                     list: EntryList { listed, kinds },
                     params,
@@ -660,6 +721,30 @@ plan = "./plan.lusid"
                 Some("rehearsal")
             );
         }
+    }
+
+    /// An entry says whose its runs are by `side`, and one that says
+    /// nothing is the machine's. A word that is no side does not load.
+    #[tokio::test]
+    async fn an_entry_s_side_is_the_user_s_or_none_and_any_other_word_does_not_load_and_the_error_names_the_entry()
+     {
+        let config = load_entry("web", "set = \"web\"\nside = \"user\"")
+            .await
+            .expect("the entry loads");
+        assert_eq!(config.machines["web"].side, Some(Side::User));
+        let config = load_entry("web", "set = \"web\"")
+            .await
+            .expect("the entry loads");
+        assert_eq!(config.machines["web"].side, None);
+
+        let error = load_entry("web", "set = \"web\"\nside = \"machine\"")
+            .await
+            .expect_err("no side");
+        assert!(
+            matches!(&error, ConfigError::SideNotASide { machine_id, .. } if machine_id == "web"),
+            "{error}"
+        );
+        assert!(error.to_string().contains("\"machine\""), "{error}");
     }
 
     #[tokio::test]
@@ -899,6 +984,7 @@ kinds = [
             machine: toml::from_str(toml).unwrap(),
             plan: PlanId::Path(PathBuf::from("plan.lusid")),
             set: "web".parse().expect("the test's set is a name"),
+            side: None,
             lock: None,
             list: EntryList::default(),
             params: Some(toml::from_str("secret = \"not listed\"").unwrap()),

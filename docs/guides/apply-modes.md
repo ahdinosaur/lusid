@@ -14,6 +14,8 @@ You name the machine by its id. An entry with no `remote` is the machine lusid r
 
 Use this for the machine in front of you - laptop dotfiles, dev workstation, the box you're SSH'd into for a one-off change.
 
+An apply here keeps the machine's managed set as root, so it takes `sudo` whatever the plan holds. With no admin rights on the machine, or to keep only your own home, give the entry [`side = "user"`](../reference/lusid-toml.md#side): its runs start no `sudo`, keep a set of your own under your state directory, and manage only what needs no root.
+
 Once a run here has started it goes to its end, whatever becomes of lusid: a terminal that closes leaves it running, and so does `q` in the TUI. lusid says which run it left, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it. Ctrl-C stops the run: the step in flight ends, nothing more is started, and lusid stays to the run's end and exits `130` for a run stopped so. A second Ctrl-C leaves it.
 
 ## Dev VM

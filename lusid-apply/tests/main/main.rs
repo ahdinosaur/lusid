@@ -26,6 +26,7 @@ mod record;
 mod removal;
 mod session;
 mod set;
+mod side;
 mod sources;
 mod staged;
 mod sudo;

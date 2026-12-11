@@ -99,6 +99,8 @@ use lusid_plan::{ItemId, ItemIdError, PlanPath};
 use lusid_resource::apt_repo::AptRepo;
 use lusid_resource::{AtomKey, Did, First, ResourceType, Wrote};
 
+use crate::side::Side;
+
 /// Where a machine's sets lie, on the machine and in a root alike. A
 /// constant, and never read from the worker's state directory or from the
 /// environment: a way into a root hands the worker a state directory on
@@ -421,17 +423,22 @@ impl Others {
     /// The keys `sets` hold, whatever lusid did first to each thing. A
     /// key's sets are named in the order `sets` gives them.
     pub fn of(sets: impl IntoIterator<Item = Set>) -> Self {
-        let mut holders: HashMap<AtomKey, Vec<String>> = HashMap::new();
+        let mut others = Self::default();
         for set in sets {
-            for entry in set.entries {
-                let names = holders.entry(entry.key).or_default();
-                // A set that was written by hand may hold a key twice.
-                if names.last() != Some(&set.name) {
-                    names.push(set.name.clone());
-                }
+            others.hold(set.name, set.entries);
+        }
+        others
+    }
+
+    /// Hold each key of `entries` as one the set said as `name` holds.
+    fn hold(&mut self, name: String, entries: Vec<Entry>) {
+        for entry in entries {
+            let names = self.holders.entry(entry.key).or_default();
+            // A set that was written by hand may hold a key twice.
+            if names.last() != Some(&name) {
+                names.push(name.clone());
             }
         }
-        Self { holders }
     }
 
     /// The names of the other sets that hold `key`, and none where no
@@ -447,7 +454,8 @@ enum Owner {
     /// Root's: the machine's own directory.
     Root,
 
-    /// The worker's own user's: a directory a test handed it.
+    /// The worker's own user's: a directory a test handed it, and a
+    /// user's own sets.
     ThisUser,
 }
 
@@ -460,17 +468,44 @@ impl Owner {
     }
 }
 
-/// A sets' directory: where it is, and whose it has to be.
+/// A sets' directory: where it is, and whose it has to be. A user's own
+/// holds the machine's beside it, to read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sets {
     dir: PathBuf,
     owner: Owner,
+    /// The machine's sets, for a user's own ([`Sets::of_a_user`]): such
+    /// a run reads each of them beside the other sets of its own
+    /// directory ([`Sets::others`]), and writes none.
+    machines: Option<Box<Sets>>,
+}
+
+/// What a set of the machine's is said as among the sets that hold a
+/// key, in a user's run: no set's name holds a space, so it is no name
+/// of a set of the user's own.
+fn said_as_the_machines(name: &str) -> String {
+    format!("{name} (the machine's)")
 }
 
 /// Why a run's set could not be read or kept. Each names the directory or
 /// the set's file.
 #[derive(Error, Debug)]
 pub enum SetError {
+    /// The run was told it is a user's own, and the worker is root:
+    /// root's run is the machine's, and root keeps no set of a user's.
+    #[error(
+        "this run was told it is a user's own (`--side user`), and its worker is root, whose run is the machine's: take `side` out of the machine's entry, or run as the user"
+    )]
+    UsersRunAsRoot,
+
+    /// The run was told it is a user's own, and that its machine is not
+    /// booted: a build into a root is the machine's, and its set lies
+    /// in the root.
+    #[error(
+        "this run was told it is a user's own (`--side user`) and that its machine is not booted (`--offline`): a run into a root is the machine's, and no user's"
+    )]
+    UsersRunOffline,
+
     /// The worker is not root, and writes the machine's sets itself:
     /// it was told its machine is not booted, where nothing runs under
     /// `sudo`, or it is the start that keeps a set for a worker and was
@@ -492,7 +527,7 @@ pub enum SetError {
     /// writes one. Where it was `sudo`, the fix is on the machine: this
     /// user may run a command as root, with the password or without.
     #[error(
-        "the set {} cannot be kept: the sets' directory {} is root's alone to write, and this worker (uid {uid}) did not come to write there as root under sudo: {why}", path.display(), dir.display()
+        "the set {} cannot be kept: the sets' directory {} is root's alone to write, and this worker (uid {uid}) did not come to write there as root under sudo. A user with no admin rights keeps a set of their own, of what needs no root, by `side = \"user\"` in the machine's entry. What came of sudo: {why}", path.display(), dir.display()
     )]
     NotKeptAsRoot {
         /// The set's file.
@@ -776,6 +811,43 @@ impl Sets {
         Self {
             dir: PathBuf::from(SETS_DIR),
             owner: Owner::Root,
+            machines: None,
+        }
+    }
+
+    /// A user's own sets: in `sets` under `state_dir`, the worker's
+    /// state directory, and the worker's own user's, held to the three
+    /// things the machine's are held to as root's. `machines` are the
+    /// machine's sets, which a run of these reads beside them.
+    pub fn of_a_user(state_dir: &Path, machines: Sets) -> Self {
+        Self {
+            dir: state_dir.join("sets"),
+            owner: Owner::ThisUser,
+            machines: Some(Box::new(machines)),
+        }
+    }
+
+    /// The sets of a run told `side`, by a worker that runs as `uid`
+    /// and was told `offline`: the machine's for a run told no side,
+    /// and a user's own for a user's ([`Sets::of_a_user`]). `handed` is
+    /// the directory a test handed the worker in place of the machine's
+    /// own, and `state_dir` the worker's state directory.
+    ///
+    /// A user's run is refused, by name, a worker that is root and one
+    /// told its machine is not booted: each of those is the machine's.
+    pub fn of_a_run(
+        side: Option<Side>,
+        handed: Option<PathBuf>,
+        state_dir: &Path,
+        uid: u32,
+        offline: bool,
+    ) -> Result<Self, SetError> {
+        let machines = handed.map_or_else(Sets::of_the_machine, Sets::handed);
+        match side {
+            None => Ok(machines),
+            Some(Side::User) if uid == 0 => Err(SetError::UsersRunAsRoot),
+            Some(Side::User) if offline => Err(SetError::UsersRunOffline),
+            Some(Side::User) => Ok(Sets::of_a_user(state_dir, machines)),
         }
     }
 
@@ -785,6 +857,7 @@ impl Sets {
         Self {
             dir,
             owner: Owner::ThisUser,
+            machines: None,
         }
     }
 
@@ -890,23 +963,40 @@ impl Sets {
     /// was or as it is. A set first made while the directory is listed
     /// may be missed, and POSIX leaves open whether a listing under way
     /// shows one that is renamed over.
+    ///
+    /// A user's own sets ([`Sets::of_a_user`]) give every set of the
+    /// machine's too, the one of the run's own name among them, each
+    /// read as the machine's are and said as the machine's: a thing the
+    /// machine's description holds is never a user's run to remove.
     pub fn others(&self, name: &SetName) -> Result<Others, SetError> {
+        let mut others = Others::of(self.every_but(Some(name))?);
+        if let Some(machines) = &self.machines {
+            for set in machines.every_but(None)? {
+                others.hold(said_as_the_machines(&set.name), set.entries);
+            }
+        }
+        Ok(others)
+    }
+
+    /// Every set of the directory but `name`, in the order of their
+    /// names, so a key's sets are named in one order from run to run.
+    /// None where there is no sets' directory.
+    fn every_but(&self, name: Option<&SetName>) -> Result<Vec<Set>, SetError> {
         let Some(dir) = self.open()? else {
-            return Ok(Others::default());
+            return Ok(Vec::new());
         };
         let other = |source: SetError| SetError::Other {
             source: Box::new(source),
         };
         let mut names = self.names_in(&dir)?;
-        names.retain(|listed| listed != name);
-        // So a key's sets are named in one order from run to run.
+        names.retain(|listed| Some(listed) != name);
         names.sort();
         let mut sets = Vec::new();
         for listed in &names {
             // One that went since it was listed is no set any more.
             sets.extend(self.read_in(&dir, listed).map_err(other)?);
         }
-        Ok(Others::of(sets))
+        Ok(sets)
     }
 
     /// The name of every set in `dir`, the directory as it was opened
@@ -949,9 +1039,11 @@ impl Sets {
     /// sets are read as [`Sets::others`] reads them.
     ///
     /// The caller holds the lock on the sets' directory, itself or by
-    /// the start of itself that keeps its set as root, so no set is
-    /// written between this reading and the end of the run but by the
-    /// run: what this gives is what a removal may delete on.
+    /// the start of itself that keeps its set as root, so no set of it
+    /// is written between this reading and the end of the run but by
+    /// the run: what this gives is what a removal may delete on. A
+    /// user's run holds no lock on the machine's sets, which it reads
+    /// here too: one the machine's run writes after this is not seen.
     pub fn read_again(&self, name: &SetName, entries: &[Entry]) -> Result<Others, SetError> {
         let as_read = match self.read(name)? {
             Some(set) => set.holds_as_read(entries),
@@ -1808,6 +1900,96 @@ mod tests {
 
     fn name(name: &str) -> SetName {
         name.parse().expect("a set's name")
+    }
+
+    /// Where a run's set lies rests on the side it was told and on
+    /// nothing read off the machine: the machine's sets for a run told
+    /// none, whoever the worker is, and a directory under the worker's
+    /// state directory for a user's, which reads the machine's beside
+    /// it. A user's run by root, or into a root, is refused by name.
+    #[test]
+    fn a_run_told_no_side_keeps_the_machine_s_sets_and_a_user_s_keeps_sets_under_its_state_directory_and_is_refused_as_root_and_offline()
+     {
+        let state = Path::new("/home/ada/.local/state/lusid");
+        let of = |side, handed: Option<&str>, uid, offline| {
+            Sets::of_a_run(side, handed.map(PathBuf::from), state, uid, offline)
+        };
+        for uid in [0, 1000] {
+            assert_eq!(of(None, None, uid, false).unwrap(), Sets::of_the_machine());
+            let handed = of(None, Some("/tmp/sets"), uid, true).unwrap();
+            assert_eq!(handed, Sets::handed("/tmp/sets".into()));
+        }
+
+        let user_s = of(Some(Side::User), None, 1000, false).unwrap();
+        assert_eq!(user_s.dir, state.join("sets"));
+        assert_eq!(user_s.owner, Owner::ThisUser);
+        assert_eq!(user_s.machines, Some(Box::new(Sets::of_the_machine())));
+        assert!(!user_s.need_root(), "a user writes their own sets");
+        // A test's door stands in for the machine's sets, and never for
+        // the user's own.
+        let beside_handed = of(Some(Side::User), Some("/tmp/sets"), 1000, false).unwrap();
+        assert_eq!(beside_handed.dir, state.join("sets"));
+        let machines = Some(Box::new(Sets::handed("/tmp/sets".into())));
+        assert_eq!(beside_handed.machines, machines);
+
+        let as_root = of(Some(Side::User), None, 0, false).unwrap_err();
+        assert!(matches!(as_root, SetError::UsersRunAsRoot), "{as_root}");
+        let offline = of(Some(Side::User), None, 1000, true).unwrap_err();
+        assert!(matches!(offline, SetError::UsersRunOffline), "{offline}");
+    }
+
+    /// A user's run reads every set of the machine's beside the other
+    /// sets of its own directory, the machine's set of its own name
+    /// among them, each said as the machine's. A set of the machine's
+    /// that does not read refuses it, as another set of its own does.
+    #[test]
+    fn a_user_s_sets_give_the_machine_s_sets_among_the_others_each_said_as_the_machine_s_and_are_refused_one_that_does_not_read()
+     {
+        let scratch = tempfile::TempDir::new().expect("create the temp dir");
+        let machines = Sets::handed(scratch.path().join("machine"));
+        let user_s = Sets::of_a_user(&scratch.path().join("state"), machines.clone());
+        let entry = |key: &str| Entry {
+            key: key.parse().expect("a key"),
+            paths: vec!["item".parse().expect("a path")],
+            requires: Vec::new(),
+            sudo: false,
+            first: First::Thing(Did::Made),
+            wrote: None,
+            added: Vec::new(),
+        };
+        let keep = |sets: &Sets, set: &str, key: &str| {
+            let mut kept = sets.keep(&name(set), "plan.lusid").expect("keep the set");
+            kept.record(vec![entry(key)], SecretsWrote::default())
+                .expect("record the entry");
+        };
+        keep(&machines, "web", "file:/etc/motd");
+        keep(&machines, "infra", "file:/etc/hosts");
+        keep(&user_s, "web", "file:/home/ada/.profile");
+        keep(&user_s, "dotfiles", "file:/etc/motd");
+
+        let others = user_s.others(&name("web")).expect("read the other sets");
+        let holding = |key: &str| others.holding(&key.parse().expect("a key")).to_vec();
+        assert_eq!(
+            holding("file:/etc/motd"),
+            ["dotfiles", "web (the machine's)"]
+        );
+        assert_eq!(holding("file:/etc/hosts"), ["infra (the machine's)"]);
+        assert_eq!(holding("file:/home/ada/.profile"), [] as [&str; 0]);
+        // The machine's own run reads no set of a user's.
+        let machine_s = machines.others(&name("web")).expect("read the other sets");
+        assert_eq!(
+            machine_s.holding(&"file:/etc/motd".parse().expect("a key")),
+            [] as [&str; 0]
+        );
+
+        std::fs::write(scratch.path().join("machine/infra.json"), "no set").expect("write");
+        let refused = user_s
+            .others(&name("web"))
+            .expect_err("a set does not read");
+        assert!(
+            matches!(&refused, SetError::Other { source } if matches!(**source, SetError::NotASet { .. })),
+            "{refused}"
+        );
     }
 
     /// The names of what `dir` holds, in order.

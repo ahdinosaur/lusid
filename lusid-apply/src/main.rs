@@ -139,7 +139,7 @@ use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
     ApplyOptions, Approval, Hold, Holder, Landed, Mode, Project, Read, ReadError, Request,
-    RunNotSucceeded, RunRequest, SESSIONS_DIR, SESSIONS_VARIABLE, SetName, Staged, apply,
+    RunNotSucceeded, RunRequest, SESSIONS_DIR, SESSIONS_VARIABLE, SetName, Side, Staged, apply,
     keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records, read_rest,
     read_version, refuse_session, say_secrets_wrote, session_version_line,
     starts_as_root_for_a_worker,
@@ -152,12 +152,13 @@ use lusid_system::System;
 /// a read of the records takes none of. `stage_of` is not here, since what
 /// holds a run's directory takes it and none of these: it names what it
 /// conflicts with itself.
-const OF_A_RUN: [&str; 23] = [
+const OF_A_RUN: [&str; 24] = [
     "root_path",
     "plan_path",
     "system",
     "set",
     "sets",
+    "side",
     "lock",
     "listed",
     "kinds",
@@ -181,11 +182,12 @@ const OF_A_RUN: [&str; 23] = [
 /// Every argument a worker started with `--session` takes none of: all
 /// but `--sets`, a test's door, and `--log`. What each of them says comes
 /// in the session's request, or is the box's own to say.
-const NOT_OF_A_SESSION: [&str; 34] = [
+const NOT_OF_A_SESSION: [&str; 35] = [
     "root_path",
     "plan_path",
     "system",
     "set",
+    "side",
     "lock",
     "listed",
     "kinds",
@@ -261,13 +263,25 @@ struct Cli {
     #[arg(long = "set", value_name = "NAME")]
     set: Option<SetName>,
 
-    /// A test's door, which no way in passes: keep the run's set in DIR,
-    /// in place of the machine's own `/var/lib/lusid/sets`. The worker
-    /// reads and writes DIR as itself, makes it where it is missing, and
-    /// holds it and each set in it to being its own user's, in place of
-    /// root's. Every run takes it, and a run that only parses reads none.
+    /// A test's door, which no way in passes: DIR holds the machine's
+    /// sets, in place of the machine's own `/var/lib/lusid/sets`. The
+    /// worker reads and writes DIR as itself, makes it where it is
+    /// missing, and holds it and each set in it to being its own user's,
+    /// in place of root's. Every run takes it, and a run that only
+    /// parses reads none.
     #[arg(long = "sets", value_name = "DIR")]
     sets: Option<PathBuf>,
+
+    /// Whose the run is, where it is not the machine's: `user`, the
+    /// `side` of the machine's entry in `lusid.toml`, which the local
+    /// way hands on. A user's run keeps its set under the worker's own
+    /// state directory, in `sets/<NAME>.json`, starts no `sudo`, and is
+    /// refused each thing it holds that needs root, before any probe.
+    /// It reads the machine's sets and writes none. Refused of a worker
+    /// that is root and beside `--offline`: each is the machine's. Not
+    /// taken beside `--write-lock`, which fetches apt's lists as root.
+    #[arg(long = "side", value_name = "SIDE", conflicts_with = "write_lock")]
+    side: Option<Side>,
 
     /// The machine is locked: FILE is its lock, which its entry in
     /// `lusid.toml` names as `lock`. Every package the lock holds is
@@ -1085,6 +1099,7 @@ async fn run(cli: Cli, paths: Result<Paths, PathsError>, project: Project) -> i3
         offline: cli.offline,
         set,
         sets: cli.sets,
+        side: cli.side,
         lock: cli.lock,
         listed: cli.listed,
         kinds: cli.kinds,

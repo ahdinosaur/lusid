@@ -913,6 +913,8 @@ impl RunRequest {
             offline: false,
             set: self.set,
             sets,
+            // A session's worker is root, whose run is the machine's.
+            side: None,
             lock: self.lock.map(|place| root_path.join(place)),
             listed: self.listed,
             kinds: self.kinds,

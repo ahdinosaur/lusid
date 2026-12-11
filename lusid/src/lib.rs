@@ -68,7 +68,7 @@ use std::{
 
 use clap::{Args, Parser, Subcommand};
 use comfy_table::Table;
-use lusid_apply::{LockError, Read};
+use lusid_apply::{LockError, Read, Side};
 use lusid_apply_stdio::{AppUpdate, ChangeSet, ListedRun, RunEnding, RunName, Runs, StreamReader};
 use lusid_cmd::CommandError;
 use lusid_ctx::{Context, ContextError};
@@ -296,6 +296,8 @@ impl Reached {
             Some(root) => {
                 let entry = config.get_machine(&machine.machine_id)?;
                 reach::refuses_a_mac(&machine.machine_id, &entry.machine, NoWayToAMac::Root)?;
+                let id = &machine.machine_id;
+                reach::refuses_a_user_s_side(id, entry.side, NoWayToAMac::Root)?;
                 Ok(Reached::InRoot(root))
             }
             None => machine.way_in(config).map(Reached::By),
@@ -1494,7 +1496,9 @@ impl WrittenTo {
         yes: bool,
     ) -> Result<Self, AppError> {
         let machine = || machine_id.to_owned();
-        let named = config.get_machine(machine_id)?.lock;
+        let entry = config.get_machine(machine_id)?;
+        reach::refuses_a_user_s_lock(machine_id, entry.side)?;
+        let named = entry.lock;
         let place = named.ok_or_else(|| AppError::NoLockNamed { machine: machine() })?;
         let free = matches!(reached, Reached::InRoot(_) | Reached::By(WayIn::Dev));
         match lock::Start::of(free, yes, lock::can_ask()) {
@@ -1922,7 +1926,11 @@ where
     // Before any way in is taken: a locked machine whose lock file is not
     // there, or is no lock, is refused with no VM booted, no machine
     // reached and no worker started.
-    reach::held_lock(config.root(), config.get_machine(&machine_id)?.lock, &mode)?;
+    let entry = config.get_machine(&machine_id)?;
+    reach::held_lock(config.root(), entry.lock, &mode)?;
+    // Before any other way in is taken too: an entry of a user's own
+    // side has the local way alone.
+    reach::refuses_a_user_s_side_by(&machine_id, entry.side, way)?;
     match way {
         WayIn::Local => {
             run_local(
@@ -1980,6 +1988,7 @@ where
         plan,
         machine,
         set,
+        side,
         lock,
         list,
         params,
@@ -2005,6 +2014,7 @@ where
     let watched = Watched::of(&machine_id);
     let way = LocalWay {
         job,
+        side,
         secrets_dir: &secrets_dir,
         identity_path: identity_path.as_deref(),
         watched: watched.clone(),
@@ -2184,6 +2194,10 @@ fn left_or(ended: Result<(), AppError>, watched: &Watched) -> Result<(), AppErro
 /// it lives ([`leave`]).
 struct LocalWay<'a> {
     job: Job<'a>,
+
+    /// The side the machine's entry says its runs are, which this way
+    /// alone hands the worker of a run, as `--side`.
+    side: Option<Side>,
     secrets_dir: &'a Path,
     identity_path: Option<&'a Path>,
 
@@ -2288,10 +2302,10 @@ impl LocalWay<'_> {
         )?;
         // A test's door, for the worker of a run alone: a read of the
         // records keeps no set.
-        let command = match env::var_os(reach::LOCAL_SETS) {
-            Some(sets) if !reads => command.keeping_sets_in(sets),
-            Some(_) | None => command,
-        };
+        // The entry's side, and a test's door, for the worker of a run
+        // alone: a read of the records keeps no set.
+        let sets = env::var_os(reach::LOCAL_SETS);
+        let command = command.of_the_local_way(self.side, sets, reads);
         if reads {
             let worker = if self.job.mode.cancels() {
                 start_reader_here(&command).await?
@@ -2787,6 +2801,7 @@ where
         plan,
         machine,
         set,
+        side: _,
         lock,
         list,
         params,
@@ -3592,7 +3607,9 @@ pub(crate) fn share_of_the_dev_vm<'a>(
 ///   by name where it runs.
 /// - An entry that declares macOS is refused here too, behind the
 ///   refusal each road makes as it picks the dev VM, so that a new road
-///   that makes none still asks for no VM of a Mac.
+///   that makes none still asks for no VM of a Mac. So is an entry whose
+///   `side` is the user's, whose worker no dev VM tells a side: an MCP
+///   tool's run in the dev VM is refused here.
 async fn dev_vm(
     config: &Config,
     machine_id: &str,
@@ -3600,6 +3617,8 @@ async fn dev_vm(
     share: Option<&Path>,
 ) -> Result<Vm, AppError> {
     reach::refuses_a_mac(machine_id, machine, NoWayToAMac::DevVm)?;
+    let side = config.get_machine(machine_id)?.side;
+    reach::refuses_a_user_s_side(machine_id, side, NoWayToAMac::DevVm)?;
     let project = config.root();
     let mut ctx = Context::create(project).map_err(AppError::DevContext)?;
     let instance_id = dev_vm_id(machine_id, project);
@@ -3744,6 +3763,7 @@ where
         plan,
         machine,
         set,
+        side: _,
         lock,
         list,
         params,
@@ -4060,6 +4080,7 @@ async fn ssh_dev(
         plan: _,
         machine,
         set: _,
+        side: _,
         lock: _,
         list: _,
         params: _,
@@ -5693,6 +5714,7 @@ remote = { host = "web-a.invalid" }
             machine,
             plan: PlanId::Path(PathBuf::from("plans/web.lusid")),
             set: "web".parse().expect("the test's set is a name"),
+            side: None,
             lock: None,
             list: lusid_apply::EntryList::default(),
             params,

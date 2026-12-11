@@ -1672,10 +1672,12 @@ pub struct HeldByOthers {
     /// run's own set that last applied it read the plan.
     pub paths: Vec<PlanPath>,
 
-    /// The name of each other set of the machine that holds the key, one
-    /// or more, in the names' order. A set nothing writes any more holds
-    /// its keys for good, and this is the one place that says which set
-    /// keeps a thing.
+    /// Each other set that holds the key, one or more, by its name, in
+    /// the names' order. In a user's own run the sets of that user come
+    /// first, and after them the machine's, each said as
+    /// `<name> (the machine's)`, which is no set's name. A set nothing
+    /// writes any more holds its keys for good, and this is the one
+    /// place that says which set keeps a thing.
     pub sets: Vec<String>,
 }
 

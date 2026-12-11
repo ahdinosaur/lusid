@@ -378,6 +378,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
             machine,
             plan: web(),
             set: "web".parse().expect("the test's set is a name"),
+            side: None,
             lock: None,
             list: lusid_apply::EntryList::default(),
             params: None,

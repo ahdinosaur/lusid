@@ -534,6 +534,7 @@ impl<V: DevVms> Server<V> {
         // picks it by no `way_in`, so a Mac is refused here: before the
         // plan is read and before the call waits on any boot.
         reach::refuses_a_mac(machine, &entry.machine, NoWayToAMac::DevVm)?;
+        reach::refuses_a_user_s_side(machine, entry.side, NoWayToAMac::DevVm)?;
         // Every mode that stages a plan reads it alike, so the read is made
         // as a parse's, and no mode that applies is made outside
         // `start_rehearsal`.
@@ -1917,6 +1918,7 @@ os = { type = "linux", linux = "debian", debian = 13 }
             machine,
             plan: lusid_plan::PlanId::Path(PathBuf::from("plans/desk.lusid")),
             set: "desk".parse().expect("the test's set is a name"),
+            side: None,
             lock: None,
             list: lusid_apply::EntryList::default(),
             params: None,

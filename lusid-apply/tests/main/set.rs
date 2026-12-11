@@ -567,7 +567,13 @@ fn where_sudo_is_refused_an_apply_by_a_worker_that_is_not_root_ends_before_any_p
         assert_eq!(refused.code, Some(2), "{refused}");
         assert!(refused.events_named(A_PROBE_STARTS).is_empty(), "{refused}");
         let message = failed_with(&refused);
-        for named in [lusid_apply::SETS_DIR, "is root's alone to write", said] {
+        let road_out = "`side = \"user\"` in the machine's entry";
+        for named in [
+            lusid_apply::SETS_DIR,
+            "is root's alone to write",
+            road_out,
+            said,
+        ] {
             assert!(message.contains(named), "{named:?} is named: {message}");
         }
         assert_eq!(names_in(&target), [] as [&str; 0], "{refused}");

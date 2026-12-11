@@ -244,6 +244,7 @@ use crate::message::message_for_stream;
 use crate::offline::{Machine, RefusedOffline, RefusedPart};
 use crate::pinned::Unpinned;
 use crate::set::{Entry, Others};
+use crate::side::NeedsRoot;
 use crate::sources::Source;
 
 /// Whether a run makes the changes it finds, and what approves them.
@@ -567,6 +568,14 @@ pub(crate) enum Ending<F> {
         differences: Vec<Unapproved>,
     },
 
+    /// The run is a user's own, which starts no `sudo`, and it holds
+    /// what needs root: `needs`, never empty. The run ended as the one
+    /// effect of [`Run::of_a_user`], before it began, with no set read,
+    /// or of [`Run::begin`], where the set says to remove a thing under
+    /// `sudo`: nothing was probed or forgotten, and the set is as it
+    /// was.
+    NeedsRoot { needs: Vec<NeedsRoot> },
+
     /// The machine holds a list, and the run holds what the list does
     /// not allow: `off`, never empty and never cut. `check` is the check
     /// that refused the run ([`Run::listed`]). The whole change set's:
@@ -721,6 +730,9 @@ pub(crate) struct Run {
     machine: Machine,
     /// Whether the run may start `sudo`: [`Run::has_privileged_step`].
     privileged: bool,
+    /// Whether the run is a user's own, which starts no `sudo`:
+    /// [`Run::of_a_user`].
+    of_a_user: bool,
     /// The keys of the removals that are the run's one reason to start
     /// `sudo`, and none where the plan gives it another or no removal
     /// runs under it: [`Run::privileged_by_removals_alone`].
@@ -931,6 +943,7 @@ impl Run {
             redactor,
             machine,
             privileged: false,
+            of_a_user: false,
             removed_under_sudo_alone: Vec::new(),
             removed_secrets: Vec::new(),
             others: Others::default(),
@@ -1005,6 +1018,31 @@ impl Run {
         match ahead.is_empty() {
             true => Vec::new(),
             false => self.end_as_begun(Ending::AheadOfLock { ahead }),
+        }
+    }
+
+    /// Make this a user's own run, as the worker was told
+    /// ([`Side::User`](crate::Side)): one that starts no `sudo`. The
+    /// driver of such a run calls it once, after [`Run::start`] and
+    /// before [`Run::begin`], and never for a run that ended as it
+    /// started.
+    ///
+    /// Where the run covers what needs root ([`Run::needs_root`]), it
+    /// ends here, with that as the call's one effect: an apply and a
+    /// preview alike, before any probe and before its set is read. Else
+    /// it returns nothing, and the run goes on. Its set may still say
+    /// to remove a thing under `sudo`, which [`Run::begin`] refuses the
+    /// same way.
+    pub(crate) fn of_a_user<F>(&mut self) -> Vec<Effect<F>> {
+        debug_assert!(
+            matches!(self.stage, Stage::Started),
+            "a run is said to be a user's once, after its start and before it begins",
+        );
+        self.of_a_user = true;
+        let needs = self.needs_root();
+        match needs.is_empty() {
+            true => Vec::new(),
+            false => self.end_as_begun(Ending::NeedsRoot { needs }),
         }
     }
 
@@ -1198,6 +1236,26 @@ impl Run {
         if !differences.is_empty() {
             return self.end_as_begun(Ending::RemovalsNotAsApproved { differences });
         }
+        // Before anything is forgotten too: a user's run removes nothing
+        // under `sudo`, an apply and a preview alike. No such run
+        // records an entry that asks it, so the set was written another
+        // way.
+        if self.of_a_user {
+            let under_sudo = |removing: &&Removing| {
+                let under_sudo = removing.undo.under_sudo();
+                under_sudo.probe || under_sudo.change
+            };
+            let needs: Vec<NeedsRoot> = removing
+                .iter()
+                .filter(under_sudo)
+                .map(|removing| NeedsRoot::Removal {
+                    key: removing.entry.key.clone(),
+                })
+                .collect();
+            if !needs.is_empty() {
+                return self.end_as_begun(Ending::NeedsRoot { needs });
+            }
+        }
         if unnamed != Unnamed::default() {
             effects.push(Effect::Emit(AppUpdate::SetHoldsUnnamed(unnamed)));
         }
@@ -1228,8 +1286,8 @@ impl Run {
     }
 
     /// End the run in [`Run::begin`], [`Run::pinned_to`],
-    /// [`Run::held_to`] or [`Run::listed`], with `ending` as that call's
-    /// one effect.
+    /// [`Run::held_to`], [`Run::listed`] or [`Run::of_a_user`], with
+    /// `ending` as that call's one effect.
     fn end_as_begun<F>(&mut self, ending: Ending<F>) -> Vec<Effect<F>> {
         self.stage = Stage::Ended;
         let effects = vec![Effect::End(ending)];
@@ -2192,6 +2250,54 @@ impl Run {
             }
         }
         refused
+    }
+
+    /// What the run covers that needs root, read from the plan alone:
+    /// each atom that is probed or changed under `sudo`
+    /// ([`Resource::under_sudo`]), under each item that declares it, in
+    /// the epochs' order, and after them each `on_change` operation that
+    /// runs under it ([`Operation::under_sudo`]), of the items an atom
+    /// the run covers can fire, in the tree's order. A preview is asked
+    /// as an apply is: it previews an apply that would be refused. An
+    /// atom the run leaves out is not asked.
+    fn needs_root(&self) -> Vec<NeedsRoot> {
+        let plan_of = self.plan_of_each_item();
+        let mut needs = Vec::new();
+        for (index, resource) in self.epochs.iter().flatten() {
+            let under_sudo = resource.under_sudo();
+            if !under_sudo.probe && !under_sudo.change {
+                continue;
+            }
+            let atom = self.atom_at(*index);
+            for path in &atom.paths {
+                let plan_id = *plan_of
+                    .get(path)
+                    .expect("each path of an atom is that of a plan item in the tree");
+                needs.push(NeedsRoot::Item {
+                    item: ItemPlace {
+                        path: path.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    part: RefusedPart::Atom(atom.key.clone()),
+                });
+            }
+        }
+        for branch in self.latest_epoch_by_branch.keys() {
+            let meta = self.handler_branch_at(*branch);
+            let (path, plan_id) = meta
+                .item()
+                .expect("a branch with handlers is a plan item's");
+            for handler in meta.handlers.iter().filter(|handler| handler.under_sudo()) {
+                needs.push(NeedsRoot::Item {
+                    item: ItemPlace {
+                        path: path.clone(),
+                        plan_id: plan_id.clone(),
+                    },
+                    part: RefusedPart::OnChange(handler.to_string()),
+                });
+            }
+        }
+        needs
     }
 
     /// The atom at `atom`, the arena index of its leaf.
@@ -3945,6 +4051,10 @@ mod tests {
                     let refused: Vec<String> =
                         refused.iter().map(RefusedOffline::to_string).collect();
                     format!("-> end: refused offline: {}", refused.join("; "))
+                }
+                Effect::End(Ending::NeedsRoot { needs }) => {
+                    let needs: Vec<String> = needs.iter().map(NeedsRoot::to_string).collect();
+                    format!("-> end: needs root: {}", needs.join("; "))
                 }
                 Effect::End(Ending::EveryMadeDropped { dropped }) => {
                     let dropped: Vec<String> = dropped
@@ -10791,6 +10901,66 @@ mod tests {
         assert!(apply.has_privileged_step());
         let (preview, _) = with_a_unit(Machine::Live, own_unit(), Writes::Off);
         assert!(!preview.has_privileged_step());
+    }
+
+    /// A user's own run starts no `sudo`. One that covers an atom probed
+    /// or changed under it, or an item whose `on_change` runs under it,
+    /// ends as it is said to be a user's, before it is handed its set: a
+    /// preview as an apply, each thing named by its item. One that
+    /// covers none goes on, and is refused a removal its set says to
+    /// make under `sudo`, with nothing forgotten.
+    #[test]
+    fn a_user_s_run_is_refused_each_thing_it_covers_that_needs_root_before_it_begins_and_a_removal_its_set_says_to_make_under_sudo()
+     {
+        let said_of = |wanted: Resource, writes: Writes| -> Vec<String> {
+            let epochs = vec![vec![(2, file("/a")), (4, wanted.clone())]];
+            let planned = Planned {
+                tree: with_a_unit_tree(wanted),
+                epochs,
+                requires: requires(&[]),
+                forget: BTreeSet::new(),
+            };
+            let (mut run, _): (Run, Vec<Effect<Failure>>) = Run::start(
+                planned,
+                None,
+                writes,
+                Vec::new(),
+                Redactor::empty(),
+                Machine::Live,
+            );
+            let said: Vec<Effect<Failure>> = run.of_a_user();
+            told(&said)
+        };
+        for writes in [asks(), Writes::Off] {
+            assert_eq!(
+                said_of(file_under_sudo(), writes),
+                [
+                    "-> end: needs root: unit in test.lusid (file:/etc/a); conf in test.lusid \
+                  (its on_change operation Systemd::Restart(nginx.service))"
+                ],
+            );
+        }
+        // A unit of the system's is probed as the user and changed
+        // under `sudo`: a preview of it is refused too.
+        let system_unit = said_of(unit("nginx.service", false), Writes::Off);
+        assert!(
+            system_unit[0].contains("unit in test.lusid (systemd:nginx.service)"),
+            "{system_unit:?}"
+        );
+
+        // A plan of files with no `sudo: true` and no handler.
+        let mut run = two_epochs_started(asks(), &[]);
+        assert_eq!(told(&run.of_a_user()), [] as [&str; 0]);
+        let set = vec![
+            held("file:/a", "a", MADE),
+            held("file:/found", "old", FOUND),
+            held_requiring("file:/etc/gone", &[], true),
+        ];
+        let begun: Vec<Effect<Failure>> = run.begin(Some(set), &Others::default());
+        assert_eq!(
+            told(&begun),
+            ["-> end: needs root: file:/etc/gone, which the run's set says to remove under sudo"],
+        );
     }
 
     const NOT_STARTED: &str = "ResourceLeftOffline systemd:nginx.service: \
