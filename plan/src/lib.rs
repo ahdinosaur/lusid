@@ -852,25 +852,25 @@ setup: (params, system) =>
             assert!(!not_for(&module, debian()).await, "{module}");
         }
         // A type for a Mac alone is for no Linux.
-        for module in ["@resource/brew", "@resource/defaults"] {
+        for module in ["@resource/brew", "@resource/defaults", "@resource/launchd"] {
             assert!(!not_for(module, macos()).await, "{module}");
             assert!(not_for(module, debian()).await, "{module}");
             assert!(not_for(module, arch()).await, "{module}");
         }
     }
 
-    /// A plan of one `defaults` item whose params are `params`, each a
+    /// A plan of one item of `module` whose params are `params`, each a
     /// line of the plan.
-    fn defaults_plan(params: &[&str]) -> String {
-        let mut plan = String::from(
+    fn one_item_plan(module: &str, params: &[&str]) -> String {
+        let mut plan = format!(
             r#"name: "scratch"
 version: "0.1.0"
 
 setup: (params, system) =>
-  - module: "@resource/defaults"
-    id: "dock"
+  - module: "{module}"
+    id: "item"
     params:
-"#,
+"#
         );
         for param in params {
             plan.push_str("      ");
@@ -878,6 +878,10 @@ setup: (params, system) =>
             plan.push('\n');
         }
         plan
+    }
+
+    fn defaults_plan(params: &[&str]) -> String {
+        one_item_plan("@resource/defaults", params)
     }
 
     fn a_mac() -> System {
@@ -967,6 +971,84 @@ setup: (params, system) =>
             let (error, span) = error.take();
             assert!(error.to_string().contains(says), "{type_line}: {error}");
             assert_eq!(&plan[span.start()..span.end()], at, "{type_line}");
+        }
+    }
+
+    /// A plan that names `@resource/launchd` for a Linux entry is refused
+    /// by name, at the item's `module`, though its params are a launchd
+    /// item's. For a Mac the same plan reads, a user's job and the
+    /// machine's, and so does an item that wants its job not loaded.
+    #[tokio::test]
+    async fn a_plan_that_names_launchd_for_a_linux_entry_is_refused_by_the_resource_and_both_systems()
+     {
+        let plan = one_item_plan(
+            "@resource/launchd",
+            &[
+                r#"name: "com.example.sync""#,
+                r#"plist: "/Users/me/Library/LaunchAgents/com.example.sync.plist""#,
+                "user: true",
+            ],
+        );
+        let files = [("plan.lusid", plan.as_str())];
+        let error = planned_on(&files, None, &scratch_system())
+            .await
+            .expect_err("a launchd item is not for Linux");
+        let PlanError::PlanItemToResource(error) = error else {
+            panic!("{error}");
+        };
+        assert_eq!(
+            error.to_string(),
+            "`@resource/launchd` is not for linux: it is for macos"
+        );
+        let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+            panic!("{error}");
+        };
+        assert_eq!(&plan[span.start()..span.end()], "\"@resource/launchd\"");
+
+        planned_on(&files, None, &a_mac())
+            .await
+            .expect("a launchd item is for a Mac");
+        for params in [
+            &[
+                r#"name: "com.example.backup""#,
+                r#"plist: "/Library/LaunchDaemons/com.example.backup.plist""#,
+            ][..],
+            &[r#"name: "com.example.sync""#, "user: true", "loaded: false"][..],
+        ] {
+            let plan = one_item_plan("@resource/launchd", params);
+            planned_on(&[("plan.lusid", plan.as_str())], None, &a_mac())
+                .await
+                .unwrap_or_else(|error| panic!("{params:?}: {error}"));
+        }
+    }
+
+    /// A `launchd` item that wants its job loaded and names no property
+    /// list is refused as the plan is read, and so is one that names a
+    /// list for a job it wants not loaded, each at its `loaded`.
+    #[tokio::test]
+    async fn a_launchd_item_whose_plist_and_loaded_disagree_is_refused_as_the_plan_is_read() {
+        for (params, at) in [
+            (&[r#"name: "com.example.sync""#, "loaded: true"][..], "true"),
+            (
+                &[
+                    r#"name: "com.example.sync""#,
+                    r#"plist: "/Library/LaunchDaemons/com.example.sync.plist""#,
+                    "loaded: false",
+                ][..],
+                "false",
+            ),
+        ] {
+            let plan = one_item_plan("@resource/launchd", params);
+            let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_mac())
+                .await
+                .expect_err(at);
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{params:?}: {error}");
+            };
+            let (error, span) = error.take();
+            let said = error.to_string();
+            assert!(said.contains("Failed to parse field \"loaded\""), "{said}");
+            assert_eq!(&plan[span.start()..span.end()], at, "{params:?}");
         }
     }
 

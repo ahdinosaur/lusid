@@ -227,6 +227,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | `flatpak-remote` | [resource](./resource/src/resources/flatpak_remote.rs.rs) | [operation](./operation/src/operations/flatpak_remote.rs) |
 | `git` | [resource](./resource/src/resources/git.rs) | [operation](./operation/src/operations/git.rs) |
 | `group` | [resource](./resource/src/resources/group.rs) | [operation](./operation/src/operations/group.rs) |
+| `launchd` | [resource](./resource/src/resources/launchd.rs) | [operation](./operation/src/operations/launchd.rs) |
 | `pacman` | [resource](./resource/src/resources/pacman.rs) | [operation](./operation/src/operations/pacman.rs) |
 | `podman` | [resource](./resource/src/resources/podman.rs) | [operation](./operation/src/operations/podman.rs) |
 | `secret` | [resource](./resource/src/resources/secret.rs) | [operation](./operation/src/operations/secret.rs) |

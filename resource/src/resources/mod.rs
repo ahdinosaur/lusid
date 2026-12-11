@@ -10,6 +10,7 @@ pub mod flatpak;
 pub mod flatpak_remote;
 pub mod git;
 pub mod group;
+pub mod launchd;
 pub mod pacman;
 pub mod podman;
 pub mod secret;

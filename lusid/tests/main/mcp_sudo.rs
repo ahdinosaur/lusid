@@ -236,7 +236,8 @@ fn no_tool_s_input_schema_has_a_field_for_a_password() {
                     "from",
                     "before",
                     "operation",
-                    "matching"
+                    "matching",
+                    "types"
                 ]
                 .contains(&name.as_str()),
                 "{}: {name}",

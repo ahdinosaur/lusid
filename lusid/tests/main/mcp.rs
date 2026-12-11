@@ -440,8 +440,24 @@ fn the_resource_types_tool_lists_every_type_and_each_state_of_a_file_with_its_pa
         .iter()
         .map(|entry| entry["resource_type"].as_str().expect("a type has an id"))
         .collect();
-    assert_eq!(ids, declared_resource_types(), "{run}");
-    assert_eq!(value["cut"], json!(null), "the list is whole: {run}");
+    // Every type together is over the list's bound, so the list holds
+    // the first types and `others` names the rest, each by its id.
+    let others: Vec<&str> = value["others"]
+        .as_array()
+        .expect("an array")
+        .iter()
+        .map(|id| id.as_str().expect("an id"))
+        .collect();
+    assert_eq!(
+        [ids.clone(), others].concat(),
+        declared_resource_types(),
+        "{run}"
+    );
+    assert_eq!(
+        value["cut"],
+        json!({ "returned": ids.len(), "total": declared_resource_types().len() }),
+        "{run}"
+    );
 
     let file = types
         .iter()

@@ -6,8 +6,8 @@ use lusid_params::{ParamsContext, ParseParams};
 use lusid_resource::{
     ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew,
     command::Command, defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
-    flatpak_remote::FlatpakRemote, git::Git, group::Group, pacman::Pacman, podman::Podman,
-    secret::Secret, systemd::Systemd, user::User,
+    flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
+    podman::Podman, secret::Secret, systemd::Systemd, user::User,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -47,6 +47,8 @@ pub fn resource_module(
         }
         Defaults::ID => resource_module_for_resource::<Defaults>(params, &span, ctx, os)
             .map(ResourceParams::Defaults),
+        Launchd::ID => resource_module_for_resource::<Launchd>(params, &span, ctx, os)
+            .map(ResourceParams::Launchd),
         File::ID => {
             resource_module_for_resource::<File>(params, &span, ctx, os).map(ResourceParams::File)
         }

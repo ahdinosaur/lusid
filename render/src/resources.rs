@@ -21,6 +21,7 @@ use lusid_resource::{
     },
     git::{GitChange, GitParams, GitResource, GitState},
     group::{GroupChange, GroupParams, GroupResource, GroupState},
+    launchd::{LaunchdChange, LaunchdParams, LaunchdResource, LaunchdState},
     pacman::{PacmanChange, PacmanParams, PacmanResource, PacmanState},
     podman::{PodmanChange, PodmanParams, PodmanResource, PodmanState},
     secret::SecretParams,
@@ -71,6 +72,11 @@ display_render!(DefaultsParams);
 display_render!(DefaultsResource);
 display_render!(DefaultsState);
 display_render!(DefaultsChange);
+
+display_render!(LaunchdParams);
+display_render!(LaunchdResource);
+display_render!(LaunchdState);
+display_render!(LaunchdChange);
 
 display_render!(FlatpakRemoteParams);
 display_render!(FlatpakRemoteResource);

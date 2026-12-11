@@ -248,7 +248,10 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 69 on an atom, a state, a change and an operation may each be a
 /// `Defaults`: one key of one domain of macOS's defaults system.
-pub const STREAM_VERSION: u32 = 69;
+///
+/// From 70 on an atom, a state, a change and an operation may each be a
+/// `Launchd`: one launchd job of macOS, the user's or the machine's.
+pub const STREAM_VERSION: u32 = 70;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

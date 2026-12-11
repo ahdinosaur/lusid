@@ -707,7 +707,7 @@ A session here is one start of the forced command, with its stdin, stdout and st
 **The opening** is four parts, in this order:
 
 ```
-{"version":69}
+{"version":70}
 {"put":"request.json","mode":"0600","bytes":412}
 <412 bytes>
 {"put":"project/plans/web.lusid","mode":"0644","bytes":1093}
@@ -751,7 +751,7 @@ The run's keys: `plan`, the plan file's place in the project; `system`, the decl
 **What a session writes.** Stdout opens with one line, the worker's own `StreamVersion`, written as the worker starts and before it has read anything, in a read too:
 
 ```json
-{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":69}}}
+{"seq":0,"at":"2026-12-06T02:36:43.123Z","event":{"StreamVersion":{"version":70}}}
 ```
 
 After that line, stdout and stderr are what the start writes with no session, each byte of it: a run's stream, which opens with its own version line and goes as far as the line that names the run, the listing, or a record's lines, and the log. So a sender reads one line, holds it to its own version, and reads the rest as it reads a start today. The exit code is the start's own.

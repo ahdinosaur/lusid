@@ -24,11 +24,34 @@
 
 use std::path::{Path, PathBuf};
 
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_fs::{self as fs, FsError, SymlinkTarget};
 use lusid_system::OsKind;
 use nix::unistd::{Group, User};
 use thiserror::Error;
+
+/// What one start of a program came to: whether it exited 0, and what it
+/// printed. A probe that reads a tool's answer parses one of these with
+/// a pure function, which a test hands a recorded reading.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ran {
+    /// Whether it exited 0.
+    pub ok: bool,
+    /// What it printed on its stdout.
+    pub stdout: Vec<u8>,
+    /// What it printed on its stderr.
+    pub stderr: Vec<u8>,
+}
+
+impl From<CommandOutcome> for Ran {
+    fn from(outcome: CommandOutcome) -> Self {
+        Ran {
+            ok: outcome.status.success(),
+            stdout: outcome.stdout,
+            stderr: outcome.stderr,
+        }
+    }
+}
 
 #[derive(Error, Debug)]
 pub enum ProbeError {

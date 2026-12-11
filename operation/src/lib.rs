@@ -36,6 +36,7 @@ use crate::operations::{
     flatpak::{Flatpak, FlatpakOperation},
     git::{Git, GitOperation},
     group::{Group, GroupOperation},
+    launchd::{Launchd, LaunchdOperation},
     pacman::{Pacman, PacmanOperation},
     podman::{Podman, PodmanOperation},
     systemd::{Systemd, SystemdOperation},
@@ -93,6 +94,7 @@ pub enum Operation {
     Podman(PodmanOperation),
     Brew(BrewOperation),
     Defaults(DefaultsOperation),
+    Launchd(LaunchdOperation),
     Flatpak(FlatpakOperation),
     File(FileOperation),
     Directory(DirectoryOperation),
@@ -115,6 +117,7 @@ impl Operation {
             Operation::Podman(operation) => Podman::offline(operation),
             Operation::Brew(operation) => Brew::offline(operation),
             Operation::Defaults(operation) => Defaults::offline(operation),
+            Operation::Launchd(operation) => Launchd::offline(operation),
             Operation::Flatpak(operation) => Flatpak::offline(operation),
             Operation::File(operation) => File::offline(operation),
             Operation::Directory(operation) => Directory::offline(operation),
@@ -142,6 +145,7 @@ impl Operation {
             Operation::Brew(_) | Operation::Git(_) => false,
             Operation::Command(operation) => operation.sudo,
             Operation::Defaults(operation) => operation.under_sudo(),
+            Operation::Launchd(operation) => operation.under_sudo(),
             Operation::Podman(operation) => operation.under_sudo(),
             Operation::Flatpak(operation) => operation.under_sudo(),
             Operation::File(operation) => operation.under_sudo(),
@@ -164,6 +168,7 @@ impl Operation {
             podman,
             brew,
             defaults,
+            launchd,
             flatpak,
             file,
             directory,
@@ -186,6 +191,7 @@ impl Operation {
                     .into_iter()
                     .map(Operation::Defaults),
             )
+            .chain(Launchd::merge(launchd).into_iter().map(Operation::Launchd))
             .chain(Flatpak::merge(flatpak).into_iter().map(Operation::Flatpak))
             .chain(File::merge(file).into_iter().map(Operation::File))
             .chain(
@@ -226,6 +232,9 @@ pub enum OperationApplyError {
     #[error("defaults operation failed: {0}")]
     Defaults(<Defaults as OperationType>::ApplyError),
 
+    #[error("launchd operation failed: {0}")]
+    Launchd(<Launchd as OperationType>::ApplyError),
+
     #[error("flatpak operation failed: {0}")]
     Flatpak(<Flatpak as OperationType>::ApplyError),
 
@@ -262,6 +271,7 @@ pub enum OperationApplyOutput {
     Podman(#[pin] <Podman as OperationType>::ApplyOutput),
     Brew(#[pin] <Brew as OperationType>::ApplyOutput),
     Defaults(#[pin] <Defaults as OperationType>::ApplyOutput),
+    Launchd(#[pin] <Launchd as OperationType>::ApplyOutput),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyOutput),
     File(#[pin] <File as OperationType>::ApplyOutput),
     Directory(#[pin] <Directory as OperationType>::ApplyOutput),
@@ -285,6 +295,7 @@ impl Future for OperationApplyOutput {
             Podman(fut) => fut.poll(cx).map_err(OperationApplyError::Podman),
             Brew(fut) => fut.poll(cx).map_err(OperationApplyError::Brew),
             Defaults(fut) => fut.poll(cx).map_err(OperationApplyError::Defaults),
+            Launchd(fut) => fut.poll(cx).map_err(OperationApplyError::Launchd),
             Flatpak(fut) => fut.poll(cx).map_err(OperationApplyError::Flatpak),
             File(fut) => fut.poll(cx).map_err(OperationApplyError::File),
             Directory(fut) => fut.poll(cx).map_err(OperationApplyError::Directory),
@@ -308,6 +319,7 @@ pub enum OperationApplyStdout {
     Podman(#[pin] <Podman as OperationType>::ApplyStdout),
     Brew(#[pin] <Brew as OperationType>::ApplyStdout),
     Defaults(#[pin] <Defaults as OperationType>::ApplyStdout),
+    Launchd(#[pin] <Launchd as OperationType>::ApplyStdout),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStdout),
     File(#[pin] <File as OperationType>::ApplyStdout),
     Directory(#[pin] <Directory as OperationType>::ApplyStdout),
@@ -333,6 +345,7 @@ impl AsyncRead for OperationApplyStdout {
             Podman(stream) => stream.poll_read(cx, buf),
             Brew(stream) => stream.poll_read(cx, buf),
             Defaults(stream) => stream.poll_read(cx, buf),
+            Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
             Directory(stream) => stream.poll_read(cx, buf),
@@ -356,6 +369,7 @@ pub enum OperationApplyStderr {
     Podman(#[pin] <Podman as OperationType>::ApplyStderr),
     Brew(#[pin] <Brew as OperationType>::ApplyStderr),
     Defaults(#[pin] <Defaults as OperationType>::ApplyStderr),
+    Launchd(#[pin] <Launchd as OperationType>::ApplyStderr),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStderr),
     File(#[pin] <File as OperationType>::ApplyStderr),
     Directory(#[pin] <Directory as OperationType>::ApplyStderr),
@@ -381,6 +395,7 @@ impl AsyncRead for OperationApplyStderr {
             Podman(stream) => stream.poll_read(cx, buf),
             Brew(stream) => stream.poll_read(cx, buf),
             Defaults(stream) => stream.poll_read(cx, buf),
+            Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
             Directory(stream) => stream.poll_read(cx, buf),
@@ -479,6 +494,16 @@ impl Operation {
                     OperationApplyStderr::Defaults(stderr),
                 ))
             }
+            Operation::Launchd(op) => {
+                let (output, stdout, stderr) = Launchd::apply(ctx, op)
+                    .await
+                    .map_err(OperationApplyError::Launchd)?;
+                Ok((
+                    OperationApplyOutput::Launchd(output),
+                    OperationApplyStdout::Launchd(stdout),
+                    OperationApplyStderr::Launchd(stderr),
+                ))
+            }
             Operation::Flatpak(op) => {
                 let (output, stdout, stderr) = Flatpak::apply(ctx, op)
                     .await
@@ -574,6 +599,7 @@ impl Display for Operation {
             Podman(op) => Display::fmt(op, f),
             Brew(op) => Display::fmt(op, f),
             Defaults(op) => Display::fmt(op, f),
+            Launchd(op) => Display::fmt(op, f),
             Flatpak(op) => Display::fmt(op, f),
             File(op) => Display::fmt(op, f),
             Directory(op) => Display::fmt(op, f),
@@ -596,6 +622,7 @@ pub struct OperationsByType {
     podman: Vec<PodmanOperation>,
     brew: Vec<BrewOperation>,
     defaults: Vec<DefaultsOperation>,
+    launchd: Vec<LaunchdOperation>,
     flatpak: Vec<FlatpakOperation>,
     file: Vec<FileOperation>,
     directory: Vec<DirectoryOperation>,
@@ -615,6 +642,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
     let mut podman: Vec<PodmanOperation> = Vec::new();
     let mut brew: Vec<BrewOperation> = Vec::new();
     let mut defaults: Vec<DefaultsOperation> = Vec::new();
+    let mut launchd: Vec<LaunchdOperation> = Vec::new();
     let mut flatpak: Vec<FlatpakOperation> = Vec::new();
     let mut file: Vec<FileOperation> = Vec::new();
     let mut directory: Vec<DirectoryOperation> = Vec::new();
@@ -632,6 +660,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
             Operation::Podman(op) => podman.push(op),
             Operation::Brew(op) => brew.push(op),
             Operation::Defaults(op) => defaults.push(op),
+            Operation::Launchd(op) => launchd.push(op),
             Operation::Flatpak(op) => flatpak.push(op),
             Operation::File(op) => file.push(op),
             Operation::Directory(op) => directory.push(op),
@@ -650,6 +679,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         podman,
         brew,
         defaults,
+        launchd,
         flatpak,
         file,
         directory,
@@ -691,6 +721,7 @@ mod tests {
             json!({ "Directory": { "Remove": { "path": "/etc/app", "sudo": true } } }),
             json!({ "Systemd": { "Restart": { "name": "nginx.service", "user": false } } }),
             json!({ "Defaults": { "Delete": { "setting": { "domain": "com.apple.loginwindow", "key": "DisableFDEAutoLogin", "sudo": true } } } }),
+            json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.backup", "user": false } } } }),
         ];
         for written in under_sudo {
             assert!(operation(written.clone()).under_sudo(), "{written}");
@@ -705,6 +736,7 @@ mod tests {
             json!({ "Directory": { "Remove": { "path": "/home/me/app" } } }),
             json!({ "Systemd": { "Restart": { "name": "syncthing.service", "user": true } } }),
             json!({ "Defaults": { "Write": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
+            json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.sync", "user": true } } } }),
         ];
         for written in as_the_worker {
             assert!(!operation(written.clone()).under_sudo(), "{written}");

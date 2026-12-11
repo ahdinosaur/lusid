@@ -92,7 +92,7 @@ use lusid_plan::{
     SelectionNameError,
 };
 use lusid_render::{DiffOptions, Render, render_change};
-use lusid_resource::{AtomKey, ChangeKind};
+use lusid_resource::{AtomKey, CatalogEntry, ChangeKind};
 
 pub use self::rehearse::NoDevVm;
 use self::rehearse::{Boots, DevVms, NotUp};
@@ -459,6 +459,19 @@ struct OperationOutputArgs {
     /// chunk.
     #[serde(default)]
     matching: Option<String>,
+}
+
+/// What the resource types tool takes: the ids of the types to list. An
+/// argument this does not name is refused.
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[schemars(crate = "rmcp::schemars")]
+#[serde(deny_unknown_fields)]
+struct ResourceTypesArgs {
+    /// The ids of the resource types to list, each as a plan item names
+    /// it after `@resource/`: as `file`. Empty, or not given, for every
+    /// type.
+    #[serde(default)]
+    types: Vec<String>,
 }
 
 /// One node of a plan's tree, as the plan tree tool lists it. Nothing
@@ -2502,16 +2515,59 @@ fn runs_listed(
     Ok(json!({ "runs": runs, "cut": cut, "next": next }))
 }
 
-/// The catalog as the resource types tool returns it: each resource type,
-/// as many as make a list of at most `max_bytes`, and the cut.
+/// Why the resource types tool lists nothing.
+#[derive(Debug, Error)]
+enum ResourceTypesError {
+    #[error(
+        "`{asked}` is no resource type: the types are {}",
+        .known.join(", ")
+    )]
+    NoSuchType {
+        asked: String,
+        known: Vec<&'static str>,
+    },
+
+    #[error("failed to encode the resource types as JSON: {0}")]
+    Encode(#[from] serde_json::Error),
+}
+
+/// The catalog as the resource types tool returns it: each resource type
+/// `asked` names, or every type where it names none, in the order of the
+/// ids, as many as make a list of at most `max_bytes`, with the cut. Beside
+/// the list stands `others`, the id of each type of the catalog the list
+/// does not hold: those a cut left out, and those not asked for.
 ///
-/// Note(cc): the tool takes no argument, so a type that is cut cannot be
-/// asked for. The whole catalog fits the bound today, which a test here
-/// holds. When a new type puts it over, the tool takes the ids of the types
-/// to list.
-fn resource_types_listed(max_bytes: usize) -> Result<serde_json::Value, serde_json::Error> {
-    let (resource_types, cut) = bound::fit(&lusid_resource::catalog(), max_bytes)?;
-    Ok(json!({ "resource_types": resource_types, "cut": cut }))
+/// The whole catalog is over the bound, so a call that names no type is
+/// cut, and `others` is how its caller learns which types to ask for by
+/// id. An id that is no type's is refused by name, with the ids that are.
+fn resource_types_listed(
+    asked: &[String],
+    max_bytes: usize,
+) -> Result<serde_json::Value, ResourceTypesError> {
+    let catalog = lusid_resource::catalog();
+    let known = || catalog.iter().map(|entry| entry.resource_type).collect();
+    if let Some(asked) = asked
+        .iter()
+        .find(|asked| !catalog.iter().any(|entry| entry.resource_type == **asked))
+    {
+        return Err(ResourceTypesError::NoSuchType {
+            asked: asked.clone(),
+            known: known(),
+        });
+    }
+    let wanted = |id: &str| asked.is_empty() || asked.iter().any(|asked| asked == id);
+    let (listed, unasked): (Vec<&CatalogEntry>, Vec<&CatalogEntry>) = catalog
+        .iter()
+        .partition(|entry| wanted(entry.resource_type));
+    let (resource_types, cut) = bound::fit(&listed, max_bytes)?;
+    let cut_off = &listed[resource_types.len()..];
+    let mut others: Vec<&str> = unasked
+        .iter()
+        .chain(cut_off)
+        .map(|entry| entry.resource_type)
+        .collect();
+    others.sort_unstable();
+    Ok(json!({ "resource_types": resource_types, "cut": cut, "others": others }))
 }
 
 /// A tool's failure, as a result its caller reads. A protocol error would
@@ -3793,8 +3849,10 @@ impl<V: DevVms> Server<V> {
     #[tool(
         name = "resource_types",
         description = concat!("List the resource types a lusid plan can declare, each with the params it takes. \
-            Takes no argument, reaches no machine and reads no project: \
+            Reaches no machine and reads no project: \
             the list is lusid's own, the same for every project. \
+            Takes `types`, the ids of the types to list, each as a plan names it after `@resource/`: \
+            empty, or not given, for every type. An id that is no type's is a tool error that names the ids. \
             Returns `resource_types`, in the order of their ids: for each its `resource_type`, \
             the id a plan item names as `module: \"@resource/<id>\"`, \
             its `means`, what the type manages, its `systems` and its `shapes`. \
@@ -3819,18 +3877,21 @@ impl<V: DevVms> Server<V> {
             The list holds no operation type, which an `on_change` names. \
             Changes nothing a plan manages. \
             A list over 24 KiB is cut at a whole type: `cut` is then `returned` and `total`, \
-            how many of how many types the list holds, and is null for a whole list. ",
+            how many of how many types the list holds, and is null for a whole list. \
+            Every type together is over 24 KiB, so a call that names no type is cut. \
+            `others` holds the id of each type the list does not hold, \
+            those a cut left out and those not asked for: call again with `types` to read them. ",
             a_tool_error!()),
         annotations(read_only_hint = true),
         meta = reading()
     )]
-    async fn resource_types(&self) -> Result<CallToolResult, ErrorData> {
-        Ok(match resource_types_listed(bound::MAX_LIST_BYTES) {
+    async fn resource_types(
+        &self,
+        Parameters(ResourceTypesArgs { types }): Parameters<ResourceTypesArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(match resource_types_listed(&types, bound::MAX_LIST_BYTES) {
             Ok(listed) => CallToolResult::structured(listed),
-            Err(error) => tool_error(
-                "resource_types",
-                format!("failed to encode the resource types as JSON: {error}"),
-            ),
+            Err(error) => tool_error("resource_types", error),
         })
     }
 }
@@ -4723,37 +4784,90 @@ mod tests {
         assert_eq!(read, throughout);
     }
 
+    /// The whole catalog is over the bound, so a call that names no type
+    /// is cut at a whole type, and says which types it left out. Each of
+    /// those is read by its id, whole.
     #[test]
-    fn the_whole_catalog_is_within_the_bound_and_a_cut_catalog_says_so() {
+    fn a_catalog_over_the_bound_is_cut_at_a_whole_type_and_names_each_type_it_left_out() {
         let bytes = |listed: &serde_json::Value| listed["resource_types"].to_string().len();
+        let ids = |listed: &serde_json::Value, key: &str| -> Vec<String> {
+            let list = listed[key].as_array().expect("a list");
+            let id = |item: &serde_json::Value| match key {
+                "others" => item.as_str().map(str::to_owned),
+                _ => item["resource_type"].as_str().map(str::to_owned),
+            };
+            list.iter().map(|item| id(item).expect("an id")).collect()
+        };
+        let catalog = lusid_resource::catalog();
+        let total = catalog.len();
+        let every: Vec<&str> = catalog.iter().map(|entry| entry.resource_type).collect();
+
+        let first = resource_types_listed(&[], bound::MAX_LIST_BYTES).expect("a list");
+        assert!(bytes(&first) <= bound::MAX_LIST_BYTES);
+        let returned = ids(&first, "resource_types");
+        let others = ids(&first, "others");
+        assert!(!others.is_empty(), "the whole catalog is over the bound");
+        assert_eq!(
+            first["cut"],
+            json!({ "returned": returned.len(), "total": total })
+        );
+        // The first types, each whole, and every other type by its id.
+        assert_eq!([returned.clone(), others.clone()].concat(), every);
+        assert_eq!(
+            first["resource_types"],
+            serde_json::to_value(&catalog[..returned.len()]).expect("encode")
+        );
+
+        // The types a cut left out, asked for by id, are listed whole.
+        let rest = resource_types_listed(&others, bound::MAX_LIST_BYTES).expect("a list");
+        assert_eq!(rest["cut"], json!(null));
+        assert_eq!(ids(&rest, "resource_types"), others);
+        assert_eq!(ids(&rest, "others"), returned);
+        assert_eq!(
+            rest["resource_types"],
+            serde_json::to_value(&catalog[returned.len()..]).expect("encode")
+        );
+    }
+
+    /// The types asked for are listed in the order of the ids, whatever
+    /// order they were asked in, once each. An id that is no type's is
+    /// refused by name, with the ids that are, and nothing is listed.
+    #[test]
+    fn the_types_asked_for_by_id_are_listed_in_the_order_of_the_ids_and_an_id_of_no_type_is_refused()
+     {
+        let asked = |ids: &[&str]| {
+            let ids: Vec<String> = ids.iter().map(|id| (*id).to_owned()).collect();
+            resource_types_listed(&ids, bound::MAX_LIST_BYTES)
+        };
+        let listed = asked(&["systemd", "file", "systemd"]).expect("a list");
+        let ids: Vec<&str> = listed["resource_types"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|entry| entry["resource_type"].as_str().expect("an id"))
+            .collect();
+        assert_eq!(ids, ["file", "systemd"]);
+        assert_eq!(listed["cut"], json!(null));
         let total = lusid_resource::catalog().len();
+        assert_eq!(listed["others"].as_array().map(Vec::len), Some(total - 2));
 
-        let whole = resource_types_listed(bound::MAX_LIST_BYTES).expect("encode");
-        // One byte less than the whole list takes.
-        let short = bytes(&whole) - 1;
-        let cut = resource_types_listed(short).expect("encode");
-
-        assert_eq!(whole["cut"], json!(null));
-        assert_eq!(
-            whole["resource_types"].as_array().map(Vec::len),
-            Some(total)
-        );
+        let error = asked(&["file", "@resource/file"]).expect_err("no such type");
+        let message = error.to_string();
         assert!(
-            bytes(&whole) <= bound::MAX_LIST_BYTES,
-            "the whole catalog is {} bytes",
-            bytes(&whole)
+            message.starts_with("`@resource/file` is no resource type: the types are apt, "),
+            "{message}"
         );
-        assert_eq!(
-            cut["cut"],
-            json!({ "returned": total - 1, "total": total }),
-            "the last type is left out, and the result says so"
-        );
-        let types = |listed: &serde_json::Value| listed["resource_types"].as_array().cloned();
-        assert_eq!(
-            types(&cut),
-            types(&whole).map(|types| types[..total - 1].to_vec()),
-            "the first types, each whole"
-        );
-        assert!(bytes(&cut) <= short);
+        assert!(message.contains(", file, "), "{message}");
+
+        // A cut of the types asked for says so too, and names what it
+        // left out among the others.
+        let two = asked(&["file", "systemd"]).expect("a list");
+        let short = two["resource_types"].to_string().len() - 1;
+        let ids: Vec<String> = ["file", "systemd"].map(str::to_owned).to_vec();
+        let cut = resource_types_listed(&ids, short).expect("a list");
+        assert_eq!(cut["cut"], json!({ "returned": 1, "total": 2 }));
+        let others = cut["others"].as_array().expect("a list");
+        assert!(others.contains(&json!("systemd")), "{others:?}");
+        assert!(!others.contains(&json!("file")), "{others:?}");
     }
 }

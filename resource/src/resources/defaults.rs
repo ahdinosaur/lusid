@@ -14,6 +14,7 @@ use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::probe::Ran;
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
     UndoReach,
@@ -369,15 +370,6 @@ pub enum ReadingError {
     },
 }
 
-/// What one start of `defaults` came to: whether it exited 0, and what it
-/// printed.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Ran {
-    pub ok: bool,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
-}
-
 /// What a read verb of `defaults` answered for a key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Answer {
@@ -592,12 +584,7 @@ async fn ask(verb: &str, setting: &Setting) -> Result<Ran, CommandError> {
             stderr: asked.stderr,
         });
     }
-    let outcome = cmd.outcome().await?;
-    Ok(Ran {
-        ok: outcome.status.success(),
-        stdout: outcome.stdout,
-        stderr: outcome.stderr,
-    })
+    Ok(cmd.outcome().await?.into())
 }
 
 #[derive(Debug, Clone)]

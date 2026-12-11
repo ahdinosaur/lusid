@@ -10,8 +10,8 @@ use lusid_operation::{
         apt::AptOperation, apt_repo::AptRepoOperation, aur::AurOperation, brew::BrewOperation,
         command::CommandOperation, defaults::DefaultsOperation, directory::DirectoryOperation,
         file::FileOperation, flatpak::FlatpakOperation, git::GitOperation, group::GroupOperation,
-        pacman::PacmanOperation, podman::PodmanOperation, systemd::SystemdOperation,
-        user::UserOperation,
+        launchd::LaunchdOperation, pacman::PacmanOperation, podman::PodmanOperation,
+        systemd::SystemdOperation, user::UserOperation,
     },
 };
 
@@ -23,6 +23,7 @@ display_render!(DirectoryOperation);
 display_render!(FileOperation);
 display_render!(BrewOperation);
 display_render!(DefaultsOperation);
+display_render!(LaunchdOperation);
 display_render!(FlatpakOperation);
 display_render!(GitOperation);
 display_render!(GroupOperation);

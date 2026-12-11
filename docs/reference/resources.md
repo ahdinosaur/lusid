@@ -32,6 +32,7 @@ A preview and an apply end with the same error, before any probe.
 | `flatpak-remote` | linux |
 | `git` | linux, macos |
 | `group` | linux |
+| `launchd` | macos |
 | `pacman` | linux |
 | `podman` | linux |
 | `secret` | linux, macos |
@@ -71,7 +72,7 @@ command:web/migrate
 ```
 
 - The head starts with the resource type, as a plan names it after `@resource/`.
-- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults. With no `@user`, the thing is the machine's own.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain. With no `@user`, the thing is the machine's own.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`.
 
@@ -93,6 +94,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `flatpak-remote` | `flatpak-remote:<name>`, or `flatpak-remote@user:<name>` with `user: true`. |
 | `git` | `git:<path>`. |
 | `group` | `group:<name>`. |
+| `launchd` | `launchd@user:<name>` for a job of the run's user, with `user: true`, and `launchd:<name>` for the machine's. The name is the job's label. One label in the two domains is two jobs, and so two keys. |
 | `pacman` | `pacman:<package>`, one for each package. |
 | `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
@@ -146,6 +148,7 @@ What the atoms of each type compare:
 | `flatpak-remote` | `state`, and `url` where present. |
 | `git` | `repo`, `version`, `update` and `force`. |
 | `group` | `state`, then `gid`, `system` and `append_users` where present. |
+| `launchd` | `loaded`, and `plist` where the job is to be loaded. |
 | `podman` | `state`, then every field of a present container. |
 | `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
 | `systemd` | `enabled` and `active`. |
@@ -189,6 +192,7 @@ What each type's probe does where what it rests on is not there:
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent, or shipped where a package ships it: see `@resource/flatpak-remote`. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
+| `launchd` | Runs `launchctl print` for the job in its domain, as the run's user, with no `sudo`: `gui/<uid>/<name>` for a user's job, and `system/<name>` for the machine's. A job that is not loaded is an answer. Where that print fails for a user's job, a second one asks for the domain `gui/<uid>` itself. A domain that is not there is an answer for a job wanted not loaded, and fails the probe by name for a job wanted loaded. Any other failure of `launchctl` fails the probe. | `launchctl` is not on the machine. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there. For an account an item wants gone it reads `/proc` too, for whether the account runs a process. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
@@ -205,7 +209,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `pacman`, `podman` | A plan error. |
+| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -222,7 +226,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 
 | Resource | What it fetches |
 | --- | --- |
-| `command`, `defaults`, `directory`, `file`, `group`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
+| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
@@ -259,6 +263,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `flatpak-remote` | No remote has the name, and none is a system remote a package ships. | The remote has another URL. It is a system remote a package ships, which flatpak adds as it opens the installation: see `@resource/flatpak-remote`. |
 | `git` | Nothing is at the path. | The checkout is at another version: not on the branch `version` names, and `HEAD` not the commit a tag or a commit, short or full, names. Or it is on a branch and the item has `update: true`, the default: the probe does not ask whether a pull would bring anything, so such a checkout always has a pull to make, and never reads as found. |
 | `group` | No group has the name. | The group has another gid, or lacks a member. |
+| `launchd` | The job is not loaded, or the user's login domain is not there. | The item has `loaded: false`, and the job is loaded. |
 | `podman` | No container has the name. | The container has another configuration, or is not running as wanted. |
 | `systemd` | For its enabling, the unit is disabled. For its starting, the unit is stopped. | The unit is wanted disabled and was enabled, or wanted stopped and ran. |
 | `user` | No user has the name. | The user differs in a field the item names. |
@@ -292,6 +297,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `defaults` | The key is deleted with `defaults delete`, under `sudo` where the item had `sudo: true`, whatever value it holds by then. A key that held a value before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the value of before. |
 | `apt-repo` | The sources file and the key file are deleted, where the sources file is still what lusid last wrote. Where it is not, both files are left. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
+| `launchd` | The job is taken out of its domain with `launchctl bootout`, under `sudo` for the machine's job. A job lusid found loaded is left loaded and forgotten. Its property list is a `file` item's, with that item's own undo. |
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
 | `flatpak-remote` | The remote is deleted from its installation, once nothing installed comes from it. One that an application or a runtime still comes from stays, on the machine and in the set, until an apply finds nothing does. A system remote a package ships is left. |
 | `podman` | The container is removed, among root's containers or the user's as its item had them. Its volumes stay. |
@@ -353,7 +359,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -884,6 +890,51 @@ Manage a Unix group.
 | `"absent"` | `name` (required). |
 
 A group lusid made that the description stops naming is left in place: the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). `state: "absent"` is what removes a group.
+
+---
+
+## `@resource/launchd`
+
+Keep a launchd job of macOS loaded, or not loaded: a job of the run's user, which starts at sign-in, or one of the machine's.
+
+```yaml
+# a job of the run's user
+- module: "@resource/launchd"
+  params:
+    name: "com.example.sync"
+    plist: "/Users/me/Library/LaunchAgents/com.example.sync.plist"
+    user: true
+# a job of the machine's
+- module: "@resource/launchd"
+  params:
+    name: "com.example.backup"
+    plist: "/Library/LaunchDaemons/com.example.backup.plist"
+# or, to have a job not loaded
+- module: "@resource/launchd"
+  params:
+    name: "com.example.sync"
+    user: true
+    loaded: false
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `name` | string | yes | The job's label, the `Label` of its property list, as `com.example.sync`. |
+| `plist` | target-path | with `loaded: true` | The job's property list, which a `file` item wrote. The job is loaded from it. |
+| `loaded` | boolean | optional | Default `true`: the job is loaded. With `false` the job is not loaded, and the item holds no `plist`. |
+| `user` | boolean | optional | Default `false`: the job is the machine's, in the system domain. `true` is a job of the run's user, in that user's login domain. |
+
+The states a probe gives: `Loaded`, with whether the job runs where `launchctl` says, `NotLoaded` and `NoDomain`.
+
+- **It manages a job a file wrote.** The type writes no property list. A `file` item writes it, with its mode and its owner, and the `launchd` item names that path and comes after it, as a `systemd` item manages a unit a file wrote. The job's program, its schedule and every other key are the file's content.
+- **Whose job it is.** With `user: true` the item is of the user's [side](./lusid-toml.md#side): `launchctl` runs as the run's user and starts no `sudo`. With no `user` the job is the machine's: it is read as the run's user and changed under `sudo -A`. One label in the two domains is two jobs.
+- **A user's job is loaded into the user's login domain**, `gui/<uid>`, where a job that starts at sign-in runs. macOS makes that domain when the user signs in at the desktop. For a user with no desktop session, as one reached over SSH alone, the domain is not there: an item that wants its job loaded then fails its probe with an error that names the job and the domain, before any change, in a preview too. An item with `loaded: false` is as wanted there. A property list under `~/Library/LaunchAgents` is loaded by macOS at the user's next sign-in, whatever lusid did.
+- **Loaded is all it holds.** A job that is loaded is as wanted, whether it runs now or not: when a job runs is its property list's to say. A second apply changes nothing.
+- **A changed property list is not loaded again.** launchd reads the list as the job is loaded. Where a plan changes a loaded job's list, the job keeps the old one until it is loaded again, at the next sign-in or boot.
+- **A job that is disabled is not enabled.** `launchctl bootstrap` fails for a job that `launchctl disable` turned off, with launchctl's own words.
+- **The verbs are the current ones**, which name a domain: `launchctl print`, `launchctl bootstrap <domain> <plist>` and `launchctl bootout <domain>/<name>`. The legacy `load` and `unload` are never run.
+- **The label is one word.** A name that is empty, holds a `/`, a space or a control character, or starts with `-`, is refused as the plan is read.
+- **Its undo takes the job out of its domain.** Where the description stops naming a job lusid loaded, the job is taken out with `launchctl bootout`. A job lusid found loaded stays: see [A type's undo](#a-types-undo).
 
 ---
 

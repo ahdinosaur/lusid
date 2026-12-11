@@ -41,6 +41,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/flatpak-remote` | Manage Flatpak remotes (experimental). |
 | `@resource/git` | Clone / update a git working tree. |
 | `@resource/group` | Manage Unix groups. |
+| `@resource/launchd` | Keep a launchd job of macOS loaded: the user's or the machine's. |
 | `@resource/pacman` | Install or remove Arch Linux packages. |
 | `@resource/podman` | Manage podman containers. |
 | `@resource/secret` | Materialise an [age-encrypted secret](../guides/secrets.md) as a file. |

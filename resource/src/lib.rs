@@ -56,6 +56,9 @@ use crate::resources::flatpak_remote::{
 };
 use crate::resources::git::{Git, GitChange, GitParams, GitResource, GitState};
 use crate::resources::group::{Group, GroupChange, GroupParams, GroupResource, GroupState};
+use crate::resources::launchd::{
+    Launchd, LaunchdChange, LaunchdParams, LaunchdResource, LaunchdState,
+};
 use crate::resources::pacman::{Pacman, PacmanChange, PacmanParams, PacmanResource, PacmanState};
 use crate::resources::podman::{Podman, PodmanChange, PodmanParams, PodmanResource, PodmanState};
 use crate::resources::secret::{Secret, SecretParams};
@@ -259,6 +262,7 @@ pub enum ResourceParams {
     Directory(DirectoryParams),
     Brew(BrewParams),
     Defaults(DefaultsParams),
+    Launchd(LaunchdParams),
     Flatpak(FlatpakParams),
     FlatpakRemote(FlatpakRemoteParams),
     Pacman(PacmanParams),
@@ -282,6 +286,7 @@ impl Display for ResourceParams {
             Directory(params) => params.fmt(f),
             Brew(params) => params.fmt(f),
             Defaults(params) => params.fmt(f),
+            Launchd(params) => params.fmt(f),
             Flatpak(params) => params.fmt(f),
             FlatpakRemote(params) => params.fmt(f),
             Pacman(params) => params.fmt(f),
@@ -316,6 +321,7 @@ pub enum Resource {
     Directory(DirectoryResource),
     Brew(BrewResource),
     Defaults(DefaultsResource),
+    Launchd(LaunchdResource),
     Flatpak(FlatpakResource),
     FlatpakRemote(FlatpakRemoteResource),
     Pacman(PacmanResource),
@@ -338,6 +344,7 @@ impl Display for Resource {
             Directory(directory) => directory.fmt(f),
             Brew(brew) => brew.fmt(f),
             Defaults(defaults) => defaults.fmt(f),
+            Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
@@ -374,6 +381,7 @@ pub enum ResourceState {
     Directory(DirectoryState),
     Brew(BrewState),
     Defaults(DefaultsState),
+    Launchd(LaunchdState),
     Flatpak(FlatpakState),
     FlatpakRemote(FlatpakRemoteState),
     Pacman(PacmanState),
@@ -396,6 +404,7 @@ impl Display for ResourceState {
             Directory(directory) => directory.fmt(f),
             Brew(brew) => brew.fmt(f),
             Defaults(defaults) => defaults.fmt(f),
+            Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
@@ -433,6 +442,9 @@ pub enum ResourceStateError {
 
     #[error("defaults state error: {0}")]
     Defaults(#[from] <Defaults as ResourceType>::StateError),
+
+    #[error("launchd state error: {0}")]
+    Launchd(#[from] <Launchd as ResourceType>::StateError),
 
     #[error("flatpak state error: {0}")]
     Flatpak(#[from] <Flatpak as ResourceType>::StateError),
@@ -475,6 +487,7 @@ impl ResourceStateError {
             ResourceStateError::Directory(error) => Directory::cannot_probe_yet(error),
             ResourceStateError::Brew(error) => Brew::cannot_probe_yet(error),
             ResourceStateError::Defaults(error) => Defaults::cannot_probe_yet(error),
+            ResourceStateError::Launchd(error) => Launchd::cannot_probe_yet(error),
             ResourceStateError::Flatpak(error) => Flatpak::cannot_probe_yet(error),
             ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
             ResourceStateError::Pacman(error) => Pacman::cannot_probe_yet(error),
@@ -497,6 +510,7 @@ pub enum ResourceChange {
     Directory(DirectoryChange),
     Brew(BrewChange),
     Defaults(DefaultsChange),
+    Launchd(LaunchdChange),
     Flatpak(FlatpakChange),
     FlatpakRemote(FlatpakRemoteChange),
     Pacman(PacmanChange),
@@ -519,6 +533,7 @@ impl Display for ResourceChange {
             Directory(directory) => directory.fmt(f),
             Brew(brew) => brew.fmt(f),
             Defaults(defaults) => defaults.fmt(f),
+            Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
@@ -543,6 +558,7 @@ impl ResourceChangeTrait for ResourceChange {
             Directory(c) => c.kind(),
             Brew(c) => c.kind(),
             Defaults(c) => c.kind(),
+            Launchd(c) => c.kind(),
             Flatpak(c) => c.kind(),
             FlatpakRemote(c) => c.kind(),
             Pacman(c) => c.kind(),
@@ -587,6 +603,7 @@ impl ResourceParams {
             ResourceParams::Directory(params) => typed::<Directory>(params, Resource::Directory),
             ResourceParams::Brew(params) => typed::<Brew>(params, Resource::Brew),
             ResourceParams::Defaults(params) => typed::<Defaults>(params, Resource::Defaults),
+            ResourceParams::Launchd(params) => typed::<Launchd>(params, Resource::Launchd),
             ResourceParams::Flatpak(params) => typed::<Flatpak>(params, Resource::Flatpak),
             ResourceParams::FlatpakRemote(params) => {
                 typed::<FlatpakRemote>(params, Resource::FlatpakRemote)
@@ -712,6 +729,15 @@ impl Resource {
                 )
                 .await
             }
+            Resource::Launchd(resource) => {
+                typed::<Launchd>(
+                    ctx,
+                    resource,
+                    ResourceState::Launchd,
+                    ResourceStateError::Launchd,
+                )
+                .await
+            }
             Resource::Flatpak(resource) => {
                 typed::<Flatpak>(
                     ctx,
@@ -819,6 +845,9 @@ impl Resource {
             (Resource::Defaults(resource), ResourceState::Defaults(state)) => {
                 typed::<Defaults>(resource, state, ResourceChange::Defaults)
             }
+            (Resource::Launchd(resource), ResourceState::Launchd(state)) => {
+                typed::<Launchd>(resource, state, ResourceChange::Launchd)
+            }
             (Resource::Flatpak(resource), ResourceState::Flatpak(state)) => {
                 typed::<Flatpak>(resource, state, ResourceChange::Flatpak)
             }
@@ -861,6 +890,7 @@ impl Resource {
             Resource::Directory(resource) => Directory::offline(resource),
             Resource::Brew(resource) => Brew::offline(resource),
             Resource::Defaults(resource) => Defaults::offline(resource),
+            Resource::Launchd(resource) => Launchd::offline(resource),
             Resource::Flatpak(resource) => Flatpak::offline(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
             Resource::Pacman(resource) => Pacman::offline(resource),
@@ -885,6 +915,7 @@ impl Resource {
             Resource::Directory(resource) => Directory::fetch(resource),
             Resource::Brew(resource) => Brew::fetch(resource),
             Resource::Defaults(resource) => Defaults::fetch(resource),
+            Resource::Launchd(resource) => Launchd::fetch(resource),
             Resource::Flatpak(resource) => Flatpak::fetch(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::fetch(resource),
             Resource::Pacman(resource) => Pacman::fetch(resource),
@@ -917,6 +948,9 @@ impl Resource {
             (Resource::Brew(resource), ResourceState::Brew(state)) => Brew::first(resource, state),
             (Resource::Defaults(resource), ResourceState::Defaults(state)) => {
                 Defaults::first(resource, state)
+            }
+            (Resource::Launchd(resource), ResourceState::Launchd(state)) => {
+                Launchd::first(resource, state)
             }
             (Resource::Flatpak(resource), ResourceState::Flatpak(state)) => {
                 Flatpak::first(resource, state)
@@ -957,6 +991,7 @@ impl Resource {
             Directory::ID => Directory::undo(made).map(Resource::Directory),
             Brew::ID => Brew::undo(made).map(Resource::Brew),
             Defaults::ID => Defaults::undo(made).map(Resource::Defaults),
+            Launchd::ID => Launchd::undo(made).map(Resource::Launchd),
             Flatpak::ID => Flatpak::undo(made).map(Resource::Flatpak),
             FlatpakRemote::ID => FlatpakRemote::undo(made).map(Resource::FlatpakRemote),
             Pacman::ID => Pacman::undo(made).map(Resource::Pacman),
@@ -988,6 +1023,7 @@ impl Resource {
             (R::Directory(resource), S::Directory(state)) => Directory::wrote(resource, state),
             (R::Brew(resource), S::Brew(state)) => Brew::wrote(resource, state),
             (R::Defaults(resource), S::Defaults(state)) => Defaults::wrote(resource, state),
+            (R::Launchd(resource), S::Launchd(state)) => Launchd::wrote(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::wrote(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
                 FlatpakRemote::wrote(resource, state)
@@ -1120,6 +1156,7 @@ impl Resource {
             (R::Directory(resource), S::Directory(state)) => Directory::left(resource, state),
             (R::Brew(resource), S::Brew(state)) => Brew::left(resource, state),
             (R::Defaults(resource), S::Defaults(state)) => Defaults::left(resource, state),
+            (R::Launchd(resource), S::Launchd(state)) => Launchd::left(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::left(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
                 FlatpakRemote::left(resource, state)
@@ -1204,7 +1241,9 @@ impl Resource {
     /// changed under `sudo`. A Homebrew package is neither, though it is
     /// a package: `brew` runs as the worker's user. A `defaults` item
     /// with `sudo: true` is a setting of the machine's, read and written
-    /// under `sudo`.
+    /// under `sudo`. A `launchd` job of the machine's is probed as the
+    /// worker's user, since anyone may read the system domain, and
+    /// changed under `sudo`. A user's job starts none.
     pub fn under_sudo(&self) -> UnderSudo {
         let both = |sudo: bool| UnderSudo {
             probe: sudo,
@@ -1235,6 +1274,7 @@ impl Resource {
             Resource::File(resource) => both(resource.sudo()),
             Resource::Directory(resource) => both(resource.sudo()),
             Resource::Defaults(resource) => both(resource.sudo()),
+            Resource::Launchd(resource) => change(!resource.job().user),
             Resource::Podman(resource) => both(resource.sudo()),
             Resource::Command(resource) => both(resource.sudo),
         }
@@ -1261,6 +1301,7 @@ impl Resource {
             Resource::Directory(resource) => Directory::key(resource, path),
             Resource::Brew(resource) => Brew::key(resource, path),
             Resource::Defaults(resource) => Defaults::key(resource, path),
+            Resource::Launchd(resource) => Launchd::key(resource, path),
             Resource::Flatpak(resource) => Flatpak::key(resource, path),
             Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
             Resource::Pacman(resource) => Pacman::key(resource, path),
@@ -1557,6 +1598,7 @@ pub fn is_key_type(found: &str) -> bool {
         Directory::ID,
         Brew::ID,
         Defaults::ID,
+        Launchd::ID,
         Flatpak::ID,
         FlatpakRemote::ID,
         Pacman::ID,
@@ -1609,6 +1651,7 @@ impl ResourceChange {
             Change::Directory(_) => Directory::undo_reach(),
             Change::Brew(_) => Brew::undo_reach(),
             Change::Defaults(_) => Defaults::undo_reach(),
+            Change::Launchd(_) => Launchd::undo_reach(),
             Change::Flatpak(_) => Flatpak::undo_reach(),
             Change::FlatpakRemote(_) => FlatpakRemote::undo_reach(),
             Change::Pacman(_) => Pacman::undo_reach(),
@@ -1631,8 +1674,8 @@ impl ResourceChange {
         match self {
             File(change) => File(change.less_what_it_replaces()),
             Apt(_) | AptRepo(_) | Aur(_) | Brew(_) | Defaults(_) | Directory(_) | Flatpak(_)
-            | FlatpakRemote(_) | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_)
-            | User(_) | Group(_) => self.clone(),
+            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
+            | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -1647,6 +1690,7 @@ impl ResourceChange {
             ResourceChange::Directory(change) => Directory::operations(change),
             ResourceChange::Brew(change) => Brew::operations(change),
             ResourceChange::Defaults(change) => Defaults::operations(change),
+            ResourceChange::Launchd(change) => Launchd::operations(change),
             ResourceChange::Flatpak(change) => Flatpak::operations(change),
             ResourceChange::FlatpakRemote(change) => FlatpakRemote::operations(change),
             ResourceChange::Pacman(change) => Pacman::operations(change),
@@ -2116,6 +2160,7 @@ mod tests {
             (AtomKey::new("systemd", "nginx.service"), unit),
             (AtomKey::new("brew", "cask/firefox"), made),
             (AtomKey::new("defaults", "com.apple.dock/autohide"), made),
+            (AtomKey::new("launchd", "com.example.sync"), made),
             (AtomKey::new("flatpak", "org.gnome.Maps"), made),
             (AtomKey::new("flatpak-remote", "flathub"), made),
             (AtomKey::new("podman", "web"), made),
@@ -2193,6 +2238,7 @@ mod dispatch_tests {
             json!({ "Systemd": { "name": "nginx.service", "enabled": true, "active": true, "user": false } }),
             json!({ "Flatpak": { "Absent": { "name": "org.gimp.GIMP", "user": false, "delete_data": false } } }),
             json!({ "FlatpakRemote": { "Absent": { "name": "flathub", "user": false } } }),
+            json!({ "Launchd": { "Loaded": { "job": { "name": "com.example.backup", "user": false }, "plist": "/Library/LaunchDaemons/com.example.backup.plist" } } }),
         ] {
             assert_eq!(under_sudo(written.clone()), (false, true), "{written}");
         }
@@ -2216,6 +2262,7 @@ mod dispatch_tests {
             json!({ "Brew": { "Present": { "package": "wget", "kind": "Formula" } } }),
             json!({ "Brew": { "Absent": { "package": "docker", "kind": "Cask" } } }),
             json!({ "Defaults": { "Present": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
+            json!({ "Launchd": { "NotLoaded": { "job": { "name": "com.example.sync", "user": true } } } }),
             json!({ "Systemd": { "name": "syncthing.service", "enabled": true, "active": true, "user": true } }),
             json!({ "Flatpak": { "Absent": { "name": "org.gimp.GIMP", "user": true, "delete_data": false } } }),
             json!({ "FlatpakRemote": { "Absent": { "name": "flathub", "user": true } } }),
