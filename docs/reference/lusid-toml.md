@@ -62,6 +62,8 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 | `remote` | table | optional | SSH connection details. With one, the machine is reached over SSH: see [How a machine is reached](#how-a-machine-is-reached) and [`remote`](#remote). |
 | `vm` | table | optional | QEMU options for the machine's dev VM, which `--dev` uses. See [`vm`](#vm). |
 
+A key that is none of these is refused as `lusid.toml` loads. So a misspelled key stops the load, and a misspelled `listed`, as `lisetd = true`, turns off nothing it guards. The error names the entry and the key, except where the misspelling leaves out `hostname`, `arch`, `os` or `plan`, which every entry holds: `plann` for `plan` is refused as a missing `plan`.
+
 ### How a machine is reached
 
 An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and the MCP tools that name a machine, `plan_tree`, `plan_preview`, `runs_list`, `run_events` and `operation_output`, reach its machine. `lusid ssh` opens no shell on an entry with no `remote`, which is this machine:
@@ -164,7 +166,6 @@ What the entry says of the machine's [list](./list.md), the file on the machine 
 - **An entry with neither** leaves a run as the machine has it: held to the machine's list where it holds one, and to nothing where it holds none.
 - **A build reads neither.** A run [into a root](./cli.md#--root-dir) applies the whole description, as it reads no list.
 - Every way in hands both to the worker, as [`lusid-apply --listed` and `--kinds`](../../lusid-apply/README.md#cli). `lusid check` reads neither, and `lusid runs` hands neither on.
-- **A misspelled key is not refused.** An entry takes a key it does not know with no word, so `kind = [...]` or `lisetd = true` loads, and the run is held to the machine's list alone. Read the two keys again after you write them.
 - **Both are the sender's words.** They stop a mistake, as the list does. Whoever takes them out of the entry is held to the machine's list alone. The [guide](../guides/listed-machine.md) has when to write each.
 
 ### `os`

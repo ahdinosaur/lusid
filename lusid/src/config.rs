@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs::read_to_string;
@@ -187,6 +188,15 @@ pub enum ConfigError {
     )]
     LoginPasswordWhereTheWorkerIsRoot { machine_id: String },
 
+    /// A key of an entry that no field takes: nothing would read it, so
+    /// a misspelled `listed` would turn off what it guards. The operator
+    /// spells the key as one the message lists, or takes it out.
+    #[error(
+        "machine {machine_id:?}: `{key}` is no key of an entry: an entry takes {}",
+        ENTRY_KEYS.map(|key| format!("`{key}`")).join(", ")
+    )]
+    UnknownKey { machine_id: String, key: String },
+
     #[error("failed to get hostname: {0}")]
     GetHostname(#[source] io::Error),
 
@@ -295,10 +305,28 @@ pub struct Config {
     pub log: String,
 }
 
+/// Every key of `[machines.<id>]`: the machine's facts, which [`Machine`]
+/// takes, and the entry's own, which [`MachineConfigToml`] takes. A
+/// refusal of a key no field takes lists them.
+const ENTRY_KEYS: [&str; 13] = [
+    "hostname", "arch", "os", "user", "vm", "remote", "plan", "set", "side", "lock", "listed",
+    "kinds", "params",
+];
+
 #[derive(Debug, Clone, Deserialize)]
 struct MachineConfigToml {
     #[serde(flatten)]
     pub machine: Machine,
+    /// The keys neither the entry nor its machine takes. The first, in
+    /// the map's order, is refused with the entry's id. Serde documents `deny_unknown_fields` as
+    /// unsupported beside `flatten` (serde.rs, "Field attributes",
+    /// `flatten`), so the keys are held here. A flattened struct takes
+    /// its own keys out of what is left, and this map, flattened after
+    /// it, is given the rest (serde 1.0.228, `src/private/de.rs`,
+    /// `flat_map_take_entry` and `FlatMapAccess`), so it stays below
+    /// `machine`.
+    #[serde(flatten)]
+    pub unknown: BTreeMap<String, IgnoredAny>,
     pub plan: PathBuf,
     /// Read as a string, so that an entry with none, or with a name that
     /// is not one, is refused with the entry's id.
@@ -309,11 +337,6 @@ struct MachineConfigToml {
     pub lock: Option<PathBuf>,
     /// Whether the entry says the machine is listed. `false` is as an
     /// entry that does not say.
-    ///
-    /// Note(cc): an entry takes a key it does not know, so a misspelled
-    /// `listed` or `kinds` loads and says nothing. Refusing an unknown
-    /// key of an entry would stop a file that loads today, so it is the
-    /// operator's to rule.
     #[serde(default)]
     pub listed: bool,
     /// The kinds of change the entry takes, each held to what a kind of
@@ -497,6 +520,7 @@ impl Config {
                 })?;
                 let MachineConfigToml {
                     machine,
+                    unknown,
                     plan,
                     set,
                     side,
@@ -505,6 +529,12 @@ impl Config {
                     kinds,
                     params,
                 } = config;
+                if let Some(key) = unknown.into_keys().next() {
+                    return Err(ConfigError::UnknownKey {
+                        machine_id: name.clone(),
+                        key,
+                    });
+                }
                 let side = side
                     .map(|side| side.parse())
                     .transpose()
@@ -946,6 +976,100 @@ kinds = [
             // The error shows the entry's own line.
             assert!(said.contains("kinds = ["), "{said}");
         }
+    }
+
+    /// A key nothing reads is a mistake: a misspelled `listed` would else
+    /// turn off what it guards and say nothing.
+    #[tokio::test]
+    async fn an_entry_with_a_key_lusid_does_not_know_does_not_load_and_the_error_names_the_key_and_the_entry()
+     {
+        for (lines, key) in [
+            ("lisetd = true", "lisetd"),
+            (
+                r#"kind = [{ key = "apt:caddy", change = "added" }]"#,
+                "kind",
+            ),
+            ("[machines.web.paramz]\ngreeting = \"hi\"", "paramz"),
+        ] {
+            let lines = format!("set = \"web\"\n{lines}");
+            let error = load_entry("web", &lines)
+                .await
+                .expect_err(&format!("refused: {key}"));
+            let ConfigError::UnknownKey {
+                machine_id,
+                key: named,
+            } = &error
+            else {
+                panic!("{key}: refused for the key, not: {error}");
+            };
+            assert_eq!((machine_id.as_str(), named.as_str()), ("web", key));
+            let message = error.to_string();
+            assert!(
+                message.starts_with(&format!(r#"machine "web": `{key}` is no key"#)),
+                "{message}"
+            );
+            assert!(message.contains("`listed`"), "{message}");
+        }
+    }
+
+    /// An entry may hold every key lusid knows at once: the machine's
+    /// facts and the entry's own.
+    #[tokio::test]
+    async fn an_entry_with_every_key_lusid_knows_loads() {
+        let lines = r#"user = { name = "deploy", home = "/srv/deploy", primary_group = "deploy" }
+vm = { cpu_count = 2 }
+remote = { host = "web-a.lan", user = "deploy" }
+set = "web"
+side = "machine"
+lock = "./locks/web.lock"
+listed = true
+kinds = [{ key = "apt:caddy", change = "added" }]
+params = { greeting = "hi" }"#;
+        let config = load_entry("web", lines).await.expect("the entry loads");
+
+        let entry = &config.machines["web"];
+        assert_eq!(entry.machine.hostname.to_string(), "web-a");
+        assert_eq!(entry.plan.name(), "plan.lusid");
+        assert_eq!(entry.set.as_str(), "web");
+        assert_eq!(entry.side, Some(Side::Machine));
+        assert_eq!(entry.lock, Some(PathBuf::from("locks/web.lock")));
+        assert!(entry.list.listed);
+        assert!(entry.machine.user.is_some());
+        assert!(entry.machine.vm.is_some());
+        assert!(entry.machine.remote.is_some());
+        assert!(entry.params.is_some());
+        // A field added to an entry or to its machine stops this build,
+        // so its key joins `ENTRY_KEYS` and the lines above.
+        let _every_field = |entry: MachineConfigToml| {
+            let MachineConfigToml {
+                machine,
+                unknown: _,
+                plan: _,
+                set: _,
+                side: _,
+                lock: _,
+                listed: _,
+                kinds: _,
+                params: _,
+            } = entry;
+            let Machine {
+                hostname: _,
+                arch: _,
+                os: _,
+                user: _,
+                vm: _,
+                remote: _,
+            } = machine;
+        };
+        // The test writes each key a refusal lists, and no other.
+        let mut written: Vec<&str> = ["hostname", "arch", "os", "plan"]
+            .into_iter()
+            .chain(lines.lines().map(|line| line.split(" = ").next().unwrap()))
+            .collect();
+        written.sort_unstable();
+        let mut known = ENTRY_KEYS;
+        known.sort_unstable();
+        assert_eq!(written, known);
     }
 
     #[tokio::test]
