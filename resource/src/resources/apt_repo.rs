@@ -344,14 +344,16 @@ pub enum AptRepoResource {
     },
 
     /// The undo of a repository lusid made: its two files are deleted
-    /// where its sources file is as lusid last wrote it, `wrote`, as a
-    /// managed set's entry holds it. One the entry holds nothing of is
-    /// left.
+    /// where each that is there is as lusid last wrote it, the sources
+    /// file `wrote` and the key file `key_wrote`, as a managed set's
+    /// entry holds them. Where either is not, or the entry holds nothing
+    /// of one that is there, both are left.
     Unmade {
         name: String,
         sources_path: FilePath,
         key_path: FilePath,
         wrote: Option<Wrote>,
+        key_wrote: Option<Wrote>,
     },
 }
 
@@ -384,9 +386,13 @@ impl AptRepoResource {
             (AptRepoResource::Unmade { .. }, AptRepoState::NotAsWritten) => {
                 Some(WhyLeft::NotAsWritten)
             }
-            (AptRepoResource::Unmade { .. }, AptRepoState::NothingRecorded) => {
-                Some(WhyLeft::NothingRecorded)
+            (AptRepoResource::Unmade { .. }, AptRepoState::KeyNotAsWritten) => {
+                Some(WhyLeft::KeyFileNotAsWritten)
             }
+            (
+                AptRepoResource::Unmade { .. },
+                AptRepoState::NothingRecorded | AptRepoState::KeyNothingRecorded,
+            ) => Some(WhyLeft::NothingRecorded),
             _ => None,
         }
     }
@@ -454,6 +460,14 @@ pub enum AptRepoState {
     /// Of an undo: the sources file is there and the entry holds nothing
     /// of what lusid wrote of it, so nothing says it is lusid's.
     NothingRecorded,
+    /// Of an undo: the sources file is gone or as lusid last wrote it,
+    /// and the key file is there and is not as lusid last wrote it, or
+    /// is no regular file.
+    KeyNotAsWritten,
+    /// Of an undo: the sources file is gone or as lusid last wrote it,
+    /// and the key file is there and the entry holds nothing of what
+    /// lusid wrote of it.
+    KeyNothingRecorded,
 }
 
 impl Display for AptRepoState {
@@ -472,6 +486,8 @@ impl Display for AptRepoState {
             }
             AptRepoState::NotAsWritten => write!(f, "AptRepo::NotAsWritten"),
             AptRepoState::NothingRecorded => write!(f, "AptRepo::NothingRecorded"),
+            AptRepoState::KeyNotAsWritten => write!(f, "AptRepo::KeyNotAsWritten"),
+            AptRepoState::KeyNothingRecorded => write!(f, "AptRepo::KeyNothingRecorded"),
         }
     }
 }
@@ -587,11 +603,11 @@ impl ResourceType for AptRepo {
         First::thing(Self::change(resource, state).is_none(), nothing_there)
     }
 
-    /// A repository lusid made has both its files deleted, where its
-    /// sources file is as lusid last wrote it: the atom that wants
+    /// A repository lusid made has both its files deleted, where each
+    /// that is there is as lusid last wrote it: the atom that wants
     /// nothing at either path, held against what the entry says lusid
-    /// wrote. A sources file a person edited since, or one the entry
-    /// holds nothing of, leaves both files ([`WhyLeft`]).
+    /// wrote of each. A file a person edited or replaced since, or one
+    /// the entry holds nothing of, leaves both files ([`WhyLeft`]).
     fn undo(made: &Made<'_>) -> Undo<Self::Resource> {
         if !made.first.made() {
             return Undo::Wait;
@@ -602,6 +618,7 @@ impl ResourceType for AptRepo {
             sources_path: sources_path(name),
             key_path: key_path(name),
             wrote: made.wrote.cloned(),
+            key_wrote: made.key_file.cloned(),
         })
     }
 
@@ -636,8 +653,8 @@ impl ResourceType for AptRepo {
     /// Each path is first read itself, with no link followed, so a link
     /// at it is something there. Of an atom that wants the repository
     /// there, a file that is there is then read as apt reads it, through
-    /// a link. Of an undo, the sources file is held against what lusid
-    /// wrote, and read no further than one byte past it.
+    /// a link. Of an undo, each file is held against what lusid wrote of
+    /// it, and read no further than one byte past that.
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -669,38 +686,29 @@ impl ResourceType for AptRepo {
                 ..
             } => {
                 let sources = something_at(sources_path.as_path()).await?;
-                Ok(there(sources, key_path).await?)
+                let key = something_at(key_path.as_path()).await?;
+                Ok(there(sources, key))
             }
             AptRepoResource::Unmade {
                 sources_path,
                 key_path,
                 wrote,
+                key_wrote,
                 ..
             } => {
-                let at = sources_path.as_path();
-                let sources = match (fs::probe_symlink(at).await?, wrote) {
-                    (SymlinkTarget::Missing, _) => false,
-                    (_, None | Some(Wrote::Secret)) => return Ok(AptRepoState::NothingRecorded),
-                    (SymlinkTarget::NotASymlink, Some(wrote @ Wrote::Bytes { len, .. })) => {
-                        // The file type bits of a raw `st_mode`, and
-                        // those of a regular file.
-                        const TYPE: u32 = 0o170000;
-                        const REGULAR: u32 = 0o100000;
-                        let regular = fs::get_mode(at).await? & TYPE == REGULAR;
-                        let as_written = regular
-                            && Wrote::bytes(&fs::read_file_start(at, len.saturating_add(1)).await?)
-                                == *wrote;
-                        if !as_written {
-                            return Ok(AptRepoState::NotAsWritten);
-                        }
-                        true
-                    }
-                    // Lusid writes a regular file there, never a link.
-                    (SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink, Some(_)) => {
-                        return Ok(AptRepoState::NotAsWritten);
-                    }
+                let sources = match held(sources_path, wrote.as_ref()).await? {
+                    Held::Missing => false,
+                    Held::AsWritten => true,
+                    Held::NotAsWritten => return Ok(AptRepoState::NotAsWritten),
+                    Held::NothingRecorded => return Ok(AptRepoState::NothingRecorded),
                 };
-                Ok(there(sources, key_path).await?)
+                let key = match held(key_path, key_wrote.as_ref()).await? {
+                    Held::Missing => false,
+                    Held::AsWritten => true,
+                    Held::NotAsWritten => return Ok(AptRepoState::KeyNotAsWritten),
+                    Held::NothingRecorded => return Ok(AptRepoState::KeyNothingRecorded),
+                };
+                Ok(there(sources, key))
             }
         }
     }
@@ -719,7 +727,11 @@ impl ResourceType for AptRepo {
             ) => (*sources_matches, *key_matches),
             (
                 AptRepoResource::Absent { .. } | AptRepoResource::Unmade { .. },
-                AptRepoState::Absent | AptRepoState::NotAsWritten | AptRepoState::NothingRecorded,
+                AptRepoState::Absent
+                | AptRepoState::NotAsWritten
+                | AptRepoState::NothingRecorded
+                | AptRepoState::KeyNotAsWritten
+                | AptRepoState::KeyNothingRecorded,
             ) => return None,
             (
                 AptRepoResource::Absent {
@@ -855,12 +867,12 @@ impl ResourceType for AptRepo {
 }
 
 /// Where the sources file of the repository `name` is.
-fn sources_path(name: &str) -> FilePath {
+pub fn sources_path(name: &str) -> FilePath {
     FilePath::new(format!("{SOURCES_LIST_DIR}/{name}.sources"))
 }
 
 /// Where the key file of the repository `name` is.
-fn key_path(name: &str) -> FilePath {
+pub fn key_path(name: &str) -> FilePath {
     FilePath::new(format!("{KEYRINGS_DIR}/{name}.asc"))
 }
 
@@ -909,13 +921,51 @@ async fn something_at(path: &std::path::Path) -> Result<bool, FsError> {
 }
 
 /// The state of an atom that wants the repository gone, where `sources`
-/// says whether its sources file is there to delete: what is at its key
-/// file's path too, and `Absent` where nothing is at either.
-async fn there(sources: bool, key_path: &FilePath) -> Result<AptRepoState, FsError> {
-    let key = something_at(key_path.as_path()).await?;
-    Ok(match sources || key {
+/// and `key` each say whether that file is there to delete: `Absent`
+/// where neither is.
+fn there(sources: bool, key: bool) -> AptRepoState {
+    match sources || key {
         true => AptRepoState::There { sources, key },
         false => AptRepoState::Absent,
+    }
+}
+
+/// What an undo's probe finds at one of the repository's two paths, held
+/// against what lusid last wrote there.
+enum Held {
+    /// Nothing is at the path.
+    Missing,
+    /// A regular file of the bytes lusid wrote.
+    AsWritten,
+    /// Something else: other bytes, or no regular file.
+    NotAsWritten,
+    /// Something is there, and the entry holds nothing of what lusid
+    /// wrote. It is not read.
+    NothingRecorded,
+}
+
+/// Hold what is at `path`, read itself, against `wrote`: a file is read no
+/// further than one byte past what lusid wrote.
+async fn held(path: &FilePath, wrote: Option<&Wrote>) -> Result<Held, FsError> {
+    let at = path.as_path();
+    Ok(match (fs::probe_symlink(at).await?, wrote) {
+        (SymlinkTarget::Missing, _) => Held::Missing,
+        (_, None | Some(Wrote::Secret)) => Held::NothingRecorded,
+        (SymlinkTarget::NotASymlink, Some(wrote @ Wrote::Bytes { len, .. })) => {
+            // The file type bits of a raw `st_mode`, and those of a
+            // regular file.
+            const TYPE: u32 = 0o170000;
+            const REGULAR: u32 = 0o100000;
+            let regular = fs::get_mode(at).await? & TYPE == REGULAR;
+            let as_written = regular
+                && Wrote::bytes(&fs::read_file_start(at, len.saturating_add(1)).await?) == *wrote;
+            match as_written {
+                true => Held::AsWritten,
+                false => Held::NotAsWritten,
+            }
+        }
+        // Lusid writes a regular file there, never a link.
+        (SymlinkTarget::Symlink(_) | SymlinkTarget::NotASymlink, Some(_)) => Held::NotAsWritten,
     })
 }
 
@@ -1606,6 +1656,7 @@ mod unknown_tests {
             sources_path: sources_path("docker"),
             key_path: key_path("docker"),
             wrote: None,
+            key_wrote: None,
         };
         assert_eq!(AptRepo::fetch(&unmade), crate::Fetch::Nothing);
     }
@@ -1662,19 +1713,31 @@ mod undo_tests {
     use crate::Did;
 
     const SOURCES: &str = "Types: deb\nURIs: https://example.com/debian\n";
+    const KEY: &str = "a key\n";
 
     fn at(dir: &Path, name: &str) -> FilePath {
         FilePath::new(dir.join(name).to_string_lossy().into_owned())
     }
 
     /// The undo of the repository `repo`, whose two files are in `dir`,
-    /// held against `wrote`.
+    /// its sources file held against `wrote` and its key file against
+    /// [`KEY`].
     fn unmade(dir: &Path, wrote: Option<Wrote>) -> AptRepoResource {
+        unmade_holding(dir, wrote, Some(Wrote::bytes(KEY.as_bytes())))
+    }
+
+    /// The same undo, its key file held against `key_wrote`.
+    fn unmade_holding(
+        dir: &Path,
+        wrote: Option<Wrote>,
+        key_wrote: Option<Wrote>,
+    ) -> AptRepoResource {
         AptRepoResource::Unmade {
             name: "repo".into(),
             sources_path: at(dir, "repo.sources"),
             key_path: at(dir, "repo.asc"),
             wrote,
+            key_wrote,
         }
     }
 
@@ -1699,18 +1762,20 @@ mod undo_tests {
 
     /// The undo of a repository lusid made is the atom that wants both
     /// its files gone, at the places the repository's name gives, held
-    /// against what the entry says lusid wrote of its sources file. A
-    /// repository lusid found or changed has none.
+    /// against what the entry says lusid wrote of each. A repository
+    /// lusid found or changed has none.
     #[test]
     fn the_undo_of_an_apt_repo_lusid_made_is_its_two_files_held_against_what_lusid_wrote() {
         let key = AtomKey::new("apt-repo", "docker");
         let wrote = Wrote::bytes(SOURCES.as_bytes());
+        let key_wrote = Wrote::bytes(KEY.as_bytes());
         let undo_of = |did| {
             AptRepo::undo(&Made {
                 key: &key,
                 sudo: false,
                 first: First::Thing(did),
                 wrote: Some(&wrote),
+                key_file: Some(&key_wrote),
                 added: &[],
             })
         };
@@ -1724,6 +1789,7 @@ mod undo_tests {
                 sources_path: FilePath::new("/etc/apt/sources.list.d/docker.sources"),
                 key_path: FilePath::new("/etc/apt/keyrings/docker.asc"),
                 wrote: Some(wrote.clone()),
+                key_wrote: Some(key_wrote.clone()),
             }
         );
         assert_eq!(AptRepo::key(&undo, &""), key);
@@ -1756,13 +1822,15 @@ mod undo_tests {
         }
     }
 
+    /// Both files as lusid wrote them are both deleted. A file that is
+    /// gone already is no difference: the other is deleted alone.
     #[tokio::test]
-    async fn a_dropped_apt_repo_lusid_made_gives_the_removal_of_its_two_files() {
+    async fn a_dropped_apt_repo_whose_two_files_are_as_lusid_wrote_them_has_both_deleted() {
         let dir = tempfile::tempdir().unwrap();
         tokio::fs::write(dir.path().join("repo.sources"), SOURCES)
             .await
             .unwrap();
-        tokio::fs::write(dir.path().join("repo.asc"), "a key\n")
+        tokio::fs::write(dir.path().join("repo.asc"), KEY)
             .await
             .unwrap();
         let undo = unmade(dir.path(), Some(Wrote::bytes(SOURCES.as_bytes())));
@@ -1787,6 +1855,70 @@ mod undo_tests {
         tokio::fs::remove_file(key.as_path()).await.unwrap();
         assert!(matches!(probed(&undo).await, AptRepoState::Absent));
         assert!(undone(&undo).await.is_empty());
+
+        // A sources file alone, its key file gone since, is deleted too.
+        tokio::fs::write(sources.as_path(), SOURCES).await.unwrap();
+        assert_eq!(
+            undone(&undo).await,
+            [format!("AptRepo::Remove(name = repo, paths = [{sources}])")]
+        );
+    }
+
+    /// A key file that is not as lusid wrote it leaves both files, and
+    /// the reason names the key file: one a person replaced, one that has
+    /// grown since, a link at its path, and one beside a sources file
+    /// that is gone. A key file the entry holds nothing of is left as
+    /// one with nothing recorded.
+    #[tokio::test]
+    async fn a_dropped_apt_repo_whose_key_file_was_replaced_since_leaves_both_files_and_names_the_key_file()
+     {
+        let dir = tempfile::tempdir().unwrap();
+        let sources = dir.path().join("repo.sources");
+        let key = dir.path().join("repo.asc");
+        tokio::fs::write(&sources, SOURCES).await.unwrap();
+        let undo = unmade(dir.path(), Some(Wrote::bytes(SOURCES.as_bytes())));
+        let left = async |undo: &AptRepoResource, why| {
+            let state = probed(undo).await;
+            assert!(AptRepo::change(undo, &state).is_none(), "{state}");
+            assert_eq!(AptRepo::left(undo, &state), Some(why), "{state}");
+            state
+        };
+
+        for replaced in ["another key\n", "a ke", &format!("{KEY}and more\n")] {
+            tokio::fs::write(&key, replaced).await.unwrap();
+            let state = left(&undo, WhyLeft::KeyFileNotAsWritten).await;
+            assert!(matches!(state, AptRepoState::KeyNotAsWritten), "{state}");
+            assert!(undone(&undo).await.is_empty());
+        }
+
+        tokio::fs::remove_file(&key).await.unwrap();
+        tokio::fs::symlink(dir.path().join("nowhere"), &key)
+            .await
+            .unwrap();
+        left(&undo, WhyLeft::KeyFileNotAsWritten).await;
+
+        // The sources file gone since: the key file alone is still held.
+        tokio::fs::remove_file(&key).await.unwrap();
+        tokio::fs::write(&key, "another key\n").await.unwrap();
+        tokio::fs::remove_file(&sources).await.unwrap();
+        left(&undo, WhyLeft::KeyFileNotAsWritten).await;
+
+        // An entry that holds nothing of the key file, as one of a set
+        // before version 7.
+        tokio::fs::write(&sources, SOURCES).await.unwrap();
+        tokio::fs::write(&key, KEY).await.unwrap();
+        let untold = unmade_holding(dir.path(), Some(Wrote::bytes(SOURCES.as_bytes())), None);
+        let state = left(&untold, WhyLeft::NothingRecorded).await;
+        assert!(matches!(state, AptRepoState::KeyNothingRecorded), "{state}");
+        // With no key file there, nothing is left to vouch for.
+        tokio::fs::remove_file(&key).await.unwrap();
+        assert_eq!(
+            undone(&untold).await,
+            [format!(
+                "AptRepo::Remove(name = repo, paths = [{}])",
+                at(dir.path(), "repo.sources")
+            )]
+        );
     }
 
     /// A sources file that is not as lusid wrote it leaves both files: one
@@ -1796,7 +1928,7 @@ mod undo_tests {
     async fn a_dropped_apt_repo_whose_sources_file_is_not_as_lusid_wrote_it_is_left() {
         let dir = tempfile::tempdir().unwrap();
         let sources = dir.path().join("repo.sources");
-        tokio::fs::write(dir.path().join("repo.asc"), "a key\n")
+        tokio::fs::write(dir.path().join("repo.asc"), KEY)
             .await
             .unwrap();
         let wrote = || Some(Wrote::bytes(SOURCES.as_bytes()));

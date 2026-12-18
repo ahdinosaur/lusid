@@ -104,7 +104,10 @@ use lusid_operation::{Left, Operation};
 use lusid_plan::{Atom, PlanMeta, PlanPath, PlanTree, SelectionName};
 pub use lusid_resource::ChangeKind;
 pub use lusid_resource::WhyLeft;
-use lusid_resource::{AtomKey, Resource, ResourceChange, ResourceParams, ResourceState};
+use lusid_resource::{
+    AtomKey, Resource, ResourceChange, ResourceParams, ResourceState, ResourceType,
+    apt_repo::{self, AptRepo},
+};
 use lusid_tree::Tree;
 use secrecy::{SecretBox, zeroize::Zeroizing};
 use serde::de::IgnoredAny;
@@ -251,7 +254,12 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 70 on an atom, a state, a change and an operation may each be a
 /// `Launchd`: one launchd job of macOS, the user's or the machine's.
-pub const STREAM_VERSION: u32 = 70;
+///
+/// From 71 on a removal may leave an apt repository as
+/// `KeyFileNotAsWritten`: its key file is not as lusid last wrote it. The
+/// state of such a removal's probe may be `KeyNotAsWritten` or
+/// `KeyNothingRecorded`.
+pub const STREAM_VERSION: u32 = 71;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -1638,7 +1646,35 @@ impl Removal {
                 // content, the one a person most wants gone, so its line
                 // says so and the two ways to take it off the machine. A
                 // directory's line says the same two ways.
+                // An apt repository is two files, so its line names the
+                // one that is not as written.
+                let of_a_repo = self.key.resource_type() == AptRepo::ID;
+                let sources_file;
+                let key_file;
+                let both_stay = ". Both of its files stay on the machine: to take them off, \
+                                 delete them by hand, or keep its item with `state: \"absent\"` \
+                                 for one run";
                 let (why, how) = match why {
+                    WhyLeft::NotAsWritten if of_a_repo => {
+                        sources_file = format!(
+                            "its sources file, {}, is not as lusid last wrote it",
+                            apt_repo::sources_path(self.key.name())
+                        );
+                        (sources_file.as_str(), both_stay)
+                    }
+                    WhyLeft::KeyFileNotAsWritten => {
+                        key_file = format!(
+                            "its key file, {}, is not as lusid last wrote it",
+                            apt_repo::key_path(self.key.name())
+                        );
+                        (key_file.as_str(), both_stay)
+                    }
+                    WhyLeft::NothingRecorded if of_a_repo => (
+                        "the set holds nothing of what lusid wrote of one of its two files \
+                         that is there, so nothing says that it is as lusid wrote it: an \
+                         older lusid recorded it, or lusid could not read the key it downloaded",
+                        both_stay,
+                    ),
                     WhyLeft::NotEmpty => (
                         "it is a directory that holds something, and a removal takes a \
                          directory only where it is empty",
@@ -4568,6 +4604,40 @@ mod tests {
             assert!(words.contains(says), "{words}");
             assert!(words.contains("dropped from this run's set"), "{words}");
         }
+        // An apt repository that is left names the one of its two files
+        // that is not as lusid wrote it, its key file by a word of its
+        // own, which a reader of the version before does not know.
+        const { assert!(STREAM_VERSION >= 71) };
+        let repo = |why| Removal {
+            key: "apt-repo:docker".parse().unwrap(),
+            paths: motd.paths.clone(),
+            came: RemovalCame::Left { why, dropped: true },
+        };
+        let key_file = repo(WhyLeft::KeyFileNotAsWritten);
+        assert!(
+            serde_json::to_string(&AppUpdate::Removal(key_file.clone()))
+                .unwrap()
+                .ends_with(r#"{"Left":{"why":"KeyFileNotAsWritten","dropped":true}}}}"#)
+        );
+        let words = key_file.words();
+        assert!(
+            words.contains(
+                "since its key file, /etc/apt/keyrings/docker.asc, is not as lusid last wrote it"
+            ),
+            "{words}"
+        );
+        assert!(words.contains("Both of its files stay"), "{words}");
+        let words = repo(WhyLeft::NothingRecorded).words();
+        assert!(words.contains("of one of its two files"), "{words}");
+        assert!(!words.contains("secret"), "{words}");
+        let words = repo(WhyLeft::NotAsWritten).words();
+        assert!(
+            words.contains(
+                "since its sources file, /etc/apt/sources.list.d/docker.sources, is not as lusid \
+                 last wrote it"
+            ),
+            "{words}"
+        );
         let left_line = r#"{"Removal":{"key":"file:/etc/motd","paths":["web/motd"],"came":{"Left":{"why":"NotAsWritten","dropped":true}}}}"#;
         assert_eq!(
             serde_json::to_string(&AppUpdate::Removal(left.clone())).unwrap(),

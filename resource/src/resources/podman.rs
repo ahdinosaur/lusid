@@ -1677,6 +1677,7 @@ mod undo_tests {
             sudo: false,
             first: First::Thing(did),
             wrote: None,
+            key_file: None,
             added: &[],
         })
     }

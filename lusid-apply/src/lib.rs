@@ -55,7 +55,7 @@ use lusid_apply_stdio::{
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
-use lusid_operation::{Operation, OperationApplyError};
+use lusid_operation::{Operation, OperationApplyError, operations::apt_repo::AptRepoOperation};
 use lusid_params::{DotDotAfterSymlink, ParamsContext, resolve_by_text};
 use lusid_plan::{
     self, Atom, Described, EntryNamesNothing, ForgetNamesAnAtom, KeyConflict, MergeCycle,
@@ -65,8 +65,10 @@ use lusid_plan::{
 };
 pub use lusid_resource::HostSource;
 use lusid_resource::{
-    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError, Wrote,
+    AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError, ResourceType,
+    Wrote,
     apt::{Differs, format_ahead, installed},
+    apt_repo::AptRepo,
 };
 use lusid_secrets::{LoadError, Redactor, Secret, Secrets};
 use lusid_store::Store;
@@ -3394,6 +3396,10 @@ async fn drive(
     // not recorded yet: made as the atom is probed, and handed to the
     // set's keeper with the atom's entry. Nothing else holds it.
     let mut secrets = SecretsWrote::default();
+    // The entry of each apt repository this apply has recorded, as the
+    // set holds it: the one a key file's digest is recorded into once the
+    // key's download has ended.
+    let mut repos: HashMap<AtomKey, Entry> = HashMap::new();
     let mut effects: VecDeque<Effect<OperationFailure>> = opening.into();
     loop {
         let effect = effects
@@ -3521,6 +3527,19 @@ async fn drive(
                 emit(started).await?;
                 debug!(?index, ?atoms, "running an operation");
                 let done = run_operation(index, &operation, ctx, redactor).await;
+                // The set holds the key file lusid wrote before the run
+                // goes on: nothing knows a download's bytes sooner.
+                if done.is_ok()
+                    && let Some(keeper) = keeper.as_mut()
+                    && let Some((key, wrote)) = key_file_wrote(&operation).await
+                    && let Some(entry) = repos.get(&key)
+                {
+                    let entry = Entry {
+                        key_file: Some(wrote),
+                        ..entry.clone()
+                    };
+                    keeper.record(vec![entry], SecretsWrote::default()).await?;
+                }
                 effects.extend(run.step(Input::OperationDone(done)));
             }
 
@@ -3541,6 +3560,9 @@ async fn drive(
                     if let Some(wrote) = secrets.take(&entry.key) {
                         of_these.hold(entry.key.clone(), wrote);
                     }
+                    if entry.key.resource_type() == AptRepo::ID {
+                        repos.insert(entry.key.clone(), entry.clone());
+                    }
                 }
                 keeper.record(entries, of_these).await?;
             }
@@ -3554,6 +3576,38 @@ async fn drive(
             }
 
             Effect::End(ending) => return Ok(ending),
+        }
+    }
+}
+
+/// Where `operation` is the download of an apt repository's key, which
+/// has ended well: the repository's key and the key file lusid wrote, read
+/// from the machine as the operation left it, for the repository's entry
+/// to hold ([`Entry::key_file`]). `None` for any other operation.
+///
+/// A key file that cannot be read gives `None` too, and a warning: the
+/// entry then holds what it held, so a removal finds the key file other
+/// than as recorded, or nothing recorded of it, and leaves both files.
+//
+// Note(cc): the file is read whole, as the download that made it was, and
+// neither is bounded. Trigger: a bound on `download_file`.
+//
+// Note(cc): the one operation whose end the driver reads the machine
+// after. Trigger: a second one, which makes this a method of the
+// operation's type that says what it left.
+async fn key_file_wrote(operation: &Operation) -> Option<(AtomKey, Wrote)> {
+    let Operation::AptRepo(AptRepoOperation::DownloadKey { name, path, .. }) = operation else {
+        return None;
+    };
+    match tokio::fs::read(path.as_path()).await {
+        Ok(bytes) => Some((AtomKey::new(AptRepo::ID, name), Wrote::bytes(&bytes))),
+        Err(error) => {
+            warn!(
+                %path,
+                %error,
+                "the key file lusid just wrote cannot be read, so the set holds no digest of these bytes: a removal of its repository leaves both its files, unless they are the bytes of an earlier download the set holds"
+            );
+            None
         }
     }
 }
@@ -4068,6 +4122,39 @@ mod tests {
 
         assert!(matches!(result, Err(ApplyError::ReadOperationStdio(_))));
         assert!(streamed.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    /// The download of an apt repository's key gives the repository's key
+    /// and the digest of the key file as the operation left it. No other
+    /// operation gives one, and neither does a key file that is not there.
+    #[tokio::test]
+    async fn the_download_of_a_key_gives_the_digest_of_the_key_file_it_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("docker.asc");
+        std::fs::write(&path, "a key\n").unwrap();
+        let download = |path: &Path| {
+            Operation::AptRepo(AptRepoOperation::DownloadKey {
+                name: "docker".into(),
+                url: "https://example.com/key.asc".into(),
+                path: FilePath::new(path.to_string_lossy().into_owned()),
+                fingerprints: None,
+            })
+        };
+
+        assert_eq!(
+            key_file_wrote(&download(&path)).await,
+            Some(("apt-repo:docker".parse().unwrap(), Wrote::bytes(b"a key\n")))
+        );
+        assert_eq!(
+            key_file_wrote(&download(&dir.path().join("gone.asc"))).await,
+            None
+        );
+        let other = Operation::AptRepo(AptRepoOperation::WriteSources {
+            name: "docker".into(),
+            path: FilePath::new(path.to_string_lossy().into_owned()),
+            content: "a key\n".into(),
+        });
+        assert_eq!(key_file_wrote(&other).await, None);
     }
 
     /// The operation's own error is the one reported, ahead of a stream's.

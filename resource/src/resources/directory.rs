@@ -1948,6 +1948,7 @@ mod undo_tests {
             sudo,
             first: First::Thing(did),
             wrote: None,
+            key_file: None,
             added: &[],
         })
     }

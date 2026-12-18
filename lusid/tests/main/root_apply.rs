@@ -347,7 +347,7 @@ fn after_a_build_the_root_holds_the_set_the_two_directories_above_it_and_nothing
     // The set is on the root's own disk, and says the entry's name and
     // the plan file that wrote it.
     let set = fs::read_to_string(root.at("var/lib/lusid/sets/lusid-test.json"));
-    let opens = format!(r#"{{"version":6,"name":"lusid-test","plan":"{PLAN_NAME}","entries":["#);
+    let opens = format!(r#"{{"version":7,"name":"lusid-test","plan":"{PLAN_NAME}","entries":["#);
     let set = set.expect("read the set");
     assert!(set.starts_with(&opens), "{set}");
     for (place, mode) in [
@@ -591,6 +591,92 @@ setup: (params, system) =>
         "{run}"
     );
     assert!(!root.at(ScratchRoot::HOME).exists(), "{run}");
+}
+
+/// The set holds the digest of the key an apt repository's item
+/// downloaded, read as the download ended, and a drop of the item holds
+/// the key file to it. With both files as lusid wrote them a preview
+/// says the removal of both. With the key file replaced since, an apply
+/// leaves both and names the key file.
+//
+// The apply of the removal itself is not run here: a scratch root holds
+// no `rm`.
+#[test]
+fn a_dropped_apt_repo_is_held_to_the_key_lusid_downloaded_and_left_whole_with_the_key_file_named_where_it_was_replaced()
+ {
+    use sha2::{Digest, Sha256};
+
+    const KEY: &str = "a key, as its publisher serves it\n";
+    const SOURCES: &str = "/etc/apt/sources.list.d/example.sources";
+    const KEY_FILE: &str = "/etc/apt/keyrings/example.asc";
+
+    let root = ScratchRoot::new();
+    let certificates = "/etc/ssl/certs/ca-certificates.crt";
+    fs::create_dir_all(root.at("etc/ssl/certs")).unwrap();
+    fs::copy(certificates, root.at(certificates))
+        .expect("this machine holds its CA certificates where Debian keeps them");
+    fs::create_dir_all(root.at("etc/apt/sources.list.d")).unwrap();
+    let project = ScratchProject::new();
+    let key_url = serve_once(KEY);
+    // The file stays in the plan, so the later runs drop the repository
+    // alone and not everything lusid made.
+    let kept = file_plan(MADE);
+    project.write_plan(&format!(
+        r#"{kept}  - module: "@resource/apt-repo"
+    id: "repo"
+    params:
+      name: "example"
+      uris: ["http://deb.example.invalid/debian"]
+      suites: ["stable"]
+      components: ["main"]
+      key_url: "{key_url}"
+"#
+    ));
+
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    let set = fs::read_to_string(root.at("var/lib/lusid/sets/lusid-test.json"));
+    let set: serde_json::Value =
+        serde_json::from_str(&set.expect("read the set")).expect("the set is JSON");
+    let entries = set["entries"].as_array().expect("the set's entries");
+    let repo = entries
+        .iter()
+        .find(|entry| entry["key"] == "apt-repo:example")
+        .expect("the repository's entry");
+    let sha256: String = Sha256::digest(KEY.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        repo["key_file"],
+        serde_json::json!({ "bytes": { "sha256": sha256, "len": KEY.len() } }),
+        "{run}"
+    );
+
+    project.write_plan(&kept);
+    let preview = project.lusid_as_root(&["--no-tui", "preview", MACHINE, "--root", &root.arg()]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert!(
+        preview.to_string().contains(&format!(
+            "AptRepo::Remove(name = example, paths = [{SOURCES}, {KEY_FILE}])"
+        )),
+        "{preview}"
+    );
+
+    fs::write(root.at(KEY_FILE), "another key, a person's\n").unwrap();
+    let run = apply_into(&project, &root);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(
+        run.to_string().contains(&format!(
+            "since its key file, {KEY_FILE}, is not as lusid last wrote it"
+        )),
+        "{run}"
+    );
+    for file in [SOURCES, KEY_FILE] {
+        assert!(root.at(file).exists(), "{file}: {run}");
+    }
 }
 
 /// The three files that have to differ on every machine made from one

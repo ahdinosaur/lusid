@@ -1241,6 +1241,7 @@ mod undo_tests {
             sudo: false,
             first: First::Thing(did),
             wrote: None,
+            key_file: None,
             added,
         })
     }
@@ -1596,6 +1597,7 @@ mod lock_tests {
             sudo: false,
             first: First::Thing(Did::Made),
             wrote: None,
+            key_file: None,
             added: &[],
         });
         assert_eq!(undo, Undo::Wait);

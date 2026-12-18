@@ -2453,6 +2453,9 @@ impl Run {
             sudo: resource.under_sudo().probe,
             first: resource.first(state),
             wrote: resource.wrote(state),
+            // No probe reads it: the driver records it once the key's
+            // download has ended.
+            key_file: None,
             added: resource.added(state),
         }
     }
@@ -3541,6 +3544,7 @@ pub(crate) fn candidates(
             sudo: entry.sudo,
             first: entry.first,
             wrote: entry.wrote.as_ref(),
+            key_file: entry.key_file.as_ref(),
             added: &entry.added,
         };
         let undo = Resource::undo(&made);
@@ -4466,6 +4470,7 @@ mod tests {
             sudo: false,
             first,
             wrote: None,
+            key_file: None,
             added: Vec::new(),
         }
     }
@@ -6057,6 +6062,7 @@ mod tests {
                 sudo: false,
                 first: MADE,
                 wrote: None,
+                key_file: None,
                 added: &[],
             })
             .map(|undo| undo.removed_with(beside))
@@ -7364,6 +7370,7 @@ mod tests {
                 first: First::Thing(Did::Made),
                 // The atom makes a file with nothing in it.
                 wrote: Some(lusid_resource::Wrote::bytes(b"")),
+                key_file: None,
                 added: Vec::new(),
             }]
         );

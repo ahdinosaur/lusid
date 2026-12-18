@@ -917,6 +917,7 @@ mod undo_tests {
             sudo: false,
             first: First::Unit { enabling, starting },
             wrote: None,
+            key_file: None,
             added: &[],
         })
     }

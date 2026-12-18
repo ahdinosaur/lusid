@@ -2114,6 +2114,7 @@ mod tests {
             sudo,
             first,
             wrote: None,
+            key_file: None,
             added: &[],
         })
     }

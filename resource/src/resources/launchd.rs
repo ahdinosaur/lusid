@@ -1189,6 +1189,7 @@ mod undo_tests {
             sudo: key.scope() == Scope::System,
             first: First::Thing(did),
             wrote: None,
+            key_file: None,
             added: &[],
         })
     }

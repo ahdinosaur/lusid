@@ -138,8 +138,11 @@ pub const fn machines_sets_dir(os: OsKind) -> &'static str {
 /// package. An apt repository's reading of made before version 6 was of
 /// its sources file alone, and said nothing of its key file, so such an
 /// entry reads as changed ([`READ_ALONE_BEFORE`]): its undo would delete
-/// a key file lusid may not have made.
-pub const SET_VERSION: u32 = 6;
+/// a key file lusid may not have made. An entry of an apt repository
+/// before version 7 held nothing of the key file lusid wrote
+/// ([`Entry::key_file`]), and reads as one that holds none: its removal
+/// leaves both files where the key file is there.
+pub const SET_VERSION: u32 = 7;
 
 /// The first version whose entries of an apt repository read as made
 /// only where lusid made both its files. An entry of an earlier set that
@@ -279,6 +282,17 @@ pub struct Entry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wrote: Option<Wrote>,
 
+    /// For an apt repository: the key file lusid last wrote, by its
+    /// digest, read as the download's operation ended. A removal deletes
+    /// the repository's two files only where the key file is this still,
+    /// as it holds the sources file to `wrote`. An apply that finds the
+    /// key file there downloads none, and the entry keeps what an earlier
+    /// apply recorded. `None` for a thing of another type, for a key file
+    /// lusid has not written, and for an entry written before version 7:
+    /// a key file whose entry holds none is never deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<Wrote>,
+
     /// For a package: the packages an install of lusid's added, the
     /// package itself and those pulled in with it, as the probe before
     /// that install read them from a simulation of it. A removal of the
@@ -298,8 +312,10 @@ impl Set {
     /// ([`First::kept_beside`]) and its place, and takes the rest from
     /// this run: its paths, what it requires, its `sudo` and what lusid
     /// wrote. The packages its installs added are those the set holds,
-    /// then each more that this run adds. An atom the set does not hold
-    /// is added after every entry it holds, in the order given.
+    /// then each more that this run adds. The key file lusid wrote is
+    /// this run's where it gives one, and else the one the set holds. An
+    /// atom the set does not hold is added after every entry it holds,
+    /// in the order given.
     pub fn record(&mut self, entries: Vec<Entry>) {
         let mut held: HashMap<AtomKey, usize> = HashMap::new();
         for (place, entry) in self.entries.iter().enumerate() {
@@ -315,9 +331,14 @@ impl Set {
                             added.push(package);
                         }
                     }
+                    let key_file = entry
+                        .key_file
+                        .clone()
+                        .or_else(|| self.entries[place].key_file.take());
                     self.entries[place] = Entry {
                         first,
                         added,
+                        key_file,
                         ..entry
                     };
                 }
@@ -384,7 +405,7 @@ impl Set {
 /// A guess at a secret can be checked against its digest, so this is
 /// held in a file beside the set that is the set's owner's and that
 /// nobody else reads, `<name>.secrets`, as
-/// `{"version":6,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
+/// `{"version":7,"name":"web","wrote":{"file:/etc/token":{"bytes":{"sha256":"…","len":7}}}}`.
 /// It is never part of a set, an event, a change set or a record, and
 /// shows nothing of what it holds where it is printed.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2041,6 +2062,7 @@ mod tests {
             sudo: false,
             first: First::Thing(Did::Made),
             wrote: None,
+            key_file: None,
             added: Vec::new(),
         };
         let keep = |sets: &Sets, set: &str, key: &str| {
@@ -2127,6 +2149,7 @@ mod tests {
             sudo: false,
             first,
             wrote: None,
+            key_file: None,
             added: Vec::new(),
         }
     }
@@ -2185,10 +2208,10 @@ mod tests {
         let before = read(r#"{"version":1,"name":"web","plan":"web.lusid"}"#).expect("a set");
         assert_eq!(before.entries, []);
 
-        let later = read(r#"{"version":7,"name":"web","plan":"web.lusid","entries":[]}"#);
+        let later = read(r#"{"version":8,"name":"web","plan":"web.lusid","entries":[]}"#);
         let refused = later.expect_err("refused");
         assert!(
-            matches!(refused, SetError::OtherVersion { found: 7, .. }),
+            matches!(refused, SetError::OtherVersion { found: 8, .. }),
             "{refused:?}"
         );
         assert!(read(r#"{"version":0,"name":"web","plan":"web.lusid"}"#).is_err());
@@ -2290,6 +2313,65 @@ mod tests {
         assert_eq!(now.entries[0].first, First::Thing(Did::Made));
     }
 
+    /// An entry of an apt repository of a set of version 6 held nothing
+    /// of the key file lusid wrote, and reads as one that holds none
+    /// with its reading of made kept, so its undo holds the key file
+    /// against nothing and leaves both files. An entry of this version
+    /// holds the key file's digest, an apply that downloads no key keeps
+    /// it, and one that downloads a key writes over it.
+    #[test]
+    fn an_apt_repo_s_entry_of_a_set_of_the_version_before_reads_as_one_that_holds_nothing_of_its_key_file()
+     {
+        use lusid_resource::{Made, Resource, Undo, apt_repo::AptRepoResource};
+
+        const { assert!(SET_VERSION >= 7) };
+        let path = Path::new("/scratch/sets/web.json");
+        let read = |text: &str| read_set(text, &name("web"), path).expect("a set");
+        let made = r#"{"key":"apt-repo:docker","paths":["docker"],"requires":[],"sudo":false,"first":{"thing":"made"},"wrote":{"bytes":{"sha256":"5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03","len":6}}"#;
+
+        let before = read(&format!(
+            r#"{{"version":6,"name":"web","plan":"web.lusid","entries":[{made}}}]}}"#
+        ));
+        assert_eq!(before.entries[0].first, First::Thing(Did::Made));
+        assert_eq!(before.entries[0].key_file, None);
+        let held = &before.entries[0];
+        let undo = Resource::undo(&Made {
+            key: &held.key,
+            sudo: held.sudo,
+            first: held.first,
+            wrote: held.wrote.as_ref(),
+            key_file: held.key_file.as_ref(),
+            added: &held.added,
+        });
+        let Undo::Remove(Resource::AptRepo(AptRepoResource::Unmade {
+            wrote, key_wrote, ..
+        })) = undo
+        else {
+            panic!("an apt repository lusid made has an undo");
+        };
+        assert!(wrote.is_some());
+        assert_eq!(key_wrote, None);
+
+        let key = r#""key_file":{"bytes":{"sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","len":0}}"#;
+        let mut now = read(&format!(
+            r#"{{"version":7,"name":"web","plan":"web.lusid","entries":[{made},{key}}}]}}"#
+        ));
+        assert_eq!(now.entries[0].key_file, Some(Wrote::bytes(b"")));
+        assert_eq!(
+            serde_json::to_string(&now.entries[0]).expect("write the entry"),
+            format!("{made},{key}}}")
+        );
+
+        let again = |key_file: Option<Wrote>| Entry {
+            key_file,
+            ..entry("apt-repo:docker", "docker", First::Thing(Did::Found))
+        };
+        now.record(vec![again(None)]);
+        assert_eq!(now.entries[0].key_file, Some(Wrote::bytes(b"")));
+        now.record(vec![again(Some(Wrote::bytes(b"a key\n")))]);
+        assert_eq!(now.entries[0].key_file, Some(Wrote::bytes(b"a key\n")));
+    }
+
     /// The mode and the text of the file beside the set `web` in `sets`
     /// that holds what lusid wrote of each secret's file, and `None`
     /// where no such file is there.
@@ -2303,6 +2385,7 @@ mod tests {
     fn secret(key: &str) -> Entry {
         Entry {
             wrote: Some(Wrote::Secret),
+            key_file: None,
             ..entry(key, "token", First::Thing(Did::Made))
         }
     }
@@ -2345,7 +2428,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                r#"{{"version":6,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
+                r#"{{"version":7,"name":"web","wrote":{{"file:/token":{{"bytes":{{"sha256":"{TOKEN_DIGEST}","len":7}}}}}}}}{}"#,
                 "\n"
             )
         );
@@ -2437,8 +2520,8 @@ mod tests {
 
         for (holds, why) in [
             (
-                text.replace(r#""version":6"#, r#""version":7"#),
-                "version 7",
+                text.replace(r#""version":7"#, r#""version":8"#),
+                "version 8",
             ),
             (
                 text.replace(r#""name":"web""#, r#""name":"nas""#),

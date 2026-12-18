@@ -64,11 +64,16 @@ impl Wrote {
 pub enum WhyLeft {
     /// The thing is not as lusid last wrote it.
     NotAsWritten,
+    /// The thing is an apt repository, and its key file is not as lusid
+    /// last wrote it. Its sources file is left with it.
+    KeyFileNotAsWritten,
     /// The set holds nothing of what lusid wrote, so nothing says that
     /// the thing is as lusid wrote it: an entry written before a set
     /// held this, of any file before version 3 and of a file of a
-    /// secret's content before version 4, and a secret's file whose
-    /// digest is not beside the set. The thing was not read.
+    /// secret's content before version 4, a secret's file whose digest
+    /// is not beside the set, and an apt repository's key file that the
+    /// entry holds no digest of, as one of a set before version 7. The
+    /// thing was not read.
     NothingRecorded,
     /// The thing is a directory that holds something, which a removal
     /// never deletes: it takes a directory lusid made only where it is
@@ -101,6 +106,11 @@ pub struct Made<'a> {
 
     /// What lusid last wrote of the thing, where the entry holds it.
     pub wrote: Option<&'a Wrote>,
+
+    /// What lusid last wrote of the key file of an apt repository, where
+    /// the thing is one and the entry holds it. `None` for any other
+    /// thing.
+    pub key_file: Option<&'a Wrote>,
 
     /// The packages an install of lusid's added, where the thing is a
     /// package and the entry holds them: the package and those pulled in

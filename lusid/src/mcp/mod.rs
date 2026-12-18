@@ -2993,6 +2993,7 @@ impl<V: DevVms> Server<V> {
             is not deleted: it is gone already, and an apply only drops its key, or it is in `would_be_left`. \
             `would_be_left` lists each thing of `removing` that is there and is not lusid's to remove, \
             which an apply leaves as it is, with its `paths` and `why`: `not-as-written`, as a file a person edited, \
+            `key-file-not-as-written`, as an apt repository whose key file a person replaced, \
             `nothing-recorded`, where the set holds nothing to tell by, as of a file an older lusid recorded, \
             which stays on the machine until a person deletes it, \
             `not-empty`, of a directory that holds anything the same apply does not remove, which stays with all it holds, \
@@ -3655,7 +3656,7 @@ impl<V: DevVms> Server<V> {
             `nothing-there`, where the set named a thing that was not there and only dropped the key, \
             `held-by-others`, where another set came to hold the key, named in `sets`, and the thing was left, \
             or `left`, where the thing is there and is not lusid's to remove, so it stays as it is and only the key was dropped: \
-            `why` is `not-as-written`, `nothing-recorded` where the set holds nothing to tell by, as of a file an older lusid recorded, \
+            `why` is `not-as-written`, `key-file-not-as-written` of an apt repository whose key file is not, `nothing-recorded` where the set holds nothing to tell by, as of a file an older lusid recorded, \
             `not-empty` of a directory that holds something, `not-a-directory` where what is at a directory's path is none, \
             or `shipped` of a flatpak remote a package ships. \
             A preview says `would-be-left` of such a thing, and its change set holds no removal of it. \

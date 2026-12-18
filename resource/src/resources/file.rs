@@ -2443,6 +2443,7 @@ mod first_tests {
                 sudo,
                 first,
                 wrote,
+                key_file: None,
                 added: &[],
             })
         };
@@ -2492,6 +2493,7 @@ mod first_tests {
                 sudo: false,
                 first,
                 wrote: None,
+                key_file: None,
                 added: &[],
             })
         };
