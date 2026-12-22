@@ -304,9 +304,12 @@ impl Display for DefaultsResource {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DefaultsState {
     /// `defaults` says the domain is not there, so no key of it is set.
+    /// On macOS 26.6.2 it says so of a read of a whole domain alone: a
+    /// read of a key, which is what the probe makes, answers
+    /// [`NotSet`](Self::NotSet) there.
     NoDomain,
 
-    /// The domain is there, and the key is not set in it.
+    /// The key is not set, in a domain that is there or in none.
     NotSet,
 
     /// The key holds this value, of one of the types this type holds.
@@ -441,7 +444,7 @@ impl Held {
 
     /// The value `printed` is, as `defaults read` prints a value of this
     /// type: a boolean as `1` or `0`, a number in digits, and a string
-    /// as it is.
+    /// in ASCII ([`string_as_printed`]).
     fn value(self, printed: &str) -> Result<DefaultsValue, ReadingError> {
         let value = match self {
             Held::Boolean => match printed {
@@ -454,13 +457,68 @@ impl Held {
                 let number = printed.parse().ok().and_then(Real::new);
                 number.map(DefaultsValue::Float)
             }
-            Held::String => Some(DefaultsValue::String(printed.to_owned())),
+            Held::String => string_as_printed(printed).map(DefaultsValue::String),
         };
         value.ok_or_else(|| ReadingError::NotOfItsType {
             plist_type: self.word(),
             printed: printed.to_owned(),
         })
     }
+}
+
+/// The string that `defaults read <domain> <key>` printed as `printed`.
+///
+/// `defaults` prints a string in ASCII alone, as Foundation's non-lossy
+/// ASCII encoding writes one, read on macOS 26.6.2:
+///
+/// - a `\` as `\\`;
+/// - a character from U+007F to U+00FF, and a control character such as
+///   U+0007, as `\` and three octal digits, so `é` as `\351`;
+/// - a character from U+0100 on as `\u` and four hex digits for each of
+///   its UTF-16 code units, so `ē` as `\u0113` and one outside the basic
+///   plane as two;
+/// - everything else as it is, a quote, a tab and a line end among it.
+///
+/// `None` where a `\` starts none of those, or the code units are no
+/// string, as half of a pair is: that is no string as `defaults` prints
+/// one, and never a value to compare.
+fn string_as_printed(printed: &str) -> Option<String> {
+    let mut units: Vec<u16> = Vec::with_capacity(printed.len());
+    let mut chars = printed.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            units.extend(c.encode_utf16(&mut [0; 2]).iter());
+            continue;
+        }
+        let unit = match chars.next()? {
+            '\\' => u32::from('\\'),
+            'u' => digits(&mut chars, None, 4, 16)?,
+            first @ '0'..='7' => {
+                digits(&mut chars, Some(first), 3, 8).filter(|unit| *unit <= 0xff)?
+            }
+            _ => return None,
+        };
+        units.push(u16::try_from(unit).ok()?);
+    }
+    String::from_utf16(&units).ok()
+}
+
+/// The number that `count` digits of `radix` spell: `first`, where it is
+/// given, then the next of `chars`. `None` where fewer are there, or one
+/// is no digit of the radix.
+fn digits(
+    chars: &mut std::str::Chars<'_>,
+    first: Option<char>,
+    count: usize,
+    radix: u32,
+) -> Option<u32> {
+    let mut first = first;
+    let mut number = 0;
+    for _ in 0..count {
+        let digit = first.take().or_else(|| chars.next())?;
+        number = number * radix + digit.to_digit(radix)?;
+    }
+    Some(number)
 }
 
 /// What `defaults read-type` says of a key: a type whose value is to be
@@ -512,19 +570,30 @@ pub fn read_value(held: Held, ran: &Ran) -> Result<DefaultsState, ReadingError> 
 /// Whether `found` is the value `wanted`, compared as its type: the same
 /// type and the same value, however either was spelled.
 ///
-/// Two floats are the same where they are one number in double or in
-/// single precision. Note(cc): which of the two `defaults write -float`
-/// keeps is not verified, and a float kept in single precision reads
-/// back as other digits than were written, as `0.1` does. Trigger to
-/// compare in one precision alone: a reading from a Mac that says which.
+/// Two floats are the same where `defaults` prints them alike. Read on
+/// macOS 26.6.2: `defaults write -float` keeps a number in single
+/// precision, and `defaults read` prints that to seven significant
+/// digits. So the wanted number is held to what was found in those seven
+/// digits of its single precision, and a number written with more reads
+/// back as itself.
+///
+/// Note(cc): a number outside single precision's range, as `1e39`, is
+/// held as infinity here, and no reading is one, so such an item is
+/// written at each apply. What `defaults` keeps and prints of it was not
+/// read. Trigger to refuse it as the plan is read: that reading.
 fn same(wanted: &DefaultsValue, found: &DefaultsValue) -> bool {
     match (wanted, found) {
         (DefaultsValue::Float(wanted), DefaultsValue::Float(found)) => {
-            let (wanted, found) = (wanted.get(), found.get());
-            wanted == found || wanted as f32 == found as f32
+            let kept = f64::from(wanted.get() as f32);
+            seven_digits(kept) == seven_digits(found.get())
         }
         _ => wanted == found,
     }
+}
+
+/// `number` to seven significant digits, as one spelling.
+fn seven_digits(number: f64) -> String {
+    format!("{number:.6e}")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -679,9 +748,11 @@ impl ResourceType for Defaults {
     /// with `defaults read` where the type is one this type holds. Each
     /// runs under `sudo` where the setting is the machine's.
     ///
-    /// Note(cc): no test holds that the probe leaves the machine as it
-    /// was, since no agent holds a Mac. Trigger: the macOS workflow's
-    /// example plan, whose second apply reads each key again.
+    /// Note(cc): no test of the suite holds that the probe leaves the
+    /// machine as it was, since the suite runs on no Mac's defaults. The
+    /// one check is the macos example (`examples/macos`), whose second
+    /// apply on a Mac reads its key again and finds it as the first left
+    /// it. Trigger: a suite with a defaults system of its own.
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -730,31 +801,21 @@ impl ResourceType for Defaults {
 }
 
 /// Readings of `defaults read-type` and `defaults read`, for the tests.
+/// Each was taken on a Mac, macOS 26.6.2 on arm64, with the tool run as a
+/// user and by hand:
 ///
-/// Note(cc): none was taken from a Mac. Each is written from a page that
-/// records one, or from another tool's reading of the same output, and
-/// the line ends are added:
-///
-/// - `Type is boolean`: a transcript of
-///   `https://shell-tips.com/mac/defaults/`. Its boolean shows as `1`
-///   in a read of the whole domain, and no page read here shows the
-///   read of one key.
-/// - The names `integer`, `float` and `string` after `Type is`, a boolean
-///   as `1` or `0`, and a float that prints with no fraction: mise
-///   2026.6.9, `src/system/defaults.rs`, which is MIT.
-/// - A domain that is not there, whole: the same page of shell-tips.com,
-///   where it answers a read of the domain with no key. What a read of
-///   a key in such a domain prints is not verified.
-/// - A key that is not set: the message is the one a search's summary
-///   gives of Apple's installer-dev list of August 2012
-///   (`https://lists.apple.com/archives/installer-dev/2012/Aug/msg00011.html`),
-///   a page that did not open to be read. This domain and key stand in
-///   its brackets, under a first line of the form the domain's message
-///   has.
-/// - `Type is array` is written by the form of the others.
-///
-/// Trigger to replace them: the macOS workflow's first run, which reads
-/// real ones.
+/// - The types but `float`, a boolean as `1` and `0`, an integer, a string
+///   in ASCII and one that is empty: keys of the machine's
+///   `/Library/Preferences/com.apple.SoftwareUpdate`.
+/// - `Type is float`, each float and each string outside plain ASCII:
+///   one key of the user's own, written with `defaults write -float` and
+///   `-string` and read back. Each pair below is what was written and
+///   what `defaults read` then printed.
+/// - A key that is not set, whole. A read of a key in a domain that is
+///   not there says the same of the pair, by either verb, and never that
+///   the domain is not there.
+/// - A domain that is not there, whole: the answer to a read of the
+///   domain with no key, which the probe never makes.
 #[cfg(test)]
 mod readings {
     pub const TYPE_BOOLEAN: &str = "Type is boolean\n";
@@ -762,19 +823,61 @@ mod readings {
     pub const TYPE_FLOAT: &str = "Type is float\n";
     pub const TYPE_STRING: &str = "Type is string\n";
     pub const TYPE_ARRAY: &str = "Type is array\n";
+    pub const TYPE_DATE: &str = "Type is date\n";
 
     pub const TRUE: &str = "1\n";
     pub const FALSE: &str = "0\n";
-    pub const AN_INTEGER: &str = "36\n";
-    pub const A_FLOAT: &str = "0.5\n";
-    pub const A_FLOAT_WITH_NO_FRACTION: &str = "48\n";
-    pub const A_STRING: &str = "left\n";
+    pub const AN_INTEGER: &str = "0\n";
+    pub const A_STRING: &str = "26.6.2 (25G83)\n";
+    pub const AN_EMPTY_STRING: &str = "\n";
+
+    /// Floats as `defaults write -float` was given them, and as `defaults
+    /// read` printed each: in single precision, to seven digits.
+    pub const FLOATS: [(f64, &str); 10] = [
+        (0.5, "0.5\n"),
+        (48.0, "48\n"),
+        (0.1, "0.1\n"),
+        (-2.5, "-2.5\n"),
+        (1e-7, "1e-07\n"),
+        (123456789.125, "1.234568e+08\n"),
+        (1.23456749, "1.234568\n"),
+        (2.34567849, "2.345679\n"),
+        (0.30000000000000004, "0.3\n"),
+        (16777217.0, "1.677722e+07\n"),
+    ];
+
+    /// Strings as `defaults write -string` was given them, and as
+    /// `defaults read` printed each.
+    pub const STRINGS: [(&str, &str); 17] = [
+        ("tēnā koe", "t\\u0113n\\u0101 koe\n"),
+        ("\u{80}", "\\200\n"),
+        ("\u{a0}", "\\240\n"),
+        ("ÿ", "\\377\n"),
+        ("Ā", "\\u0100\n"),
+        ("a\u{7f}b", "a\\177b\n"),
+        ("bell\u{7}", "bell\\007\n"),
+        ("a\\b", "a\\\\b\n"),
+        ("a\\u0113b", "a\\\\u0113b\n"),
+        ("say \"hi\"", "say \"hi\"\n"),
+        ("grin 😀 end", "grin \\ud83d\\ude00 end\n"),
+        ("two\nlines", "two\nlines\n"),
+        ("tab\there", "tab\there\n"),
+        ("  spaced  ", "  spaced  \n"),
+        ("é", "\\351\n"),
+        ("it's", "it's\n"),
+        ("plain left", "plain left\n"),
+    ];
 
     /// The stderr of a read of a key that is not set.
-    pub const NO_KEY: &str = "2020-05-03 21:38:44.129 defaults[28419:688204] \nThe domain/default pair of (com.apple.dock, orientation) does not exist\n";
+    pub const NO_KEY: &str = "2026-12-22 16:19:56.738 defaults[21010:51586753] \nThe domain/default pair of (lusid.example, greeting) does not exist\n";
 
-    /// The stderr of a read in a domain that is not there.
-    pub const NO_DOMAIN: &str = "2020-05-03 21:38:44.129 defaults[28419:688204] \nDomain /Users/me/Library/Containers/com.apple.TextEdit/Data/Library/Preferences/com.apple.TextEdit does not exist\n";
+    /// The stderr of a read of a key of the machine's that is not set,
+    /// where the domain is told as its file.
+    pub const NO_KEY_OF_THE_MACHINE: &str = "2026-12-22 16:19:56.698 defaults[20990:51586707] \nThe domain/default pair of (/Library/Preferences/com.apple.SoftwareUpdate, lusid-example-not-set) does not exist\n";
+
+    /// The stderr of a read of a whole domain that is not there.
+    pub const NO_DOMAIN: &str =
+        "2026-12-22 16:19:33.303 defaults[20844:51586227] \nDomain lusid.example does not exist\n";
 }
 
 #[cfg(test)]
@@ -820,13 +923,20 @@ mod reading_tests {
         let set = |value| Ok(DefaultsState::Set(value));
         assert_eq!(read(TYPE_BOOLEAN, TRUE), set(DefaultsValue::Bool(true)));
         assert_eq!(read(TYPE_BOOLEAN, FALSE), set(DefaultsValue::Bool(false)));
-        assert_eq!(read(TYPE_INTEGER, AN_INTEGER), set(DefaultsValue::Int(36)));
+        assert_eq!(read(TYPE_INTEGER, AN_INTEGER), set(DefaultsValue::Int(0)));
+        assert_eq!(read(TYPE_INTEGER, "36\n"), set(DefaultsValue::Int(36)));
         assert_eq!(read(TYPE_INTEGER, "-1\n"), set(DefaultsValue::Int(-1)));
-        assert_eq!(read(TYPE_FLOAT, A_FLOAT), set(real(0.5)));
-        assert_eq!(read(TYPE_FLOAT, A_FLOAT_WITH_NO_FRACTION), set(real(48.0)));
+        assert_eq!(read(TYPE_FLOAT, "0.5\n"), set(real(0.5)));
+        assert_eq!(read(TYPE_FLOAT, "48\n"), set(real(48.0)));
+        assert_eq!(read(TYPE_FLOAT, "1e-07\n"), set(real(1e-7)));
+        assert_eq!(read(TYPE_FLOAT, "1.234568e+08\n"), set(real(123456800.0)));
         assert_eq!(
             read(TYPE_STRING, A_STRING),
-            set(DefaultsValue::String("left".into()))
+            set(DefaultsValue::String("26.6.2 (25G83)".into()))
+        );
+        assert_eq!(
+            read(TYPE_STRING, AN_EMPTY_STRING),
+            set(DefaultsValue::String(String::new()))
         );
         // A string is what was printed, less the one line end that closes
         // it: its own spaces and line ends are its own.
@@ -838,12 +948,62 @@ mod reading_tests {
             read(TYPE_STRING, "1\n"),
             set(DefaultsValue::String("1".into()))
         );
+        for (reading, plist_type) in [(TYPE_ARRAY, "array"), (TYPE_DATE, "date")] {
+            assert_eq!(
+                TypeRead::read(&printed(reading)),
+                Ok(TypeRead::Settled(DefaultsState::SetAs {
+                    plist_type: plist_type.into()
+                }))
+            );
+        }
+    }
+
+    /// `defaults read` prints a string in ASCII alone: each string a Mac
+    /// was given reads back from what it printed, one outside ASCII, one
+    /// that holds a `\\` and one whose own text is an escape's among them.
+    #[test]
+    fn a_string_reads_back_from_the_ascii_a_mac_printed_it_in() {
+        for (written, printed_as) in readings::STRINGS {
+            assert_eq!(
+                read(readings::TYPE_STRING, printed_as),
+                Ok(DefaultsState::Set(DefaultsValue::String(written.into()))),
+                "{printed_as:?}"
+            );
+        }
+        // Either case of a hex digit, and a character `defaults` did not
+        // escape, are read as they are.
         assert_eq!(
-            TypeRead::read(&printed(TYPE_ARRAY)),
-            Ok(TypeRead::Settled(DefaultsState::SetAs {
-                plist_type: "array".into()
-            }))
+            read(readings::TYPE_STRING, "\\u00E9 ē\n"),
+            Ok(DefaultsState::Set(DefaultsValue::String("é ē".into())))
         );
+    }
+
+    /// A `\\` that starts no escape `defaults` prints, and code units that
+    /// are no string, fail the probe by name: neither is a value to
+    /// compare.
+    #[test]
+    fn a_string_that_is_not_as_defaults_prints_one_fails_the_probe() {
+        for stdout in [
+            "a\\\n",
+            "a\\x\n",
+            "\\u011\n",
+            "\\u011g\n",
+            "\\35\n",
+            "\\358\n",
+            "\\777\n",
+            "\\ud83d\n",
+            "\\ude00\\ud83d\n",
+        ] {
+            let error = read_value(Held::String, &printed(stdout)).expect_err(stdout);
+            assert_eq!(
+                error,
+                ReadingError::NotOfItsType {
+                    plist_type: "string",
+                    printed: stdout.trim_end_matches('\n').to_owned(),
+                },
+                "{stdout:?}"
+            );
+        }
     }
 
     /// A key that is not set is told from a domain that is not there,
@@ -855,6 +1015,10 @@ mod reading_tests {
         let no_key = failed(NO_KEY);
         let no_domain = failed(NO_DOMAIN);
         assert_eq!(Answer::read(&no_key), Ok(Answer::NoKey));
+        assert_eq!(
+            Answer::read(&failed(NO_KEY_OF_THE_MACHINE)),
+            Ok(Answer::NoKey)
+        );
         assert_eq!(Answer::read(&no_domain), Ok(Answer::NoDomain));
         assert_eq!(
             TypeRead::read(&no_key),
@@ -1321,8 +1485,9 @@ mod change_tests {
 
     /// A value `defaults` prints another way than it was written is no
     /// change: the two are compared as their type. A boolean written as
-    /// `true` reads back as `1`, a float written as `48.0` as `48`, and
-    /// a float kept in single precision as the digits of that.
+    /// `true` reads back as `1`, a float written as `48.0` as `48`, a
+    /// float in the seven digits its single precision prints as, and a
+    /// string outside ASCII in escapes.
     #[test]
     fn a_value_read_back_in_another_spelling_of_the_same_type_is_no_change() {
         use readings::*;
@@ -1343,17 +1508,27 @@ mod change_tests {
         assert!(unchanged(DefaultsValue::Bool(true), TYPE_BOOLEAN, TRUE));
         assert!(unchanged(DefaultsValue::Bool(false), TYPE_BOOLEAN, FALSE));
         assert!(!unchanged(DefaultsValue::Bool(true), TYPE_BOOLEAN, FALSE));
-        assert!(unchanged(DefaultsValue::Int(36), TYPE_INTEGER, AN_INTEGER));
-        assert!(unchanged(real(0.5), TYPE_FLOAT, A_FLOAT));
-        assert!(unchanged(real(48.0), TYPE_FLOAT, A_FLOAT_WITH_NO_FRACTION));
+        assert!(unchanged(DefaultsValue::Int(0), TYPE_INTEGER, AN_INTEGER));
+        // Each float a Mac was given is the one it printed back.
+        for (written, printed_as) in FLOATS {
+            assert!(
+                unchanged(real(written), TYPE_FLOAT, printed_as),
+                "{written}"
+            );
+        }
         assert!(unchanged(real(0.5), TYPE_FLOAT, "0.50\n"));
         assert!(unchanged(real(0.1), TYPE_FLOAT, "0.1000000014901161\n"));
         assert!(!unchanged(real(0.1), TYPE_FLOAT, "0.2\n"));
+        assert!(!unchanged(real(1.234567), TYPE_FLOAT, "1.234568\n"));
+        assert!(!unchanged(real(-2.5), TYPE_FLOAT, "2.5\n"));
         assert!(unchanged(
-            DefaultsValue::String("left".into()),
+            DefaultsValue::String("26.6.2 (25G83)".into()),
             TYPE_STRING,
             A_STRING
         ));
+        let (written, printed_as) = STRINGS[0];
+        let wanted = DefaultsValue::String(written.into());
+        assert!(unchanged(wanted, TYPE_STRING, printed_as), "{written}");
 
         // The same digits as another type are another value.
         assert!(!unchanged(DefaultsValue::Bool(true), TYPE_INTEGER, "1\n"));

@@ -1,0 +1,111 @@
+name: "macos-example"
+version: "0.1.0"
+
+# One of each thing lusid manages on a Mac, under names that say they are
+# lusid's example: the setting's domain and the jobs' labels start with
+# `lusid.example`, the account is `lusid-example`, and the user's files lie
+# in `<home>/lusid-example`. `take-back.lusid` names each of them as gone.
+#
+# An item's side is read from what it needs: the machine's side is each
+# item that needs root, and the user's side is the rest. A run of one side
+# leaves the other, so the two halves below are two applies.
+
+params: {}
+
+setup: (params, system) =>
+  # The user's side: `lusid apply mac-user`, which starts no `sudo`.
+
+  # A Homebrew formula with no dependencies. `brew` never runs as root.
+  - module: "@resource/brew"
+    id: "hello"
+    params:
+      package: "hello"
+
+  # A setting of the user's own: one key of one domain, at one value.
+  - module: "@resource/defaults"
+    id: "greeting"
+    params:
+      domain: "lusid.example"
+      key: "greeting"
+      type: "string"
+      value: "tēnā koe"
+
+  - module: "@resource/directory"
+    id: "example-dir"
+    params:
+      state: "present"
+      path: system.user.home + "/lusid-example"
+
+  - module: "@resource/file"
+    id: "hello-file"
+    requires:
+      - "example-dir"
+    params:
+      state: "sourced"
+      source: "./files/hello.txt"
+      path: system.user.home + "/lusid-example/hello.txt"
+
+  # A job of the user's: a `file` item writes its property list, and the
+  # `launchd` item loads the job from that path into the user's login
+  # domain. A job that starts at every sign-in has its property list in
+  # `~/Library/LaunchAgents`. This one lies with the example's files, so
+  # macOS loads nothing of it by itself.
+  - module: "@resource/file"
+    id: "agent-plist"
+    requires:
+      - "example-dir"
+    params:
+      state: "sourced"
+      source: "./files/lusid.example.agent.plist"
+      path: system.user.home + "/lusid-example/lusid.example.agent.plist"
+      mode: 0o644
+
+  - module: "@resource/launchd"
+    id: "agent"
+    requires:
+      - "agent-plist"
+    params:
+      name: "lusid.example.agent"
+      plist: system.user.home + "/lusid-example/lusid.example.agent.plist"
+      user: true
+
+  # The machine's side: `lusid apply mac-machine`, by an administrator.
+
+  # A local account with a home. It has no password, so nothing signs in
+  # to it. Give it another `uid` where this Mac holds 4242.
+  - module: "@resource/user"
+    id: "account"
+    params:
+      state: "present"
+      name: "lusid-example"
+      uid: 4242
+      comment: "lusid's example account"
+      shell: "/usr/bin/false"
+
+  # A setting of the machine's, written under `/Library/Preferences`.
+  - module: "@resource/defaults"
+    id: "volume"
+    params:
+      domain: "lusid.example"
+      key: "volume"
+      type: "float"
+      value: 0.5
+      sudo: true
+
+  # A job of the machine's, loaded into the system domain.
+  - module: "@resource/file"
+    id: "daemon-plist"
+    params:
+      state: "sourced"
+      source: "./files/lusid.example.daemon.plist"
+      path: "/Library/LaunchDaemons/lusid.example.daemon.plist"
+      mode: 0o644
+      sudo: true
+
+  - module: "@resource/launchd"
+    id: "daemon"
+    requires:
+      - "daemon-plist"
+    params:
+      name: "lusid.example.daemon"
+      plist: "/Library/LaunchDaemons/lusid.example.daemon.plist"

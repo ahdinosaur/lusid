@@ -99,3 +99,61 @@ arch-desktop-apply: build-lusid-apply
 # Open an SSH session to the desktop dev VM.
 arch-desktop-ssh:
   cargo run -p lusid --release -- --config ./examples/arch-desktop/lusid.toml ssh desktop --dev
+
+# -----------------------------------------------------------------------------
+# Example: examples/macos
+#
+# One Mac, applied twice from one description: the user's side by the user
+# and the machine's side by an administrator. Each recipe calls the `lusid`
+# that `just build-here` built and no `cargo`, so whoever runs one needs no
+# toolchain. `examples/macos/README.md` says what each side changes.
+
+macos_example_lusid := justfile_directory() / "target/release/lusid" + " --config " + justfile_directory() / "examples/macos/this-mac.toml"
+macos_example_log := justfile_directory() / "target/macos-example"
+
+# A run on this machine is held to its entry's hostname and OS, and the
+# example's entries declare an example's Mac.
+
+# Write `examples/macos/this-mac.toml`: the macos example's entries with this Mac's hostname, arch, macOS version and user.
+macos-example-entries:
+  sh ./examples/macos/this-mac.sh
+
+# Starts no `sudo` and asks nothing: each apply runs under `--yes`, with
+# the plain log, and the second one's log is held to its last line.
+
+# Apply the macos example's user's side twice, and fail unless the second apply ends `run succeeded: no changes`.
+macos-example-apply-user: macos-example-entries
+  {{ macos_example_lusid }} --no-tui apply mac-user --yes
+  {{ macos_example_lusid }} --no-tui apply mac-user --yes 2>&1 | tee {{ macos_example_log }}-user.log
+  sh ./examples/macos/ended-unchanged.sh {{ macos_example_log }}-user.log
+
+# macOS keeps a domain whose last key was deleted as an empty file, which
+# lusid leaves: the last line removes it where `defaults` reads no key of
+# the domain.
+
+# Take the macos example's user's side back: each thing it made, gone.
+macos-example-take-back-user: macos-example-entries
+  {{ macos_example_lusid }} --no-tui apply mac-user-back --yes
+  defaults read lusid.example > /dev/null 2>&1 || rm -f "$HOME/Library/Preferences/lusid.example.plist"
+
+# Run it on a terminal, as an administrator: `sudo` asks for a password,
+# which lusid's screen takes in a box and its plain log cannot. Each apply
+# draws that screen, and `q` leaves it once the header says the run ended.
+# The second run's ending is then read from its record, the newest of
+# `lusid runs`, and held to its last line. The `sed` takes that run's name
+# out of the listing's JSON, which opens `{"runs":[{"run":"<name>"`.
+
+# Apply the macos example's machine's side twice, on a terminal, and fail unless the second apply ends `run succeeded: no changes`.
+macos-example-apply-machine: macos-example-entries
+  {{ macos_example_lusid }} apply mac-machine --yes
+  {{ macos_example_lusid }} apply mac-machine --yes
+  {{ macos_example_lusid }} --no-tui runs mac-machine "$({{ macos_example_lusid }} runs mac-machine --json | sed -E 's/^."runs":.."run":"([^"]+)".*/\1/')" 2>&1 | tee {{ macos_example_log }}-machine.log
+  sh ./examples/macos/ended-unchanged.sh {{ macos_example_log }}-machine.log
+
+# The last line removes the domain's empty file, as the user's take-back
+# does, under `sudo`, which may ask for the password on the terminal.
+
+# Take the macos example's machine's side back, on a terminal as an administrator: each thing it made, gone.
+macos-example-take-back-machine: macos-example-entries
+  {{ macos_example_lusid }} apply mac-machine-back --yes
+  defaults read /Library/Preferences/lusid.example > /dev/null 2>&1 || sudo rm -f /Library/Preferences/lusid.example.plist

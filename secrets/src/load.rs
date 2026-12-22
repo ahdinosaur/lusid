@@ -28,7 +28,14 @@ impl Secrets {
     /// - `(None, true)` - guest mode without an identity: [`LoadError::GuestModeWithoutIdentity`].
     /// - `(Some(_), false)` - host mode: reads `lusid-secrets.toml` from
     ///   `secrets_dir`, matches the identity to an alias, and decrypts the
-    ///   subset of `*.age` files declared for that alias.
+    ///   subset of `*.age` files declared for that alias. A project with
+    ///   no `lusid-secrets.toml` has no secrets, as it has by the ways
+    ///   that forward them to a machine: the bundle is empty, the
+    ///   identity is not read, and a plan that names a secret fails later
+    ///   with a missing-secret error. `lusid` hands a run
+    ///   `~/.ssh/id_ed25519` wherever that file is, so a refusal here
+    ///   would refuse every project with no secrets to whoever holds
+    ///   such a key.
     /// - `(Some(_), true)` - guest mode: skips `lusid-secrets.toml` and
     ///   decrypts every `*.age` under `secrets_dir` with the single supplied
     ///   identity. Intended for the targets of runs in a dev VM or over SSH,
@@ -62,8 +69,18 @@ impl Secrets {
                     secrets_dir = %secrets_dir.display(),
                     "loading secrets",
                 );
+                let recipients = match Recipients::load(secrets_dir).await {
+                    Ok(recipients) => recipients,
+                    Err(RecipientsError::Missing { path }) => {
+                        info!(
+                            path = %path.display(),
+                            "the project holds no secrets file, so the run decrypts no secret",
+                        );
+                        return Ok(Secrets::empty());
+                    }
+                    Err(error) => return Err(error.into()),
+                };
                 let identity = Identity::from_file(identity_path).await?;
-                let recipients = Recipients::load(secrets_dir).await?;
                 let alias = alias_for_identity(&identity, &recipients)
                     .ok_or(LoadError::NoAliasForIdentity)?;
                 let stems = recipients.files_for_alias(alias);
@@ -129,6 +146,32 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let secrets = Secrets::load(dir.path(), None, false).await.unwrap();
         assert!(secrets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_mode_of_a_project_with_no_secrets_file_returns_empty_and_reads_no_identity() {
+        let dir = TempDir::new().unwrap();
+        // No file is at the identity's path, so a read of it would fail.
+        let identity = dir.path().join("identity");
+
+        let secrets = Secrets::load(dir.path(), Some(&identity), false)
+            .await
+            .unwrap();
+
+        assert!(secrets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn host_mode_of_a_project_with_a_secrets_file_refuses_an_identity_that_does_not_read() {
+        let dir = TempDir::new().unwrap();
+        std::fs::write(dir.path().join("lusid-secrets.toml"), "[operators]\n").unwrap();
+        let identity = dir.path().join("identity");
+
+        let err = Secrets::load(dir.path(), Some(&identity), false)
+            .await
+            .unwrap_err();
+
+        assert!(matches!(err, LoadError::Identity(_)), "{err}");
     }
 
     #[tokio::test]

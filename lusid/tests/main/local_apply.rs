@@ -28,6 +28,24 @@ fn clean_plan_exits_zero_and_a_second_apply_reports_no_changes() {
     );
 }
 
+/// A person who holds `~/.ssh/id_ed25519` applies a project with no
+/// secrets: lusid hands the run that key, and the worker, finding no
+/// secrets file, decrypts nothing and reads no key. The file here is no
+/// key, so a read of it would fail the run.
+#[test]
+fn a_project_with_no_secrets_file_is_applied_by_a_user_who_holds_the_default_key() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let ssh = project.home().join(".ssh");
+    std::fs::create_dir_all(&ssh).expect("make the home's .ssh");
+    std::fs::write(ssh.join("id_ed25519"), "no key\n").expect("write the file");
+
+    let run = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert!(run.stderr.contains("run succeeded: 1 change(s)"), "{run}");
+}
+
 #[test]
 fn plan_mistake_exits_1() {
     let project = ScratchProject::new();

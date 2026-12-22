@@ -510,9 +510,11 @@ impl ResourceType for Launchd {
     /// tells a job that is not loaded from a domain that is not there.
     /// The system domain is always there, so it is not asked.
     ///
-    /// Note(cc): no test holds that the probe leaves the machine as it
-    /// was, since no agent holds a Mac. Trigger: the macOS workflow's
-    /// example plan, whose second apply reads each job again.
+    /// Note(cc): no test of the suite holds that the probe leaves the
+    /// machine as it was, since the suite runs on no Mac's launchd. The
+    /// one check is the macos example (`examples/macos`), whose second
+    /// apply on a Mac reads its job again and finds it as the first left
+    /// it. Trigger: a suite with a launchd of its own.
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -558,9 +560,24 @@ impl ResourceType for Launchd {
 
 /// Readings of `launchctl print`, for the tests.
 ///
-/// Note(cc): none was taken from a Mac by an agent. Each is copied from a
-/// page that records one, or written from another tool's reading of the
-/// same output, and the line ends are added:
+/// Those named `MAC_` were taken on a Mac, macOS 26.6.2 on arm64, as a
+/// user signed in at the desktop and reached over SSH. A print that
+/// failed wrote its words on stderr, and exited 113 for a job that is not
+/// loaded and 112 for a domain that is not there:
+///
+/// - `MAC_LOADED_AND_NOT_RUNNING`: a user's job that ran `/usr/bin/true`
+///   once as it was loaded, whole but for the user's name, written `me`.
+///   Its coalitions hold a `state` of their own, after the job's.
+/// - `MAC_LOADED_AND_RUNNING`: the first lines of
+///   `launchctl print system/com.apple.cfprefsd.xpc.daemon`.
+/// - `MAC_NOT_LOADED_OF_A_USER` and `MAC_NOT_LOADED_OF_THE_SYSTEM`: a
+///   label no job has, in `gui/501` and in `system`.
+/// - `MAC_NO_DOMAIN`: `launchctl print gui/99999`, the login domain of a
+///   uid no account has.
+///
+/// The rest were taken from no Mac. Each is copied from a page that
+/// records one, or written from another tool's reading of the same
+/// output, and the line ends are added:
 ///
 /// - `NOT_LOADED`: what `launchctl print system/org.nixos.darwin-store`
 ///   printed on macOS Sonoma 14.6.1, whole, as
@@ -570,8 +587,8 @@ impl ResourceType for Launchd {
 ///   what `sudo launchctl kill 15` printed for `gui/501/` and `user/501/`, in
 ///   a comment on
 ///   `https://gist.github.com/masklinn/a532dfe55bdeab3d60ab8e46ccc38a68`.
-///   That is another verb's message for the same service target, and
-///   what `print` says for a login domain is not verified.
+///   That is another verb's message for the same service target. What
+///   `print` says for a login domain is `MAC_NOT_LOADED_OF_A_USER`.
 /// - `LOADED_AND_RUNNING` and `LOADED_AND_NOT_RUNNING`: written by form.
 ///   The lines `state = running` and `pid = 4242` are those OpenClaw's
 ///   `src/daemon/launchd.test.ts` parses, `state = not running` is the
@@ -580,17 +597,27 @@ impl ResourceType for Launchd {
 ///   `state` for `running` and `not running`, and `runs = 1` and `last exit code =
 ///   78: EX_CONFIG` are from a transcript on macOS 26.6
 ///   (`https://hackernoon.com/debugging-macos-launchagent-failures-with-launchctl-and-exit-code-78`).
-///   The first line, the braces and the other lines are not verified.
+///   The first line, the braces and the other lines are as the two
+///   `MAC_` readings of a loaded job have them.
 /// - `NO_DOMAIN`: the words `Could not find domain for` are the title of
 ///   a Jamf forum thread, as a search gave it, about the legacy `load`
 ///   and `unload` over SSH. The thread did not open, so no agent read
 ///   it. What `print gui/<uid>` prints where the domain is not there,
-///   and the rest of the line, are not verified.
-///
-/// Trigger to replace them: the macOS workflow's first run, which reads
-/// real ones.
+///   and the rest of the line, are in `MAC_NO_DOMAIN`.
 #[cfg(test)]
 mod readings {
+    pub const MAC_LOADED_AND_NOT_RUNNING: &str = "gui/501/lusid.example.agent = {\n\tactive count = 0\n\tpath = /Users/me/lusid-example/lusid.example.agent.plist\n\ttype = LaunchAgent\n\tstate = not running\n\n\tprogram = /usr/bin/true\n\targuments = {\n\t\t/usr/bin/true\n\t}\n\n\tinherited environment = {\n\t\tSSH_AUTH_SOCK => /var/run/com.apple.launchd.HveQvXj0zd/Listeners\n\t}\n\n\tdefault environment = {\n\t\tPATH => /usr/bin:/bin:/usr/sbin:/sbin\n\t}\n\n\tenvironment = {\n\t\tOSLogRateLimit => 64\n\t\tXPC_SERVICE_NAME => lusid.example.agent\n\t}\n\n\tdomain = gui/501 [100003]\n\tasid = 100003\n\tminimum runtime = 10\n\texit timeout = 5\n\truns = 1\n\tlast exit code = 0\n\n\tresource coalition = {\n\t\tID = 301062\n\t\ttype = resource\n\t\tstate = active\n\t\tactive count = 1\n\t\tname = lusid.example.agent\n\t}\n\n\tjetsam coalition = {\n\t\tID = 301063\n\t\ttype = jetsam\n\t\tstate = active\n\t\tactive count = 1\n\t\tname = lusid.example.agent\n\t}\n\n\tspawn type = daemon (3)\n\tjetsam priority = 40\n\tjetsam memory limit (active) = (unlimited)\n\tjetsam memory limit (inactive) = (unlimited)\n\tjetsamproperties category = daemon\n\tjetsam thread limit = 32\n\tcpumon = default\n\n\tproperties = runatload | inferred program\n}\n";
+
+    pub const MAC_LOADED_AND_RUNNING: &str = "system/com.apple.cfprefsd.xpc.daemon = {\n\tactive count = 2\n\tpath = /System/Library/LaunchDaemons/com.apple.cfprefsd.xpc.daemon.plist\n\ttype = LaunchDaemon\n\tstate = running\n\n\tprogram = /usr/sbin/cfprefsd\n\targuments = {\n\t\t/usr/sbin/cfprefsd\n\t\tdaemon\n\t}\n";
+
+    pub const MAC_NOT_LOADED_OF_A_USER: &str =
+        "Bad request.\nCould not find service \"lusid.example.nope\" in domain for user gui: 501\n";
+
+    pub const MAC_NOT_LOADED_OF_THE_SYSTEM: &str =
+        "Bad request.\nCould not find service \"lusid.example.daemon\" in domain for system\n";
+
+    pub const MAC_NO_DOMAIN: &str = "Bad request.\nCould not find domain for user gui: 99999\n";
+
     pub const NOT_LOADED: &str =
         "Bad request.\nCould not find service \"org.nixos.darwin-store\" in domain for system\n";
 
@@ -716,6 +743,41 @@ mod reading_tests {
         // not there is what the job's state is.
         assert_eq!(
             read(&failed("Bad request.\n"), &failed(NO_DOMAIN)),
+            Ok(LaunchdState::NoDomain)
+        );
+    }
+
+    /// Each reading taken on a Mac parses to its state, a job's own
+    /// `state` read ahead of its coalitions'.
+    #[test]
+    fn each_reading_a_mac_printed_parses_to_its_state() {
+        use readings::*;
+        let domain = ok("gui/501 = {\n\ttype = login\n");
+        assert_eq!(
+            read(&ok(MAC_LOADED_AND_NOT_RUNNING), &domain),
+            Ok(LaunchdState::Loaded {
+                running: Some(false)
+            })
+        );
+        assert_eq!(
+            ServiceAnswer::read(&ok(MAC_LOADED_AND_RUNNING)),
+            ServiceAnswer::Loaded {
+                running: Some(true)
+            }
+        );
+        for not_loaded in [MAC_NOT_LOADED_OF_A_USER, MAC_NOT_LOADED_OF_THE_SYSTEM] {
+            assert_eq!(
+                read(&failed(not_loaded), &domain),
+                Ok(LaunchdState::NotLoaded),
+                "{not_loaded}"
+            );
+        }
+        assert_eq!(
+            DomainAnswer::read(&failed(MAC_NO_DOMAIN)),
+            Ok(DomainAnswer::NotThere)
+        );
+        assert_eq!(
+            read(&failed(MAC_NOT_LOADED_OF_A_USER), &failed(MAC_NO_DOMAIN)),
             Ok(LaunchdState::NoDomain)
         );
     }

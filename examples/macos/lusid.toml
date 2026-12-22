@@ -1,0 +1,45 @@
+# One Mac, applied twice from one description: the machine's side by an
+# administrator, who types a password for `sudo`, and the user's side by
+# the user, with no `sudo` at all. Two more entries take each side back.
+#
+# The four entries declare one Mac, and differ in their `side` and their
+# plan file. The `hostname`, `arch`, `os` and `user` here are an example's:
+# lusid holds an entry with no `remote` to the machine it runs on, so
+# `just macos-example-entries` writes `this-mac.toml` beside this file,
+# with this Mac's own in their place, and the recipes read that file.
+
+[machines.mac-machine]
+hostname = "my-mac"
+arch = "aarch64"
+os = { type = "macos", macos = 15 }
+user = { name = "me", home = "/Users/me", primary_group = "staff" }
+plan = "./macos.lusid"
+set = "lusid-example"
+side = "machine"
+
+[machines.mac-user]
+hostname = "my-mac"
+arch = "aarch64"
+os = { type = "macos", macos = 15 }
+user = { name = "me", home = "/Users/me", primary_group = "staff" }
+plan = "./macos.lusid"
+set = "lusid-example"
+side = "user"
+
+[machines.mac-machine-back]
+hostname = "my-mac"
+arch = "aarch64"
+os = { type = "macos", macos = 15 }
+user = { name = "me", home = "/Users/me", primary_group = "staff" }
+plan = "./take-back.lusid"
+set = "lusid-example"
+side = "machine"
+
+[machines.mac-user-back]
+hostname = "my-mac"
+arch = "aarch64"
+os = { type = "macos", macos = 15 }
+user = { name = "me", home = "/Users/me", primary_group = "staff" }
+plan = "./take-back.lusid"
+set = "lusid-example"
+side = "user"

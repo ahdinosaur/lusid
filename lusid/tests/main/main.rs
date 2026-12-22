@@ -8,6 +8,7 @@ mod check;
 #[cfg(target_os = "linux")]
 mod dev_apply;
 mod event_names;
+mod examples;
 mod final_event;
 mod harness;
 mod held;

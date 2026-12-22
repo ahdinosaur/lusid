@@ -164,7 +164,8 @@ mod staged;
 /// `<root>/secrets`), matches the identity to an alias, and decrypts the
 /// subset of `*.age` files declared for that alias. `None` skips secrets
 /// entirely (plans that reference `@resource/secret` will fail at apply with a
-/// missing-secret error).
+/// missing-secret error), and so does a `secrets_dir` that holds no
+/// `lusid-secrets.toml`, with the identity not read.
 ///
 /// `guest_mode` changes the secrets path for a guest over SSH or in a dev VM:
 /// skip the `lusid-secrets.toml` lookup and just decrypt every `*.age`

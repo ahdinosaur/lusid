@@ -27,8 +27,9 @@
 //! with exit code 0 when there's an error", and nothing says what password
 //! an account it makes without one has.
 //!
-//! Every function here is built on every system. No agent holds a Mac, so
-//! none of these steps was run on one.
+//! Every function here is built on every system. None of the steps that
+//! change an account was run on a Mac by an agent: each runs under `sudo`,
+//! whose password there is a person's.
 
 use std::{
     io,
@@ -671,8 +672,9 @@ mod tests {
         assert_eq!(output.status.code(), Some(7));
     }
 
-    /// A listing written by form from ps(1), none taken from a Mac: three
-    /// uids, a pid and the command's path, which may hold spaces.
+    /// A listing written by form from ps(1): three uids, a pid and the
+    /// command's path, which may hold spaces. `MAC_LISTING` is lines a
+    /// Mac printed.
     const LISTING: &str = "    0     0     0     1 /sbin/launchd
   501   501   501   345 /System/Library/CoreServices/Finder.app/Contents/MacOS/Finder
   501   501   501   212 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome
@@ -680,6 +682,39 @@ mod tests {
   503   503   502   401 /bin/sleep
   502     0     0   402 /usr/bin/login
 ";
+
+    /// Lines of the listing as `ps` printed it on a Mac, macOS 26.6.2: the
+    /// columns are right-aligned, and `ps` itself runs as root for a user.
+    const MAC_LISTING: &str = "    0     0     0     1 /sbin/launchd
+    0    88     0   167 /System/Library/PrivateFrameworks/SkyLight.framework/Resources/WindowServer
+    0   501     0   169 /System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow
+  200   200   200   373 /System/Library/CoreServices/Software Update.app/Contents/Resources/softwareupdated
+  501     0     0 38838 ps
+";
+
+    #[test]
+    fn the_processes_of_an_account_in_a_listing_a_mac_printed_are_read_with_their_commands() {
+        let names = |uid| {
+            processes_in_listing(MAC_LISTING, uid)
+                .iter()
+                .map(Process::to_string)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(501),
+            [
+                "169 (/System/Library/CoreServices/loginwindow.app/Contents/MacOS/loginwindow)",
+                "38838 (ps)",
+            ]
+        );
+        assert_eq!(
+            names(200),
+            [
+                "373 (/System/Library/CoreServices/Software Update.app/Contents/Resources/softwareupdated)"
+            ]
+        );
+        assert_eq!(names(88).len(), 1);
+    }
 
     #[test]
     fn the_processes_of_an_account_in_a_ps_listing_are_those_of_its_real_effective_or_saved_uid() {

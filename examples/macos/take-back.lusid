@@ -1,0 +1,91 @@
+name: "macos-example-take-back"
+version: "0.1.0"
+
+# Each thing `macos.lusid` names, named as gone. A plan that only stopped
+# naming them would not serve: lusid leaves an account it made, and refuses
+# a run whose plan names nothing its set holds as made.
+#
+# The order is the other way around: a job is taken out of its domain
+# before its property list goes, and the files before their directory.
+
+params: {}
+
+setup: (params, system) =>
+  # The user's side: `lusid apply mac-user-back`.
+
+  - module: "@resource/launchd"
+    id: "agent"
+    params:
+      name: "lusid.example.agent"
+      user: true
+      loaded: false
+
+  - module: "@resource/file"
+    id: "agent-plist"
+    requires:
+      - "agent"
+    params:
+      state: "absent"
+      path: system.user.home + "/lusid-example/lusid.example.agent.plist"
+
+  - module: "@resource/file"
+    id: "hello-file"
+    params:
+      state: "absent"
+      path: system.user.home + "/lusid-example/hello.txt"
+
+  # `state: "absent"` removes a directory with all it holds.
+  - module: "@resource/directory"
+    id: "example-dir"
+    requires:
+      - "agent-plist"
+      - "hello-file"
+    params:
+      state: "absent"
+      path: system.user.home + "/lusid-example"
+
+  - module: "@resource/defaults"
+    id: "greeting"
+    params:
+      domain: "lusid.example"
+      key: "greeting"
+      state: "absent"
+
+  - module: "@resource/brew"
+    id: "hello"
+    params:
+      package: "hello"
+      state: "absent"
+
+  # The machine's side: `lusid apply mac-machine-back`, by an administrator.
+
+  - module: "@resource/launchd"
+    id: "daemon"
+    params:
+      name: "lusid.example.daemon"
+      loaded: false
+
+  - module: "@resource/file"
+    id: "daemon-plist"
+    requires:
+      - "daemon"
+    params:
+      state: "absent"
+      path: "/Library/LaunchDaemons/lusid.example.daemon.plist"
+      sudo: true
+
+  - module: "@resource/defaults"
+    id: "volume"
+    params:
+      domain: "lusid.example"
+      key: "volume"
+      state: "absent"
+      sudo: true
+
+  # The home goes with the account: its last part is the account's name.
+  - module: "@resource/user"
+    id: "account"
+    params:
+      state: "absent"
+      name: "lusid-example"
+      remove_home: true

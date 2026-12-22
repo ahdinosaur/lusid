@@ -400,10 +400,11 @@ impl ResourceType for Brew {
     /// atom's package up in it ([`Inventory`]). It runs as the worker's
     /// user, never under `sudo`.
     ///
-    /// Note(cc): no test holds that the probe leaves the machine as it
-    /// was, since no agent holds a Mac with Homebrew. Trigger: the macOS
-    /// workflow's example plan, whose second apply reads the inventory
-    /// again.
+    /// Note(cc): no test of the suite holds that the probe leaves the
+    /// machine as it was, since the suite runs on no Mac's Homebrew. The
+    /// one check is the macos example (`examples/macos`), whose second
+    /// apply on a Mac reads the inventory again and finds the formula as
+    /// the first left it. Trigger: a suite with a Homebrew of its own.
     ///
     /// Note(cc): each atom reads the inventory itself, since a probe is
     /// handed nothing that outlives it. Trigger for one reading an epoch:
@@ -458,15 +459,20 @@ impl ResourceType for Brew {
 
 /// Readings of `brew info --json=v2 --installed`, for the tests.
 ///
-/// Note(cc): each is written from Homebrew's source and its pages, and
-/// none was taken from a Mac. The object and its two lists are
-/// `print_json`'s in `Library/Homebrew/cmd/info.rb`, and the keys of an
-/// entry are a part of those `Formula#to_hash` and `Cask#to_h` write, at
-/// Homebrew 7.0.21 (`013bf00`): the keys the probe reads, and a few it passes over.
-/// Trigger to replace them: the macOS workflow's first run, which reads
-/// a real one.
+/// `FROM_A_MAC` is a part of what Homebrew 7.0.11 printed on a Mac, macOS
+/// 26.6.2 on arm64, whose inventory held 53 formulae and 2 casks: one
+/// formula and one cask, and of each the keys the probe reads and a few
+/// it passes over, as they were printed.
+///
+/// Each other one is written from Homebrew's source and its pages. The
+/// object and its two lists are `print_json`'s in
+/// `Library/Homebrew/cmd/info.rb`, and the keys of an entry are a part of
+/// those `Formula#to_hash` and `Cask#to_h` write, at Homebrew 7.0.21
+/// (`013bf00`): the keys the probe reads, and a few it passes over.
 #[cfg(test)]
 mod readings {
+    pub const FROM_A_MAC: &str = r#"{"formulae": [{"name": "hello", "full_name": "hello", "tap": "homebrew/core", "oldnames": [], "aliases": [], "versions": {"stable": "2.12.3", "head": null, "bottle": true}, "installed": [{"sbom": "/opt/homebrew/Cellar/hello/2.12.3/sbom.spdx.json", "version": "2.12.3", "used_options": [], "built_as_bottle": true, "poured_from_bottle": true, "time": 1797910714, "runtime_dependencies": [], "installed_on_request": true}], "linked_keg": "2.12.3", "pinned": false, "outdated": false}], "casks": [{"token": "font-lato", "full_token": "font-lato", "old_tokens": [], "tap": "homebrew/cask", "name": ["Lato"], "version": "latest", "installed": "latest", "outdated": false}]}"#;
+
     /// A Mac with nothing installed: both lists are there, and empty.
     pub const NOTHING: &str = r#"{"formulae":[],"casks":[]}"#;
 
@@ -581,6 +587,15 @@ mod inventory_tests {
 
     fn read(reading: &str) -> Inventory {
         Inventory::read(reading.as_bytes()).expect("the reading is an inventory")
+    }
+
+    #[test]
+    fn an_inventory_a_mac_printed_holds_its_formula_and_its_cask_each_as_its_kind() {
+        let inventory = read(readings::FROM_A_MAC);
+        assert!(inventory.holds("hello", Formula));
+        assert!(!inventory.holds("hello", Cask));
+        assert!(inventory.holds("font-lato", Cask));
+        assert!(!inventory.holds("font-lato", Formula));
     }
 
     #[test]

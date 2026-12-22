@@ -1,3 +1,6 @@
 /target
 /embed
 
+# The macos example's entries for the Mac they are applied on, which
+# `just macos-example-entries` writes.
+/examples/macos/this-mac.toml

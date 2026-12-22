@@ -11,7 +11,7 @@ lusid [--config <path>] <subcommand>
 | `--config <path>` | `LUSID_CONFIG` | `./lusid.toml` | Path to the project config. |
 | `--log <level>` | `LUSID_LOG` | `error` | Log level: `error`, `warn`, `info`, `debug`, `trace`. |
 | `--secrets-dir <path>` | `LUSID_SECRETS_DIR` | `<root>/secrets` | Override the secrets directory. |
-| `--identity <path>` | `LUSID_IDENTITY` | `~/.ssh/id_ed25519` if present | SSH private key for decrypting project secrets. Required by `preview` and `apply` where the machine has secrets, and by `secrets cat`, `secrets edit`, `secrets rekey`; ignored by `check`, `runs`, `secrets ls` and `secrets check`. |
+| `--identity <path>` | `LUSID_IDENTITY` | `~/.ssh/id_ed25519` if present | SSH private key for decrypting project secrets. Required by `preview` and `apply` where the machine has secrets, and by `secrets cat`, `secrets edit`, `secrets rekey`; ignored by `check`, `runs`, `secrets ls` and `secrets check`. A project whose secrets directory holds no `lusid-secrets.toml` has no secrets, by every way in: a `preview` and an `apply` of it read no identity and decrypt nothing, and an item that names a secret fails at that item, by the secret's name. |
 | `--no-tui` | `LUSID_NO_TUI` | off | Print a plain log on stderr where the TUI would be drawn. See [Output](#output). |
 
 The TOML `log = "..."` in `lusid.toml` is overridden by `--log` / `LUSID_LOG`.

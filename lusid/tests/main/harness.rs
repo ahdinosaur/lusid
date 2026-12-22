@@ -347,6 +347,12 @@ set = "lusid-test"
         self.root().join("plan.lusid")
     }
 
+    /// The home a run of this project is started with, which is no
+    /// person's: a test puts what it wants found there.
+    pub fn home(&self) -> PathBuf {
+        self.dir.path().join("home")
+    }
+
     /// A path inside the temp dir for a plan to manage. Nothing is there
     /// until a run makes it.
     pub fn target(&self) -> PathBuf {

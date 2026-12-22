@@ -186,6 +186,33 @@ The workflow [`macos.yml`](../.github/workflows/macos.yml) runs the same two rec
 
 GitHub starts a workflow by hand only once its file is on the default branch, so `macos.yml` is on `main` before its first run.
 
+### The macos example
+
+[`examples/macos`](../examples/macos/) is one description of a Mac that uses each resource type that is for macOS alone, `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item. The suite proves the probes of `brew`, `defaults`, `launchd` and `user` over recorded readings, on any system. The example is what runs their probes and their operations on a real Mac, so a change to one of them is proven there.
+
+`lusid check` reads the example in the suite, on every system. On a Mac, after `just build-here`, four recipes apply it and take it back. Each calls `./target/release/lusid` and no `cargo`:
+
+```sh
+just macos-example-apply-user        # the user's side, twice
+just macos-example-take-back-user
+just macos-example-apply-machine     # the machine's side, twice: an administrator, on a terminal
+just macos-example-take-back-machine
+```
+
+- **Each recipe writes the entries first.** A run on this machine is held to its entry's `hostname` and `os`, so `examples/macos/this-mac.sh` writes `this-mac.toml` from `lusid.toml`, with the Mac's own hostname, arch, macOS version and user. The file is ignored by git.
+- **An apply recipe applies twice**, and fails unless the second apply's last line is `run succeeded: no changes`: `examples/macos/ended-unchanged.sh` holds the log to it, and has its tests in `lusid/tests/main/examples.rs`.
+- **The user's side needs nobody.** It runs under `--yes` with the plain log, starts no `sudo`, and runs over SSH as the Mac's user:
+
+  ```sh
+  ssh <mac> 'cd <scratch>/lusid && just macos-example-apply-user && just macos-example-take-back-user'
+  ```
+
+  The user must be signed in at the Mac's desktop, since the job is loaded into the login domain: `launchctl print gui/$(id -u)` prints `type = login` where it is there.
+- **The machine's side is a person's.** `sudo` asks for a password, and only lusid's screen takes one, so its recipes run on a terminal, and `q` leaves each screen once the run has ended. The apply recipe then reads the second run's ending from its record.
+- **Read the names first.** The [example's page](../examples/macos/README.md#before-you-run-it) lists the commands that say the Mac holds none of them.
+- **A take-back leaves lusid's own files**: the user's set and each run's record under `~/Library/Application Support/lusid`, the worker lusid unpacked under `~/Library/Caches/lusid`, and the machine's set under `/Library/Application Support/lusid`, which is root's. On a Mac that keeps nothing else of lusid's, remove the three once no run is in flight.
+- **A reading that differs on the Mac** is fixed in its resource, and the Mac's output goes into that type's recorded readings.
+
 The `justfile` has shortcuts for the examples - e.g. `just nginx-cluster-apply-a` chains the worker build, CLI build, and apply.
 
 ## Before submitting changes

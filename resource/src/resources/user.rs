@@ -9,9 +9,10 @@
 //! `getpwnam_r`, through `nix::unistd::User::from_name` (nix 0.31.3,
 //! `src/unistd.rs`: `User` and `from_name` are built for every target but
 //! Redox, and `gecos` for every one but 32-bit Android). The groups are
-//! read from `id -Gn`, which id(1) of macOS has as Linux's does. Not
-//! verified, since no agent holds a Mac: that the lookup there answers for
-//! a record `dscl` made, and that `gecos` is the record's `RealName`.
+//! read from `id -Gn`, which id(1) of macOS has as Linux's does. Read on
+//! a Mac, macOS 26.6.2: the lookup answers for a local account, `gecos` is
+//! its record's `RealName`, and an account no record has reads as absent.
+//! Not verified: that the lookup answers for a record `dscl` made.
 
 use std::{collections::BTreeSet, fmt::Display};
 
@@ -785,10 +786,9 @@ fn read_primary_group(
 
 /// All supplementary groups for `name`, i.e. every group the user is a member of
 /// except the primary one. Uses `id -Gn` for the full list, then filters.
-// Note(cc): no test holds that this probe leaves a Mac as it was. The two
-// readings of `id -Gn` in `macos_tests`, and the `ps` listing in the tests of
-// `lusid_operation::operations::user::macos`, are written by form and none
-// was taken from a Mac. Trigger: an agent that holds a Mac.
+// Note(cc): of the readings of `id -Gn` in `macos_tests`, the administrator's
+// was taken from a Mac and the standard user's is written by form. Trigger
+// to replace it: a Mac that holds an account with no admin rights.
 async fn get_supplementary_groups(
     name: &str,
     primary_group: &str,
@@ -1125,12 +1125,13 @@ mod macos_tests {
     use super::*;
 
     /// What `id -Gn <name>` prints on a Mac for an account that is no
-    /// administrator and for one that is. Written by form, none taken from a
-    /// Mac: id(1) says `-G` prints the groups "as white-space separated
+    /// administrator and for one that is. The administrator's was taken
+    /// on a Mac, macOS 26.6.2. The standard user's is written by form:
+    /// id(1) says `-G` prints the groups "as white-space separated
     /// numbers, in no particular order" and `-n` their names, and the names
     /// are groups macOS ships.
     const STANDARD: &str = "staff everyone localaccounts _lpoperator com.apple.access_ssh\n";
-    const ADMINISTRATOR: &str = "staff everyone localaccounts _appserverusr admin _appserveradm _lpadmin _appstore _lpoperator _developer com.apple.access_ssh\n";
+    const ADMINISTRATOR: &str = "staff everyone localaccounts _appserverusr admin _appserveradm _appstore _lpadmin _lpoperator _developer _analyticsusers com.apple.access_ftp com.apple.access_screensharing com.apple.access_ssh com.apple.access_remote_ae com.apple.sharepoint.group.1\n";
 
     fn found(printed: &str) -> UserState {
         UserState::Present {

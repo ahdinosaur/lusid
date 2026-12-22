@@ -143,7 +143,7 @@ Prefer a `/run/...` path (tmpfs on every distro lusid targets) when the consumer
 
 `Secrets::load(secrets_dir, identity_path, guest_mode)` behaves one of three ways:
 
-- **Host mode** (`identity_path = Some`, `guest_mode = false`) - the normal `lusid-apply` path: reads `lusid-secrets.toml`, matches the identity against `[operators]` / `[machines]` (no match is fatal), and decrypts only the files the matched alias is a recipient for.
+- **Host mode** (`identity_path = Some`, `guest_mode = false`) - the normal `lusid-apply` path: reads `lusid-secrets.toml`, matches the identity against `[operators]` / `[machines]` (no match is fatal), and decrypts only the files the matched alias is a recipient for. A secrets directory with no `lusid-secrets.toml` is a project with no secrets: the bundle is empty and the identity is not read, as with no identity.
 - **Guest mode** (`identity_path = Some`, `guest_mode = true`) - used on the target of an apply in a dev VM or over SSH: skips `lusid-secrets.toml` and decrypts every `*.age` with the supplied identity. The host has already filtered the bundle via per-target re-encryption.
 - **No identity** (`identity_path = None`) - returns an empty bundle. Plans referencing `@resource/secret` fail later with a missing-secret error.
 

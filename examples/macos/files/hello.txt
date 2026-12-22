@@ -1,0 +1,1 @@
+This file is lusid's example: `examples/macos` wrote it, and its take-back removes it.
