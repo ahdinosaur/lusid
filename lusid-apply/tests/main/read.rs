@@ -1,13 +1,24 @@
 //! The worker's reading mode: `--list-runs` and `--show-run` read the
 //! records of the runs in the scratch directory, and run no plan.
 
-use std::{fs, path::Path};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use std::fs;
+use std::path::Path;
 
-use lusid_apply_stdio::{RunEnding, RunErrorKind, RunKind, Runs};
+use lusid_apply_stdio::Runs;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use lusid_apply_stdio::{RunEnding, RunErrorKind, RunKind};
 
-use crate::harness::{Scratch, read_with, records, records_dir};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::records;
+use crate::harness::{Scratch, read_with, records_dir};
 
 /// A plan that holds the directory `dir` under `target` present.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn directory_plan(target: &Path) -> String {
     format!(
         r#"name: "scratch"
@@ -25,6 +36,8 @@ setup: (params, system) =>
 }
 
 /// A plan that does not read: its `setup` is no function.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const PLAN_WITH_A_MISTAKE: &str = "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: 3\n";
 
 /// The listing the worker in `dir` writes. Panics unless it exits 0 with
@@ -37,6 +50,9 @@ fn listing(dir: &Path) -> Runs {
     serde_json::from_str(&stdout).expect("the listing is one JSON document")
 }
 
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 #[test]
 fn the_worker_lists_each_run_it_kept_a_record_of_newest_first_with_how_it_ended() {
     let scratch = Scratch::new();
@@ -93,6 +109,9 @@ fn the_worker_lists_no_run_where_none_was_kept_and_makes_no_directory_for_it() {
     );
 }
 
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 #[test]
 fn the_worker_shows_a_run_s_record_as_the_bytes_its_run_wrote_and_refuses_a_run_with_no_record_by_name()
  {
@@ -121,6 +140,9 @@ fn the_worker_shows_a_run_s_record_as_the_bytes_its_run_wrote_and_refuses_a_run_
     assert_eq!(records(dir).len(), 1, "a read kept a record");
 }
 
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 #[test]
 fn a_run_name_that_is_not_of_the_worker_s_own_form_is_refused_and_no_file_it_would_name_is_read() {
     let scratch = Scratch::new();
@@ -205,6 +227,9 @@ fn a_read_takes_no_argument_of_a_run() {
     assert!(!records_dir(dir).exists(), "a refused read kept a record");
 }
 
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 #[test]
 fn the_worker_shows_a_record_from_a_point_with_its_version_ahead_and_refuses_to_follow_from_past_a_run_s_end()
  {
@@ -245,6 +270,8 @@ fn the_worker_shows_a_record_from_a_point_with_its_version_ahead_and_refuses_to_
 
 /// A plan of one command that prints the numbers 1 to `lines`, each on a
 /// line of its own.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn printing_plan(lines: u32) -> String {
     format!(
         r#"name: "scratch"
@@ -266,6 +293,9 @@ setup: (params, system) =>
 /// the bound, and each line that says how the run ended: of this run's,
 /// the line of what it carried in and the final event. So a record read a
 /// part at a time is moved once.
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 #[test]
 fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_than_the_bound_and_the_lines_that_say_how_it_ended_and_every_line_once()
  {

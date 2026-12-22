@@ -24,13 +24,14 @@ change = "added"
 
 ## Where it lies
 
-The list is `/etc/lusid/list.toml`, on the machine itself. The worker reads that file and no other: no flag of `lusid`, no key of `lusid.toml` and nothing the sender says names another file. One thing keeps it unread, a build: see below.
+The list is `/etc/lusid/list.toml`, on the machine itself. The worker reads that file and no other: no flag of `lusid`, no key of `lusid.toml` and nothing the sender says names another file. Two things keep it unread, a build and a Windows machine: see below.
 
 - **No file there**: the machine is not listed. Where the machine's entry says it is listed, the run is refused: see [What the machine's entry says](#what-the-machines-entry-says).
 - **A file there that cannot be read, or is no list**: every run is refused before any probe, as failed with the kind `environment` and exit `2`, a run that only parses the plan among them. It is never read as no list.
 - **A build reads none.** A run [into a root](./cli.md#--root-dir) applies the whole description, whatever list the root holds. So a description writes the list into an image with a `file` item, as it writes any file.
 
 A booted machine with no list becomes listed by the first apply that writes the file, of an entry with no `listed` and no `kinds`. From then on no run of lusid's changes the list: see [What no list allows](#what-no-list-allows). A new image changes it, or a hand.
+- **A Windows machine holds no list.** A worker there reads no file for one: `/etc/lusid/list.toml` is no place on Windows that only an administrator writes. So a Windows entry that says `listed = true` is refused, as `lusid.toml` loads and by the worker, and the entry's `kinds` hold its runs as they do on any machine with no list.
 
 ## Keys
 

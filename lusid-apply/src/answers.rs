@@ -982,17 +982,23 @@ impl Drop for Road {
     }
 }
 
-/// Windows's case of a run's road: lusid makes none there yet. A road is
-/// made in a records' directory that is held, and no build for Windows
-/// holds one ([`Held`]), so no value of this is ever made.
+/// Windows's case of a run's road: lusid makes none there yet. The one
+/// way to make one refuses by name, so no value of this is ever made.
 #[cfg(windows)]
 pub(crate) enum Road {}
 
+/// What a build for Windows refuses a run's road with: a road is a FIFO,
+/// which Windows has none of.
+#[cfg(windows)]
+const NO_ROAD: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
+    piece: "the road a run is answered and canceled by",
+};
+
 #[cfg(windows)]
 impl Road {
-    /// Never reached: no `dir` is ever held to make a road in.
-    pub(crate) fn open(dir: Held, _run: &RunName) -> Result<Self, AnswersError> {
-        match dir {}
+    /// Refused, by name.
+    pub(crate) fn open(_dir: Held, _run: &RunName) -> Result<Self, AnswersError> {
+        Err(NO_ROAD.into())
     }
 
     fn path(&self) -> PathBuf {
@@ -1004,11 +1010,11 @@ impl Road {
     }
 }
 
-/// Windows's case: never reached, since no `dir` is ever held there to
-/// attach through.
+/// Windows's case: refused, by name. No run has a road there to attach
+/// to.
 #[cfg(windows)]
-pub(crate) fn attach(dir: &Held, _run: &RunName) -> io::Result<Option<File>> {
-    match *dir {}
+pub(crate) fn attach(_dir: &Held, _run: &RunName) -> io::Result<Option<File>> {
+    Err(NO_ROAD.into())
 }
 
 /// The mode a road is made with: its owner reads and writes it, and

@@ -150,6 +150,17 @@ pub enum ConfigError {
     )]
     VmOnWindows { machine_id: String },
 
+    /// An entry that declares Windows says its machine is listed, as
+    /// `lusid.toml` loads. A Windows machine holds no list, so a worker
+    /// there would refuse every run of the entry. The operator takes the
+    /// key out.
+    #[error(
+        "machine {machine_id:?} declares Windows and says `listed = true`: a Windows machine \
+         holds no list, so every run of the entry would be refused. Take `listed` out of its \
+         entry. Its `kinds` still hold a run to the kinds the entry takes"
+    )]
+    ListedOnWindows { machine_id: String },
+
     /// A way in that this build of lusid does not hold was asked for
     /// ([`holds`](crate::holds)). Raised where the way is picked, so
     /// nothing was reached and nothing was started. The text serves the
@@ -642,6 +653,11 @@ impl Config {
                             machine_id: name.clone(),
                         });
                     }
+                    if listed {
+                        return Err(ConfigError::ListedOnWindows {
+                            machine_id: name.clone(),
+                        });
+                    }
                 }
                 let login_password = machine
                     .vm
@@ -1039,7 +1055,7 @@ user = {user}
     /// the error names the entry and the key. A `remote` loads, and is
     /// refused where its way is picked, as a Mac's is.
     #[tokio::test]
-    async fn a_windows_entry_with_a_lock_or_a_vm_does_not_load_and_the_error_names_the_entry_and_the_key()
+    async fn a_windows_entry_with_a_lock_a_vm_or_listed_does_not_load_and_the_error_names_the_entry_and_the_key()
      {
         let dir = tempfile::tempdir().expect("make a scratch directory");
         let load = async |os: &str, lines: &str| {
@@ -1086,6 +1102,24 @@ set = "desk"
                 .starts_with("machine \"desk\" declares Windows and holds a `vm`: "),
             "{error}"
         );
+
+        let error = load(windows, "listed = true")
+            .await
+            .expect_err("a Windows machine holds no list");
+        assert!(
+            matches!(&error, ConfigError::ListedOnWindows { machine_id } if machine_id == "desk"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("machine \"desk\" declares Windows and says `listed = true`: "),
+            "{error}"
+        );
+        // The entry's kinds are its own word, and load.
+        load(windows, "kinds = []")
+            .await
+            .expect("a Windows entry gives the kinds it takes");
 
         // The entry loads with neither, and with a `remote`.
         let remote = r#"remote = { host = "desk.lan" }"#;

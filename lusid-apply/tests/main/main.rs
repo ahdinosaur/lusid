@@ -1,53 +1,123 @@
 //! The tests that run the built `lusid-apply` binary, as one program: each
 //! file here is a module of it.
+//!
+//! A worker built for Windows runs a plan as far as a parse, and reads
+//! its records. So a module whose every test runs a preview or an apply
+//! is left out of a build for Windows, `read` and `system` mark each such
+//! test, and `parse` holds what every system's worker does.
 
-// Rests on the harness, each test here: a worker that runs a plan to its
-// end, a stand-in `sudo` that is a shell script, a FIFO that holds a run
-// and a signal that stops one, which Unix alone has. A worker built for
-// Windows refuses every start by name, and its unit tests hold what it
-// builds.
-#![cfg(unix)]
-
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod approved;
 // Rests on apt, a resource type for Linux alone, and on this machine's own
 // `apt-get` and `dpkg`.
 #[cfg(target_os = "linux")]
 mod apt;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod certificates;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod command;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod entries;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod every_made;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod final_event;
 // Rests on `flatpak_remote`, a resource type for Linux alone.
 #[cfg(target_os = "linux")]
 mod flatpak;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod git;
 mod harness;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet, and on a signal that stops one. `parse` holds a run
+// in flight on every system.
+#[cfg(unix)]
 mod held;
 // Rests on a user namespace and a mount namespace with an overlay over
 // `/etc`, which Linux alone has.
 #[cfg(target_os = "linux")]
 mod list;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod offline;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod others;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod output;
 // Rests on pacman and aur, resource types for Linux alone.
 #[cfg(target_os = "linux")]
 mod pacman;
+mod parse;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod pinned;
+// Rests on a plan that holds an item, which is a mistake for a Windows
+// machine until a resource type is for one, and on a run that probes or
+// applies, which no worker built for Windows does yet.
+#[cfg(unix)]
 mod plan_names;
 // Rests on podman, a resource type for Linux alone.
 #[cfg(target_os = "linux")]
 mod podman;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod preview;
 mod read;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod record;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod removal;
+// Rests on a session's opening, whose files land in a directory held
+// by its owner and mode, which Unix alone has.
+#[cfg(unix)]
 mod session;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod set;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod side;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod sources;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod staged;
+// Rests on `sudo`, with a stand-in that is a shell script, which Unix
+// alone has.
+#[cfg(unix)]
 mod sudo;
 mod system;
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 mod unnamed;

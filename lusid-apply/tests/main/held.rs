@@ -35,9 +35,9 @@ use lusid_apply_stdio::{AppView, Sequenced};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Reading, Run, Say, Scratch, Worker, answer_line, guessed_yes, read_with,
-    records, records_dir, start_read, start_worker, start_worker_under, wait_for, wait_until_over,
-    within_budget,
+    Gate, Machine, Reading, Run, Say, Scratch, Worker, answer_line, events_of, guessed_yes, listed,
+    next_lines, read_with, records, records_dir, start_read, start_worker, start_worker_under,
+    the_rest, wait_for, wait_until_over, within_budget,
 };
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
@@ -47,27 +47,6 @@ use crate::staged::{holds, one_directory_plan};
 /// The event the tests here hold a run at: an apply has found its change
 /// and approved it, and has not yet made it.
 const BEFORE_THE_CHANGE: &str = "OperationApplyStart";
-
-/// The lines of a record, each as its event with no envelope.
-fn events_of(record: &str) -> Vec<Value> {
-    record
-        .lines()
-        .map(|line| {
-            let mut line: Value =
-                serde_json::from_str(line).expect("a record's line is one JSON value");
-            line["event"].take()
-        })
-        .collect()
-}
-
-/// The listing a worker that reads the records of `scratch` writes: its
-/// rows, newest first.
-fn listed(scratch: &Scratch) -> Vec<Value> {
-    let (code, stdout, stderr) = read_with(scratch.dir.path(), &["--list-runs"]);
-    assert_eq!(code, Some(0), "{stderr}");
-    let listing: Value = serde_json::from_str(&stdout).expect("the listing is one JSON value");
-    listing["runs"].as_array().expect("a list of runs").clone()
-}
 
 /// The one record in `scratch`, as its file.
 fn only_record_file(scratch: &Scratch) -> std::path::PathBuf {
@@ -499,56 +478,6 @@ fn a_worker_told_to_carry_on_that_leads_a_session_with_no_terminal_runs_to_its_e
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(scratch.target_holds(), ["made"]);
-}
-
-#[test]
-fn a_hold_that_does_not_read_starts_no_run() {
-    let scratch = Scratch::new();
-    let plan = one_directory_plan(&scratch.target());
-
-    let worker = start_worker(
-        scratch.dir.path(),
-        &plan,
-        &["--yes"],
-        &[(
-            lusid_apply::Hold::VARIABLE,
-            "OperationApplyStart".to_owned(),
-        )],
-    );
-    let (code, stdout, stderr) = wait_for(worker);
-
-    assert_eq!(code, Some(2), "{stderr}");
-    assert_eq!(stdout, "", "no stream is written");
-    assert!(stderr.contains("which is no hold"), "{stderr}");
-    assert!(
-        !records_dir(scratch.dir.path()).exists(),
-        "no record is kept"
-    );
-}
-
-/// Read `count` lines of what a follow writes, and return them with the
-/// reader. Panics where the follow ends before it has written them.
-fn next_lines(mut followed: BufReader<Reading>, count: usize) -> (BufReader<Reading>, Vec<String>) {
-    within_budget("a follow to write its lines", move || {
-        let lines = (0..count)
-            .map(|_| {
-                let mut line = String::new();
-                let read = followed.read_line(&mut line).expect("read the follow");
-                assert_ne!(read, 0, "the follow ended before its line {count}");
-                line
-            })
-            .collect();
-        (followed, lines)
-    })
-}
-
-/// What a follow writes from here to its end.
-fn the_rest(mut followed: BufReader<Reading>) -> String {
-    within_budget("a follow to end", move || {
-        let mut rest = String::new();
-        followed.read_to_string(&mut rest).expect("read the follow");
-        rest
-    })
 }
 
 #[test]

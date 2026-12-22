@@ -148,10 +148,23 @@ pub enum NoHelperError {
 
 /// Name this binary to every `sudo` the process starts from here on.
 /// Refused where the binary cannot be named or is not there, as on a
-/// Linux machine with no `/proc`.
+/// Linux machine with no `/proc`. A worker built for a system with no
+/// `sudo` names none, and is refused nothing.
 pub fn name_helper() -> Result<(), NoHelperError> {
-    lusid_cmd::sudo_asks_through(helper()?);
+    if starts_sudo(OsKind::BUILT_FOR) {
+        lusid_cmd::sudo_asks_through(helper()?);
+    }
     Ok(())
+}
+
+/// Whether a worker built for `os` starts a `sudo`, and so names its
+/// helper to one. On Windows it starts none: a run there applies what
+/// the rights it was started with allow.
+fn starts_sudo(os: OsKind) -> bool {
+    match os {
+        OsKind::Linux | OsKind::Macos => true,
+        OsKind::Windows => false,
+    }
 }
 
 /// This worker's own binary, as a start of it under `sudo` names it: the
@@ -1060,6 +1073,18 @@ mod tests {
     use std::os::unix::fs::FileTypeExt;
 
     use super::*;
+
+    #[test]
+    fn a_worker_names_its_helper_where_its_system_has_a_sudo_and_none_on_windows() {
+        assert!(starts_sudo(OsKind::Linux));
+        assert!(starts_sudo(OsKind::Macos));
+        assert!(!starts_sudo(OsKind::Windows));
+        // What starts under `sudo` there still has no binary to name.
+        assert!(matches!(
+            helper_on(OsKind::Windows),
+            Err(NoHelperError::NotOnWindows)
+        ));
+    }
 
     fn own_binary() -> PathBuf {
         std::fs::canonicalize(std::env::current_exe().expect("this program's path"))

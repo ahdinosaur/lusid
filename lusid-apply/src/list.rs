@@ -30,8 +30,10 @@ use lusid_apply_stdio::{Answer, ChangeSet, FiredHandler, OffTheList};
 use lusid_resource::{
     AtomKey, AtomKeyError, ChangeKind, ResourceChange, ResourceType, command::Command, is_key_type,
 };
+use lusid_system::OsKind;
 
-/// Where a machine's list lies. A constant of the worker.
+/// Where a machine's list lies, on Linux and on a Mac. A constant of
+/// the worker. A Windows machine holds no list ([`EntryList::held_on`]).
 pub const LIST_PATH: &str = "/etc/lusid/list.toml";
 
 /// The version of the list's format this lusid reads.
@@ -166,6 +168,13 @@ pub enum ListError {
     )]
     Missing,
 
+    /// The machine's entry says the machine is listed, and the machine
+    /// is a Windows machine, which holds no list.
+    #[error(
+        "the machine's entry in `lusid.toml` says the machine is listed, with `listed = true`, and a Windows machine holds no list: lusid reads none there, so nothing on the machine says which changes it takes and the run is refused. Take `listed` out of the entry. Its `kinds` still hold a run to the kinds the entry takes"
+    )]
+    ListedOnWindows,
+
     /// The kinds the worker was told its machine's entry takes, as
     /// `--kinds`, do not read.
     #[error(
@@ -228,6 +237,34 @@ impl EntryList {
             .transpose()
             .map_err(|reason| ListError::Kinds { reason })?;
         Ok(Self { listed, kinds })
+    }
+
+    /// What a run on a machine of `os` is held to, by this entry and the
+    /// machine's own list, which `read` reads where a machine of that
+    /// system holds one.
+    ///
+    /// Linux and macOS: the file at [`LIST_PATH`], as [`EntryList::held`]
+    /// has it.
+    ///
+    /// Windows: no file is read, and an entry that says the machine is
+    /// listed is refused by name. `/etc/lusid/list.toml` names no place
+    /// there that only an administrator writes: it is a path from the
+    /// root of whichever drive the worker was started on. The entry's
+    /// kinds still narrow a run, as on a machine with no list.
+    ///
+    /// Note(cc): a list on Windows wants a directory held to the
+    /// administrators, as the machine's sets do. Trigger: the first
+    /// description of a Windows machine that is to be listed.
+    pub fn held_on(
+        &self,
+        os: OsKind,
+        read: impl FnOnce() -> Result<Option<List>, ListError>,
+    ) -> Result<Option<(List, HeldBy)>, ListError> {
+        match os {
+            OsKind::Linux | OsKind::Macos => self.held(read()?),
+            OsKind::Windows if self.listed => Err(ListError::ListedOnWindows),
+            OsKind::Windows => self.held(None),
+        }
     }
 
     /// What a run is held to on a machine whose own list is `machine`,
@@ -646,6 +683,61 @@ change = "removed"
         let machine = List::of(&[("apt:curl", ChangeKind::Removed)]);
         let held = listed.held(Some(machine.clone())).expect("a list is there");
         assert_eq!(held, Some((machine, HeldBy::Machine)));
+    }
+
+    #[test]
+    fn a_windows_run_reads_no_list_of_its_machine_refuses_an_entry_that_says_it_is_listed_and_is_held_to_the_entry_s_kinds()
+     {
+        let no_read = || -> Result<Option<List>, ListError> {
+            panic!("a Windows machine's list is read, and it holds none")
+        };
+        let listed = EntryList {
+            listed: true,
+            kinds: None,
+        };
+        let refused = listed
+            .held_on(OsKind::Windows, no_read)
+            .expect_err("a Windows machine holds no list");
+        assert!(matches!(refused, ListError::ListedOnWindows), "{refused}");
+        let said = refused.to_string();
+        assert!(said.contains("a Windows machine holds no list"), "{said}");
+        assert!(said.contains("`listed = true`"), "{said}");
+        // Its kinds do not stand in for a list.
+        let both = EntryList {
+            listed: true,
+            ..kinds(&[("apt:curl", ChangeKind::Removed)])
+        };
+        assert!(matches!(
+            both.held_on(OsKind::Windows, no_read),
+            Err(ListError::ListedOnWindows)
+        ));
+
+        // An entry that says neither is held to nothing, and one that
+        // gives kinds to those, as on a machine with no list.
+        let neither = EntryList::default();
+        assert_eq!(neither.held_on(OsKind::Windows, no_read).unwrap(), None);
+        let narrowed = kinds(&[("apt:curl", ChangeKind::Removed)]);
+        let held = narrowed.held_on(OsKind::Windows, no_read).unwrap();
+        let entry_s = List::of(&[("apt:curl", ChangeKind::Removed)]);
+        assert_eq!(held, Some((entry_s, HeldBy::Entry)));
+    }
+
+    #[test]
+    fn a_linux_and_a_macos_run_are_held_to_what_the_read_of_the_machine_s_list_gives() {
+        let machine = List::of(&[("apt:curl", ChangeKind::Removed)]);
+        for os in [OsKind::Linux, OsKind::Macos] {
+            let held = EntryList::default()
+                .held_on(os, || Ok(Some(machine.clone())))
+                .expect("nothing refuses");
+            assert_eq!(held, Some((machine.clone(), HeldBy::Machine)), "{os}");
+
+            let listed = EntryList {
+                listed: true,
+                kinds: None,
+            };
+            let refused = listed.held_on(os, || Ok(None)).expect_err("no list");
+            assert!(matches!(refused, ListError::Missing), "{os}: {refused}");
+        }
     }
 
     #[test]

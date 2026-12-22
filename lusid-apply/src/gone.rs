@@ -14,8 +14,12 @@
 //! - macOS: the filter for writing sets `EV_EOF` (kqueue(2) there,
 //!   `EVFILT_WRITE`: "The filter will set EV_EOF when the reader
 //!   disconnects").
+//! - Windows: no documented wait on a pipe's write end was found, so no
+//!   pipe is watched there, and a reader that went is known by the next
+//!   write that fails ([`reader_gone`]'s Windows case says what was
+//!   read).
 //!
-//! `mio` reads both as the write side being closed (`mio` 1.2.0,
+//! `mio` reads the first two as the write side being closed (`mio` 1.2.0,
 //! `is_write_closed` in `src/sys/unix/selector/epoll.rs` and `kqueue.rs`),
 //! so that is what the watch waits for, under an interest in writing.
 //!
@@ -115,17 +119,29 @@ pub fn reader_gone(writer: impl AsFd) -> Gone {
     })
 }
 
-/// Windows's case: lusid watches no reader there yet. The watch resolves
-/// at once with the refusal, which names the piece, so that whoever
-/// awaits it ends by that name and never waits on a reader it cannot see
-/// go.
+/// Windows's case: no writer is watched, so this never resolves, and a
+/// reader that has gone is known once a write fails, as where a watch
+/// cannot be made on Unix. A write to a pipe whose reader closed fails
+/// there with the system's error 232, which Rust reads as a broken pipe
+/// (read on Windows 11 26H2 on 2026-12-23).
+///
+/// No documented call was found that waits on a pipe's write end for
+/// its reader's leaving: the wait for many handles lists no pipe, and
+/// `PeekNamedPipe` wants the read end. So a worker that follows a run
+/// that stands still stays until that run's next line, or its end.
+///
+/// Note(cc): two readings could give a watch, and nothing rests on
+/// either. A write of no bytes to such a pipe failed with 232 too, in
+/// the same reading, which a watch on a clock could ask: Microsoft's
+/// page says what such a write does "depends on the underlying file
+/// system or communications technology". And `NtQueryInformationFile`
+/// gives a pipe's local end a state, `FILE_PIPE_CLOSING_STATE` among
+/// them, which nobody has read of a write end whose reader closed.
+/// Trigger: a follower left behind for longer than its run's next line
+/// that costs something.
 #[cfg(windows)]
 pub fn reader_gone<Writer>(_writer: Writer) -> Gone {
-    Gone::once(async {
-        io::Error::from(lusid_system::NoWindowsCase {
-            piece: "a watch for a reader that has gone",
-        })
-    })
+    Gone::never()
 }
 
 #[cfg(unix)]
@@ -259,5 +275,38 @@ mod tests {
             .expect("a pipe is watched");
 
         assert_ne!(pipe.as_raw_fd(), writer.as_raw_fd());
+    }
+}
+
+// Rests on Windows's case of the watch, which watches no pipe.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::io::Write;
+
+    use super::*;
+
+    /// A reader that went is not told by the watch there: the write that
+    /// follows tells, as a broken pipe.
+    #[tokio::test]
+    async fn a_pipe_whose_reader_closed_is_not_told_by_the_watch_and_a_write_to_it_fails_as_a_broken_pipe()
+     {
+        let (reader, mut writer) = io::pipe().expect("make a pipe");
+        drop(reader);
+        let mut gone = reader_gone(&writer);
+
+        let resolved = tokio::select! {
+            biased;
+            _ = &mut gone => true,
+            () = std::future::ready(()) => false,
+        };
+
+        assert!(
+            !resolved,
+            "the watch resolved, and Windows's case watches no pipe"
+        );
+        let error = writer
+            .write_all(b"a line")
+            .expect_err("nobody reads the pipe");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe, "{error:?}");
     }
 }

@@ -1,10 +1,16 @@
 //! The worker's binary, run over a scratch plan file.
 
+// Most of this harness is for the modules that run a preview or an
+// apply, which a build for Windows leaves out until a worker there runs
+// one (`main.rs`). What only they call is unused in that build, and is
+// kept as it is: each slice that brings a module back calls it again,
+// and the one that brings the last back takes this line out.
+#![cfg_attr(windows, allow(dead_code))]
+
 use std::{
     env::VarError,
     fmt, fs,
     io::{PipeReader, PipeWriter, Read, Write},
-    os::fd::AsFd,
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
@@ -12,6 +18,10 @@ use std::{
     time::Duration,
 };
 
+#[cfg(unix)]
+use std::os::fd::AsFd;
+
+#[cfg(unix)]
 use nix::{
     errno::Errno,
     poll::{PollFd, PollFlags, PollTimeout, poll},
@@ -223,7 +233,8 @@ pub(crate) fn state_dir(dir: &Path) -> PathBuf {
 
 /// The directories of a worker in `dir`, as the build for this system
 /// reads them from what [`in_scratch`] hands it: Linux's from the XDG
-/// variables, and a Mac's from `HOME` alone.
+/// variables, a Mac's from `HOME` alone, and Windows's from
+/// `LOCALAPPDATA` alone.
 fn paths_in(dir: &Path) -> Paths {
     let variables = scratch_variables(dir);
     let var = |name: &str| {
@@ -233,13 +244,26 @@ fn paths_in(dir: &Path) -> Paths {
             .ok_or(VarError::NotPresent)?;
         Ok(value.to_string_lossy().into_owned())
     };
-    let uid = nix::unistd::getuid().as_raw();
     let paths = match OsKind::BUILT_FOR {
-        OsKind::Macos => Paths::macos(var, uid),
-        OsKind::Linux => Paths::linux(var, uid),
-        OsKind::Windows => panic!("`Paths` has no function of the environment for Windows yet"),
+        OsKind::Macos => Paths::macos(var, uid()),
+        OsKind::Linux => Paths::linux(var, uid()),
+        OsKind::Windows => Paths::windows(var),
     };
     paths.expect("the scratch directories are absolute paths")
+}
+
+/// The uid of this process, which Linux's and a Mac's directories are
+/// read with.
+#[cfg(unix)]
+fn uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+/// Windows's case: never asked, since Windows's directories are read
+/// with no uid.
+#[cfg(windows)]
+fn uid() -> u32 {
+    unreachable!("Windows's directories are read with no uid")
 }
 
 /// The records of the runs in `dir`, oldest first: each run's name, and
@@ -952,13 +976,26 @@ pub(crate) fn declared() -> String {
         "hostname": "lusid-test-declared",
         "arch": "x86-64",
         "os": this_os(),
-        "user": {
+        "user": declared_user(OsKind::BUILT_FOR),
+    })
+    .to_string()
+}
+
+/// The user every worker here is handed, as an entry for a machine of
+/// `os` declares one: a Windows entry's holds a home written the Windows
+/// way, and no primary group.
+fn declared_user(os: OsKind) -> Value {
+    match os {
+        OsKind::Linux | OsKind::Macos => json!({
             "name": "lusid-test-user",
             "home": "/home/lusid-test-user",
             "primary_group": "lusid-test-group",
-        },
-    })
-    .to_string()
+        }),
+        OsKind::Windows => json!({
+            "name": "lusid-test-user",
+            "home": r"C:\Users\lusid-test-user",
+        }),
+    }
 }
 
 /// Run the built worker over `plan` in `dir` as [`run_worker`] does,
@@ -1135,15 +1172,20 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
 }
 
 /// The variables [`in_scratch`] hands a worker in `dir`, each a scratch
-/// directory inside `dir`, which a worker reads its own directories from.
-fn scratch_variables(dir: &Path) -> [(&'static str, PathBuf); 5] {
-    [
-        ("HOME", dir.join("home")),
-        ("XDG_CACHE_HOME", dir.join("cache")),
-        ("XDG_DATA_HOME", dir.join("data")),
-        ("XDG_RUNTIME_DIR", dir.join("runtime")),
-        ("XDG_STATE_HOME", dir.join("state")),
-    ]
+/// directory inside `dir`, which a worker built for this system reads
+/// its own directories from. So no test writes under the directories
+/// of the user who runs the suite.
+fn scratch_variables(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => vec![
+            ("HOME", dir.join("home")),
+            ("XDG_CACHE_HOME", dir.join("cache")),
+            ("XDG_DATA_HOME", dir.join("data")),
+            ("XDG_RUNTIME_DIR", dir.join("runtime")),
+            ("XDG_STATE_HOME", dir.join("state")),
+        ],
+        OsKind::Windows => vec![("LOCALAPPDATA", dir.join("local-app-data"))],
+    }
 }
 
 /// A machine a way in staged a run on, as one user: the built worker as a
@@ -1398,15 +1440,18 @@ impl StartHold {
 /// started with [`Gate::hold_at`] in its environment stops once it has
 /// written its first event of that name, and writes no line after it,
 /// until the test lets it go.
+#[cfg(unix)]
 pub(crate) struct Gate {
     path: PathBuf,
 }
 
 /// A run that is held at its gate. Dropping it lets the run go.
+#[cfg(unix)]
 pub(crate) struct Held {
     _gate: fs::File,
 }
 
+#[cfg(unix)]
 impl Gate {
     /// A gate in `dir`, which is there.
     pub(crate) fn new(dir: &Path) -> Self {
@@ -1467,6 +1512,7 @@ impl Gate {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Gate {
     /// Leave no run waiting at the gate, whatever became of the test: one
     /// that waits is let go, and one that comes later finds no gate, and
@@ -1481,6 +1527,191 @@ impl Drop for Gate {
         let _ = fs::remove_file(&self.path);
         drop(other_end);
     }
+}
+
+/// Windows's case of a gate: a named pipe, which stands where Windows has
+/// no FIFO. The test holds the pipe's server end and the run opens its
+/// other end to read. The server's connect returns once the run has
+/// opened it, so the run is held, and closing the server ends the run's
+/// read, so the run is let go.
+#[cfg(windows)]
+pub(crate) struct Gate {
+    /// The pipe's name, as `\\.\pipe\lusid-test-gate-<scratch>`, which
+    /// Windows reads as an absolute path.
+    name: String,
+
+    /// The server end, until a run is held at it. Dropped with the gate,
+    /// it leaves no run waiting: one that waits reads its end, and one
+    /// that comes later finds no pipe, and ends there as failed.
+    server: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+}
+
+/// A run that is held at its gate. Dropping it lets the run go.
+#[cfg(windows)]
+pub(crate) struct Held {
+    _gate: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl Gate {
+    /// A gate named for `dir`, a scratch directory of this test's alone.
+    pub(crate) fn new(dir: &Path) -> Self {
+        use std::os::windows::{
+            ffi::OsStrExt,
+            io::{FromRawHandle, OwnedHandle},
+        };
+
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND},
+            System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE},
+        };
+
+        let scratch = dir.file_name().expect("a scratch directory has a name");
+        let name = format!(r"\\.\pipe\lusid-test-gate-{}", scratch.to_string_lossy());
+        let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: `wide` is the name as 16-bit units with a zero at its
+        // end, and lives through the call. The pipe takes the default
+        // security, which a null pointer asks for.
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(
+            server,
+            INVALID_HANDLE_VALUE,
+            "make the gate's pipe {name}: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the call succeeded, so `server` is an open handle that
+        // nothing else owns.
+        let server = unsafe { OwnedHandle::from_raw_handle(server) };
+        Self {
+            name,
+            server: Mutex::new(Some(server)),
+        }
+    }
+
+    /// The worker's environment variable that asks for a hold, and its
+    /// value for a hold at the first event named `event`.
+    pub(crate) fn hold_at(&self, event: &str) -> (&'static str, String) {
+        (
+            lusid_apply::Hold::VARIABLE,
+            format!("{event}={}", self.name),
+        )
+    }
+
+    /// Wait until the run of `worker` is held at this gate, as Unix's
+    /// case does, with no wait on a clock: the connect returns once the
+    /// run has opened the pipe's other end. One gate holds one run.
+    pub(crate) fn held(&self, worker: &Worker) -> Held {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::{
+            Foundation::{ERROR_PIPE_CONNECTED, GetLastError},
+            System::Pipes::ConnectNamedPipe,
+        };
+
+        let (said, heard) = mpsc::channel();
+        let server = self.server.lock().expect("lock the gate").take();
+        let server = server.expect("a gate on Windows holds one run");
+        let opened = said.clone();
+        // Where the run never opens its end, this thread waits to the
+        // end of the test's process.
+        thread::spawn(move || {
+            // SAFETY: the handle is open, and this thread owns it. With
+            // no overlapped structure the call waits for the other end.
+            let connected =
+                unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) } != 0;
+            // A run that opened its end before this call is connected
+            // already, which the call says as a failure of this code.
+            // SAFETY: the call reads this thread's last error.
+            let connected = connected || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            let _ = opened.send(Some(connected.then_some(server)));
+        });
+        let stdout = worker.stdout.clone();
+        thread::spawn(move || {
+            stdout.wait_to_end();
+            let _ = said.send(None);
+        });
+        match heard.recv_timeout(RUN_BUDGET) {
+            Ok(Some(gate)) => Held {
+                _gate: gate.expect("wait for the run at the gate"),
+            },
+            Ok(None) => panic!(
+                "the run ended before it was held at its gate: {}",
+                worker.ended()
+            ),
+            Err(_) => panic!(
+                "waited for a run to be held at its gate for {RUN_BUDGET:?}, and its stdout is still open\n--- stdout so far ---\n{}\n--- stderr so far ---\n{}",
+                worker.stdout.so_far(),
+                worker.stderr.so_far()
+            ),
+        }
+    }
+}
+
+/// The lines of a record, each as its event with no envelope.
+pub(crate) fn events_of(record: &str) -> Vec<Value> {
+    record
+        .lines()
+        .map(|line| {
+            let mut line: Value =
+                serde_json::from_str(line).expect("a record's line is one JSON value");
+            line["event"].take()
+        })
+        .collect()
+}
+
+/// The runs the worker in `scratch` lists, newest first. Panics unless
+/// the listing exits 0 with one JSON value.
+pub(crate) fn listed(scratch: &Scratch) -> Vec<Value> {
+    let (code, stdout, stderr) = read_with(scratch.dir.path(), &["--list-runs"]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let listing: Value = serde_json::from_str(&stdout).expect("the listing is one JSON value");
+    listing["runs"].as_array().expect("a list of runs").clone()
+}
+
+/// The next `count` lines a follow writes, with the rest of the follow.
+pub(crate) fn next_lines(
+    mut followed: std::io::BufReader<Reading>,
+    count: usize,
+) -> (std::io::BufReader<Reading>, Vec<String>) {
+    within_budget("a follow to write its lines", move || {
+        let lines = (0..count)
+            .map(|_| {
+                let mut line = String::new();
+                let read = std::io::BufRead::read_line(&mut followed, &mut line);
+                assert_ne!(
+                    read.expect("read the follow"),
+                    0,
+                    "the follow ended before its line {count}"
+                );
+                line
+            })
+            .collect();
+        (followed, lines)
+    })
+}
+
+/// Everything a follow writes from here to its end.
+pub(crate) fn the_rest(mut followed: std::io::BufReader<Reading>) -> String {
+    within_budget("a follow to end", move || {
+        let mut rest = String::new();
+        followed.read_to_string(&mut rest).expect("read the follow");
+        rest
+    })
 }
 
 /// What `wait` returns, which blocks on something a run does. Panics where
@@ -1525,6 +1756,7 @@ impl Written {
     /// Read `stream` on a thread of its own, to its end or until the other
     /// end of `staying` closes, whichever comes first. The stream is
     /// dropped as the thread ends.
+    #[cfg(unix)]
     fn read(
         &self,
         mut stream: impl Read + AsFd + Send + 'static,
@@ -1559,6 +1791,33 @@ impl Written {
             drop(stream);
             // Said before the thread fails, so that nothing waits on a
             // stream no thread reads.
+            written.with(|stream| stream.over = true);
+            read.expect("read a started process's stream");
+        })
+    }
+
+    /// Windows's case: read `stream` on a thread of its own, to its end.
+    /// Windows has no wait on two pipes at once, so `staying` is only
+    /// held to the thread's end and nothing ends the reading sooner:
+    /// [`Worker::leave`] is Unix's.
+    #[cfg(windows)]
+    fn read(
+        &self,
+        mut stream: impl Read + Send + 'static,
+        staying: PipeReader,
+    ) -> thread::JoinHandle<()> {
+        let written = self.clone();
+        thread::spawn(move || {
+            let _staying = staying;
+            let mut chunk = [0; 8192];
+            let read = loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break Ok(()),
+                    Ok(read) => written.with(|stream| stream.bytes.extend(&chunk[..read])),
+                    Err(error) => break Err(error),
+                }
+            };
+            drop(stream);
             written.with(|stream| stream.over = true);
             read.expect("read a started process's stream");
         })
@@ -1708,6 +1967,9 @@ impl Worker {
     /// Stop reading the process's stdout and its stderr, as a watcher that
     /// goes does: this returns once both pipes are closed at this end, so
     /// nobody reads what the process writes from here on.
+    // Rests on a wait on two pipes at once, which ends a read of a
+    // stream before the stream's end: Unix's `poll`.
+    #[cfg(unix)]
     pub(crate) fn leave(&mut self) {
         drop(self.staying.take());
         let readers = std::mem::take(&mut self.readers);
@@ -1810,6 +2072,19 @@ pub(crate) fn start_read(dir: &Path, args: &[&str]) -> Worker {
     let mut command = worker_in(dir, Stdio::piped()).into_std();
     command.args(args);
     Worker::start(command)
+}
+
+/// A worker started in `dir` with `args` alone, as a read of the records is
+/// started, with `stdout` as its stdout and not waited on. The test holds
+/// the pipe's other end, so the test says when the worker's reader goes.
+pub(crate) fn start_read_writing_to(
+    dir: &Path,
+    args: &[&str],
+    stdout: PipeWriter,
+) -> std::process::Child {
+    let mut command = worker_in(dir, stdout.into()).into_std();
+    command.args(args);
+    command.spawn().expect("start the lusid-apply binary")
 }
 
 /// Start `command` and wait on it to its end, answering it as a front end
@@ -2191,6 +2466,8 @@ pub(crate) fn sessions_in(dir: &Path) -> Vec<PathBuf> {
 /// worker in `dir`, each a test's door. The sessions' directory is made
 /// as the worker's own alone where it is missing, as a box's image makes
 /// it.
+// Rests on a sessions' directory made with a mode, which Unix alone has.
+#[cfg(unix)]
 fn as_a_session(command: &mut Command, dir: &Path) {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -2210,6 +2487,8 @@ fn as_a_session(command: &mut Command, dir: &Path) {
 /// and nothing of a sender's on its command line, with `env` added to its
 /// environment, and not waited on. The test holds its stdin, which is the
 /// session's.
+// Rests on a sessions' directory made with a mode, which Unix alone has.
+#[cfg(unix)]
 pub(crate) fn start_session(dir: &Path, env: &[(&str, String)]) -> Worker {
     let mut command = Command::new(built_worker());
     as_a_session(&mut command, dir);
@@ -2307,6 +2586,8 @@ impl Session {
 
 /// Open a session in `dir`: start the worker as a box starts its own,
 /// send it `opening`, close its stdin and wait for its end.
+// Rests on a sessions' directory made with a mode, which Unix alone has.
+#[cfg(unix)]
 pub(crate) fn session(dir: &Path, opening: &[u8]) -> Session {
     Session::sent(start_session(dir, &[]), opening)
 }

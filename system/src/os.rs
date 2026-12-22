@@ -1,8 +1,8 @@
 //! OS detection. On Linux we parse `/etc/os-release` via the `etc-os-release` crate
 //! and map the `ID` to a known distro variant (Ubuntu / Debian / Arch for now).
 //! On a Mac we run Apple's `sw_vers` and keep the major version it prints.
-//! A Windows machine is declared and not yet read: [`Os::get`] refuses it by
-//! name.
+//! On Windows we ask the system for its version (`RtlGetVersion`) and read
+//! the release from its build number.
 //!
 //! The serde shape uses nested internal tags: the outer `type: "linux"` discriminates
 //! [`Os`], and the inner `linux: "ubuntu"` discriminates [`Linux`]. Version fields
@@ -10,8 +10,8 @@
 //! `windows: 11`) so the plan-facing YAML reads naturally.
 //!
 //! [`Os::get`] alone picks a system's reading, by the system the build is
-//! for. The Mac's is parsed by a plain function built on every system, so
-//! its test runs wherever the suite does.
+//! for. The Mac's and Windows's are each parsed by a plain function built
+//! on every system, so its test runs wherever the suite does.
 
 use etc_os_release::{Error as OsReleaseError, OsRelease};
 use serde::{Deserialize, Serialize, de};
@@ -128,12 +128,10 @@ pub enum GetOsError {
     #[error("failed to get OS on macOS: {0}")]
     Macos(#[from] GetMacosError),
 
-    /// This build is for Windows, whose reading lusid does not have yet,
-    /// so it holds no declared OS against the machine.
-    #[error(
-        "lusid does not read the OS of a Windows machine yet: it reads the OS of a Linux and of a Mac"
-    )]
-    WindowsNotRead,
+    /// The Windows machine's release could not be read. The cause says
+    /// what the system gave.
+    #[error("failed to get OS on Windows: {0}")]
+    Windows(#[from] GetWindowsError),
 }
 
 impl Os {
@@ -155,7 +153,9 @@ impl Os {
             OsKind::Macos => Ok(Os::Macos {
                 version: get_macos_version()?,
             }),
-            OsKind::Windows => Err(GetOsError::WindowsNotRead),
+            OsKind::Windows => Ok(Os::Windows {
+                version: windows_release_of(read_windows_version()?)?,
+            }),
         }
     }
 }
@@ -175,6 +175,122 @@ const OLDEST_MACOS: u8 = 11;
 /// place of the pinned release's). The page lists a target for Windows 7
 /// beside it, which lusid is not built for.
 const OLDEST_WINDOWS: u8 = 10;
+
+/// The first build of Windows 11. Microsoft parts Windows 11 from
+/// Windows 10 by the build alone, both calling themselves 10.0: "build
+/// number 10.0.22000 or later"
+/// (`learn.microsoft.com/en-us/intune/configmgr/core/plan-design/configs/support-for-windows-11`).
+const FIRST_BUILD_OF_WINDOWS_11: u32 = 22000;
+
+/// The product type of a Windows that is no server, `VER_NT_WORKSTATION`
+/// (`OSVERSIONINFOEXW`'s page, `wProductType`). A server may share a
+/// client's build, as Windows Server 2025 and Windows 11 24H2 do, so the
+/// build alone does not tell them apart.
+const WINDOWS_CLIENT: u8 = 1;
+
+/// What a Windows machine says of its version, as `RtlGetVersion` fills
+/// an `OSVERSIONINFOEXW`: the reading [`windows_release_of`] parses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowsVersion {
+    /// `dwMajorVersion`: 10 for Windows 10 and for Windows 11.
+    pub major: u32,
+    /// `dwMinorVersion`.
+    pub minor: u32,
+    /// `dwBuildNumber`.
+    pub build: u32,
+    /// `wProductType`: 1 for a client, and another number for a server
+    /// or a domain controller.
+    pub product_type: u8,
+}
+
+/// Why a Windows machine's release could not be read.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GetWindowsError {
+    /// The system's call for its version failed. It holds the call's
+    /// status.
+    #[error("`RtlGetVersion` failed with the status {status:#x}")]
+    NotRead { status: i32 },
+
+    /// The machine is a Windows Server, or a domain controller. An entry
+    /// declares a release of Windows by one number, `windows = 11`, and
+    /// a server's release has none of that kind.
+    #[error(
+        "this machine is a Windows Server (version {}.{}, build {}, product type {}), and lusid \
+         declares and reads a release of Windows 10 or later that is no server",
+        .0.major, .0.minor, .0.build, .0.product_type
+    )]
+    Server(WindowsVersion),
+
+    /// The machine says a version that is not 10.0, which Windows 10 and
+    /// Windows 11 both say: an older Windows, or a later one lusid does
+    /// not know the release of.
+    #[error(
+        "this machine says it is Windows version {}.{}, build {}, and lusid reads the release \
+         of version 10.0 alone, which Windows 10 and Windows 11 both say",
+        .0.major, .0.minor, .0.build
+    )]
+    NotVersion10(WindowsVersion),
+
+    /// This build is for no Windows, so it has no call to read one with.
+    #[error("this lusid is built for no Windows machine, and reads no Windows version")]
+    NotBuiltForWindows,
+}
+
+/// The release of the Windows machine that gave `read`: 11 from the
+/// first build of Windows 11 on, and 10 before it.
+///
+/// Note(cc): a release after Windows 11 that still says 10.0 would read
+/// as 11. Trigger: Microsoft's word of such a release's first build.
+fn windows_release_of(read: WindowsVersion) -> Result<u8, GetWindowsError> {
+    if read.product_type != WINDOWS_CLIENT {
+        return Err(GetWindowsError::Server(read));
+    }
+    if (read.major, read.minor) != (10, 0) {
+        return Err(GetWindowsError::NotVersion10(read));
+    }
+    Ok(if read.build >= FIRST_BUILD_OF_WINDOWS_11 {
+        11
+    } else {
+        10
+    })
+}
+
+/// This machine's version, as the system gives it. `RtlGetVersion` gives
+/// the system's own version whatever the program's manifest says, where
+/// `GetVersionExW` gives Windows 8's to a program that names no later
+/// Windows in one.
+#[cfg(windows)]
+fn read_windows_version() -> Result<WindowsVersion, GetWindowsError> {
+    use windows_sys::{
+        Wdk::System::SystemServices::RtlGetVersion,
+        Win32::System::SystemInformation::OSVERSIONINFOEXW,
+    };
+
+    // SAFETY: the type is plain numbers and an array of them, for which
+    // all zeroes is a value.
+    let mut info: OSVERSIONINFOEXW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = size_of::<OSVERSIONINFOEXW>() as u32;
+    // SAFETY: `info` is a whole `OSVERSIONINFOEXW` that says its own
+    // size, which is how the call is told it may fill the longer of its
+    // two forms, and it lives through the call.
+    let status = unsafe { RtlGetVersion((&raw mut info).cast()) };
+    if status != 0 {
+        return Err(GetWindowsError::NotRead { status });
+    }
+    Ok(WindowsVersion {
+        major: info.dwMajorVersion,
+        minor: info.dwMinorVersion,
+        build: info.dwBuildNumber,
+        product_type: info.wProductType,
+    })
+}
+
+/// Every other system's case: refused, by name. [`Os::get`] asks for
+/// this reading in a build for Windows alone.
+#[cfg(not(windows))]
+fn read_windows_version() -> Result<WindowsVersion, GetWindowsError> {
+    Err(GetWindowsError::NotBuiltForWindows)
+}
 
 /// Why a Mac's version could not be read from `sw_vers`.
 #[derive(Error, Debug)]
@@ -540,6 +656,86 @@ mod tests {
             err.to_string()
                 .contains("invalid Windows version 8 (expected the release, 10 or later)"),
             "{err}"
+        );
+    }
+
+    /// A reading recorded on a Windows machine, of Windows 11 on release
+    /// 26H2: what `RtlGetVersion` gave there.
+    const FROM_A_WINDOWS_11_DESK: WindowsVersion = WindowsVersion {
+        major: 10,
+        minor: 0,
+        build: 26300,
+        product_type: 1,
+    };
+
+    #[test]
+    fn a_windows_machine_s_reading_gives_its_release_by_the_build_it_says() {
+        assert_eq!(windows_release_of(FROM_A_WINDOWS_11_DESK), Ok(11));
+
+        // The rule's edge, and no machine's reading: Windows 11 begins
+        // at build 22000, and both releases say version 10.0.
+        let at_build = |build| WindowsVersion {
+            build,
+            ..FROM_A_WINDOWS_11_DESK
+        };
+        assert_eq!(windows_release_of(at_build(22000)), Ok(11));
+        assert_eq!(windows_release_of(at_build(21999)), Ok(10));
+    }
+
+    #[test]
+    fn a_windows_server_and_a_version_that_is_not_10_0_are_each_refused_by_name() {
+        // A server shares a client's build: Windows Server 2025 says
+        // 26100, as Windows 11 24H2 does.
+        for product_type in [2, 3] {
+            let server = WindowsVersion {
+                build: 26100,
+                product_type,
+                ..FROM_A_WINDOWS_11_DESK
+            };
+            let error = windows_release_of(server).unwrap_err();
+            assert_eq!(error, GetWindowsError::Server(server));
+            let said = error.to_string();
+            assert!(
+                said.contains("Windows Server") && said.contains("build 26100"),
+                "{said}"
+            );
+        }
+
+        for (major, minor) in [(6, 3), (10, 1), (11, 0)] {
+            let other = WindowsVersion {
+                major,
+                minor,
+                ..FROM_A_WINDOWS_11_DESK
+            };
+            let error = windows_release_of(other).unwrap_err();
+            assert_eq!(error, GetWindowsError::NotVersion10(other));
+            assert!(
+                error.to_string().contains(&format!("{major}.{minor}")),
+                "{error}"
+            );
+        }
+    }
+
+    // Rests on a Windows machine's own answer to `RtlGetVersion`.
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn this_windows_machine_is_read_as_a_release_an_entry_can_declare() {
+        let os = Os::get().await.expect("read this machine's OS");
+
+        assert!(
+            matches!(os, Os::Windows { version } if validate_windows_version(version).is_ok()),
+            "{os:?}"
+        );
+    }
+
+    // Rests on a build for another system than Windows, which has no
+    // call to read a Windows version with.
+    #[cfg(not(windows))]
+    #[test]
+    fn a_build_for_another_system_reads_no_windows_version_and_says_so() {
+        assert_eq!(
+            read_windows_version(),
+            Err(GetWindowsError::NotBuiltForWindows)
         );
     }
 

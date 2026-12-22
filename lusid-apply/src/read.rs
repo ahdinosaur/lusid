@@ -793,10 +793,9 @@ async fn last_whole_line(file: &mut File, whole: u64) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-// Rests on a records' directory held open, of one user alone by its owner
-// and mode, each test here, which Unix alone has.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
@@ -826,9 +825,11 @@ mod tests {
     const ENDED_LINE: &str = "{\"seq\":2,\"at\":\"2026-12-06T02:36:44.001Z\",\"event\":{\"RunEnded\":{\"Succeeded\":{\"had_changes\":true}}}}\n";
 
     /// A records' directory with no record yet: this user's alone, as the
-    /// worker makes one.
+    /// worker makes one. On Windows a temporary directory takes its list
+    /// from the user's own, and is that already.
     fn records() -> TempDir {
         let dir = TempDir::new().unwrap();
+        #[cfg(unix)]
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         dir
     }
@@ -1006,6 +1007,8 @@ mod tests {
         );
     }
 
+    // Rests on a directory's or a file's mode, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_directory_a_run_would_refuse_to_write_its_record_in_is_refused_by_a_read_too() {
         let scratch = TempDir::new().unwrap();
@@ -1069,6 +1072,9 @@ mod tests {
     /// write the directory above the records' moves it away once it is
     /// opened, and puts their own at its path: a run of their making, and
     /// another text under the name of a run that was kept.
+    // Rests on a directory moved away while it is held open, which Unix
+    // alone allows.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_listing_and_a_show_with_the_records_directory_swapped_once_it_is_opened_give_the_runs_of_the_one_that_was_opened_and_none_of_the_one_at_the_path()
      {
@@ -1196,12 +1202,16 @@ mod tests {
     }
 
     /// Set the mode of `path` to `bits`.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn mode(path: &Path, bits: u32) {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     }
 
     /// A listing, a show and a cancel of the run `run` in `dir`, and what
     /// the show wrote.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     async fn reads_of(dir: &Path, run: &str) -> ([Result<(), ReadError>; 3], Vec<u8>) {
         let mut out = Vec::new();
         let shown = show(
@@ -1228,6 +1238,8 @@ mod tests {
     /// refuse it with the cause. Mode 000 stands in for what refuses such
     /// a read on a real machine, an I/O error or a process with no file
     /// descriptor left.
+    // Rests on a directory's or a file's mode, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_records_directory_or_a_record_that_cannot_be_read_is_refused_with_the_cause_and_never_read_as_none()
      {
@@ -1607,7 +1619,7 @@ mod tests {
     }
 
     /// A record a run in flight holds, as a worker holds its own: under
-    /// `flock`'s lock, to which the test appends the run's next lines.
+    /// the run's lock, to which the test appends the run's next lines.
     struct InFlight {
         dir: TempDir,
         record: std::fs::File,
@@ -1616,11 +1628,14 @@ mod tests {
     impl InFlight {
         fn holding(text: &str) -> Self {
             let dir = kept(RUN, text);
+            // To read as well as to append: Windows locks no file that
+            // was opened to append alone.
             let record = std::fs::OpenOptions::new()
+                .read(true)
                 .append(true)
                 .open(dir.path().join(format!("{RUN}.jsonl")))
                 .unwrap();
-            record.lock().unwrap();
+            crate::record::hold_as_its_run(&record);
             Self { dir, record }
         }
 

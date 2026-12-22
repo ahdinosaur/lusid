@@ -473,7 +473,9 @@ set = "lusid-test"
         let paths = match OsKind::BUILT_FOR {
             OsKind::Macos => Paths::macos(var, uid),
             OsKind::Linux => Paths::linux(var, uid),
-            OsKind::Windows => panic!("`Paths` has no function of the environment for Windows yet"),
+            OsKind::Windows => {
+                panic!("this harness has no Windows case of lusid's directories yet")
+            }
         };
         paths.expect("name lusid's directories")
     }

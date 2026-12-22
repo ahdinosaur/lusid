@@ -4,9 +4,11 @@
 //!
 //! A run holds a lock on its record for as long as its process lives, which
 //! is what says a run is in flight ([`Held::in_flight`]): a run that was killed
-//! holds none, with no mark left to clear. The lock is `flock`'s, which is
-//! the open file's and not the process's, so two runs of one test process
-//! hold two.
+//! holds none, with no mark left to clear. The lock is the open file's and
+//! not the process's, so two runs of one test process hold two. On Unix it
+//! is `flock`'s. On Windows a lock stops every read of the bytes it holds,
+//! so it is on one byte far past any a line is written to
+//! ([`RUN_LOCK_AT`]).
 
 #[cfg(unix)]
 use std::fs::Metadata;
@@ -37,6 +39,8 @@ use thiserror::Error;
 use tokio::{fs::File, io::AsyncWriteExt};
 use tracing::{debug, info};
 
+use crate::alone::NotAlone;
+
 /// How many records of each kind are kept: of the applies, of the previews
 /// and of the parses. A run that begins drops the oldest records of its own
 /// kind beyond this count, its own among those kept.
@@ -47,13 +51,11 @@ pub const RECORDS_KEPT: usize = 100;
 
 /// What a record's file name ends in, after the run's name: the file holds
 /// one JSON object a line.
-#[cfg(unix)]
 const RECORD_SUFFIX: &str = ".jsonl";
 
 /// The file in the records' directory whose lock a run holds while it
 /// begins, and a listing while it reads which runs are in flight. It holds
 /// nothing. Its name is no record's, so nothing drops it.
-#[cfg(unix)]
 const BEGIN_LOCK: &str = "begin.lock";
 
 /// The directory the records of this machine's runs are kept in, as the
@@ -75,18 +77,20 @@ pub fn make_private_dir(dir: &Path) -> Result<(), RecordError> {
 /// records' directory. It is built from a [`RunName`] alone, never from a
 /// text that was not read as one, so it names a file of that directory
 /// itself.
-#[cfg(unix)]
 fn record_name(name: &RunName) -> String {
     format!("{name}{RECORD_SUFFIX}")
+}
+
+/// The run whose record a file named `file` in a records' directory is,
+/// and `None` for a file that is not named as a record.
+fn run_named(file: &str) -> Option<RunName> {
+    file.strip_suffix(RECORD_SUFFIX)?.parse().ok()
 }
 
 /// Why a run's record could not be kept. Each names the directory, or the
 /// file in it.
 #[derive(Error, Debug)]
 pub enum RecordError {
-    #[error(transparent)]
-    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
-
     /// The directory, or one above it, is not there and cannot be made:
     /// the user of this run may not write where it would stand, or a file
     /// stands in its way. Make it for that user, or free its place.
@@ -123,6 +127,35 @@ pub enum RecordError {
         owner: u32,
         /// The permission bits of what stands at `dir`.
         mode: u32,
+    },
+
+    /// Windows's case of [`RecordError::NotPrivate`]: what was opened is
+    /// not a directory of this run's account alone, by its owner and its
+    /// access list, or is a link. Take the other accounts' entries out
+    /// of its list, or move it away.
+    #[error(
+        "the directory for the records of runs, {}, is not a directory that only the account of this run can read and write: {why}",
+        dir.display()
+    )]
+    NotAlone {
+        /// The records' directory.
+        dir: PathBuf,
+        /// What of it lets another account in.
+        #[source]
+        why: NotAlone,
+    },
+
+    /// Windows's alone: the account this run is as cannot be read from
+    /// the process's token, so the directory cannot be held to it.
+    #[error(
+        "the account of this run cannot be read, which the directory for the records of runs, {}, is held to: {source}",
+        dir.display()
+    )]
+    Account {
+        /// The records' directory.
+        dir: PathBuf,
+        #[source]
+        source: io::Error,
     },
 
     /// The run's own file cannot be created in the directory: the disk
@@ -353,7 +386,7 @@ impl Record {
         // The record is this run's from here to the end of its process.
         // Nothing else has opened a file made under the begin lock, so the
         // lock is free.
-        if let Err(refused) = file.try_lock() {
+        if let Err(refused) = try_run_lock(&file, true) {
             let source = match refused {
                 TryLockError::WouldBlock => io::ErrorKind::WouldBlock.into(),
                 TryLockError::Error(source) => source,
@@ -487,12 +520,93 @@ impl Record {
     }
 }
 
-/// Whether a run holds its lock on `record`, which was opened to ask.
+/// Try for the lock that says a run is in flight, on `record`: the run's
+/// own where `whole`, which nothing shares, and else a reader's, which
+/// is refused only while a run holds its own. Unix's case: `flock`'s
+/// lock, which stops no read.
 #[cfg(unix)]
+fn try_run_lock(record: &std::fs::File, whole: bool) -> Result<(), TryLockError> {
+    match whole {
+        true => record.try_lock(),
+        false => record.try_lock_shared(),
+    }
+}
+
+/// Where a run's lock lies in its record on Windows: the last byte that
+/// Rust's own lock of a whole file holds, which no line is ever written
+/// to.
+///
+/// A lock there stops every other handle's read of the bytes it holds,
+/// and Rust's `File::lock` holds them all, so a follower could read
+/// nothing of a run in flight. Read on Windows 11 26H2 on 2026-12-23:
+/// under `File::try_lock` another process's read of the file failed with
+/// the system's error 33, and under a lock on this byte alone it read
+/// each line as it was written, while its own try for the byte was
+/// refused. The lock of a process that was ended was free once the
+/// process had been waited on.
+#[cfg(windows)]
+const RUN_LOCK_AT: u64 = u64::MAX - 1;
+
+/// Windows's case: a lock on the one byte at [`RUN_LOCK_AT`].
+#[cfg(windows)]
+fn try_run_lock(record: &std::fs::File, whole: bool) -> Result<(), TryLockError> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_LOCK_VIOLATION, HANDLE},
+        Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx},
+        System::IO::OVERLAPPED,
+    };
+
+    // SAFETY: the type is plain numbers and a handle, for which all
+    // zeroes is a value.
+    let mut at: OVERLAPPED = unsafe { std::mem::zeroed() };
+    at.Anonymous.Anonymous.Offset = RUN_LOCK_AT as u32;
+    at.Anonymous.Anonymous.OffsetHigh = (RUN_LOCK_AT >> 32) as u32;
+    let kind = match whole {
+        true => LOCKFILE_EXCLUSIVE_LOCK,
+        false => 0,
+    };
+    // SAFETY: the handle is open for as long as `record` is borrowed,
+    // and `at` lives through the call, which does not wait: the file
+    // was not opened for overlapped work, and the call is told to fail
+    // at once.
+    let taken = unsafe {
+        LockFileEx(
+            record.as_raw_handle() as HANDLE,
+            kind | LOCKFILE_FAIL_IMMEDIATELY,
+            0,
+            1,
+            0,
+            &mut at,
+        )
+    };
+    if taken != 0 {
+        return Ok(());
+    }
+    let refused = io::Error::last_os_error();
+    // As Rust's own `File::try_lock` reads it
+    // (`library/std/src/sys/fs/windows.rs`).
+    if refused.raw_os_error() == Some(ERROR_LOCK_VIOLATION as i32) {
+        Err(TryLockError::WouldBlock)
+    } else {
+        Err(TryLockError::Error(refused))
+    }
+}
+
+/// Hold `record` as its run does, for a test that stands in for a run in
+/// flight. The record is opened to read or to write: Windows locks no
+/// file opened to append alone.
+#[cfg(test)]
+pub(crate) fn hold_as_its_run(record: &std::fs::File) {
+    try_run_lock(record, true).expect("take the run's lock on its record");
+}
+
+/// Whether a run holds its lock on `record`, which was opened to ask.
 fn locked_by_its_run(record: &std::fs::File) -> io::Result<bool> {
-    // A shared lock is refused only where the run holds its own, and is
-    // given back as `record` closes.
-    match record.try_lock_shared() {
+    // A reader's lock is refused only where the run holds its own, and
+    // is given back as `record` closes.
+    match try_run_lock(record, false) {
         Ok(()) => Ok(false),
         Err(TryLockError::WouldBlock) => Ok(true),
         Err(TryLockError::Error(source)) => Err(source),
@@ -530,7 +644,18 @@ fn private(dir: &Path, found: &Metadata) -> Result<(), RecordError> {
 /// ([`Held::open`]), and lists, locks, reads, follows and attaches through
 /// it ([`attach`](crate::answers::attach)). Neither opens a file of the
 /// directory by a path.
-#[cfg(unix)]
+///
+/// Windows opens nothing through a directory's handle, so there a file
+/// of the directory is opened by a path: the one the system gives for the
+/// open handle itself, which holds no link, and never the one the
+/// directory was opened by, where a junction above it may come to lead
+/// elsewhere. The handle is what holds that path to the directory that
+/// was checked: it is opened to share no delete, and while it is open
+/// the system refuses to rename or remove the directory and each
+/// directory above it. Read on Windows 11 26H2 on 2026-12-23: a rename
+/// of the held directory failed with the system's error 32, and a rename
+/// of the one above it with 5. A test holds the same of the one above
+/// that.
 #[derive(Debug)]
 pub(crate) struct Held {
     dir: std::fs::File,
@@ -538,6 +663,12 @@ pub(crate) struct Held {
     /// The path it was opened by, for a message alone: nothing is opened
     /// by it again.
     path: PathBuf,
+
+    /// Where what was opened lies, as the system names it from the open
+    /// handle, with every link on the way to it followed: what Windows's
+    /// case opens each file under.
+    #[cfg(windows)]
+    lies_at: PathBuf,
 }
 
 #[cfg(unix)]
@@ -586,21 +717,6 @@ impl Held {
         })
     }
 
-    /// The path this directory was opened by, to name it in a message.
-    /// What stands there now may be another, so nothing is opened or
-    /// removed by it. One call takes it: a worker for macOS makes its
-    /// road's FIFO by it, and holds what it made to this directory
-    /// (`fifo_by_path` in `answers.rs`).
-    pub(crate) fn path(&self) -> &Path {
-        &self.path
-    }
-
-    /// Where the record of the run `name` was when this directory was
-    /// opened, to name it in a message: nothing is opened by it.
-    pub(crate) fn record_path(&self, name: &RunName) -> PathBuf {
-        self.path.join(record_name(name))
-    }
-
     /// A listing of this directory. It takes a descriptor of its own, since
     /// a listing reads a place in the directory: `.` through the one that
     /// is held is that directory.
@@ -621,12 +737,7 @@ impl Held {
         let mut kept = Vec::new();
         for entry in listing.iter() {
             let entry = entry.map_err(unread)?;
-            let name = entry
-                .file_name()
-                .to_str()
-                .ok()
-                .and_then(|name| name.strip_suffix(RECORD_SUFFIX))
-                .and_then(|name| name.parse::<RunName>().ok());
+            let name = entry.file_name().to_str().ok().and_then(run_named);
             kept.extend(name);
         }
         kept.sort();
@@ -648,16 +759,41 @@ impl Held {
         Ok(openat(self, record_name(name).as_str(), flags, Mode::empty())?.into())
     }
 
-    /// Sync this directory to the disk, so the names made in it are kept
-    /// through a machine that goes down.
-    fn sync(&self) -> io::Result<()> {
-        self.dir.sync_all()
-    }
-
     /// Remove the record of the run `name` from this directory.
     fn remove_record(&self, name: &RunName) -> io::Result<()> {
         let name = record_name(name);
         Ok(unlinkat(self, name.as_str(), UnlinkatFlags::NoRemoveDir)?)
+    }
+
+    /// Open the file of the begin lock in this directory, and make it
+    /// where there is none.
+    fn open_begin_lock(&self) -> io::Result<std::fs::File> {
+        let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_CLOEXEC;
+        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
+        Ok(openat(self, BEGIN_LOCK, flags, mode)?.into())
+    }
+}
+
+impl Held {
+    /// The path this directory was opened by, to name it in a message.
+    /// What stands there now may be another, so nothing is opened or
+    /// removed by it. One call takes it: a worker for macOS makes its
+    /// road's FIFO by it, and holds what it made to this directory
+    /// (`fifo_by_path` in `answers.rs`).
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Where the record of the run `name` was when this directory was
+    /// opened, to name it in a message.
+    pub(crate) fn record_path(&self, name: &RunName) -> PathBuf {
+        self.path.join(record_name(name))
+    }
+
+    /// Sync this directory to the disk, so the names made in it are kept
+    /// through a machine that goes down.
+    fn sync(&self) -> io::Result<()> {
+        self.dir.sync_all()
     }
 
     /// Whether the run `name`, whose record is in this directory, is in
@@ -684,12 +820,7 @@ impl Held {
     /// calls. It is held until what this returns is dropped. The lock's
     /// file is made where there is none.
     async fn lock_of_begins(&self, shared: bool) -> Result<std::fs::File, RecordError> {
-        let flags = OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_CLOEXEC;
-        let mode = Mode::S_IRUSR | Mode::S_IWUSR;
-        let opened = openat(self, BEGIN_LOCK, flags, mode)
-            .map(std::fs::File::from)
-            .map_err(io::Error::from);
-        let taken = match opened {
+        let taken = match self.open_begin_lock() {
             // The lock may wait on another run's begin, so it is taken off
             // the runtime's own threads.
             Ok(lock) => tokio::task::spawn_blocking(move || {
@@ -749,71 +880,154 @@ fn not_a_directory(dir: &Path, refused: &io::Error) -> Option<RecordError> {
     private(dir, &found).err()
 }
 
-/// Windows's case of a records' directory held open: lusid holds none
-/// there yet. Each way to make one refuses by name, so no value of this
-/// is ever made, and nothing reaches what is opened through one.
+/// What Windows opens a directory itself with: `FILE_FLAG_BACKUP_SEMANTICS`,
+/// without which a directory is not opened, and
+/// `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a link itself and never
+/// what it leads to (`CreateFileW`'s page).
 #[cfg(windows)]
-#[derive(Debug)]
-pub(crate) enum Held {}
-
-/// What a build for Windows refuses the records' directory with: no mode
-/// and no owner hold a directory to one user there, and nothing is opened
-/// through a directory that is held open.
-#[cfg(windows)]
-const NO_RECORDS_DIR: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
-    piece: "a directory of a user's alone that holds the records of its runs",
+const OPENS_THE_DIRECTORY_ITSELF: u32 = {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    };
+    FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT
 };
 
+/// The sharing a held directory is opened with: reading and writing, and
+/// no delete. [`Held`] says what that holds.
+#[cfg(windows)]
+const SHARES_NO_DELETE: u32 = {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    FILE_SHARE_READ | FILE_SHARE_WRITE
+};
+
+/// Windows's case. Nothing is opened through a directory's handle
+/// there, so each file is opened under the path the system gives for
+/// the handle, which the handle holds to the directory that was checked
+/// ([`Held`]).
 #[cfg(windows)]
 impl Held {
-    /// Refused, by name.
-    pub(crate) fn make(_dir: &Path) -> Result<Self, RecordError> {
-        Err(NO_RECORDS_DIR.into())
+    /// Make `dir`, and what is missing above it, and hold it open: a
+    /// run's one open of its records' directory. A new directory takes
+    /// its list from the one above it, so it is this account's alone
+    /// where that one is, as under a user's `%LOCALAPPDATA%`. It is
+    /// held to that as any `dir` that was there is, as [`Held::open`]
+    /// says.
+    pub(crate) fn make(dir: &Path) -> Result<Self, RecordError> {
+        std::fs::create_dir_all(dir).map_err(|source| RecordError::MakeDir {
+            dir: dir.to_owned(),
+            source,
+        })?;
+        Self::open(dir)
     }
 
-    /// Refused, by name.
-    pub(crate) fn open(_dir: &Path) -> Result<Self, RecordError> {
-        Err(NO_RECORDS_DIR.into())
+    /// Open `dir`, and hold that what was opened is a directory of this
+    /// account's alone, by its owner and its access list
+    /// ([`alone`](crate::alone::alone)): a record written into any other
+    /// could be read, or replaced, by another account, and a record
+    /// read out of one may be no record of a run.
+    ///
+    /// A link at `dir`, a junction or a symbolic link, is opened itself
+    /// and refused: any account can make a junction, and whoever made
+    /// it says where it leads. So is a file. A `dir` that is not there
+    /// is refused as one that cannot be read.
+    ///
+    /// It is opened to write as well as to read, which a sync of it
+    /// needs: read on Windows 11 26H2, a directory opened to read alone
+    /// refused the sync with the system's error 5.
+    pub(crate) fn open(dir: &Path) -> Result<Self, RecordError> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let unread = |source| RecordError::ReadDir {
+            dir: dir.to_owned(),
+            source,
+        };
+        let not_alone = |why| RecordError::NotAlone {
+            dir: dir.to_owned(),
+            why,
+        };
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(SHARES_NO_DELETE)
+            .custom_flags(OPENS_THE_DIRECTORY_ITSELF)
+            .open(dir)
+            .map_err(unread)?;
+        // Each of the open handle, not of the path.
+        let found = held.metadata().map_err(unread)?;
+        if found.file_type().is_symlink() {
+            return Err(not_alone(NotAlone::ALink));
+        }
+        if !found.is_dir() {
+            return Err(not_alone(NotAlone::NotADirectory));
+        }
+        let security = crate::alone::security_of(&held).map_err(unread)?;
+        let account = crate::alone::this_account().map_err(|source| RecordError::Account {
+            dir: dir.to_owned(),
+            source,
+        })?;
+        crate::alone::alone(&security, &account).map_err(not_alone)?;
+        let lies_at = crate::alone::lies_at(&held).map_err(unread)?;
+        Ok(Self {
+            dir: held,
+            path: dir.to_owned(),
+            lies_at,
+        })
     }
 
-    pub(crate) fn path(&self) -> &Path {
-        match *self {}
-    }
-
-    pub(crate) fn record_path(&self, _name: &RunName) -> PathBuf {
-        match *self {}
-    }
-
+    /// The names of the records kept in this directory, oldest first. A
+    /// file that is not named as a record is not one, and is left as it
+    /// is.
     pub(crate) fn kept(&self) -> Result<Vec<RunName>, RecordError> {
-        match *self {}
+        let unread = |source| RecordError::ReadDir {
+            dir: self.path.clone(),
+            source,
+        };
+        let mut kept = Vec::new();
+        for entry in std::fs::read_dir(&self.lies_at).map_err(unread)? {
+            let name = entry.map_err(unread)?.file_name();
+            kept.extend(name.to_str().and_then(run_named));
+        }
+        kept.sort();
+        Ok(kept)
     }
 
-    fn create_record(&self, _name: &RunName) -> io::Result<std::fs::File> {
-        match *self {}
+    /// Create the record of the run `name` in this directory, which
+    /// hands it its list, and open it to write. Refused where a file
+    /// stands under its name.
+    fn create_record(&self, name: &RunName) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.lies_at.join(record_name(name)))
     }
 
-    pub(crate) fn open_record(&self, _name: &RunName) -> io::Result<std::fs::File> {
-        match *self {}
+    /// Open the record of the run `name` in this directory, to read. It
+    /// is opened to write as well, and nothing writes through it: a
+    /// follow syncs the record before it hands a final event on, and
+    /// Windows syncs only through a handle that may write. Read on
+    /// Windows 11 26H2: a sync through a handle opened to read alone
+    /// failed with the system's error 5.
+    pub(crate) fn open_record(&self, name: &RunName) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(self.lies_at.join(record_name(name)))
     }
 
-    fn sync(&self) -> io::Result<()> {
-        match *self {}
+    /// Remove the record of the run `name` from this directory.
+    fn remove_record(&self, name: &RunName) -> io::Result<()> {
+        std::fs::remove_file(self.lies_at.join(record_name(name)))
     }
 
-    fn remove_record(&self, _name: &RunName) -> io::Result<()> {
-        match *self {}
-    }
-
-    pub(crate) fn in_flight(&self, _name: &RunName) -> io::Result<bool> {
-        match *self {}
-    }
-
-    async fn begin_lock(&self) -> Result<std::fs::File, RecordError> {
-        match *self {}
-    }
-
-    pub(crate) async fn listing_lock(&self) -> Result<std::fs::File, RecordError> {
-        match *self {}
+    /// Open the file of the begin lock in this directory, and make it
+    /// where there is none.
+    fn open_begin_lock(&self) -> io::Result<std::fs::File> {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(self.lies_at.join(BEGIN_LOCK))
     }
 }
 
@@ -822,6 +1036,46 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    pub(super) fn at(text: &str) -> Timestamp {
+        text.parse().expect("the test's time is one")
+    }
+
+    /// Begin a run as a worker does: make sure of `dir` and hold it open,
+    /// then begin the run's record through what is held.
+    pub(super) async fn begin(
+        dir: &Path,
+        kind: RunKind,
+        now: Timestamp,
+        keep: usize,
+    ) -> Result<(RunName, Record), RecordError> {
+        let (name, record, ()) = Record::begin(&Held::make(dir)?, kind, now, keep, |_| ()).await?;
+        Ok((name, record))
+    }
+
+    /// Where the record of the run `name` stands in `dir`, for a test to
+    /// look at it or to put something in its place.
+    pub(super) fn record_path(dir: &Path, name: &RunName) -> PathBuf {
+        dir.join(record_name(name))
+    }
+
+    /// Whether the run `name` is in flight, as a start that opens `dir`
+    /// now reads it.
+    pub(super) fn in_flight(dir: &Path, name: &RunName) -> bool {
+        Held::open(dir).unwrap().in_flight(name).unwrap()
+    }
+
+    /// The names of the files in `dir`, in order, but the begin lock,
+    /// which the first run to begin there leaves.
+    pub(super) fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .expect("read the records' directory")
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name != BEGIN_LOCK)
+            .collect();
+        names.sort();
+        names
+    }
 
     #[tokio::test]
     async fn after_a_write_to_the_record_fails_no_later_line_is_written_to_it() {
@@ -855,62 +1109,159 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
+
+    #[tokio::test]
+    async fn two_runs_that_begin_in_one_instant_have_two_names_and_two_records() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43.123Z");
+
+        let (first, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let (second, _) = begin(&dir, RunKind::Preview, now, 10).await.unwrap();
+        // A clock that was set back names a run after the newest record
+        // all the same.
+        let (third, _) = begin(&dir, RunKind::Apply, at("2020-01-01T00:00:00Z"), 10)
+            .await
+            .unwrap();
+
+        assert_eq!(first.to_string(), "20261206-023643-123-apply");
+        assert_eq!(second.to_string(), "20261206-023643-124-preview");
+        assert_eq!(third.to_string(), "20261206-023643-125-apply");
+        assert_eq!(
+            files_in(&dir),
+            [
+                "20261206-023643-123-apply.jsonl",
+                "20261206-023643-124-preview.jsonl",
+                "20261206-023643-125-apply.jsonl",
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_drops_the_oldest_records_of_its_own_kind_alone_and_no_other_file() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        let (apply, _) = begin(&dir, RunKind::Apply, now, 2).await.unwrap();
+        std::fs::write(dir.join("notes.txt"), "not a record").unwrap();
+
+        // Three previews, where two of a kind are kept.
+        let mut previews = Vec::new();
+        for _ in 0..3 {
+            let (name, _) = begin(&dir, RunKind::Preview, now, 2).await.unwrap();
+            previews.push(name);
+        }
+
+        assert_eq!(
+            files_in(&dir),
+            [
+                format!("{apply}.jsonl"),
+                format!("{}.jsonl", previews[1]),
+                format!("{}.jsonl", previews[2]),
+                "notes.txt".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_run_that_begins_with_the_bound_at_one_leaves_the_record_of_a_run_in_flight() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        // A run in flight holds its record, as a worker does to the end
+        // of its process.
+        let (held, in_flight_run) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+        assert!(in_flight(&dir, &held));
+
+        let (second, _) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+
+        // The held run's record is beyond the one kept, and is left.
+        assert_eq!(
+            files_in(&dir),
+            [format!("{held}.jsonl"), format!("{second}.jsonl")]
+        );
+
+        // Once the run is over its record is one more beyond the count.
+        drop(in_flight_run);
+        assert!(!in_flight(&dir, &held));
+        let (third, _) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
+
+        assert_eq!(files_in(&dir), [format!("{third}.jsonl")]);
+    }
+
+    #[tokio::test]
+    async fn an_apply_does_not_begin_while_an_apply_is_in_flight_and_a_preview_and_a_parse_do() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        let now = at("2026-12-06T02:36:43Z");
+        let (first, in_flight_run) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+        let first_record = record_path(&dir, &first);
+
+        let refusal = begin(&dir, RunKind::Apply, now, 10).await.unwrap_err();
+
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::ApplyInFlight { run, path } if run == &first && path == &first_record
+            ),
+            "{refusal:?}"
+        );
+        assert!(
+            refusal.to_string().contains(&first.to_string()),
+            "{refusal}"
+        );
+        // The apply that was refused left no record.
+        assert_eq!(files_in(&dir), [format!("{first}.jsonl")]);
+
+        // A preview and a parse begin beside the apply.
+        let (preview, _) = begin(&dir, RunKind::Preview, now, 10).await.unwrap();
+        let (parse, _) = begin(&dir, RunKind::Parse, now, 10).await.unwrap();
+
+        // Once the first is over, an apply begins.
+        drop(in_flight_run);
+        let (second, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
+
+        assert_eq!(
+            files_in(&dir),
+            [
+                format!("{first}.jsonl"),
+                format!("{preview}.jsonl"),
+                format!("{parse}.jsonl"),
+                format!("{second}.jsonl"),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_record_no_worker_holds_is_a_run_that_is_over_and_so_is_one_that_is_not_there() {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        drop(Held::make(&dir).unwrap());
+        // A record a killed run left: a file, with no lock on it.
+        let left: RunName = "20261206-023643-000-apply".parse().unwrap();
+        std::fs::write(record_path(&dir, &left), "").unwrap();
+        let none: RunName = "20261206-023643-001-apply".parse().unwrap();
+
+        assert!(!in_flight(&dir, &left));
+        assert!(!in_flight(&dir, &none));
+    }
 }
 
-// Rests on a records' directory held open, of one user alone by its owner
-// and mode, each test here, which Unix alone has. A test that needs
-// neither goes in `tests`, which every system builds.
+// Rests on a directory that is one user's alone by its owner and mode, or
+// on one moved away while it is held open, each test here: Unix's case. A
+// test that needs neither goes in `tests`, which every system builds.
 #[cfg(all(test, unix))]
 mod unix_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
 
+    use super::tests::{at, begin, files_in, in_flight, record_path};
     use super::*;
-
-    fn at(text: &str) -> Timestamp {
-        text.parse().expect("the test's time is one")
-    }
-
-    /// Begin a run as a worker does: make sure of `dir` and hold it open,
-    /// then begin the run's record through what is held.
-    async fn begin(
-        dir: &Path,
-        kind: RunKind,
-        now: Timestamp,
-        keep: usize,
-    ) -> Result<(RunName, Record), RecordError> {
-        let (name, record, ()) = Record::begin(&Held::make(dir)?, kind, now, keep, |_| ()).await?;
-        Ok((name, record))
-    }
-
-    /// Where the record of the run `name` stands in `dir`, for a test to
-    /// look at it or to put something in its place.
-    fn record_path(dir: &Path, name: &RunName) -> PathBuf {
-        dir.join(record_name(name))
-    }
-
-    /// Whether the run `name` is in flight, as a start that opens `dir`
-    /// now reads it.
-    fn in_flight(dir: &Path, name: &RunName) -> bool {
-        Held::open(dir).unwrap().in_flight(name).unwrap()
-    }
 
     /// Make `dir`, with no bit for group or other.
     fn private_dir(dir: &Path) {
         std::fs::DirBuilder::new().mode(0o700).create(dir).unwrap();
-    }
-
-    /// The names of the files in `dir`, in order, but the begin lock,
-    /// which the first run to begin there leaves.
-    fn files_in(dir: &Path) -> Vec<String> {
-        let mut names: Vec<String> = std::fs::read_dir(dir)
-            .expect("read the records' directory")
-            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
-            .filter(|name| name != BEGIN_LOCK)
-            .collect();
-        names.sort();
-        names
     }
 
     /// What is held is checked as it was opened: a directory of this
@@ -1073,142 +1424,6 @@ mod unix_tests {
                 .await
                 .expect("the run began, and did not wait on their lock");
         assert!(begun.is_ok(), "{begun:?}");
-    }
-
-    #[tokio::test]
-    async fn two_runs_that_begin_in_one_instant_have_two_names_and_two_records() {
-        let scratch = TempDir::new().unwrap();
-        let dir = scratch.path().join("runs");
-        let now = at("2026-12-06T02:36:43.123Z");
-
-        let (first, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
-        let (second, _) = begin(&dir, RunKind::Preview, now, 10).await.unwrap();
-        // A clock that was set back names a run after the newest record
-        // all the same.
-        let (third, _) = begin(&dir, RunKind::Apply, at("2020-01-01T00:00:00Z"), 10)
-            .await
-            .unwrap();
-
-        assert_eq!(first.to_string(), "20261206-023643-123-apply");
-        assert_eq!(second.to_string(), "20261206-023643-124-preview");
-        assert_eq!(third.to_string(), "20261206-023643-125-apply");
-        assert_eq!(
-            files_in(&dir),
-            [
-                "20261206-023643-123-apply.jsonl",
-                "20261206-023643-124-preview.jsonl",
-                "20261206-023643-125-apply.jsonl",
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_run_drops_the_oldest_records_of_its_own_kind_alone_and_no_other_file() {
-        let scratch = TempDir::new().unwrap();
-        let dir = scratch.path().join("runs");
-        let now = at("2026-12-06T02:36:43Z");
-        let (apply, _) = begin(&dir, RunKind::Apply, now, 2).await.unwrap();
-        std::fs::write(dir.join("notes.txt"), "not a record").unwrap();
-
-        // Three previews, where two of a kind are kept.
-        let mut previews = Vec::new();
-        for _ in 0..3 {
-            let (name, _) = begin(&dir, RunKind::Preview, now, 2).await.unwrap();
-            previews.push(name);
-        }
-
-        assert_eq!(
-            files_in(&dir),
-            [
-                format!("{apply}.jsonl"),
-                format!("{}.jsonl", previews[1]),
-                format!("{}.jsonl", previews[2]),
-                "notes.txt".to_owned(),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_run_that_begins_with_the_bound_at_one_leaves_the_record_of_a_run_in_flight() {
-        let scratch = TempDir::new().unwrap();
-        let dir = scratch.path().join("runs");
-        let now = at("2026-12-06T02:36:43Z");
-        // A run in flight holds its record, as a worker does to the end
-        // of its process.
-        let (held, in_flight_run) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
-        assert!(in_flight(&dir, &held));
-
-        let (second, _) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
-
-        // The held run's record is beyond the one kept, and is left.
-        assert_eq!(
-            files_in(&dir),
-            [format!("{held}.jsonl"), format!("{second}.jsonl")]
-        );
-
-        // Once the run is over its record is one more beyond the count.
-        drop(in_flight_run);
-        assert!(!in_flight(&dir, &held));
-        let (third, _) = begin(&dir, RunKind::Preview, now, 1).await.unwrap();
-
-        assert_eq!(files_in(&dir), [format!("{third}.jsonl")]);
-    }
-
-    #[tokio::test]
-    async fn an_apply_does_not_begin_while_an_apply_is_in_flight_and_a_preview_and_a_parse_do() {
-        let scratch = TempDir::new().unwrap();
-        let dir = scratch.path().join("runs");
-        let now = at("2026-12-06T02:36:43Z");
-        let (first, in_flight_run) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
-        let first_record = record_path(&dir, &first);
-
-        let refusal = begin(&dir, RunKind::Apply, now, 10).await.unwrap_err();
-
-        assert!(
-            matches!(
-                &refusal,
-                RecordError::ApplyInFlight { run, path } if run == &first && path == &first_record
-            ),
-            "{refusal:?}"
-        );
-        assert!(
-            refusal.to_string().contains(&first.to_string()),
-            "{refusal}"
-        );
-        // The apply that was refused left no record.
-        assert_eq!(files_in(&dir), [format!("{first}.jsonl")]);
-
-        // A preview and a parse begin beside the apply.
-        let (preview, _) = begin(&dir, RunKind::Preview, now, 10).await.unwrap();
-        let (parse, _) = begin(&dir, RunKind::Parse, now, 10).await.unwrap();
-
-        // Once the first is over, an apply begins.
-        drop(in_flight_run);
-        let (second, _) = begin(&dir, RunKind::Apply, now, 10).await.unwrap();
-
-        assert_eq!(
-            files_in(&dir),
-            [
-                format!("{first}.jsonl"),
-                format!("{preview}.jsonl"),
-                format!("{parse}.jsonl"),
-                format!("{second}.jsonl"),
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_record_no_worker_holds_is_a_run_that_is_over_and_so_is_one_that_is_not_there() {
-        let scratch = TempDir::new().unwrap();
-        let dir = scratch.path().join("runs");
-        private_dir(&dir);
-        // A record a killed run left: a file, with no lock on it.
-        let left: RunName = "20261206-023643-000-apply".parse().unwrap();
-        std::fs::write(record_path(&dir, &left), "").unwrap();
-        let none: RunName = "20261206-023643-001-apply".parse().unwrap();
-
-        assert!(!in_flight(&dir, &left));
-        assert!(!in_flight(&dir, &none));
     }
 
     /// Set the mode of `path` to `bits`.
@@ -1410,5 +1625,153 @@ mod unix_tests {
             );
             assert!(files_in(&private).is_empty(), "a record was written");
         }
+    }
+}
+
+// Rests on a directory's access list, on a junction, and on a directory
+// that is held open against a rename, each test here: Windows's case.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::process::Command;
+
+    use tempfile::TempDir;
+
+    use super::*;
+
+    /// Run `program`, a tool of Windows's own, with `args`. Panics unless
+    /// it succeeds.
+    fn ran(program: &str, args: &[&str]) {
+        let output = Command::new(program).args(args).output().unwrap();
+        assert!(
+            output.status.success(),
+            "{program} {args:?}: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// The machine's users' group, as every Windows machine names it: a
+    /// well-known SID, of which every account a person signs in to is a
+    /// member.
+    const USERS: &str = "S-1-5-32-545";
+
+    /// What is held is checked as it was opened: a directory of this
+    /// account's alone is held. One whose list lets another account
+    /// write, a junction to a directory of this account's alone and a
+    /// file are each refused by name, and nothing at all as a directory
+    /// that cannot be read.
+    #[test]
+    fn a_directory_is_held_only_where_what_was_opened_is_this_account_s_alone_and_no_link() {
+        let scratch = TempDir::new().unwrap();
+        let own = scratch.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        assert_eq!(Held::open(&own).unwrap().path(), own);
+
+        // Every user of the machine may write it, and what is made in it.
+        let shared = scratch.path().join("shared");
+        std::fs::create_dir(&shared).unwrap();
+        let grant = format!("*{USERS}:(OI)(CI)M");
+        ran("icacls", &[shared.to_str().unwrap(), "/grant", &grant]);
+        let refusal = Held::open(&shared).unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::NotAlone { dir, why: NotAlone::Allows { allowed, .. } }
+                    if *dir == shared && allowed == USERS
+            ),
+            "{refusal:?}"
+        );
+        let said = refusal.to_string();
+        assert!(
+            said.contains(USERS) && said.contains(shared.to_str().unwrap()),
+            "{said}"
+        );
+
+        // A junction, which any account can make, to a directory that
+        // would be held.
+        let linked = scratch.path().join("linked");
+        let made = ["/c", "mklink", "/J", linked.to_str().unwrap()];
+        ran("cmd", &[&made[..], &[own.to_str().unwrap()]].concat());
+        let refusal = Held::open(&linked).unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::NotAlone { dir, why: NotAlone::ALink } if *dir == linked
+            ),
+            "{refusal:?}"
+        );
+        assert!(refusal.to_string().contains("is a link"), "{refusal}");
+
+        let file = scratch.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        let refusal = Held::open(&file).unwrap_err();
+        assert!(
+            matches!(
+                &refusal,
+                RecordError::NotAlone { dir, why: NotAlone::NotADirectory } if *dir == file
+            ),
+            "{refusal:?}"
+        );
+
+        let missing = scratch.path().join("missing");
+        let refusal = Held::open(&missing).unwrap_err();
+        assert!(
+            matches!(&refusal, RecordError::ReadDir { dir, .. } if *dir == missing),
+            "{refusal:?}"
+        );
+    }
+
+    /// What holds a path to the directory that was checked: while the
+    /// directory is held, neither it nor a directory above it is moved
+    /// away or removed, so nothing else comes to stand at its path.
+    #[test]
+    fn a_held_directory_and_each_directory_above_it_are_not_moved_away_or_removed_while_it_is_held()
+    {
+        let scratch = TempDir::new().unwrap();
+        let top = scratch.path().join("top");
+        let above = top.join("above");
+        let dir = above.join("runs");
+        let held = Held::make(&dir).unwrap();
+
+        std::fs::rename(&dir, above.join("moved")).unwrap_err();
+        std::fs::rename(&above, top.join("moved")).unwrap_err();
+        std::fs::rename(&top, scratch.path().join("moved")).unwrap_err();
+        std::fs::remove_dir(&dir).unwrap_err();
+        assert!(dir.is_dir());
+
+        drop(held);
+        std::fs::rename(&top, scratch.path().join("moved")).unwrap();
+    }
+
+    /// Where a start opens its files: under the path the system gives
+    /// for the directory it opened, which holds no link, whatever path it
+    /// was opened by.
+    ///
+    /// No test here opens a directory through a junction above it and
+    /// then points the junction elsewhere. A standard user's session on
+    /// the Windows 11 machine these were written on passes through no
+    /// junction a standard user made: every program there, this one
+    /// among them, is refused with the system's error 448, "the path
+    /// cannot be traversed because it contains an untrusted mount
+    /// point".
+    #[tokio::test]
+    async fn a_held_directory_opens_its_files_under_the_path_the_system_gives_for_what_was_opened()
+    {
+        let scratch = TempDir::new().unwrap();
+        let dir = scratch.path().join("runs");
+        // Opened by another spelling of its path than the system's own.
+        let spelled = scratch.path().join("above").join("..").join("runs");
+        std::fs::create_dir_all(scratch.path().join("above")).unwrap();
+        let held = Held::make(&dir).and_then(|_| Held::open(&spelled)).unwrap();
+
+        assert_eq!(held.path(), spelled);
+        assert_eq!(held.lies_at, std::fs::canonicalize(&dir).unwrap());
+
+        let now = "2026-12-06T02:36:43Z".parse().unwrap();
+        let (name, _record, ()) = Record::begin(&held, RunKind::Parse, now, 10, |_| ())
+            .await
+            .unwrap();
+        assert!(dir.join(format!("{name}.jsonl")).is_file());
+        assert_eq!(held.kept().unwrap(), [name]);
     }
 }

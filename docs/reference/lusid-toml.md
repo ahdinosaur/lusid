@@ -203,9 +203,10 @@ A Windows entry is one with no `remote`, as a macOS entry is. Today it is declar
 - No resource type is [for Windows](./resources.md#systems) yet. A plan that holds an item of any type is a mistake at that item, and a plan that holds none is sound.
 - With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Windows machine over SSH, has no dev VM for one and builds no root of one.
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
+- [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
 - A build of lusid for Windows reads the entry and [starts no worker yet](./cli.md#a-build-for-windows), so nothing applies it.
-- The form is provisional. `windows` is the release alone, and a release of Windows Server has no number of this kind. The form is held to what a Windows machine says of itself when lusid first reads one, and may change then.
+- `windows` is the release alone, which a worker on the machine reads from the build the machine says: 11 from build 22000 on, and 10 before it. A release of Windows Server has no number of this kind: an entry declares none, and the worker's reading of such a machine refuses it by name.
 
 ### `user`
 

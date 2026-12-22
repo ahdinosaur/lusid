@@ -3,9 +3,14 @@
 //! worker reads off the machine it runs on.
 
 use serde_json::{Value, json};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use tempfile::TempDir;
 
-use crate::harness::{Run, SET, Scratch, read_with, run_handed, this_os};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::Run;
+use crate::harness::{SET, Scratch, read_with, run_handed, this_os};
 
 /// A plan whose one directory is named for every fact a plan reads.
 // Used by tests that rest on Linux alone.
@@ -49,6 +54,8 @@ fn another_arch() -> &'static str {
 
 /// An OS that is not this machine's: as a `--system` writes it, as a plan
 /// reads its `system.os.linux`, and as a refusal names it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn another_os() -> (Value, &'static str, &'static str) {
     if this_os()["linux"] == "arch" {
         (
@@ -81,6 +88,8 @@ fn system(arch: &str, os: &Value) -> Value {
 }
 
 /// The run of a worker over `plan`, handed `system`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn run(dir: &TempDir, plan: &str, system: &Value, args: &[&str]) -> Run {
     let (code, stdout, stderr) = run_handed(dir.path(), plan, Some(system), Some(SET), args);
     Run::of(code, stdout, stderr)
@@ -149,6 +158,9 @@ fn a_plan_that_reads_the_user_of_a_system_handed_with_none_is_a_mistake_at_the_r
 /// The declared OS is held against the machine's before anything is
 /// probed, and the hostname against nothing: an entry may stand for many
 /// machines made from one image.
+// Rests on a run that probes or applies, which no worker built for
+// Windows does yet.
+#[cfg(unix)]
 #[test]
 fn a_worker_handed_another_os_than_its_machine_s_refuses_by_name_before_any_probe_and_one_handed_another_hostname_runs()
  {
@@ -246,6 +258,9 @@ setup: (params, system) =>
 /// probes is refused a system that is not its machine's before it reads
 /// the plan, so the read that holds a Mac's plan here is the one that
 /// only parses.
+// Rests on a scratch directory's path written into a plan's string: a
+// Windows path holds `\`, which a plan's string reads as an escape.
+#[cfg(unix)]
 #[test]
 fn a_worker_that_reads_a_plan_naming_apt_for_a_declared_mac_ends_with_the_mistake_at_the_item() {
     let scratch = Scratch::new();

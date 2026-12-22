@@ -84,6 +84,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
+pub use crate::alone::NotAlone;
 pub use crate::answers::AnswersError;
 use crate::answers::{
     Answered, Answers, Asked, Listener, Monotonic, Password, Road, Wants, ask_token,
@@ -126,6 +127,7 @@ use crate::side::{
 pub use crate::sources::{Source, SourcesError};
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
 
+mod alone;
 mod answers;
 mod approval;
 pub mod askpass;
@@ -280,6 +282,11 @@ pub struct ApplyOptions {
 /// is held. The run then reads to the gate's end, which comes when the
 /// test closes its side: the run is let go.
 ///
+/// On Windows, which has no FIFO, `gate` is a named pipe the test made, as
+/// `\\.\pipe\lusid-test-gate`, which is an absolute path there. The run
+/// does the same with it: its open is what the test's server end waits
+/// for, and the server's closing is the gate's end.
+///
 /// The worker's binary reads a hold from the environment and from nothing
 /// else ([`Hold::VARIABLE`]), so that a test reaches it through any
 /// program that starts the worker on this machine. Nothing a person is
@@ -290,14 +297,14 @@ pub struct Hold {
     /// key of a line's `event`, as `OperationApplyStart`.
     pub event: String,
 
-    /// The FIFO the run waits at.
+    /// The FIFO the run waits at, or on Windows the named pipe.
     pub gate: PathBuf,
 }
 
 /// Why the environment's hold could not be read.
 #[derive(Error, Debug, PartialEq, Eq)]
 #[error(
-    "{} is {value:?}, which is no hold: it reads <event>=<path of a FIFO>, with an absolute path",
+    "{} is {value:?}, which is no hold: it reads <event>=<path of a FIFO, or on Windows of a named pipe>, with an absolute path",
     Hold::VARIABLE
 )]
 pub struct NotAHold {
@@ -2045,7 +2052,8 @@ async fn run(
     // build reads neither, as it reads no list.
     let held = match offline {
         true => None,
-        false => EntryList::told(listed, kinds.as_deref())?.held(List::of_the_machine()?)?,
+        false => EntryList::told(listed, kinds.as_deref())?
+            .held_on(lusid_system::OsKind::BUILT_FOR, List::of_the_machine)?,
     };
     let (list, held_by) = match held {
         Some((list, held_by)) => (Some(list), held_by),

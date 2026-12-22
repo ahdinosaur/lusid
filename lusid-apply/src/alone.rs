@@ -1,0 +1,507 @@
+//! A directory on Windows that is one account's alone, by its owner and
+//! its access list.
+//!
+//! Windows has no owner's mode to hold a directory by. What says who may
+//! read and write one is its security descriptor: an owner, and a list
+//! of entries that each allow or deny an account some rights. A new
+//! directory takes its parent's entries, and one made under a user's
+//! `%LOCALAPPDATA%` is that user's, the system's and the administrators'
+//! (read on Windows 11 26H2: the tests' recorded reading).
+//!
+//! [`alone`] is the rule, a plain function of what was read, built and
+//! tested on every system. [`security_of`] and [`this_account`] are the
+//! reads, which only a build for Windows holds.
+
+use thiserror::Error;
+
+/// The local system account, as every Windows machine names it: a
+/// well-known SID.
+#[cfg(any(windows, test))]
+const SYSTEM: &str = "S-1-5-18";
+
+/// The machine's administrators' group, as every Windows machine names
+/// it: a well-known SID.
+#[cfg(any(windows, test))]
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+/// What was read of a directory's security: its owner, and its access
+/// list as the system holds it. An account is its SID as text, as
+/// `S-1-5-18`.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Security {
+    /// The account that owns the directory.
+    pub(crate) owner: String,
+
+    /// The entries of its list, in the list's order, and `None` for a
+    /// directory with no list, which lets every account in. A list with
+    /// no entry lets nobody in.
+    pub(crate) list: Option<Vec<Entry>>,
+}
+
+/// One entry of an access list.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Entry {
+    /// `account` is allowed `rights`, the entry's mask.
+    Allows { account: String, rights: u32 },
+
+    /// `account` is denied `rights`.
+    Denies { account: String, rights: u32 },
+
+    /// An entry of another kind, by the number of its type: one for an
+    /// object's part, or one that holds a condition. Its meaning is not
+    /// read.
+    Other { kind: u8 },
+}
+
+/// Why a directory is not one account's alone.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum NotAlone {
+    /// A link stands there, a junction or a symbolic link, which is not
+    /// followed: whoever made it says where it leads.
+    #[error("it is a link, a junction or a symbolic link, which lusid does not follow")]
+    ALink,
+
+    /// Something that is no directory stands there.
+    #[error("it is no directory")]
+    NotADirectory,
+
+    /// Its owner is another account, which can give itself any right to
+    /// it.
+    #[error(
+        "its owner is the account {owner}, which is not the account of this run ({account}), the system's or the administrators'"
+    )]
+    Owner {
+        /// The account that owns it.
+        owner: String,
+        /// The account this run is as.
+        account: String,
+    },
+
+    /// It has no access list, which lets every account read and write
+    /// it.
+    #[error("it has no access list, so every account can read and write it")]
+    NoList,
+
+    /// Its list allows another account a right to it, or to what is made
+    /// in it.
+    #[error(
+        "its access list allows the account {allowed} the rights {rights:#x}, and only the account of this run ({account}), the system and the administrators may be allowed any"
+    )]
+    Allows {
+        /// The account the entry allows.
+        allowed: String,
+        /// The entry's mask.
+        rights: u32,
+        /// The account this run is as.
+        account: String,
+    },
+
+    /// Its list holds an entry lusid does not read the meaning of, so it
+    /// cannot say that the entry lets no other account in.
+    #[error(
+        "its access list holds an entry of type {kind}, which lusid does not read, so it cannot say that the entry allows no other account"
+    )]
+    UnreadEntry {
+        /// The number of the entry's type.
+        kind: u8,
+    },
+}
+
+/// Hold that a directory whose security is `found` is the account
+/// `account`'s alone: a record written into any other could be read, or
+/// replaced, by another account.
+///
+/// - Its owner is `account`, the system or the administrators. An owner
+///   can always change the list.
+/// - Every entry that allows a right names one of those three, whatever
+///   the right and whether the entry is of the directory itself or only
+///   handed on to what is made in it: a record takes its list from the
+///   directory.
+/// - An entry that denies only takes away, and passes.
+/// - An entry of a kind that is not read is refused, and so is a
+///   directory with no list.
+///
+/// The system and the administrators are let in because no list keeps
+/// them out: each holds the privileges to back up, to restore and to
+/// take ownership.
+#[cfg(any(windows, test))]
+pub(crate) fn alone(found: &Security, account: &str) -> Result<(), NotAlone> {
+    let may = |named: &str| named == account || named == SYSTEM || named == ADMINISTRATORS;
+    if !may(&found.owner) {
+        return Err(NotAlone::Owner {
+            owner: found.owner.clone(),
+            account: account.to_owned(),
+        });
+    }
+    let list = found.list.as_ref().ok_or(NotAlone::NoList)?;
+    for entry in list {
+        match entry {
+            Entry::Allows {
+                account: allowed,
+                rights,
+            } if !may(allowed) => {
+                return Err(NotAlone::Allows {
+                    allowed: allowed.clone(),
+                    rights: *rights,
+                    account: account.to_owned(),
+                });
+            }
+            Entry::Allows { .. } | Entry::Denies { .. } => {}
+            Entry::Other { kind } => return Err(NotAlone::UnreadEntry { kind: *kind }),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(crate) use reads::{lies_at, security_of, this_account};
+
+/// The reads of a Windows machine. Each call is thin: what is decided
+/// from a reading is [`alone`].
+#[cfg(windows)]
+mod reads {
+    use std::{
+        ffi::c_void,
+        fs::File,
+        io,
+        os::windows::{
+            ffi::OsStringExt,
+            io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        },
+        path::PathBuf,
+        ptr::null_mut,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, LocalFree},
+        Security::{
+            ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
+            Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
+            DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, OWNER_SECURITY_INFORMATION,
+            PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
+        },
+        Storage::FileSystem::{FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW, VOLUME_NAME_DOS},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+
+    use super::{Entry, Security};
+
+    /// The type of an entry that allows, `ACCESS_ALLOWED_ACE_TYPE` in
+    /// `winnt.h`.
+    const ALLOWS: u8 = 0;
+
+    /// The type of an entry that denies, `ACCESS_DENIED_ACE_TYPE` there.
+    const DENIES: u8 = 1;
+
+    /// Memory the system allocated for a call's answer, given back with
+    /// `LocalFree` as this is dropped.
+    struct Local(*mut c_void);
+
+    impl Drop for Local {
+        fn drop(&mut self) {
+            // SAFETY: the pointer came from a call that says its answer
+            // is freed with `LocalFree`, and is freed here once.
+            unsafe { LocalFree(self.0) };
+        }
+    }
+
+    /// The account `sid` names, as text.
+    ///
+    /// # Safety
+    ///
+    /// `sid` points to a valid SID that lives through the call.
+    unsafe fn account_of(sid: PSID) -> io::Result<String> {
+        let mut text = null_mut();
+        // SAFETY: `sid` is a valid SID by this function's contract, and
+        // `text` is where the call writes its answer's address.
+        if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let _freed = Local(text.cast());
+        // SAFETY: the call succeeded, so `text` is a string of 16-bit
+        // units that ends in a zero, which is as far as this reads.
+        let units = unsafe {
+            let mut len = 0;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            std::slice::from_raw_parts(text, len)
+        };
+        Ok(String::from_utf16_lossy(units))
+    }
+
+    /// The owner and the access list of the directory `dir` is open on:
+    /// of what was opened, and not of what stands at a path.
+    pub(crate) fn security_of(dir: &File) -> io::Result<Security> {
+        let mut owner: PSID = null_mut();
+        let mut list: *mut ACL = null_mut();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: the handle is open for as long as `dir` is borrowed,
+        // and each pointer is to a local the call writes an address
+        // into. The two that are not asked for are null, as the call
+        // allows.
+        let failed = unsafe {
+            GetSecurityInfo(
+                dir.as_raw_handle() as HANDLE,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut list,
+                null_mut(),
+                &mut descriptor,
+            )
+        };
+        if failed != 0 {
+            return Err(io::Error::from_raw_os_error(failed as i32));
+        }
+        // The owner and the list point into the descriptor, which lives
+        // to the end of this function.
+        let _freed = Local(descriptor);
+
+        // SAFETY: the call succeeded and was asked for the owner, so
+        // `owner` is a SID inside the descriptor.
+        let owner = unsafe { account_of(owner) }?;
+        if list.is_null() {
+            return Ok(Security { owner, list: None });
+        }
+        // SAFETY: `list` is not null, so it is the descriptor's list,
+        // whose header says how many entries it holds.
+        let count = unsafe { (*list).AceCount };
+        let mut entries = Vec::with_capacity(usize::from(count));
+        for index in 0..count {
+            let mut entry: *mut c_void = null_mut();
+            // SAFETY: `list` is a valid list and `index` is below its
+            // count. `entry` is where the call writes the entry's
+            // address, inside the list.
+            if unsafe { GetAce(list, u32::from(index), &mut entry) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: every entry begins with a header.
+            let kind = unsafe { (*entry.cast::<ACE_HEADER>()).AceType };
+            entries.push(match kind {
+                ALLOWS | DENIES => {
+                    // An entry that denies is laid out as one that
+                    // allows: the header, the mask, then the SID.
+                    let entry = entry.cast::<ACCESS_ALLOWED_ACE>();
+                    // SAFETY: the entry's type says it has this layout,
+                    // and its SID begins where `SidStart` stands.
+                    let (rights, account) = unsafe {
+                        let sid = (&raw mut (*entry).SidStart).cast();
+                        ((*entry).Mask, account_of(sid)?)
+                    };
+                    match kind {
+                        ALLOWS => Entry::Allows { account, rights },
+                        _ => Entry::Denies { account, rights },
+                    }
+                }
+                kind => Entry::Other { kind },
+            });
+        }
+        Ok(Security {
+            owner,
+            list: Some(entries),
+        })
+    }
+
+    /// Where the directory `dir` is open on lies, as the system names it
+    /// from the handle: a path from a drive, with every link on the way
+    /// to the directory followed, so it holds none.
+    pub(crate) fn lies_at(dir: &File) -> io::Result<PathBuf> {
+        let named = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
+        let handle = dir.as_raw_handle() as HANDLE;
+        // SAFETY: the handle is open for as long as `dir` is borrowed.
+        // With no buffer the call writes nothing, and returns the
+        // length the path needs with its closing zero.
+        let needed = unsafe { GetFinalPathNameByHandleW(handle, null_mut(), 0, named) };
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut units = vec![0u16; needed as usize];
+        // SAFETY: `units` holds `needed` 16-bit units, which is the
+        // length the call is told it may write.
+        let written =
+            unsafe { GetFinalPathNameByHandleW(handle, units.as_mut_ptr(), needed, named) };
+        // A path that fits is returned as its length without the zero.
+        if written == 0 || written >= needed {
+            return Err(io::Error::last_os_error());
+        }
+        units.truncate(written as usize);
+        Ok(std::ffi::OsString::from_wide(&units).into())
+    }
+
+    /// The account this process runs as: the user of its token.
+    pub(crate) fn this_account() -> io::Result<String> {
+        let mut token: HANDLE = null_mut();
+        // SAFETY: the process's own handle needs no closing, and
+        // `token` is where the call writes the token's handle.
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call succeeded, so `token` is an open handle that
+        // nothing else owns. It is closed as this is dropped.
+        let token = unsafe { OwnedHandle::from_raw_handle(token) };
+
+        let mut len = 0;
+        // SAFETY: a call with no buffer writes only the length it
+        // needs, into `len`. It fails, and that length is what is read.
+        unsafe { GetTokenInformation(token.as_raw_handle(), TokenUser, null_mut(), 0, &mut len) };
+        // Of `u64`s, so that the buffer is aligned for the pointer a
+        // `TOKEN_USER` begins with.
+        let mut buffer = vec![0u64; (len as usize).div_ceil(size_of::<u64>())];
+        // SAFETY: `buffer` holds at least `len` bytes, which the call
+        // may write.
+        let read = unsafe {
+            GetTokenInformation(
+                token.as_raw_handle(),
+                TokenUser,
+                buffer.as_mut_ptr().cast(),
+                len,
+                &mut len,
+            )
+        };
+        if read == 0 || buffer.is_empty() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call succeeded, so the buffer begins with a
+        // `TOKEN_USER` whose SID lies in the buffer too, which lives to
+        // the end of this function.
+        unsafe { account_of((*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The account of the session the reading below was taken in, with
+    /// its machine's numbers changed.
+    const DESK_ACCOUNT: &str = "S-1-5-21-1004336348-1177238915-682003330-1003";
+
+    /// Every right to a file, `FILE_ALL_ACCESS`, as the desk's entries
+    /// hold it.
+    const ALL: u32 = 0x1f01ff;
+
+    fn allows(account: &str, rights: u32) -> Entry {
+        Entry::Allows {
+            account: account.to_owned(),
+            rights,
+        }
+    }
+
+    /// A reading recorded on a Windows machine, of Windows 11 on release
+    /// 26H2, in a standard user's session over SSH: what [`security_of`]
+    /// read of a directory made under the user's `%TEMP%`, which lies
+    /// under its `%LOCALAPPDATA%`. It is the user's own, with the three
+    /// entries a profile's directories hand on. The account is written
+    /// with other numbers than that machine's.
+    fn from_a_desk() -> Security {
+        Security {
+            owner: DESK_ACCOUNT.to_owned(),
+            list: Some(vec![
+                allows(SYSTEM, ALL),
+                allows(ADMINISTRATORS, ALL),
+                allows(DESK_ACCOUNT, ALL),
+            ]),
+        }
+    }
+
+    #[test]
+    fn a_directory_a_windows_user_s_profile_hands_its_list_to_is_that_user_s_alone() {
+        assert_eq!(alone(&from_a_desk(), DESK_ACCOUNT), Ok(()));
+    }
+
+    #[test]
+    fn a_directory_whose_list_allows_another_account_any_right_is_refused_and_the_account_is_named()
+    {
+        // Everyone, the signed-in users and another user of the machine,
+        // each allowed to read alone, and one handed on to what is made
+        // in the directory: the rule reads the entry, whatever its
+        // right.
+        let read = 0x120089;
+        for other in [
+            "S-1-1-0",
+            "S-1-5-11",
+            "S-1-5-32-545",
+            "S-1-5-21-1004336348-1177238915-682003330-1001",
+        ] {
+            let mut found = from_a_desk();
+            found.list.as_mut().unwrap().push(allows(other, read));
+
+            let refused = alone(&found, DESK_ACCOUNT).unwrap_err();
+
+            assert_eq!(
+                refused,
+                NotAlone::Allows {
+                    allowed: other.to_owned(),
+                    rights: read,
+                    account: DESK_ACCOUNT.to_owned(),
+                }
+            );
+            let said = refused.to_string();
+            assert!(said.contains(other) && said.contains("0x120089"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_directory_another_account_owns_is_refused_and_one_the_system_or_the_administrators_own_is_not()
+     {
+        for owner in [SYSTEM, ADMINISTRATORS] {
+            let found = Security {
+                owner: owner.to_owned(),
+                ..from_a_desk()
+            };
+            assert_eq!(alone(&found, DESK_ACCOUNT), Ok(()), "{owner}");
+        }
+
+        let other = "S-1-5-21-1004336348-1177238915-682003330-1001";
+        let found = Security {
+            owner: other.to_owned(),
+            ..from_a_desk()
+        };
+        let refused = alone(&found, DESK_ACCOUNT).unwrap_err();
+        assert_eq!(
+            refused,
+            NotAlone::Owner {
+                owner: other.to_owned(),
+                account: DESK_ACCOUNT.to_owned(),
+            }
+        );
+        assert!(refused.to_string().contains(other), "{refused}");
+    }
+
+    #[test]
+    fn a_directory_with_no_list_or_with_an_entry_that_is_not_read_is_refused_and_one_that_only_denies_is_not()
+     {
+        let no_list = Security {
+            list: None,
+            ..from_a_desk()
+        };
+        assert_eq!(alone(&no_list, DESK_ACCOUNT), Err(NotAlone::NoList));
+
+        // A list that lets nobody in holds no entry.
+        let nobody = Security {
+            list: Some(Vec::new()),
+            ..from_a_desk()
+        };
+        assert_eq!(alone(&nobody, DESK_ACCOUNT), Ok(()));
+
+        let mut denies = from_a_desk();
+        denies.list.as_mut().unwrap().push(Entry::Denies {
+            account: "S-1-1-0".to_owned(),
+            rights: ALL,
+        });
+        assert_eq!(alone(&denies, DESK_ACCOUNT), Ok(()));
+
+        // 9 is an entry that allows under a condition
+        // (`ACCESS_ALLOWED_CALLBACK_ACE_TYPE`).
+        let mut unread = from_a_desk();
+        unread.list.as_mut().unwrap().push(Entry::Other { kind: 9 });
+        assert_eq!(
+            alone(&unread, DESK_ACCOUNT),
+            Err(NotAlone::UnreadEntry { kind: 9 })
+        );
+    }
+}

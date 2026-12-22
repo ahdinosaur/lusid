@@ -2,11 +2,12 @@
 //!
 //! On Linux follows the XDG Base Directory spec; on macOS uses the `Library`
 //! directories Apple's File System Programming Guide names; on Windows uses
-//! `%LOCALAPPDATA%` / `%TEMP%`. Each directory is suffixed with the project name.
+//! `%LOCALAPPDATA%` alone. Each directory is suffixed with the project name.
 //!
-//! Each system's case is a function of the environment and the uid
-//! ([`Paths::linux`], [`Paths::macos`]), built and tested on every system.
-//! [`Paths::create`] picks the one this build is for.
+//! Each system's case is a function of the environment, and on Linux and
+//! macOS of the uid ([`Paths::linux`], [`Paths::macos`], [`Paths::windows`]),
+//! built and tested on every system. [`Paths::create`] picks the one this
+//! build is for.
 //
 // Inspiration: https://github.com/cubic-vm/cubic/blob/68566f79d72e2037bce1b75246d92e6da7b999e5/src/env/environment_factory.rs
 
@@ -18,7 +19,7 @@ use std::{
 
 use thiserror::Error;
 
-use lusid_system::{NoWindowsCase, OsKind, is_absolute};
+use lusid_system::{NoWindowsCase, OsKind, is_absolute, is_one_spelling};
 
 const PROJECT_NAME: &str = "lusid";
 
@@ -80,10 +81,26 @@ pub enum PathsError {
         value: String,
     },
 
+    /// A variable a Windows directory is read from is no path from a
+    /// drive's root in its one spelling, so lusid's directories under it
+    /// could not be named by its text.
+    #[error(
+        "the environment variable {name} is \"{value}\", which is no path from a drive's root with its parts joined by one `\\`, as `C:\\Users\\alice\\AppData\\Local`"
+    )]
+    NotFromADrive {
+        /// The variable.
+        name: &'static str,
+        /// What it holds.
+        value: String,
+    },
+
     /// The directory has no Windows case yet.
     #[error(transparent)]
     NoWindowsCase(#[from] NoWindowsCase),
 }
+
+/// The variable a Windows user's directories are read from.
+const LOCAL_APP_DATA: &str = "LOCALAPPDATA";
 
 /// The value of the variable `name`, as `var` reads it, or `None` where it
 /// is not set.
@@ -287,7 +304,7 @@ impl Paths {
 
     /// Windows's case of the cache directory alone: refused, by name.
     /// Whoever can write there writes the worker `lusid` starts, and
-    /// nothing holds a directory to its user on Windows yet.
+    /// `lusid` does not hold that directory to its user on Windows yet.
     #[cfg(target_os = "windows")]
     pub fn create_cache_dir() -> Result<PathBuf, PathsError> {
         Err(NoWindowsCase {
@@ -298,13 +315,47 @@ impl Paths {
 
     #[cfg(target_os = "windows")]
     pub fn create() -> Result<Paths, PathsError> {
-        let local_app_data_dir: PathBuf = Self::var("LOCALAPPDATA").map(From::from)?;
-        let temp_dir: PathBuf = Self::var("TEMP").map(From::from)?;
+        Self::windows(|name| env::var(name))
+    }
+
+    /// The Windows paths, from the environment `var` reads: each under
+    /// `lusid` in the directory `LOCALAPPDATA` names, which Windows gives
+    /// a program for what is one user's and stays on one machine.
+    ///
+    /// - The data directory is `lusid` itself, and the state directory
+    ///   `lusid\state` beside what it holds, as on a Mac.
+    /// - The cache directory is `lusid\cache`, and the runtime directory
+    ///   is the cache's, as on a Mac: Windows names no directory for a
+    ///   socket or a pid file.
+    ///
+    /// `LOCALAPPDATA` is the one variable read, so lusid has one
+    /// directory there to hold to its user. `TEMP` is not read: it would
+    /// be a second. No `HOME` is read either, which a session over
+    /// OpenSSH has and a console session may not.
+    ///
+    /// The variable is refused by its name where it is not set, and
+    /// where it is no path from a drive's root in its one spelling
+    /// ([`is_one_spelling`]): each directory is named by joining to its
+    /// text with `\`, on every system this is built on.
+    ///
+    /// Windows has no root whose state is the machine's own: an
+    /// administrator's worker keeps its state under its own profile, as
+    /// any user's does, so this takes no uid.
+    pub fn windows(var: impl Fn(&str) -> Result<String, VarError>) -> Result<Paths, PathsError> {
+        let name = LOCAL_APP_DATA;
+        let value = read_var(var, name)?.ok_or(PathsError::NotSet { name })?;
+        if !is_one_spelling(OsKind::Windows, &value) {
+            return Err(PathsError::NotFromADrive { name, value });
+        }
+        // A drive's root ends in its `\`, and any other path in a part.
+        let lusid = format!("{}\\{PROJECT_NAME}", value.trim_end_matches('\\'));
+        let under = |part: &str| PathBuf::from(format!("{lusid}\\{part}"));
+
         Ok(Paths::new(
-            local_app_data_dir.join(PROJECT_NAME),
-            temp_dir.join(PROJECT_NAME),
-            temp_dir.join(PROJECT_NAME),
-            local_app_data_dir.join(PROJECT_NAME).join("state"),
+            PathBuf::from(&lusid),
+            under("cache"),
+            under("cache"),
+            under("state"),
         ))
     }
 
@@ -321,11 +372,6 @@ impl Paths {
     /// the records of its runs.
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
-    }
-
-    #[cfg(target_os = "windows")]
-    fn var(name: &'static str) -> Result<String, PathsError> {
-        read_var(|name| env::var(name), name)?.ok_or(PathsError::NotSet { name })
     }
 }
 
@@ -619,6 +665,72 @@ mod tests {
             for (name, dir) in XDG {
                 assert_eq!(dir(&with), dir(&without), "{name}, uid {uid}");
             }
+        }
+    }
+
+    /// `LOCALAPPDATA` as a session on a Windows 11 machine held it, with
+    /// the user's name changed.
+    const LOCAL_APP_DATA_OF_A_USER: &str = r"C:\Users\alice\AppData\Local";
+
+    #[test]
+    fn windows_gives_a_user_four_directories_under_lusid_in_their_local_app_data_and_reads_no_other_variable()
+     {
+        let paths = Paths::windows(|name| match name {
+            "LOCALAPPDATA" => Ok(LOCAL_APP_DATA_OF_A_USER.to_owned()),
+            other => panic!("{other} is read, and LOCALAPPDATA alone gives the directories"),
+        })
+        .unwrap();
+
+        let lusid = r"C:\Users\alice\AppData\Local\lusid";
+        assert_eq!(paths.data_dir(), Path::new(lusid));
+        assert_eq!(paths.cache_dir(), Path::new(&format!(r"{lusid}\cache")));
+        assert_eq!(paths.runtime_dir(), paths.cache_dir());
+        assert_eq!(paths.state_dir(), Path::new(&format!(r"{lusid}\state")));
+    }
+
+    #[test]
+    fn windows_names_lusid_s_directory_under_a_drive_s_root_with_one_backslash() {
+        let paths = Paths::windows(env(&[("LOCALAPPDATA", r"D:\")])).unwrap();
+
+        assert_eq!(paths.data_dir(), Path::new(r"D:\lusid"));
+        assert_eq!(paths.state_dir(), Path::new(r"D:\lusid\state"));
+    }
+
+    #[test]
+    fn windows_refuses_a_local_app_data_that_is_not_set_or_is_no_path_from_a_drive_s_root_by_its_name()
+     {
+        // A `HOME` and a `TEMP` stand in for nothing.
+        let others = [("HOME", r"C:\Users\alice"), ("TEMP", r"C:\Temp")];
+        let error = Paths::windows(env(&others)).unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PathsError::NotSet {
+                    name: "LOCALAPPDATA"
+                }
+            ),
+            "{error:?}"
+        );
+        assert!(error.to_string().contains("LOCALAPPDATA"), "{error}");
+
+        for value in [
+            "",
+            "AppData",
+            r"\Users\alice\AppData\Local",
+            "C:Users",
+            "C:/Users/alice/AppData/Local",
+            r"C:\Users\alice\AppData\Local\",
+            r"C:\Users\alice\..\AppData",
+            r"\\server\share\AppData",
+            "/home/alice",
+        ] {
+            let error = Paths::windows(env(&[("LOCALAPPDATA", value)])).unwrap_err();
+            assert!(
+                matches!(&error, PathsError::NotFromADrive { name: "LOCALAPPDATA", value: held } if held == value),
+                "LOCALAPPDATA={value}: {error:?}"
+            );
+            let message = error.to_string();
+            assert!(message.contains("LOCALAPPDATA"), "{message}");
         }
     }
 }
