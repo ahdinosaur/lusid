@@ -680,8 +680,6 @@ mod unknown_tests {
 
 #[cfg(test)]
 mod offline_probe_tests {
-    use std::os::unix::process::ExitStatusExt;
-
     use super::*;
 
     fn nginx(enabled: bool, active: bool) -> SystemdResource {
@@ -697,7 +695,7 @@ mod offline_probe_tests {
     /// `code`.
     fn read(stdout: &str, code: i32) -> Result<bool, SystemdStateError> {
         let outcome = CommandOutcome {
-            status: ExitStatus::from_raw(code << 8),
+            status: lusid_cmd::exited_with(code),
             stdout: stdout.as_bytes().to_vec(),
             stderr: b"Failed to connect".to_vec(),
         };

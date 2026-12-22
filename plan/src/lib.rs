@@ -761,6 +761,9 @@ setup: (params, system) =>
         assert_eq!(atoms, ["DirectoryPresent(/home/scratch/.config)"]);
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_read_of_the_user_from_a_system_with_none_says_so_at_the_read() {
         let system = System {
@@ -1654,6 +1657,9 @@ setup: (params, system) =>
     /// string, and another spelling is refused where its caller wrote it.
     /// The called plan reads it into no resource's path, as it would into a
     /// container's volume, so the param's own type is what refuses it.
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_target_path_param_spelled_another_way_is_a_plan_error_where_its_caller_wrote_it() {
         const CALLED: &str = r#"name: "site"

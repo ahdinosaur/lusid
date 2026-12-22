@@ -1219,7 +1219,6 @@ impl ResourceType for File {
                     FileState::UserIncorrect
                 } else {
                     let actual_user = probe::get_owner_user(path.as_path(), *sudo).await?;
-                    let actual_user = actual_user.map(|u| u.name.to_string());
                     if actual_user.as_deref() == Some(user.as_str()) {
                         FileState::UserCorrect
                     } else {
@@ -1233,7 +1232,6 @@ impl ResourceType for File {
                     FileState::GroupIncorrect
                 } else {
                     let actual_group = probe::get_owner_group(path.as_path(), *sudo).await?;
-                    let actual_group = actual_group.map(|g| g.name.to_string());
                     if actual_group.as_deref() == Some(group.as_str()) {
                         FileState::GroupCorrect
                     } else {
@@ -1580,6 +1578,8 @@ mod tests {
 
     // --- Linked state probe (lexical-symlink-target) --------------------
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn linked_correct_symlink_reports_linked() {
         let dir = tempdir().unwrap();
@@ -1594,6 +1594,8 @@ mod tests {
         assert!(matches!(state, FileState::Linked));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn linked_wrong_symlink_target_reports_not_linked() {
         let dir = tempdir().unwrap();
@@ -1615,6 +1617,8 @@ mod tests {
         ));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_probe_of_a_link_tells_a_missing_path_from_one_that_holds_something() {
         let dir = tempdir().unwrap();
@@ -1805,6 +1809,9 @@ mod serde_tests {
         );
     }
 
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn is_secret_source_matches_prefix() {
         let root = Path::new("/proj");
@@ -1833,6 +1840,9 @@ mod serde_tests {
         ));
     }
 
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_source_under_the_secrets_directory_is_marked_wherever_the_project_stands() {
         let secret = SourceName::InProject("secrets/api.txt".into());
@@ -2566,6 +2576,8 @@ mod first_tests {
     /// those bytes, or a link where lusid wrote a link, whatever it leads
     /// to. Anything else at the path is not as written, with nothing of
     /// a directory read.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_probe_of_a_file_s_undo_finds_the_file_there_only_where_it_is_what_lusid_wrote() {
         let dir = tempfile::tempdir().unwrap();
@@ -2663,6 +2675,8 @@ mod first_tests {
 
     /// The probe of a file a plan wants gone reads the path itself: a
     /// link is something there, whatever it leads to.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_file_wanted_gone_is_there_where_a_link_whose_target_is_missing_is_at_its_path() {
         let dir = tempfile::tempdir().unwrap();

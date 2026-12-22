@@ -13,24 +13,37 @@
 //! - [`change_owner`] / [`change_owner_by_id`]: uid/gid changes, Unix-only.
 //! - [`copy_dir`]: shells out to `cp`, with the flags [`tools`] gives for the system.
 //! - [`tools`]: what a system's `cp` and its rename over a path are handed.
+//!
+//! A mode, an owner, a link and a directory's sync are Unix's. A build for
+//! Windows leaves each function that rests on one out. In its place is one
+//! that refuses with [`NoWindowsCase`], which names the piece, but for
+//! [`get_owner_user`] and [`get_owner_group`]: each gives an entry of Unix's
+//! user database, which that build has no type for, so their callers hold
+//! the refusal.
 //
 // TODO(cc): like `lusid-cmd`, this crate relies on tokio features (`fs`, `io-util`,
 // `process`) that are enabled transitively via the workspace rather than declared in
 // its own `Cargo.toml`. `cargo check -p lusid-fs` in isolation fails. Declare the
 // needed tokio features locally.
 
-use nix::unistd::{Group, User};
+#[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+#[cfg(unix)]
 use std::time::SystemTime;
 
+#[cfg(unix)]
 use filetime::FileTime;
+#[cfg(unix)]
+use nix::unistd::{Group, User};
 use thiserror::Error;
 use tokio::fs::{self};
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+use lusid_system::NoWindowsCase;
 
 pub mod tools;
 
@@ -114,6 +127,7 @@ pub enum FsError {
         source: std::io::Error,
     },
 
+    #[cfg(unix)]
     #[error("Failed to get user from name: {user}")]
     UserFromName {
         user: String,
@@ -121,6 +135,7 @@ pub enum FsError {
         source: nix::Error,
     },
 
+    #[cfg(unix)]
     #[error("Failed to get user from uid: {uid}")]
     UserFromUid {
         uid: u32,
@@ -131,6 +146,7 @@ pub enum FsError {
     #[error("User not found: {user}")]
     UserNotFound { user: String },
 
+    #[cfg(unix)]
     #[error("Failed to get group from name: {group}")]
     GroupFromName {
         group: String,
@@ -138,6 +154,7 @@ pub enum FsError {
         source: nix::Error,
     },
 
+    #[cfg(unix)]
     #[error("Failed to get group from gid: {gid}")]
     GroupFromGid {
         gid: u32,
@@ -236,7 +253,40 @@ pub enum FsError {
         #[source]
         source: std::io::Error,
     },
+
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 }
+
+/// What a build for Windows refuses a file's mode with.
+#[cfg(windows)]
+const A_MODE: NoWindowsCase = NoWindowsCase {
+    piece: "a file's mode",
+};
+
+/// What a build for Windows refuses a file's owner with.
+#[cfg(windows)]
+const AN_OWNER: NoWindowsCase = NoWindowsCase {
+    piece: "a file's owner",
+};
+
+/// What a build for Windows refuses a link with.
+#[cfg(windows)]
+const A_LINK: NoWindowsCase = NoWindowsCase { piece: "a link" };
+
+/// What a build for Windows refuses a sync with: a directory is opened as
+/// a file to sync the names it holds, which Windows refuses.
+#[cfg(windows)]
+const A_DIRECTORY_S_SYNC: NoWindowsCase = NoWindowsCase {
+    piece: "a file or a directory synced to the disk",
+};
+
+/// What a build for Windows refuses a write that is renamed into place
+/// with: every such write here keeps or sets a mode and an owner.
+#[cfg(windows)]
+const A_WRITE_INTO_PLACE: NoWindowsCase = NoWindowsCase {
+    piece: "a file written beside its path and renamed over it",
+};
 
 pub async fn create_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
@@ -270,7 +320,7 @@ pub async fn copy_dir<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<
     let to_buf = to_path.to_path_buf();
 
     let mut child = Command::new("cp")
-        .args(tools::copy_tree_flags())
+        .args(tools::copy_tree_flags()?)
         .arg(from_path)
         .arg(to_path)
         .stdout(Stdio::null())
@@ -405,6 +455,7 @@ pub async fn setup_directory_access<P: AsRef<Path>>(path: P) -> Result<(), FsErr
     Ok(())
 }
 
+#[cfg(unix)]
 pub async fn get_mode<P: AsRef<Path>>(path: P) -> Result<u32, FsError> {
     let p = path.as_ref();
     let metadata = fs::metadata(p).await.map_err(|source| FsError::Metadata {
@@ -414,6 +465,13 @@ pub async fn get_mode<P: AsRef<Path>>(path: P) -> Result<u32, FsError> {
     Ok(metadata.permissions().mode())
 }
 
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn get_mode<P: AsRef<Path>>(_path: P) -> Result<u32, FsError> {
+    Err(A_MODE.into())
+}
+
+#[cfg(unix)]
 pub async fn change_mode<P: AsRef<Path>>(path: P, mode: u32) -> Result<(), FsError> {
     let p = path.as_ref();
     let mut permissions = fs::metadata(p)
@@ -432,6 +490,22 @@ pub async fn change_mode<P: AsRef<Path>>(path: P, mode: u32) -> Result<(), FsErr
             source,
         })?;
     Ok(())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn change_mode<P: AsRef<Path>>(_path: P, _mode: u32) -> Result<(), FsError> {
+    Err(A_MODE.into())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn change_owner_by_id<P: AsRef<Path>>(
+    _path: P,
+    _uid: Option<u32>,
+    _gid: Option<u32>,
+) -> Result<(), FsError> {
+    Err(AN_OWNER.into())
 }
 
 #[cfg(unix)]
@@ -494,6 +568,16 @@ pub async fn change_owner<P: AsRef<Path>>(
     change_owner_by_id(path, uid, gid).await
 }
 
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn change_owner<P: AsRef<Path>>(
+    _path: P,
+    _user: Option<&str>,
+    _group: Option<&str>,
+) -> Result<(), FsError> {
+    Err(AN_OWNER.into())
+}
+
 /// The user and the group a file that a write makes is to belong to, by
 /// name. A part that is `None` is left as the write leaves it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -508,22 +592,106 @@ impl<'a> Owner<'a> {
     /// The parts of this owner that name a user and a group on this
     /// machine. A name that names none, or that cannot be looked up here,
     /// is dropped.
-    pub fn known(self) -> Owner<'a> {
-        Owner {
-            user: self.user.filter(|user| uid_of(user).is_some()),
-            group: self.group.filter(|group| gid_of(group).is_some()),
-        }
+    #[cfg(unix)]
+    pub fn known(self) -> Result<Owner<'a>, NoWindowsCase> {
+        let is_there = |id: Result<Option<u32>, LookupError>| matches!(id, Ok(Some(_)));
+        Ok(Owner {
+            user: self.user.filter(|user| is_there(uid_of_user(user))),
+            group: self.group.filter(|group| is_there(gid_of_group(group))),
+        })
+    }
+
+    /// Windows's case: refused, by name. No name is looked up there yet.
+    #[cfg(windows)]
+    pub fn known(self) -> Result<Owner<'a>, NoWindowsCase> {
+        Err(A_LOOKUP)
     }
 }
 
-fn uid_of(user: &str) -> Option<u32> {
-    let user = User::from_name(user).ok().flatten()?;
-    Some(user.uid.as_raw())
+/// What a lookup in the system's user or group database fails with: on
+/// Unix, the system's own error. A build for Windows makes no such lookup
+/// yet, so there it is the refusal that says so.
+#[cfg(unix)]
+pub type LookupError = nix::Error;
+
+/// As on Unix, for a build for Windows.
+#[cfg(windows)]
+pub type LookupError = NoWindowsCase;
+
+/// What a build for Windows refuses a lookup of a user or a group with.
+#[cfg(windows)]
+const A_LOOKUP: NoWindowsCase = NoWindowsCase {
+    piece: "a lookup in the system's user and group databases",
+};
+
+/// The uid of the user `name` in the system's user database, or `None`
+/// where it holds no such user (getpwnam_r(3)).
+#[cfg(unix)]
+pub fn uid_of_user(name: &str) -> Result<Option<u32>, LookupError> {
+    User::from_name(name).map(|user| user.map(|user| user.uid.as_raw()))
 }
 
-fn gid_of(group: &str) -> Option<u32> {
-    let group = Group::from_name(group).ok().flatten()?;
-    Some(group.gid.as_raw())
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub fn uid_of_user(_name: &str) -> Result<Option<u32>, LookupError> {
+    Err(A_LOOKUP)
+}
+
+/// The home of the user `name` in the system's user database, or `None`
+/// where it holds no such user (getpwnam_r(3)).
+#[cfg(unix)]
+pub fn home_of_user(name: &str) -> Result<Option<PathBuf>, LookupError> {
+    User::from_name(name).map(|user| user.map(|user| user.dir))
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub fn home_of_user(_name: &str) -> Result<Option<PathBuf>, LookupError> {
+    Err(A_LOOKUP)
+}
+
+/// The gid of the group `name` in the system's group database, or `None`
+/// where it holds no such group (getgrnam_r(3)).
+#[cfg(unix)]
+pub fn gid_of_group(name: &str) -> Result<Option<u32>, LookupError> {
+    Group::from_name(name).map(|group| group.map(|group| group.gid.as_raw()))
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub fn gid_of_group(_name: &str) -> Result<Option<u32>, LookupError> {
+    Err(A_LOOKUP)
+}
+
+/// What a build for Windows refuses a process's uid with: a process there
+/// has none.
+#[cfg(windows)]
+const A_UID: NoWindowsCase = NoWindowsCase {
+    piece: "the uid a process runs as",
+};
+
+/// The real uid of this process (getuid(2)).
+#[cfg(unix)]
+pub fn real_uid() -> Result<u32, NoWindowsCase> {
+    Ok(nix::unistd::getuid().as_raw())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub fn real_uid() -> Result<u32, NoWindowsCase> {
+    Err(A_UID)
+}
+
+/// The effective uid of this process (geteuid(2)): 0 is root.
+#[cfg(unix)]
+pub fn effective_uid() -> Result<u32, NoWindowsCase> {
+    Ok(nix::unistd::geteuid().as_raw())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub fn effective_uid() -> Result<u32, NoWindowsCase> {
+    Err(A_UID)
 }
 
 /// Give the file at `path` what of `owner` this process may give it: the
@@ -537,9 +705,12 @@ fn gid_of(group: &str) -> Option<u32> {
 /// error says so here: a write that is given an owner is followed by the
 /// atoms of its file's `user` and `group`, which fail where the owner
 /// cannot be given and say why. So the write fails no sooner than they.
+#[cfg(unix)]
 async fn give_what_may_be_given(path: &Path, owner: Owner<'_>) -> Result<(), FsError> {
-    let uid = owner.user.and_then(uid_of);
-    let gid = owner.group.and_then(gid_of);
+    let uid = owner.user.and_then(|user| uid_of_user(user).ok().flatten());
+    let gid = owner
+        .group
+        .and_then(|group| gid_of_group(group).ok().flatten());
     if uid.is_none() && gid.is_none() {
         return Ok(());
     }
@@ -561,6 +732,7 @@ async fn give_what_may_be_given(path: &Path, owner: Owner<'_>) -> Result<(), FsE
     if refused(&given) { Ok(()) } else { given }
 }
 
+#[cfg(unix)]
 pub async fn get_owner_user<P: AsRef<Path>>(path: P) -> Result<Option<User>, FsError> {
     let p = path.as_ref();
     let metadata = fs::metadata(p).await.map_err(|source| FsError::Metadata {
@@ -571,6 +743,7 @@ pub async fn get_owner_user<P: AsRef<Path>>(path: P) -> Result<Option<User>, FsE
     User::from_uid(uid.into()).map_err(|source| FsError::UserFromUid { uid, source })
 }
 
+#[cfg(unix)]
 pub async fn get_owner_group<P: AsRef<Path>>(path: P) -> Result<Option<Group>, FsError> {
     let p = path.as_ref();
     let metadata = fs::metadata(p).await.map_err(|source| FsError::Metadata {
@@ -654,6 +827,7 @@ pub async fn write_file_atomic<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(
 ///
 /// The file is then given what of `owner` this process may give it, over
 /// the owner of a file that was at `path`, before it is renamed.
+#[cfg(unix)]
 pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     path: P,
     data: &[u8],
@@ -693,8 +867,20 @@ pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     Ok(())
 }
 
+/// Windows's case: refused, by name, before anything is written.
+#[cfg(windows)]
+pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
+    _path: P,
+    _data: &[u8],
+    _initial_mode: Option<u32>,
+    _owner: Owner<'_>,
+) -> Result<(), FsError> {
+    Err(A_WRITE_INTO_PLACE.into())
+}
+
 /// The mode a file that is to end at a given mode is made with: its owner
 /// alone reads and writes it while its bytes go in.
+#[cfg(unix)]
 const WHILE_WRITTEN: u32 = 0o600;
 
 /// Atomically write `data` to `path`, which is then at `mode` exactly,
@@ -707,6 +893,7 @@ const WHILE_WRITTEN: u32 = 0o600;
 /// give it away, and the bytes are never readable by more than `mode`
 /// lets read them. The owner goes first: a change of owner may clear the
 /// set-ID bits of a mode.
+#[cfg(unix)]
 pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
     path: P,
     data: &[u8],
@@ -734,6 +921,17 @@ pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
     rename_file(&temp_path, dest_path).await
 }
 
+/// Windows's case: refused, by name, before anything is written.
+#[cfg(windows)]
+pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
+    _path: P,
+    _data: &[u8],
+    _mode: u32,
+    _owner: Owner<'_>,
+) -> Result<(), FsError> {
+    Err(A_WRITE_INTO_PLACE.into())
+}
+
 /// Write `data` to `path` so that the name is on the disk only with all of
 /// its bytes: a sibling temp file is written and synced, renamed to `path`,
 /// and the directory synced. Once this returns, a machine that goes down
@@ -747,6 +945,7 @@ pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
 /// [`write_file_atomic`] syncs nothing, so it promises this of a process
 /// that is cut and not of a machine that goes down. This costs two waits
 /// on the disk, and keeps none of the metadata of a file it replaces.
+#[cfg(unix)]
 pub async fn write_file_durable<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<(), FsError> {
     let dest_path = path.as_ref();
     let temp_path = temporary_path_for(dest_path);
@@ -782,8 +981,15 @@ pub async fn write_file_durable<P: AsRef<Path>>(path: P, data: &[u8]) -> Result<
     sync_path(parent).await
 }
 
+/// Windows's case: refused, by name, before anything is written.
+#[cfg(windows)]
+pub async fn write_file_durable<P: AsRef<Path>>(_path: P, _data: &[u8]) -> Result<(), FsError> {
+    Err(A_DIRECTORY_S_SYNC.into())
+}
+
 /// Sync a file or a directory to the disk: a file's bytes and metadata, or
 /// the names a directory holds. Returns once the disk says it has them.
+#[cfg(unix)]
 pub async fn sync_path<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
     let file = open_file(p).await?;
@@ -801,6 +1007,7 @@ pub async fn sync_path<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
 /// A symlink is not followed, and it and anything else that is neither a
 /// file nor a directory is left: the directory's sync holds its name, and
 /// it has no bytes of its own to hold.
+#[cfg(unix)]
 pub async fn sync_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), FsError> {
     let mut dirs = vec![dir.as_ref().to_path_buf()];
     while let Some(dir) = dirs.pop() {
@@ -823,9 +1030,22 @@ pub async fn sync_dir_all<P: AsRef<Path>>(dir: P) -> Result<(), FsError> {
     Ok(())
 }
 
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn sync_path<P: AsRef<Path>>(_path: P) -> Result<(), FsError> {
+    Err(A_DIRECTORY_S_SYNC.into())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn sync_dir_all<P: AsRef<Path>>(_dir: P) -> Result<(), FsError> {
+    Err(A_DIRECTORY_S_SYNC.into())
+}
+
 /// Like [`create_file`] but optionally pins the mode at create time
 /// (via `OpenOptions::mode`). When `mode` is `None`, identical to
 /// [`create_file`].
+#[cfg(unix)]
 async fn create_file_with_mode<P: AsRef<Path>>(
     path: P,
     mode: Option<u32>,
@@ -834,8 +1054,6 @@ async fn create_file_with_mode<P: AsRef<Path>>(
     let mut opts = fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     if let Some(m) = mode {
-        // Unix-only. The full lusid project assumes Unix targets;
-        // `lusid_system::Os` enumerates Linux variants only today.
         opts.mode(m);
     }
     opts.open(p).await.map_err(|source| FsError::CreateFile {
@@ -844,6 +1062,16 @@ async fn create_file_with_mode<P: AsRef<Path>>(
     })
 }
 
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn copy_metadata<Src: AsRef<Path>, Dest: AsRef<Path>>(
+    _src: Src,
+    _dest: Dest,
+) -> Result<(), FsError> {
+    Err(AN_OWNER.into())
+}
+
+#[cfg(unix)]
 pub async fn copy_metadata<Src: AsRef<Path>, Dest: AsRef<Path>>(
     src: Src,
     dest: Dest,
@@ -873,6 +1101,7 @@ pub async fn copy_metadata<Src: AsRef<Path>, Dest: AsRef<Path>>(
 }
 
 /// Give `dest` the access and the modification time `src_metadata` holds.
+#[cfg(unix)]
 fn copy_times(src_metadata: &std::fs::Metadata, dest: &Path) -> Result<(), FsError> {
     let atime = FileTime::from_last_access_time(src_metadata);
     let mtime = FileTime::from_last_modification_time(src_metadata);
@@ -886,11 +1115,13 @@ fn copy_times(src_metadata: &std::fs::Metadata, dest: &Path) -> Result<(), FsErr
 
 /// The bits of a mode that say who may read, write and run a file: what a
 /// copy takes of its source's mode.
+#[cfg(unix)]
 const PERMISSION_BITS: u32 = 0o777;
 
 /// Give `dest` the permission bits and the times `src_metadata` holds, and
 /// nothing else of it: the owner and the group stay those `dest` was made
 /// with.
+#[cfg(unix)]
 async fn copy_permissions_and_times(
     src_metadata: &std::fs::Metadata,
     dest: &Path,
@@ -968,6 +1199,7 @@ pub async fn copy_file_atomic<F: AsRef<Path>, T: AsRef<Path>>(
 /// then renamed. So `to` never names a file at another mode than `mode`, or
 /// the writer's where it may give it away. The owner goes first: a change
 /// of owner may clear the set-ID bits of a mode.
+#[cfg(unix)]
 pub async fn copy_file_atomic_as<F: AsRef<Path>, T: AsRef<Path>>(
     from: F,
     to: T,
@@ -1042,6 +1274,17 @@ pub async fn copy_file_atomic_as<F: AsRef<Path>, T: AsRef<Path>>(
     Ok(())
 }
 
+/// Windows's case: refused, by name, before anything is written.
+#[cfg(windows)]
+pub async fn copy_file_atomic_as<F: AsRef<Path>, T: AsRef<Path>>(
+    _from: F,
+    _to: T,
+    _mode: Option<u32>,
+    _owner: Owner<'_>,
+) -> Result<(), FsError> {
+    Err(A_WRITE_INTO_PLACE.into())
+}
+
 pub async fn rename_file<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<(), FsError> {
     let from_p = from.as_ref();
     let to_p = to.as_ref();
@@ -1081,6 +1324,7 @@ pub async fn remove_file<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
 /// silently produces a dangling symlink. If dangling-link confusion ever
 /// surfaces in practice, add an `lstat(from)` here and surface a dedicated
 /// `FsError::SymlinkSourceMissing`.
+#[cfg(unix)]
 pub async fn create_symlink_atomic<F: AsRef<Path>, T: AsRef<Path>>(
     from: F,
     to: T,
@@ -1114,6 +1358,7 @@ pub async fn create_symlink_atomic<F: AsRef<Path>, T: AsRef<Path>>(
 /// then got replaced before the readlink. We translate `EINVAL` from
 /// `readlink` (path is no longer a symlink) into `NotASymlink` for that
 /// reason.
+#[cfg(unix)]
 pub async fn probe_symlink<P: AsRef<Path>>(path: P) -> Result<SymlinkTarget, FsError> {
     let p = path.as_ref();
     let metadata = match fs::symlink_metadata(p).await {
@@ -1142,6 +1387,21 @@ pub async fn probe_symlink<P: AsRef<Path>>(path: P) -> Result<SymlinkTarget, FsE
     }
 }
 
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn create_symlink_atomic<F: AsRef<Path>, T: AsRef<Path>>(
+    _from: F,
+    _to: T,
+) -> Result<(), FsError> {
+    Err(A_LINK.into())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn probe_symlink<P: AsRef<Path>>(_path: P) -> Result<SymlinkTarget, FsError> {
+    Err(A_LINK.into())
+}
+
 /// Outcome of [`probe_symlink`]. Lexical - `Symlink(target)` is whatever
 /// `readlink(2)` returned, not a canonicalised path.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1154,6 +1414,7 @@ pub enum SymlinkTarget {
 // Sibling temp path: `<path>.<nanos>.tmp`. Nanosecond resolution is effectively
 // collision-free for sequential writes to the same target; parallel writers to the
 // same target would be racing anyway and the final `rename` is atomic.
+#[cfg(unix)]
 fn temporary_path_for(path: &Path) -> PathBuf {
     let time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1203,6 +1464,33 @@ mod tests {
         assert!(matches!(missing, Err(FsError::ReadFile { .. })));
     }
 
+    #[tokio::test]
+    async fn remove_path_accepts_a_missing_path() {
+        let dir = tempdir().unwrap();
+        remove_path(dir.path().join("missing")).await.unwrap();
+    }
+}
+
+// Rests on a link, a mode, an owner or a directory's sync, each test here,
+// which Unix alone has. A test that needs none of the four goes in
+// `tests`, which every system builds.
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn write_file_durable_writes_the_bytes_over_what_was_there_and_leaves_no_other_file() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("state.json");
+        write_file(&dest, b"old").await.unwrap();
+
+        write_file_durable(&dest, b"new").await.unwrap();
+
+        assert_eq!(read_file_to_string(&dest).await.unwrap(), "new");
+        assert_eq!(read_dir(dir.path()).await.unwrap(), vec![dest]);
+    }
+
     /// A symlink to a directory is unlinked, and the directory it points at
     /// keeps its contents.
     #[tokio::test]
@@ -1239,12 +1527,6 @@ mod tests {
             probe_symlink(&link).await.unwrap(),
             SymlinkTarget::Missing
         ));
-    }
-
-    #[tokio::test]
-    async fn remove_path_accepts_a_missing_path() {
-        let dir = tempdir().unwrap();
-        remove_path(dir.path().join("missing")).await.unwrap();
     }
 
     #[tokio::test]
@@ -1370,18 +1652,6 @@ mod tests {
             probe_symlink(&link).await.unwrap(),
             SymlinkTarget::Symlink(target)
         );
-    }
-
-    #[tokio::test]
-    async fn write_file_durable_writes_the_bytes_over_what_was_there_and_leaves_no_other_file() {
-        let dir = tempdir().unwrap();
-        let dest = dir.path().join("state.json");
-        write_file(&dest, b"old").await.unwrap();
-
-        write_file_durable(&dest, b"new").await.unwrap();
-
-        assert_eq!(read_file_to_string(&dest).await.unwrap(), "new");
-        assert_eq!(read_dir(dir.path()).await.unwrap(), vec![dest]);
     }
 
     /// No test takes a machine down, so what the syncs buy is not held
@@ -1667,7 +1937,7 @@ mod tests {
                 assert_eq!(read_file_to_string(&path).await.unwrap(), "x");
             }
         }
-        assert_eq!(nobody.known(), Owner::default());
-        assert_eq!(not_to_give.known(), not_to_give);
+        assert_eq!(nobody.known(), Ok(Owner::default()));
+        assert_eq!(not_to_give.known(), Ok(not_to_give));
     }
 }

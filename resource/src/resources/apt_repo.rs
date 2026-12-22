@@ -1247,6 +1247,8 @@ Enabled: no
 
     // The first of the two keys `lusid_operation::openpgp`'s tests read,
     // with its fingerprint and the second key's.
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     const KEY_ONE: &str = "\
 -----BEGIN PGP PUBLIC KEY BLOCK-----
 
@@ -1259,6 +1261,8 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
 -----END PGP PUBLIC KEY BLOCK-----
 ";
     const ONE: &str = "9B272A17FBAB8C336DF4192D801B456BC22609EA";
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     const TWO: &str = "E39D74E82B424B81E879A6F03BE97156206FA8E8";
 
     fn held(fingerprint: &str) -> Option<Vec<Fingerprint>> {
@@ -1267,6 +1271,8 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
 
     /// A resource whose two files are under `dir`, its sources file
     /// already as the resource wants it.
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     async fn resource_in(
         dir: &std::path::Path,
         key_fingerprints: Option<Vec<Fingerprint>>,
@@ -1283,6 +1289,8 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
         }
     }
 
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     async fn probed_key_matches(resource: &AptRepoResource) -> bool {
         let mut ctx = lusid_ctx::Context::create(std::path::Path::new("/")).unwrap();
         match AptRepo::state(&mut ctx, resource).await.unwrap() {
@@ -1291,6 +1299,8 @@ a8ImCepfoAD/YpL9JVMeVbj4T8n76g6+dbZjVuHmPx3Mj8wU41AW2oIBAL6F3mRh
         }
     }
 
+    // Rests on a link's probe, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_key_on_the_target_matches_only_where_it_is_the_key_held() {
         let dir = tempfile::tempdir().unwrap();
@@ -1702,11 +1712,19 @@ mod first_tests {
 
 #[cfg(test)]
 mod undo_tests {
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     use std::path::Path;
 
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     use indexmap::IndexMap;
+    // Rests on a link, as the tests that use these do.
+    #[cfg(unix)]
     use rimu::{SourceId, Span};
 
+    // Rests on a link, as the tests that use these do.
+    #[cfg(unix)]
     use lusid_params::{ParamsContext, ParseParams};
 
     use super::*;
@@ -1715,6 +1733,8 @@ mod undo_tests {
     const SOURCES: &str = "Types: deb\nURIs: https://example.com/debian\n";
     const KEY: &str = "a key\n";
 
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     fn at(dir: &Path, name: &str) -> FilePath {
         FilePath::new(dir.join(name).to_string_lossy().into_owned())
     }
@@ -1722,11 +1742,15 @@ mod undo_tests {
     /// The undo of the repository `repo`, whose two files are in `dir`,
     /// its sources file held against `wrote` and its key file against
     /// [`KEY`].
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     fn unmade(dir: &Path, wrote: Option<Wrote>) -> AptRepoResource {
         unmade_holding(dir, wrote, Some(Wrote::bytes(KEY.as_bytes())))
     }
 
     /// The same undo, its key file held against `key_wrote`.
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     fn unmade_holding(
         dir: &Path,
         wrote: Option<Wrote>,
@@ -1741,6 +1765,8 @@ mod undo_tests {
         }
     }
 
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     async fn probed(resource: &AptRepoResource) -> AptRepoState {
         let mut ctx = lusid_ctx::Context::create(Path::new("/")).unwrap();
         AptRepo::state(&mut ctx, resource).await.unwrap()
@@ -1748,6 +1774,8 @@ mod undo_tests {
 
     /// What the probe of `resource` leads to: the operations of its
     /// change, each as it is shown.
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     async fn undone(resource: &AptRepoResource) -> Vec<String> {
         let state = probed(resource).await;
         let Some(change) = AptRepo::change(resource, &state) else {
@@ -1824,6 +1852,8 @@ mod undo_tests {
 
     /// Both files as lusid wrote them are both deleted. A file that is
     /// gone already is no difference: the other is deleted alone.
+    // Rests on a link's probe, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dropped_apt_repo_whose_two_files_are_as_lusid_wrote_them_has_both_deleted() {
         let dir = tempfile::tempdir().unwrap();
@@ -1869,6 +1899,8 @@ mod undo_tests {
     /// grown since, a link at its path, and one beside a sources file
     /// that is gone. A key file the entry holds nothing of is left as
     /// one with nothing recorded.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dropped_apt_repo_whose_key_file_was_replaced_since_leaves_both_files_and_names_the_key_file()
      {
@@ -1924,6 +1956,8 @@ mod undo_tests {
     /// A sources file that is not as lusid wrote it leaves both files: one
     /// a person edited, one that has grown since, a link at its path,
     /// to anywhere or to nowhere, and one the entry holds nothing of.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_dropped_apt_repo_whose_sources_file_is_not_as_lusid_wrote_it_is_left() {
         let dir = tempfile::tempdir().unwrap();
@@ -1971,6 +2005,8 @@ mod undo_tests {
     /// atom that wants the repository there reads a repository whose
     /// sources file is a link to nowhere, or whose key file alone is
     /// there, as changed and never as made, so no undo deletes either.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_apt_repo_reads_as_made_only_where_nothing_is_at_either_path() {
         let dir = tempfile::tempdir().unwrap();
@@ -2009,12 +2045,16 @@ mod undo_tests {
         );
     }
 
+    // Rests on a symlink, as the one test that uses it does.
+    #[cfg(unix)]
     fn spanned(value: Value) -> Spanned<Value> {
         Spanned::new(value, Span::new(SourceId::empty(), 0, 0))
     }
 
     /// An item with `state: "absent"` names its repository alone, and
     /// wants whatever is at either path gone: its change is a removal.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn an_apt_repo_item_with_the_word_absent_gives_a_removed_change() {
         let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();

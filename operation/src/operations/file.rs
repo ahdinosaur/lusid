@@ -591,7 +591,7 @@ async fn apply_write_sudo(
     let mut cmd = Command::new("install");
     cmd.arg("-m")
         .arg(format!("{:o}", mode.unwrap_or(default_mode)));
-    let owner = owner.as_names().known();
+    let owner = owner.as_names().known().map_err(FsError::from)?;
     if let Some(user) = owner.user {
         cmd.arg("-o").arg(user);
     }
@@ -625,7 +625,7 @@ async fn apply_create_symlink_sudo(
     let stage = format!("{}.{}.tmp", path.as_path().display(), nanos);
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(fs::tools::link_over_script())
+        .arg(fs::tools::link_over_script().map_err(FsError::from)?)
         .arg(&source)
         .arg(&stage)
         .arg(path.as_path());

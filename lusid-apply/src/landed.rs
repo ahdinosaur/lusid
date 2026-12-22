@@ -15,13 +15,16 @@
 //! and one nobody holds is a killed worker's, which the next session's
 //! worker removes.
 
+#[cfg(unix)]
+use std::fs::{self, DirBuilder};
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::{
-    fs::{self, DirBuilder},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
 use nix::unistd::geteuid;
 use thiserror::Error;
 
@@ -42,6 +45,7 @@ pub const SESSIONS_VARIABLE: &str = "LUSID_SESSIONS_DIR";
 /// The directory under the sessions' that holds one directory for each
 /// session, so that nothing else kept under [`SESSIONS_DIR`] is taken for
 /// a session nobody holds.
+#[cfg(unix)]
 const SESSIONS: &str = "sessions";
 
 /// Why a session has no directory for its files. Nothing was read after
@@ -77,6 +81,9 @@ pub enum LandedError {
         #[source]
         source: io::Error,
     },
+
+    #[error(transparent)]
+    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
 }
 
 /// The directory of one session, held by its worker until it is given
@@ -88,6 +95,7 @@ impl Landed {
     /// Make a directory for this session under `base`, the sessions'
     /// directory, and hold it. `base` is held to being this worker's
     /// user's alone first, and root makes it where it is missing.
+    #[cfg(unix)]
     pub fn make(base: &Path) -> Result<Self, LandedError> {
         let sessions = base.join(SESSIONS);
         for (dir, made_by_root_alone) in [(base, true), (&sessions, false)] {
@@ -123,6 +131,16 @@ impl Landed {
         })
     }
 
+    /// Windows's case: refused, by name. No mode and no owner hold a
+    /// directory to one user there.
+    #[cfg(windows)]
+    pub fn make(_base: &Path) -> Result<Self, LandedError> {
+        Err(lusid_system::NoWindowsCase {
+            piece: "a session's own directory",
+        }
+        .into())
+    }
+
     /// The session's directory.
     pub fn dir(&self) -> &Path {
         self.0.dir()
@@ -145,6 +163,7 @@ impl Landed {
 
 /// Hold `dir` to being a directory of the user `uid` alone, and no link:
 /// why it is not, in words.
+#[cfg(unix)]
 fn own_alone(dir: &Path, uid: u32) -> Result<(), String> {
     let found = match fs::symlink_metadata(dir) {
         Ok(found) => found,
@@ -171,7 +190,8 @@ fn own_alone(dir: &Path, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
+// Rests on a mode and an owner, each test here, which Unix alone has.
+#[cfg(all(test, unix))]
 mod tests {
     use std::{fs::Permissions, os::unix::fs::PermissionsExt};
 

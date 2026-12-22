@@ -1177,6 +1177,8 @@ mod shipped_tests {
     /// either directory's `remotes.d` is named for it, as flatpak reads
     /// them. A directory of the name, a link that leads nowhere, a file
     /// of another name and a name with a `/` are none.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_remote_is_shipped_where_a_file_of_a_remotes_d_names_it() {
         let root = tempfile::tempdir().unwrap();

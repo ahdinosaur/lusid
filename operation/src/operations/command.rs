@@ -149,8 +149,12 @@ impl OperationType for Command {
 
 #[cfg(test)]
 mod tests {
+    // Rests on `sh`, as the tests that use it do.
+    #[cfg(unix)]
     use tempfile::tempdir;
 
+    // Rests on `sh`, as the tests that use it do.
+    #[cfg(unix)]
     use lusid_ctx::Paths;
 
     use super::*;
@@ -169,6 +173,8 @@ mod tests {
 
     /// Apply a command operation run as the test's own user, and await its
     /// future to the end.
+    // Rests on `sh`, as the tests that use it do.
+    #[cfg(unix)]
     async fn apply_to_end(
         command: &str,
         executor: CommandExecutor,
@@ -192,6 +198,8 @@ mod tests {
             .expect("the command must exit")
     }
 
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_that_exits_one_fails_naming_the_command_and_status() {
         let cases = [
@@ -222,6 +230,8 @@ mod tests {
         }
     }
 
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_command_that_exits_zero_succeeds() {
         apply_to_end("exit 0", CommandExecutor::Shell)

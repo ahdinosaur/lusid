@@ -1064,6 +1064,9 @@ mod tests {
         }
     }
 
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn rejects_absolute_string_for_host_path() {
         // Forwarded host paths arrive typed as `Value::HostPath` - an
@@ -1098,6 +1101,9 @@ mod tests {
     /// A value the type refuses is said as a resource's parse error says it:
     /// one of the wrong type by the type it wants and the value it got, as a
     /// plan writes it.
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_value_the_type_refuses_says_why_as_a_resource_s_parse_error_does() {
         for (typ, value, says) in [

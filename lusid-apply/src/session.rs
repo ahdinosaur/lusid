@@ -9,8 +9,10 @@
 //! stdout or to its log waits where that is a pipe or a socket
 //! ([`never_wait_on`]).
 
+#[cfg(unix)]
 use std::{fs::OpenOptions, os::fd::AsFd};
 
+#[cfg(unix)]
 use nix::{
     errno::Errno,
     fcntl::{FcntlArg, OFlag, fcntl},
@@ -18,7 +20,11 @@ use nix::{
     unistd::setsid,
 };
 
+#[cfg(windows)]
+use lusid_system::NoWindowsCase;
+
 /// Why a worker told to carry on does not begin.
+#[cfg(unix)]
 #[derive(Debug, thiserror::Error)]
 #[error(
     "--carry-on is given to a worker that leads a process group and has a terminal, so it cannot leave the terminal for a session of its own, and no run begins: start it through `lusid`, or under the program `setsid` ({errno})"
@@ -37,6 +43,7 @@ pub struct OwnSessionError {
 /// a process with a terminal is refused. One with none goes on: it has no
 /// terminal to leave, as a worker an SSH session starts may lead a session
 /// with none already.
+#[cfg(unix)]
 pub fn own_session() -> Result<(), OwnSessionError> {
     match setsid() {
         Ok(_) => Ok(()),
@@ -51,6 +58,7 @@ pub fn own_session() -> Result<(), OwnSessionError> {
 /// as `setsid -w cat /dev/tty` shows. Any other answer is taken for a
 /// terminal, so that a worker that cannot tell is refused, and never left
 /// on a terminal.
+#[cfg(unix)]
 fn has_a_terminal() -> bool {
     match OpenOptions::new().read(true).open("/dev/tty") {
         Ok(_) => true,
@@ -82,6 +90,7 @@ fn has_a_terminal() -> bool {
 // terminal waits there. The flag on a terminal would change it for the
 // shell that shares it. Trigger: a run that is started so by more than a
 // person's hand.
+#[cfg(unix)]
 pub fn never_wait_on(stream: impl AsFd) -> nix::Result<()> {
     let kind = SFlag::from_bits_truncate(fstat(&stream)?.st_mode) & SFlag::S_IFMT;
     if kind != SFlag::S_IFIFO && kind != SFlag::S_IFSOCK {
@@ -92,7 +101,33 @@ pub fn never_wait_on(stream: impl AsFd) -> nix::Result<()> {
     Ok(())
 }
 
-#[cfg(test)]
+/// Windows's case of why a worker told to carry on does not begin: the
+/// refusal, by name.
+#[cfg(windows)]
+#[derive(Debug, thiserror::Error)]
+#[error(transparent)]
+pub struct OwnSessionError(#[from] NoWindowsCase);
+
+/// Windows's case: refused, by name. A run there has no session of its
+/// own to make yet.
+#[cfg(windows)]
+pub fn own_session() -> Result<(), OwnSessionError> {
+    Err(NoWindowsCase {
+        piece: "a run that carries on in a session of its own",
+    }
+    .into())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub fn never_wait_on<Stream>(_stream: Stream) -> Result<(), NoWindowsCase> {
+    Err(NoWindowsCase {
+        piece: "a write that never waits on its reader",
+    })
+}
+
+// Rests on a pipe's `O_NONBLOCK`, which Unix alone has.
+#[cfg(all(test, unix))]
 mod tests {
     use std::io::{ErrorKind, Write};
 

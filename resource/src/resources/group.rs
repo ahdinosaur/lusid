@@ -5,7 +5,7 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_ctx::Context;
 use lusid_operation::{Operation, operations::group::GroupOperation};
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
-use lusid_system::OsKind;
+use lusid_system::{NoWindowsCase, OsKind};
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -147,8 +147,11 @@ pub enum GroupStateError {
     Lookup {
         name: String,
         #[source]
-        source: nix::Error,
+        source: lusid_fs::LookupError,
     },
+
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -264,6 +267,7 @@ impl ResourceType for Group {
         false
     }
 
+    #[cfg(unix)]
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -272,6 +276,19 @@ impl ResourceType for Group {
             GroupResource::Present { name, .. } | GroupResource::Absent { name } => name,
         };
         read_group(name, nix::unistd::Group::from_name(name))
+    }
+
+    /// Windows's case: refused, by name. The type is not for Windows, so
+    /// no plan reaches it.
+    #[cfg(windows)]
+    async fn state(
+        _ctx: &mut Context,
+        _resource: &Self::Resource,
+    ) -> Result<Self::State, Self::StateError> {
+        Err(NoWindowsCase {
+            piece: "a `group` item's probe",
+        }
+        .into())
     }
 
     type Change = GroupChange;
@@ -442,6 +459,7 @@ impl ResourceType for Group {
 ///
 /// `getent group` cannot stand in for this: it exits 2 for a lookup that
 /// failed as it does for a group that is not there.
+#[cfg(unix)]
 fn read_group(
     name: &str,
     lookup: nix::Result<Option<nix::unistd::Group>>,
@@ -459,7 +477,9 @@ fn read_group(
     }
 }
 
-#[cfg(test)]
+// Rests on the group database's own entry and error, `nix`'s, each test
+// here, which Unix alone has.
+#[cfg(all(test, unix))]
 mod probe_tests {
     use nix::errno::Errno;
 
@@ -566,6 +586,8 @@ mod key_tests {
 mod unknown_tests {
     use super::*;
 
+    // Rests on a lookup's own error, `nix`'s errno, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_group_atom_whose_probe_failed_can_never_be_probed_later() {
         let error = GroupStateError::Lookup {

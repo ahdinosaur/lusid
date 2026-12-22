@@ -8,6 +8,7 @@ use tracing::info;
 
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
+use lusid_system::NoWindowsCase;
 
 use crate::spawn::spawn_checked;
 use crate::{Offline, OperationType};
@@ -84,9 +85,10 @@ impl Display for Domain {
 }
 
 /// The uid of the user the worker runs as, whose login domain a user's
-/// job is loaded into.
-pub fn worker_uid() -> u32 {
-    nix::unistd::getuid().as_raw()
+/// job is loaded into. A worker built for Windows has none, and is
+/// refused by name.
+pub fn worker_uid() -> Result<u32, NoWindowsCase> {
+    lusid_fs::real_uid()
 }
 
 /// A `launchctl` with `verb` over `words`, as the probe and each
@@ -159,6 +161,9 @@ impl Display for LaunchdOperation {
 pub enum LaunchdApplyError {
     #[error(transparent)]
     Command(#[from] CommandError),
+
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 }
 
 /// The operations of the `launchd` resource type.
@@ -189,7 +194,7 @@ impl OperationType for Launchd {
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         info!("[launchd] {operation}");
-        spawn_checked(operation.command(worker_uid())).await
+        spawn_checked(operation.command(worker_uid()?)).await
     }
 }
 

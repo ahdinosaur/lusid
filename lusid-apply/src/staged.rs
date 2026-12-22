@@ -28,11 +28,14 @@
 //! instant before its start holds it, and no worker takes one that is being
 //! removed.
 
+#[cfg(unix)]
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::{
     ffi::OsStr,
-    fs::{self, DirBuilder, File, TryLockError},
+    fs::{self, File, TryLockError},
     io,
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
     path::{Component, Path, PathBuf},
 };
 
@@ -103,6 +106,9 @@ pub enum Project {
 /// Why a run's directory is not made, or not taken. Nothing was removed.
 #[derive(Error, Debug)]
 pub enum StagedError {
+    #[error(transparent)]
+    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
+
     /// The worker cannot say where its own file is, so it knows no stage.
     /// A fault of the machine: the message holds the system's own words.
     #[error("where this worker's own file is cannot be read, so it knows no stage: {0}")]
@@ -173,6 +179,7 @@ pub enum StagedError {
 /// each of the three that is missing is made first, the user's own for
 /// that user alone. Over SSH the first two are there: only root makes
 /// them, as the start begins.
+#[cfg(unix)]
 fn runs_on_disk(worker: &Path, user: &str, make: bool) -> Result<PathBuf, StagedError> {
     let found = || -> io::Result<PathBuf> {
         let beside = worker.parent().ok_or_else(|| {
@@ -262,6 +269,7 @@ fn hold(dir: &Path, opened: File, _stage: &StageLock) -> io::Result<File> {
 
 /// Whether the name `dir` leads to the directory `held` is: one thing on
 /// the disk, and no link.
+#[cfg(unix)]
 fn leads_to(dir: &Path, held: &File) -> io::Result<bool> {
     let held = held.metadata()?;
     match fs::symlink_metadata(dir) {
@@ -282,6 +290,39 @@ fn runs_of(user: &str, name: &str, worker: &Path, make: bool) -> Result<PathBuf,
         }
     }
     runs_on_disk(worker, user, make)
+}
+
+/// What a build for Windows refuses a staged directory with: each is
+/// made at a mode, and held to the device and the inode of what was made.
+#[cfg(windows)]
+const A_STAGED_DIRECTORY: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
+    piece: "a run's staged directory",
+};
+
+/// Windows's case: refused, by name, before anything is made.
+#[cfg(windows)]
+fn runs_on_disk(_worker: &Path, _user: &str, _make: bool) -> Result<PathBuf, StagedError> {
+    Err(A_STAGED_DIRECTORY.into())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+fn leads_to(_dir: &Path, _held: &File) -> io::Result<bool> {
+    Err(io::Error::from(A_STAGED_DIRECTORY))
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+fn open_to_owner(_dir: &Path) -> io::Result<()> {
+    Err(io::Error::from(A_STAGED_DIRECTORY))
+}
+
+#[cfg(windows)]
+impl Holder {
+    /// Windows's case: refused, by name, before anything is made.
+    fn make_beside(_user: &str, _name: &str, _worker: &Path) -> Result<Self, StagedError> {
+        Err(A_STAGED_DIRECTORY.into())
+    }
 }
 
 /// The line what holds the directory `name` for a start writes on its
@@ -314,6 +355,7 @@ impl Holder {
     }
 
     /// [`make`](Self::make), for a worker whose own file is `worker`.
+    #[cfg(unix)]
     fn make_beside(user: &str, name: &str, worker: &Path) -> Result<Self, StagedError> {
         let runs = runs_of(user, name, worker, true)?;
         let dir = runs.join(name);
@@ -453,6 +495,7 @@ impl Staged {
     /// start staged, as the one a session's files land in. Made and held
     /// under the lock of `runs`, as a start's is ([`Holder::make`]), so
     /// no worker that begins finds it made and not yet held.
+    #[cfg(unix)]
     pub(crate) fn make_in(runs: &Path, name: &str) -> io::Result<Self> {
         let stage = lock_stage(runs)?;
         let dir = runs.join(name);
@@ -594,6 +637,7 @@ fn remove_whole(dir: &Path) -> io::Result<()> {
 
 /// Give the owner of `dir`, and of each directory under it, every bit of
 /// its own. A link is not walked into, and a file is left as it is.
+#[cfg(unix)]
 fn open_to_owner(dir: &Path) -> io::Result<()> {
     let mode = fs::symlink_metadata(dir)?.mode() & 0o7777;
     if mode & 0o700 != 0o700 {
@@ -613,10 +657,14 @@ mod tests {
     use super::*;
 
     /// The user whose stage the tests of one user stage in.
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     const U: &str = "deploy";
 
     /// A scratch directory with a worker's file in it, and beside that the
     /// directory of runs in the stage of [`U`].
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     fn machine() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let dir = tempfile::TempDir::new().expect("create the temp dir");
         // The temp dir may itself be reached through a link.
@@ -629,6 +677,8 @@ mod tests {
     }
 
     /// Stage one file into the run's directory `dir`, which is there.
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     fn stage_into(dir: &Path) {
         fs::create_dir_all(dir.join("secrets")).expect("make the secrets' directory");
         fs::write(dir.join("secrets").join("api_token.age"), "sealed").expect("stage a file");
@@ -636,6 +686,8 @@ mod tests {
 
     /// A directory staged for the run `start`, which holds one file and
     /// which nobody holds.
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     fn staged(runs: &Path, start: &str) -> PathBuf {
         let dir = runs.join(start);
         stage_into(&dir);
@@ -643,6 +695,8 @@ mod tests {
     }
 
     /// The names of what stands in `dir`, in order.
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     fn holds(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .expect("read the directory")
@@ -664,6 +718,8 @@ mod tests {
     /// A way hands the worker its root as it built the path, which a link
     /// may lead through, and the run's directory is held as the disk has
     /// it: the two are compared as the disk has them.
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_s_project_is_a_staged_copy_exactly_where_its_root_lies_in_the_run_s_directory_through_a_link_too()
      {
@@ -684,6 +740,8 @@ mod tests {
         assert_eq!(taken.project_at(&runs.join("a/no-such")), Project::Stays);
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_takes_the_directory_staged_for_it_writes_nothing_into_it_and_removes_it_whole_as_it_gives_it_back()
      {
@@ -699,6 +757,8 @@ mod tests {
         assert!(runs.exists(), "the stage stays");
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_name_that_is_not_one_part_of_a_path_is_refused_and_so_is_one_no_directory_stands_under_and_nothing_is_removed()
      {
@@ -767,6 +827,8 @@ mod tests {
         assert_eq!(holds(&inside), ["secrets"]);
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_stage_that_is_a_link_or_whose_part_for_a_user_or_its_runs_is_one_is_no_stage_for_a_worker_or_for_what_holds_a_directory()
      {
@@ -808,6 +870,8 @@ mod tests {
         assert_eq!(holds(kept.parent().unwrap()), ["kept"]);
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn what_holds_a_directory_for_a_start_makes_it_for_its_user_alone_with_the_stage_where_that_is_missing_and_refuses_a_name_that_is_taken()
      {
@@ -835,6 +899,8 @@ mod tests {
         holder.let_go();
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_start_that_lets_go_before_any_worker_began_removes_its_directory_and_a_worker_started_on_it_after_is_refused()
      {
@@ -852,6 +918,8 @@ mod tests {
         );
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_start_that_lets_go_after_the_run_s_worker_took_the_directory_leaves_it_to_the_run() {
         let (_dir, worker, runs) = machine();
@@ -877,6 +945,8 @@ mod tests {
         assert_eq!(holds(&runs), Vec::<String>::new());
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_start_that_lets_go_once_its_run_has_ended_removes_nothing_that_stands_under_the_name_then()
     {
@@ -892,6 +962,8 @@ mod tests {
         assert_eq!(holds(&other), ["secrets"]);
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_that_begins_removes_each_directory_nobody_holds_and_nothing_of_a_start_that_is_still_staging_or_of_a_run_in_flight()
      {
@@ -935,6 +1007,8 @@ mod tests {
         assert_eq!(holds(&runs), ["a-file", "link"]);
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_directory_removed_after_a_worker_opened_it_and_before_that_worker_holds_its_lock_is_not_taken()
      {
@@ -959,6 +1033,8 @@ mod tests {
         assert_eq!(holds(&dir), ["secrets"], "and what stands there is left");
     }
 
+    // Rests on a staged directory made at a mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_that_begins_removes_what_nobody_holds_in_every_user_s_stage_and_nothing_a_start_of_another_user_holds_or_that_is_no_stage()
      {

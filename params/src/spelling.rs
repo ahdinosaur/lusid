@@ -98,12 +98,18 @@ mod tests {
         assert!(leaves("/project-b/motd"));
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // as the tests that use it do.
+    #[cfg(unix)]
     fn resolved(path: &str) -> std::ffi::OsString {
         resolve_by_text(Path::new(path))
             .expect("no part of the test's path is there, so none is a symlink")
             .into_os_string()
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_dot_is_dropped_and_a_dot_dot_takes_out_the_part_before_it() {
         assert_eq!(resolved("/project/./files/zshrc"), "/project/files/zshrc");
@@ -115,6 +121,9 @@ mod tests {
         assert_eq!(resolved("/project/plan.lusid"), "/project/plan.lusid");
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_dot_dot_with_no_part_before_it_stays_in_a_relative_path_alone() {
         assert_eq!(resolved("a/../../b"), "../b");
@@ -122,6 +131,8 @@ mod tests {
         assert_eq!(resolved("/../b"), "/b");
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_dot_dot_that_follows_a_symlink_is_refused_and_names_the_symlink() {
         let dir = tempfile::tempdir().expect("create the temp dir");

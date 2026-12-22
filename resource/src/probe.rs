@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 
 use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_fs::{self as fs, FsError, SymlinkTarget};
-use lusid_system::OsKind;
+use lusid_system::{NoWindowsCase, OsKind};
+#[cfg(unix)]
 use nix::unistd::{Group, User};
 use thiserror::Error;
 
@@ -76,7 +77,7 @@ pub enum ProbeError {
     ResolveUid {
         uid: u32,
         #[source]
-        source: nix::Error,
+        source: fs::LookupError,
     },
 
     /// Mirror of [`Self::ResolveUid`] for gid → `Group`.
@@ -84,7 +85,7 @@ pub enum ProbeError {
     ResolveGid {
         gid: u32,
         #[source]
-        source: nix::Error,
+        source: fs::LookupError,
     },
 
     /// A probe that follows links read a link whose target is not there.
@@ -103,6 +104,9 @@ pub enum ProbeError {
     /// no owner of a path yet.
     #[error("lusid has no Windows case of the mode and the owner of '{path}' yet")]
     NoStatOnWindows { path: PathBuf },
+
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 }
 
 impl ProbeError {
@@ -124,10 +128,15 @@ pub(crate) async fn cannot_probe_yet_without_its_program(says: impl Fn(CommandEr
         .await
         .expect_err("the program is on no machine");
     assert!(says(missing), "a program that is not there");
-    let failed = Command::new("false")
-        .run()
-        .await
-        .expect_err("`false` exits 1");
+    // A program every machine of this build's system holds, which exits 1.
+    let mut fails = if cfg!(windows) {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "exit 1"]);
+        cmd
+    } else {
+        Command::new("false")
+    };
+    let failed = fails.run().await.expect_err("the program exits 1");
     assert!(!says(failed), "a program that ran and failed");
 }
 
@@ -193,30 +202,57 @@ pub async fn get_mode(path: &Path, sudo: bool) -> Result<u32, ProbeError> {
     stat_under_sudo(StatField::Mode, path).await
 }
 
-/// Look up the owning user of `path`, following symlinks.
+/// Look up the name of the owning user of `path`, following symlinks.
 ///
 /// Sudo path reads the numeric uid from `stat`, then resolves it with
 /// [`User::from_uid`] - matching [`fs::get_owner_user`]'s shape. Returns
 /// `Ok(None)` when the uid has no matching entry in the passwd database
 /// (orphaned ownership).
-pub async fn get_owner_user(path: &Path, sudo: bool) -> Result<Option<User>, ProbeError> {
-    if !sudo {
-        return Ok(fs::get_owner_user(path).await?);
-    }
-    let uid = stat_under_sudo(StatField::Uid, path).await?;
-    User::from_uid(uid.into()).map_err(|source| ProbeError::ResolveUid { uid, source })
+#[cfg(unix)]
+pub async fn get_owner_user(path: &Path, sudo: bool) -> Result<Option<String>, ProbeError> {
+    let user = if sudo {
+        let uid = stat_under_sudo(StatField::Uid, path).await?;
+        User::from_uid(uid.into()).map_err(|source| ProbeError::ResolveUid { uid, source })?
+    } else {
+        fs::get_owner_user(path).await?
+    };
+    Ok(user.map(|user| user.name))
 }
 
 /// Mirror of [`get_owner_user`] for gid → `Group`.
-pub async fn get_owner_group(path: &Path, sudo: bool) -> Result<Option<Group>, ProbeError> {
-    if !sudo {
-        return Ok(fs::get_owner_group(path).await?);
-    }
-    let gid = stat_under_sudo(StatField::Gid, path).await?;
-    Group::from_gid(gid.into()).map_err(|source| ProbeError::ResolveGid { gid, source })
+#[cfg(unix)]
+pub async fn get_owner_group(path: &Path, sudo: bool) -> Result<Option<String>, ProbeError> {
+    let group = if sudo {
+        let gid = stat_under_sudo(StatField::Gid, path).await?;
+        Group::from_gid(gid.into()).map_err(|source| ProbeError::ResolveGid { gid, source })?
+    } else {
+        fs::get_owner_group(path).await?
+    };
+    Ok(group.map(|group| group.name))
+}
+
+/// What a build for Windows refuses the owner of a path with.
+#[cfg(windows)]
+const AN_OWNER: NoWindowsCase = NoWindowsCase {
+    piece: "the user and the group that own a path",
+};
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn get_owner_user(_path: &Path, _sudo: bool) -> Result<Option<String>, ProbeError> {
+    Err(AN_OWNER.into())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub async fn get_owner_group(_path: &Path, _sudo: bool) -> Result<Option<String>, ProbeError> {
+    Err(AN_OWNER.into())
 }
 
 /// One thing `stat` reads of a path.
+// A build for Windows reads no owner, so nothing there asks for a uid or
+// a gid.
+#[cfg_attr(windows, allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatField {
     /// The raw `st_mode`.
@@ -231,13 +267,7 @@ enum StatField {
 /// is for, with any link followed.
 async fn stat_under_sudo(field: StatField, path: &Path) -> Result<u32, ProbeError> {
     let os = OsKind::BUILT_FOR;
-    // Refused before the command is built, whose Windows case panics.
-    if os == OsKind::Windows {
-        return Err(ProbeError::NoStatOnWindows {
-            path: path.to_owned(),
-        });
-    }
-    let out = stat_command(os, field, path).sudo().run().await?;
+    let out = stat_command(os, field, path)?.sudo().run().await?;
     parse_stat(os, field, path, &out)
 }
 
@@ -255,7 +285,10 @@ const MACOS_STAT_FORMAT: &str = "%Xp %u %g";
 /// nowhere as the link itself, where GNU's fails, so every reading
 /// there carries the mode, by which [`parse_macos_stat`] refuses such a
 /// link.
-fn stat_command(os: OsKind, field: StatField, path: &Path) -> Command {
+///
+/// Windows: lusid runs no `stat` there. The case takes neither of the
+/// others, and refuses by name.
+fn stat_command(os: OsKind, field: StatField, path: &Path) -> Result<Command, ProbeError> {
     let mut cmd = Command::new("stat");
     cmd.arg("-L");
     match os {
@@ -265,10 +298,14 @@ fn stat_command(os: OsKind, field: StatField, path: &Path) -> Command {
             StatField::Gid => "%g",
         }),
         OsKind::Macos => cmd.arg("-f").arg(MACOS_STAT_FORMAT),
-        OsKind::Windows => panic!("lusid has no Windows case of the `stat` it runs as root"),
+        OsKind::Windows => {
+            return Err(ProbeError::NoStatOnWindows {
+                path: path.to_owned(),
+            });
+        }
     };
     cmd.arg("--").arg(path);
-    cmd
+    Ok(cmd)
 }
 
 /// `field` out of what [`stat_command`] printed for `os`.
@@ -667,7 +704,7 @@ mod tests {
 
     #[test]
     fn stat_reads_a_field_with_each_system_s_own_arguments() {
-        let stat = |os, field| stat_command(os, field, p()).to_string();
+        let stat = |os, field| stat_command(os, field, p()).unwrap().to_string();
         assert_eq!(
             stat(OsKind::Linux, StatField::Mode),
             "stat -L -c '%f' -- /probe/target"
@@ -686,12 +723,21 @@ mod tests {
                 "stat -L -f '%Xp %u %g' -- /probe/target"
             );
         }
+
+        // Windows has no case yet, and is refused by name.
+        for field in [StatField::Mode, StatField::Uid, StatField::Gid] {
+            let refused = stat_command(OsKind::Windows, field, p()).unwrap_err();
+            assert!(
+                matches!(&refused, ProbeError::NoStatOnWindows { path } if path == p()),
+                "{refused:?}"
+            );
+        }
     }
 
     #[test]
     fn stat_for_macos_takes_no_flag_gnu_alone_has() {
         for field in [StatField::Mode, StatField::Uid, StatField::Gid] {
-            let line = stat_command(OsKind::Macos, field, p()).to_string();
+            let line = stat_command(OsKind::Macos, field, p()).unwrap().to_string();
             for word in line.split_whitespace() {
                 assert_ne!(word, "-c", "{line}");
                 assert!(!word.starts_with("--") || word == "--", "{line}");
@@ -762,12 +808,16 @@ mod tests {
 
     /// `field` of `path` as this machine's own `stat` reads it, with no
     /// `sudo`: the case of the system this build is for.
+    // Rests on `stat`, which Unix alone has.
+    #[cfg(unix)]
     async fn stat_here(field: StatField, path: &Path) -> Result<u32, ProbeError> {
         let os = OsKind::BUILT_FOR;
-        let out = stat_command(os, field, path).run().await?;
+        let out = stat_command(os, field, path)?.run().await?;
         parse_stat(os, field, path, &out)
     }
 
+    // Rests on `stat`, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stat_for_this_system_reads_what_the_path_without_sudo_reads() {
         let dir = tempfile::tempdir().unwrap();
@@ -791,6 +841,8 @@ mod tests {
 
     /// GNU's `stat -L` fails on such a link. A Mac's reads the link
     /// itself, and the reading is refused by its kind.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn stat_for_this_system_reads_nothing_of_a_link_that_leads_nowhere() {
         let dir = tempfile::tempdir().unwrap();
@@ -916,6 +968,8 @@ mod tests {
         assert_eq!(read_file_to_bytes(&f, false).await.unwrap(), b"hello");
     }
 
+    // Rests on a file's mode, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn get_mode_without_sudo_matches_fs() {
         use std::os::unix::fs::PermissionsExt;
@@ -929,6 +983,8 @@ mod tests {
         assert_eq!(mode, 0o640);
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn probe_symlink_without_sudo_matches_fs() {
         let dir = tempfile::tempdir().unwrap();
@@ -952,6 +1008,8 @@ mod tests {
         ));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     async fn listed_fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         tokio::fs::write(dir.path().join("zeta"), b"x")
@@ -972,6 +1030,8 @@ mod tests {
         dir
     }
 
+    // Rests on a symlink, as the fixture it lists does.
+    #[cfg(unix)]
     const LISTED: [&str; 4] = [".hidden", "dangling", "nested", "zeta"];
 
     /// The sudo path's own listing, run here as the calling user: the same
@@ -983,6 +1043,8 @@ mod tests {
         Ok(names)
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn list_dir_names_every_entry_sorted_on_both_paths() {
         let dir = listed_fixture().await;
@@ -990,6 +1052,8 @@ mod tests {
         assert_eq!(list_dir_by_command(dir.path()).await.unwrap(), LISTED);
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn list_dir_follows_a_symlink_to_the_directory_on_both_paths() {
         let dir = listed_fixture().await;
@@ -1021,6 +1085,8 @@ mod tests {
 
     /// The sudo path's own bounded listing, run here as the calling
     /// user, as [`list_dir_by_command`] runs the whole one.
+    // Rests on `sh`, `find` and `head`, as the tests that use it do.
+    #[cfg(unix)]
     async fn list_dir_start_by_command(
         path: &Path,
         most: usize,
@@ -1034,6 +1100,8 @@ mod tests {
     /// A bounded listing gives no more names than it was asked for, each
     /// an entry of the directory, every entry where the directory holds
     /// fewer, and none of an empty one.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn list_dir_start_names_no_more_entries_than_asked_on_both_paths() {
         let dir = listed_fixture().await;
@@ -1062,6 +1130,8 @@ mod tests {
     /// A listing that failed is an error on both paths, never an empty
     /// listing that would read as a directory with nothing in it: the
     /// pipe to `head` hides the exit of `find`, so its status is read.
+    // Rests on `sh`, `find` and `head`, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn list_dir_start_refuses_a_path_that_is_not_a_directory_on_both_paths() {
         let dir = tempfile::tempdir().unwrap();

@@ -25,15 +25,20 @@
 //! It is here, in the worker's library, since `lusid` and the worker both
 //! watch, and `lusid` is built on this library.
 
+#[cfg(unix)]
 use std::fs::File;
 use std::future::{Future, pending};
 use std::io;
+#[cfg(unix)]
 use std::os::fd::{AsFd, OwnedFd};
+#[cfg(unix)]
 use std::os::unix::fs::FileTypeExt;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+#[cfg(unix)]
 use tokio::io::Interest;
+#[cfg(unix)]
 use tokio::io::unix::AsyncFd;
 
 /// Resolves once a reader has gone, with the failure a write to it would
@@ -82,6 +87,7 @@ impl Future for Gone {
 /// tokio never clears a closed state, and clears nothing the kernel said
 /// after the look (`tokio` 1.52.3, `clear_readiness` in
 /// `src/runtime/io/scheduled_io.rs`).
+#[cfg(unix)]
 pub fn reader_gone(writer: impl AsFd) -> Gone {
     let pipe = pipe_of(writer);
     Gone::once(async move {
@@ -109,19 +115,36 @@ pub fn reader_gone(writer: impl AsFd) -> Gone {
     })
 }
 
+/// Windows's case: lusid watches no reader there yet. The watch resolves
+/// at once with the refusal, which names the piece, so that whoever
+/// awaits it ends by that name and never waits on a reader it cannot see
+/// go.
+#[cfg(windows)]
+pub fn reader_gone<Writer>(_writer: Writer) -> Gone {
+    Gone::once(async {
+        io::Error::from(lusid_system::NoWindowsCase {
+            piece: "a watch for a reader that has gone",
+        })
+    })
+}
+
+#[cfg(unix)]
 fn not_watched(error: &io::Error) {
     tracing::warn!(%error, "a stream this process writes to could not be watched for a reader that goes: its reader is known to have gone only once a write fails");
 }
 
 /// A duplicate of `writer` where it is a pipe, and `None` where it is
 /// anything else.
+#[cfg(unix)]
 fn pipe_of(writer: impl AsFd) -> io::Result<Option<OwnedFd>> {
     let duplicate = File::from(writer.as_fd().try_clone_to_owned()?);
     let is_a_pipe = duplicate.metadata()?.file_type().is_fifo();
     Ok(is_a_pipe.then(|| duplicate.into()))
 }
 
-#[cfg(test)]
+// Rests on a pipe whose reader's going the system tells a watch of, each
+// test here: Unix's case.
+#[cfg(all(test, unix))]
 mod tests {
     use std::time::Duration;
 

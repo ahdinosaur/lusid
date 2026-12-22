@@ -13,7 +13,7 @@ use lusid_operation::{
     operations::launchd::{Domain, Job, LaunchdOperation, launchctl, worker_uid},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
-use lusid_system::OsKind;
+use lusid_system::{NoWindowsCase, OsKind};
 
 use crate::probe::Ran;
 use crate::{
@@ -244,6 +244,9 @@ impl Display for LaunchdState {
 pub enum LaunchdStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
+
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 
     #[error(transparent)]
     Reading(#[from] ReadingError),
@@ -520,7 +523,7 @@ impl ResourceType for Launchd {
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
         let job = resource.job();
-        let uid = worker_uid();
+        let uid = worker_uid()?;
         let service = ServiceAnswer::read(&print(&job.service_target(uid)).await?);
         let domain = match (&service, job.domain(uid)) {
             (ServiceAnswer::Loaded { .. }, _) | (_, Domain::System) => DomainAnswer::There,

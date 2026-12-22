@@ -131,7 +131,6 @@ use lusid_plan::SelectionName;
 use std::{
     fs::File,
     io::Write,
-    os::fd::AsFd,
     path::{Path, PathBuf},
 };
 use tracing::{debug, error, warn};
@@ -756,8 +755,8 @@ fn open_session() -> Opened {
         .write_all(&session_version_line())
         .and_then(|()| stdout.flush());
     drop(stdout);
-    let mut stdin = match std::io::stdin().as_fd().try_clone_to_owned() {
-        Ok(stdin) => File::from(stdin),
+    let mut stdin = match own_stdin() {
+        Ok(stdin) => stdin,
         Err(error) => {
             let message = format!("the session's stdin cannot be read: {error}");
             return Err((SessionPart::Version, message, None));
@@ -773,6 +772,22 @@ fn open_session() -> Opened {
         Ok(request) => Ok((landed, request)),
         Err(error) => Err((error.part(), error.to_string(), Some(landed))),
     }
+}
+
+/// This process's stdin, through a descriptor of its own.
+#[cfg(unix)]
+fn own_stdin() -> std::io::Result<File> {
+    use std::os::fd::AsFd as _;
+
+    Ok(File::from(std::io::stdin().as_fd().try_clone_to_owned()?))
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+fn own_stdin() -> std::io::Result<File> {
+    Err(std::io::Error::from(lusid_system::NoWindowsCase {
+        piece: "a session's stdin read through a handle of its own",
+    }))
 }
 
 /// Do what the session `opened` asks, and return the code the worker

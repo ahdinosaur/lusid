@@ -6,11 +6,11 @@
 //! system. A case is a plain function of the system, built on every
 //! system, and [`OsKind::BUILT_FOR`] picks the one a build runs.
 
-use lusid_system::OsKind;
+use lusid_system::{NoWindowsCase, OsKind};
 
 /// The flags `cp` takes for a copy of a directory tree, before its two
 /// paths: the tree whole, with each link in it copied as a link.
-pub fn copy_tree_flags() -> &'static [&'static str] {
+pub fn copy_tree_flags() -> Result<&'static [&'static str], NoWindowsCase> {
     copy_tree_flags_on(OsKind::BUILT_FOR)
 }
 
@@ -22,13 +22,15 @@ pub fn copy_tree_flags() -> &'static [&'static str] {
 /// the page copies what the directory holds, where GNU's copies the
 /// directory.
 ///
-/// Windows: lusid copies no tree there yet, and the case takes neither
-/// of the others.
-pub fn copy_tree_flags_on(os: OsKind) -> &'static [&'static str] {
+/// Windows: lusid copies no tree there yet. The case takes neither of
+/// the others, and refuses by name.
+pub fn copy_tree_flags_on(os: OsKind) -> Result<&'static [&'static str], NoWindowsCase> {
     match os {
-        OsKind::Linux => &["--recursive"],
-        OsKind::Macos => &["-R", "-P"],
-        OsKind::Windows => panic!("lusid has no Windows case of a tree's copy yet"),
+        OsKind::Linux => Ok(&["--recursive"]),
+        OsKind::Macos => Ok(&["-R", "-P"]),
+        OsKind::Windows => Err(NoWindowsCase {
+            piece: "a tree's copy",
+        }),
     }
 }
 
@@ -38,7 +40,7 @@ pub fn copy_tree_flags_on(os: OsKind) -> &'static [&'static str] {
 /// nothing. The rename is rename(2)'s: over a link, a link to a
 /// directory among them, and over a file. A directory at `$2` fails it,
 /// and nothing is put inside that directory.
-pub fn link_over_script() -> &'static str {
+pub fn link_over_script() -> Result<&'static str, NoWindowsCase> {
     link_over_script_on(OsKind::BUILT_FOR)
 }
 
@@ -55,47 +57,68 @@ pub fn link_over_script() -> &'static str {
 /// operation by the shell's own word for it, and leaves the link at
 /// `$1`.
 ///
-/// Windows: lusid makes no link there, and the case takes neither of the
-/// others.
-pub fn link_over_script_on(os: OsKind) -> &'static str {
+/// Windows: lusid makes no link there. The case takes neither of the
+/// others, and refuses by name.
+pub fn link_over_script_on(os: OsKind) -> Result<&'static str, NoWindowsCase> {
     match os {
-        OsKind::Linux => r#"ln -s -- "$0" "$1" && mv -Tf "$1" "$2""#,
-        OsKind::Macos => {
-            r#"ln -s -- "$0" "$1" && perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[1]: $!\n"' -- "$1" "$2""#
-        }
-        OsKind::Windows => panic!("lusid has no Windows case of a link made over a path"),
+        OsKind::Linux => Ok(r#"ln -s -- "$0" "$1" && mv -Tf "$1" "$2""#),
+        OsKind::Macos => Ok(
+            r#"ln -s -- "$0" "$1" && perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[1]: $!\n"' -- "$1" "$2""#,
+        ),
+        OsKind::Windows => Err(NoWindowsCase {
+            piece: "a link made over a path",
+        }),
     }
 }
 
 #[cfg(test)]
 mod tests {
+    // Rests on a system's own `cp` and `sh`, which Unix alone has: the
+    // tests that run a case's command.
+    #[cfg(unix)]
     use std::path::Path;
+    // Rests on a system's own `cp` and `sh`, as the tests that use it do.
+    #[cfg(unix)]
     use std::process::Command;
 
     use super::*;
 
     #[test]
     fn the_copy_of_a_tree_takes_each_system_s_own_flags() {
-        assert_eq!(copy_tree_flags_on(OsKind::Linux), ["--recursive"]);
-        assert_eq!(copy_tree_flags_on(OsKind::Macos), ["-R", "-P"]);
+        assert_eq!(copy_tree_flags_on(OsKind::Linux).unwrap(), ["--recursive"]);
+        assert_eq!(copy_tree_flags_on(OsKind::Macos).unwrap(), ["-R", "-P"]);
         assert_eq!(copy_tree_flags(), copy_tree_flags_on(OsKind::BUILT_FOR));
     }
 
     #[test]
     fn the_copy_of_a_tree_for_macos_takes_no_flag_gnu_alone_has() {
-        for flag in copy_tree_flags_on(OsKind::Macos) {
+        for flag in copy_tree_flags_on(OsKind::Macos).unwrap() {
             assert!(!flag.starts_with("--"), "{flag}");
         }
     }
 
     #[test]
+    fn a_tree_s_copy_and_a_link_over_a_path_are_each_refused_for_windows_by_name() {
+        let copy = copy_tree_flags_on(OsKind::Windows).unwrap_err();
+        assert_eq!(
+            copy.to_string(),
+            "lusid has no Windows case of a tree's copy yet"
+        );
+        let link = link_over_script_on(OsKind::Windows).unwrap_err();
+        assert_eq!(
+            link.to_string(),
+            "lusid has no Windows case of a link made over a path yet"
+        );
+    }
+
+    #[test]
     fn the_link_over_a_path_takes_each_system_s_own_script() {
         assert_eq!(
-            link_over_script_on(OsKind::Linux),
+            link_over_script_on(OsKind::Linux).unwrap(),
             r#"ln -s -- "$0" "$1" && mv -Tf "$1" "$2""#
         );
         assert_eq!(
-            link_over_script_on(OsKind::Macos),
+            link_over_script_on(OsKind::Macos).unwrap(),
             r#"ln -s -- "$0" "$1" && perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[1]: $!\n"' -- "$1" "$2""#
         );
         assert_eq!(link_over_script(), link_over_script_on(OsKind::BUILT_FOR));
@@ -103,7 +126,7 @@ mod tests {
 
     #[test]
     fn the_link_over_a_path_for_macos_runs_no_mv_and_takes_no_flag_gnu_alone_has() {
-        let script = link_over_script_on(OsKind::Macos);
+        let script = link_over_script_on(OsKind::Macos).unwrap();
         for word in script.split_whitespace() {
             assert_ne!(word, "mv");
             assert_ne!(word, "--no-target-directory");
@@ -112,6 +135,8 @@ mod tests {
     }
 
     /// The copy `os`'s flags give, run with this machine's `cp`.
+    // Rests on `cp` and on a link, which Unix alone has.
+    #[cfg(unix)]
     fn copies_a_tree_whole_with_its_links_as_links(os: OsKind) {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -122,7 +147,7 @@ mod tests {
         let target = dir.path().join("target");
 
         let status = Command::new("cp")
-            .args(copy_tree_flags_on(os))
+            .args(copy_tree_flags_on(os).unwrap())
             .arg(&source)
             .arg(&target)
             .status()
@@ -147,17 +172,21 @@ mod tests {
         copies_a_tree_whole_with_its_links_as_links(OsKind::Linux);
     }
 
+    // Rests on `cp` and on a link, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_copy_for_macos_copies_a_tree_whole_with_its_links_as_links() {
         copies_a_tree_whole_with_its_links_as_links(OsKind::Macos);
     }
 
     /// The link `os`'s script makes at `path`, by way of a stage beside it.
+    // Rests on `sh` and on a link, which Unix alone has.
+    #[cfg(unix)]
     fn link_over(os: OsKind, source: &Path, path: &Path) -> bool {
         let stage = format!("{}.stage.tmp", path.display());
         Command::new("sh")
             .arg("-c")
-            .arg(link_over_script_on(os))
+            .arg(link_over_script_on(os).unwrap())
             .arg(source)
             .arg(stage)
             .arg(path)
@@ -168,6 +197,8 @@ mod tests {
 
     /// The script of `os`, run with this machine's tools, over each thing
     /// a path can hold.
+    // Rests on `sh` and on a link, which Unix alone has.
+    #[cfg(unix)]
     fn renames_over_the_path_and_never_into_a_directory_at_it(os: OsKind) {
         let dir = tempfile::tempdir().unwrap();
         let source = dir.path().join("source");
@@ -205,6 +236,8 @@ mod tests {
         renames_over_the_path_and_never_into_a_directory_at_it(OsKind::Linux);
     }
 
+    // Rests on `sh` and on a link, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_link_for_macos_renames_over_the_path_and_never_into_a_directory_at_it() {
         renames_over_the_path_and_never_into_a_directory_at_it(OsKind::Macos);

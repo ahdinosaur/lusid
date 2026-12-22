@@ -1,6 +1,13 @@
 //! The tests that run the built `lusid-apply` binary, as one program: each
 //! file here is a module of it.
 
+// Rests on the harness, each test here: a worker that runs a plan to its
+// end, a stand-in `sudo` that is a shell script, a FIFO that holds a run
+// and a signal that stops one, which Unix alone has. A worker built for
+// Windows refuses every start by name, and its unit tests hold what it
+// builds.
+#![cfg(unix)]
+
 mod approved;
 // Rests on apt, a resource type for Linux alone, and on this machine's own
 // `apt-get` and `dpkg`.

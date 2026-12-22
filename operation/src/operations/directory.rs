@@ -429,7 +429,7 @@ async fn apply_create_symlink_sudo(
     let stage = format!("{}.{}.tmp", path.as_path().display(), nanos);
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(fs::tools::link_over_script())
+        .arg(fs::tools::link_over_script().map_err(FsError::from)?)
         .arg(&source)
         .arg(&stage)
         .arg(path.as_path());
@@ -449,7 +449,7 @@ async fn apply_copy_tree_sudo(
 > {
     check_path_under_sudo(&path)?;
     let mut cmd = Command::new("cp");
-    cmd.args(fs::tools::copy_tree_flags())
+    cmd.args(fs::tools::copy_tree_flags().map_err(FsError::from)?)
         .arg("--")
         .arg(&source)
         .arg(path.as_path());
@@ -592,6 +592,8 @@ mod tests {
     /// under it. One that holds a file fails the operation and stays with
     /// its file, and a link to a directory fails too: neither the link
     /// nor what it leads to is removed.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn remove_empty_removes_an_empty_directory_and_fails_and_leaves_one_that_holds_a_file() {
         let dir = tempdir().unwrap();

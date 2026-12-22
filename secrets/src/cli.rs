@@ -6,6 +6,7 @@
 //! helpers in [`crate::crypto`], [`crate::identity`], [`crate::recipients`],
 //! and [`crate::check`].
 
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -290,6 +291,7 @@ fn make_tmpfile_path(stem: &str) -> PathBuf {
 
 /// Create `path` with mode 0600 and write `contents` to it. Fails if the
 /// file already exists (`O_CREAT|O_EXCL` via `create_new`).
+#[cfg(unix)]
 fn write_private_tmpfile(path: &Path, contents: &[u8]) -> Result<(), CliError> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();
@@ -304,6 +306,13 @@ fn write_private_tmpfile(path: &Path, contents: &[u8]) -> Result<(), CliError> {
             source,
         })?;
     Ok(())
+}
+
+/// Windows's case: refused, by name. No mode closes a file to other users
+/// there, and the plaintext goes into no file that another user may read.
+#[cfg(windows)]
+fn write_private_tmpfile(_path: &Path, _contents: &[u8]) -> Result<(), CliError> {
+    Err(CliError::NoPrivateTmpfileOnWindows)
 }
 
 async fn run_editor(path: &Path) -> Result<(), CliError> {
@@ -377,6 +386,9 @@ pub enum CliError {
         #[source]
         source: std::io::Error,
     },
+
+    /// lusid has no Windows case of a temporary file that its user alone reads yet
+    NoPrivateTmpfileOnWindows,
 
     /// Failed to spawn editor {editor}: {source}
     SpawnEditor {

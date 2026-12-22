@@ -564,6 +564,23 @@ pub struct CommandOutcome {
     pub stderr: Vec<u8>,
 }
 
+/// The status of a program that exited with `code`, as this system's own
+/// wait gives it. For a test of a function that reads a status: Unix
+/// keeps the code in a wait status's second byte, and Windows keeps the
+/// code alone.
+pub fn exited_with(code: i32) -> ExitStatus {
+    #[cfg(unix)]
+    use std::os::unix::process::ExitStatusExt as _;
+    #[cfg(windows)]
+    use std::os::windows::process::ExitStatusExt as _;
+
+    #[cfg(unix)]
+    let raw = code << 8;
+    #[cfg(windows)]
+    let raw = code.cast_unsigned();
+    ExitStatus::from_raw(raw)
+}
+
 impl Command {
     pub async fn output(&mut self) -> Result<CommandOutput, CommandError> {
         // NOTE (mw): we use spawn() because output() doesn't work
@@ -773,8 +790,6 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt;
-
     use super::*;
 
     #[test]
@@ -803,6 +818,8 @@ mod tests {
         )
     }
 
+    // Rests on `true` and `false`, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_program_that_is_not_there_is_told_from_one_that_ran_and_failed() {
         for program in [
@@ -936,11 +953,11 @@ mod tests {
         );
     }
 
-    const ASKED: &str = "podman container exists redis";
+    pub(super) const ASKED: &str = "podman container exists redis";
 
-    fn exited(code: i32, stderr: &str) -> CommandOutcome {
+    pub(super) fn exited(code: i32, stderr: &str) -> CommandOutcome {
         CommandOutcome {
-            status: ExitStatus::from_raw(code << 8),
+            status: exited_with(code),
             stdout: Vec::new(),
             stderr: stderr.as_bytes().to_vec(),
         }
@@ -982,6 +999,17 @@ mod tests {
 
         assert!(error.program_not_found(), "{error}");
     }
+}
+
+// Rests on a wait status as Unix makes it, or on `sh`, each test here,
+// which Unix alone has. A test that needs neither goes in `tests`, which
+// every system builds.
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use std::os::unix::process::ExitStatusExt;
+
+    use super::tests::{ASKED, exited};
+    use super::*;
 
     #[test]
     fn an_ending_under_sudo_that_is_no_code_of_the_script_is_an_error() {

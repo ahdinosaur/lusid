@@ -723,16 +723,18 @@ pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseE
             ));
         }
     };
-    if !Path::new(&path).is_absolute() {
+    // Note(cc): a plan's target path is held to the case Linux and macOS
+    // share, whatever system its entry declares, and whatever system this
+    // build is for. Trigger: a resource type that is for Windows, whose
+    // paths are held to that system's case.
+    let os = lusid_system::OsKind::Linux;
+    if !lusid_system::is_absolute(os, &path) {
         return Err(Spanned::new(
             ParseError::TargetPathNotAbsolute { value: path },
             span,
         ));
     }
-    // Note(cc): a plan's target path is held to the case Linux and macOS
-    // share, whatever system its entry declares. Trigger: a resource type
-    // that is for Windows, whose paths are held to that system's case.
-    if !lusid_system::is_one_spelling(lusid_system::OsKind::Linux, &path) {
+    if !lusid_system::is_one_spelling(os, &path) {
         return Err(Spanned::new(
             ParseError::TargetPathNotOneSpelling { value: path },
             span,
@@ -870,6 +872,9 @@ mod tests {
 
     /// The name a parser is given for the host-path `written` in the plan
     /// file `plans/web.lusid` of the project at `root`.
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // as the tests that use it do.
+    #[cfg(unix)]
     fn named(root: &str, written: &str) -> SourceName {
         let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
         let plan_file = span(&format!("{root}/plans/web.lusid"));
@@ -881,6 +886,9 @@ mod tests {
         name.expect("a host path").take().0
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_host_path_field_is_named_by_its_place_in_the_project_whatever_the_project_s_root() {
         let in_project = SourceName::InProject("files/motd".into());
@@ -970,6 +978,8 @@ mod tests {
         );
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn parse_host_path_refuses_a_dot_dot_that_follows_a_symlink() {
         let dir = tempfile::tempdir().expect("create the temp dir");
@@ -988,6 +998,9 @@ mod tests {
         );
     }
 
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn parse_host_path_rejects_absolute_string() {
         // An absolute string for a `host-path` field cannot be a flattened forwarded value.
@@ -1003,6 +1016,8 @@ mod tests {
     /// so where it is the symlink the `..` follows, the refusal names it
     /// by its place in the project: a name a reader can find, and one
     /// that holds no location on the machine.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_refusal_of_a_host_path_names_the_symlink_by_its_place_in_the_project_where_it_is_the_plan_file_s_own_directory()
      {

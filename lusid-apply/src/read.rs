@@ -793,7 +793,9 @@ async fn last_whole_line(file: &mut File, whole: u64) -> io::Result<Vec<u8>> {
     Ok(line)
 }
 
-#[cfg(test)]
+// Rests on a records' directory held open, of one user alone by its owner
+// and mode, each test here, which Unix alone has.
+#[cfg(all(test, unix))]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
 

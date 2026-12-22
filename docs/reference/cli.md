@@ -43,7 +43,7 @@ Every command and every flag is listed and read as on Linux, so a command line m
 
 - `--help` of the build, of `lusid` and of each command, ends with a line that names what it refuses. A build for Linux holds everything, and its help has no such line.
 - The build embeds one worker, the one built for macOS on its own architecture. A build for Linux embeds the Linux worker of each architecture.
-- A build for Windows holds what a build for macOS does, and says so in its own name. There is none yet: lusid and its worker do not build for Windows.
+- A build for Windows holds what a build for macOS does, and says so in its own name. There is none yet: the worker builds for Windows and refuses every start there by name, and `lusid` does not build for Windows.
 
 ## `machines list`
 

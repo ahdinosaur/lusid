@@ -8,6 +8,7 @@ license.workspace = true
 lusid-apply-stdio = { path = "../apply-stdio", version = "0.2" }
 lusid-causality = { path = "../causality", version = "0.2" }
 lusid-ctx = { path = "../ctx", version = "0.2" }
+lusid-fs = { path = "../fs", version = "0.2" }
 lusid-params = { path = "../params", version = "0.2" }
 lusid-cmd = { path = "../cmd", version = "0.2" }
 lusid-plan = { path = "../plan", version = "0.2" }

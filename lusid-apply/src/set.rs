@@ -65,19 +65,23 @@
 //! piece of code makes, checks, locks and writes a set, whoever the worker
 //! is.
 
+#[cfg(unix)]
+use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fmt,
     fs::{File, TryLockError},
     future::Future,
-    io::{self, BufRead as _, Read as _, Write as _},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    io::{self, BufRead as _, Write as _},
     path::{Path, PathBuf},
     pin::Pin,
     process::ExitStatus,
     str::FromStr,
 };
 
+#[cfg(unix)]
 use nix::{
     dir::Dir,
     errno::Errno,
@@ -97,9 +101,12 @@ use tracing::{debug, info};
 use lusid_apply_stdio::AnotherPlan;
 use lusid_cmd::{Command, CommandError, CommandOutput};
 use lusid_plan::{ItemId, ItemIdError, PlanPath};
+#[cfg(any(unix, test))]
 use lusid_resource::apt_repo::AptRepo;
-use lusid_resource::{AtomKey, Did, First, ResourceType, Wrote};
-use lusid_system::OsKind;
+use lusid_resource::{AtomKey, First, Wrote};
+#[cfg(any(unix, test))]
+use lusid_resource::{Did, ResourceType};
+use lusid_system::{NoWindowsCase, OsKind};
 
 use crate::side::Side;
 
@@ -109,8 +116,9 @@ use crate::side::Side;
 /// the builder's disk, and the set has to stay in the root.
 ///
 /// It is [`machines_sets_dir`] of the system this worker was built for
-/// ([`OsKind::BUILT_FOR`]), the one system it runs on.
-pub const SETS_DIR: &str = machines_sets_dir(OsKind::BUILT_FOR);
+/// ([`OsKind::BUILT_FOR`]), the one system it runs on: a refusal for
+/// Windows, which whoever reads it reports.
+pub const SETS_DIR: Result<&str, NoWindowsCase> = machines_sets_dir(OsKind::BUILT_FOR);
 
 /// Where a machine of the system `os` keeps its sets: `sets` in the
 /// directory that is root's state directory there (`Paths` in
@@ -118,15 +126,25 @@ pub const SETS_DIR: &str = machines_sets_dir(OsKind::BUILT_FOR);
 /// sets lie in `sets` under that user's state directory on every system
 /// ([`Sets::of_a_user`]).
 ///
-/// Windows has no case yet, and takes neither of the others: a worker
-/// built for it does not compile past [`SETS_DIR`].
-pub const fn machines_sets_dir(os: OsKind) -> &'static str {
+/// Windows has no case yet. It takes neither of the others, and refuses
+/// by name.
+pub const fn machines_sets_dir(os: OsKind) -> Result<&'static str, NoWindowsCase> {
     match os {
-        OsKind::Linux => "/var/lib/lusid/sets",
-        OsKind::Macos => "/Library/Application Support/lusid/sets",
-        OsKind::Windows => panic!("lusid has no Windows case of where a machine's sets lie yet"),
+        OsKind::Linux => Ok("/var/lib/lusid/sets"),
+        OsKind::Macos => Ok("/Library/Application Support/lusid/sets"),
+        OsKind::Windows => Err(NoWindowsCase {
+            piece: "where a machine's sets lie",
+        }),
     }
 }
+
+/// What a build for Windows refuses a sets' directory with: a set rests
+/// on its directory's owner and mode, and is read and written through the
+/// directory held open.
+#[cfg(windows)]
+const A_SETS_DIRECTORY: NoWindowsCase = NoWindowsCase {
+    piece: "a sets' directory held to its owner and its mode",
+};
 
 /// The version a set opens with. A set of a later one is refused: what it
 /// holds may mean something this worker does not know.
@@ -151,6 +169,7 @@ pub const SET_VERSION: u32 = 7;
 /// The first version whose entries of an apt repository read as made
 /// only where lusid made both its files. An entry of an earlier set that
 /// says made reads as changed, so dropping its item leaves both files.
+#[cfg(any(unix, test))]
 const READ_ALONE_BEFORE: u32 = 6;
 
 /// The first version of a set.
@@ -171,6 +190,7 @@ const SECRETS_SUFFIX: &str = ".secrets";
 
 /// What the name of the file that one is written whole into ends in,
 /// before it is renamed over it.
+#[cfg(unix)]
 const NEW_SECRETS_SUFFIX: &str = ".secrets.new";
 
 /// The name of a managed set, held to the rule on a plan item's `id`
@@ -440,6 +460,7 @@ impl SecretsWrote {
 }
 
 /// What the file beside a set holds, as the file says it.
+#[cfg(unix)]
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretsFile {
@@ -501,6 +522,7 @@ enum Owner {
     ThisUser,
 }
 
+#[cfg(unix)]
 impl Owner {
     fn uid(self) -> u32 {
         match self {
@@ -533,6 +555,9 @@ fn said_as_the_machines(name: &str) -> String {
 /// the set's file.
 #[derive(Error, Debug)]
 pub enum SetError {
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
+
     /// The run was told it is a user's own, and the worker is root:
     /// root's run is the machine's, and root keeps no set of a user's.
     #[error(
@@ -842,6 +867,7 @@ pub enum SetError {
 
 /// Make the directory `dir` at mode `0755`, whatever the umask, where
 /// nothing stands there. What stands there is left as it is.
+#[cfg(unix)]
 fn make_dir(dir: &Path) -> io::Result<()> {
     match std::fs::create_dir(dir) {
         Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)),
@@ -852,12 +878,12 @@ fn make_dir(dir: &Path) -> io::Result<()> {
 
 impl Sets {
     /// The machine's own sets, [`SETS_DIR`], which are root's.
-    pub fn of_the_machine() -> Self {
-        Self {
-            dir: PathBuf::from(SETS_DIR),
+    pub fn of_the_machine() -> Result<Self, NoWindowsCase> {
+        Ok(Self {
+            dir: PathBuf::from(SETS_DIR?),
             owner: Owner::Root,
             machines: None,
-        }
+        })
     }
 
     /// A user's own sets: in `sets` under `state_dir`, the worker's
@@ -890,7 +916,10 @@ impl Sets {
         uid: u32,
         offline: bool,
     ) -> Result<Self, SetError> {
-        let machines = handed.map_or_else(Sets::of_the_machine, Sets::handed);
+        let machines = match handed {
+            Some(dir) => Sets::handed(dir),
+            None => Sets::of_the_machine()?,
+        };
         match side {
             None => Ok(machines),
             Some(Side::User) if uid == 0 => Err(SetError::UsersRunAsRoot),
@@ -978,9 +1007,13 @@ impl Sets {
         keys: &[AtomKey],
         why: String,
     ) -> SetError {
+        let uid = match lusid_fs::effective_uid() {
+            Ok(uid) => uid,
+            Err(refused) => return refused.into(),
+        };
         SetError::SecretsNotReadAsRoot {
             path: self.secrets_path(name),
-            uid: nix::unistd::geteuid().as_raw(),
+            uid,
             keys: keys.to_vec(),
             why,
         }
@@ -1054,6 +1087,7 @@ impl Sets {
     /// ends so under no set's name is refused as another set is
     /// ([`SetError::Other`]), and a directory that cannot be listed as
     /// the directory ([`SetError::ReadDir`]).
+    #[cfg(unix)]
     fn names_in(&self, dir: &File) -> Result<Vec<SetName>, SetError> {
         let unread = |error: Errno| SetError::ReadDir {
             dir: self.dir.clone(),
@@ -1201,10 +1235,14 @@ impl Sets {
     /// to keep the set `name`: `why` is what `sudo` said, or the run's own
     /// words for how its `sudo` ended.
     pub fn not_kept_as_root(&self, name: &SetName, why: String) -> SetError {
+        let uid = match lusid_fs::effective_uid() {
+            Ok(uid) => uid,
+            Err(refused) => return refused.into(),
+        };
         SetError::NotKeptAsRoot {
             path: self.set_path(name),
             dir: self.dir.clone(),
-            uid: nix::unistd::geteuid().as_raw(),
+            uid,
             why,
         }
     }
@@ -1282,7 +1320,7 @@ impl Sets {
     /// runs as alone: nothing is read or made. An apply asks before it
     /// asks anyone for a password.
     pub fn may_be_kept(&self) -> Result<(), SetError> {
-        self.may_be_written_by(nix::unistd::geteuid().as_raw())
+        self.may_be_written_by(lusid_fs::effective_uid()?)
     }
 
     /// Whether a worker that runs as `uid` may write these sets: the
@@ -1301,6 +1339,7 @@ impl Sets {
     /// it is a real directory, it is its owner's, and nobody else can
     /// write it. `None` where nothing stands there. A link is not
     /// followed: whoever put it there chose where it leads.
+    #[cfg(unix)]
     fn open(&self) -> Result<Option<File>, SetError> {
         let opened = std::fs::OpenOptions::new()
             .read(true)
@@ -1341,6 +1380,7 @@ impl Sets {
     /// Read the set `name` through `dir`, the directory as it was opened
     /// and checked, and hold its file to the same three things. `None`
     /// where no file of the name is there.
+    #[cfg(unix)]
     fn read_in(&self, dir: &File, name: &SetName) -> Result<Option<Set>, SetError> {
         let path = self.set_path(name);
         let unread = |source: io::Error| SetError::Read {
@@ -1379,6 +1419,7 @@ impl Sets {
     /// where no such file is there. The file is held to the three things
     /// a set's is, and to a fourth: nobody but its owner reads it. Each
     /// refusal names the file ([`SetError::Secrets`]).
+    #[cfg(unix)]
     fn read_secrets_in(&self, dir: &File, name: &SetName) -> Result<SecretsWrote, SetError> {
         let path = self.secrets_path(name);
         let refused = |source: SetError| SetError::Secrets {
@@ -1450,9 +1491,51 @@ impl Sets {
     }
 }
 
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+fn make_dir(_dir: &Path) -> io::Result<()> {
+    Err(io::Error::from(A_SETS_DIRECTORY))
+}
+
+/// Windows's case of what opens, lists and reads a sets' directory: each
+/// refused, by name. `open` is the first a run that reads reaches, and
+/// `make_dir` the first one that keeps a set does.
+#[cfg(windows)]
+impl Sets {
+    fn open(&self) -> Result<Option<File>, SetError> {
+        Err(A_SETS_DIRECTORY.into())
+    }
+
+    fn names_in(&self, _dir: &File) -> Result<Vec<SetName>, SetError> {
+        Err(A_SETS_DIRECTORY.into())
+    }
+
+    fn read_in(&self, _dir: &File, _name: &SetName) -> Result<Option<Set>, SetError> {
+        Err(A_SETS_DIRECTORY.into())
+    }
+
+    fn read_secrets_in(&self, _dir: &File, _name: &SetName) -> Result<SecretsWrote, SetError> {
+        Err(A_SETS_DIRECTORY.into())
+    }
+}
+
+/// Windows's case of what writes a set that is kept: each refused, by
+/// name.
+#[cfg(windows)]
+impl Kept {
+    fn write_secrets(&self) -> Result<(), SetError> {
+        Err(A_SETS_DIRECTORY.into())
+    }
+
+    fn write_whole(&self, _text: &str, _new: &str, _over: &str, _mode: u32) -> io::Result<()> {
+        Err(io::Error::from(A_SETS_DIRECTORY))
+    }
+}
+
 /// Read `text`, what the file at `path` holds, as the set `asked`: the
 /// version first, so a set of another version is refused as that, whatever
 /// else it holds.
+#[cfg(any(unix, test))]
 fn read_set(text: &str, asked: &SetName, path: &Path) -> Result<Set, SetError> {
     #[derive(Deserialize)]
     struct Versioned {
@@ -1495,6 +1578,8 @@ fn read_set(text: &str, asked: &SetName, path: &Path) -> Result<Set, SetError> {
 pub struct Kept {
     /// The sets' directory, as it was opened and checked, and locked:
     /// every write goes through it, whatever stands at its path by then.
+    // A build for Windows refuses each write before it reads this.
+    #[cfg_attr(windows, allow(dead_code))]
     dir: File,
 
     /// Where the set is, for a message alone.
@@ -1502,6 +1587,8 @@ pub struct Kept {
 
     /// Where the file beside the set is that holds what lusid wrote of
     /// each secret's file, for a message alone.
+    // A build for Windows refuses the write that would name it.
+    #[cfg_attr(windows, allow(dead_code))]
     secrets_path: PathBuf,
 
     name: SetName,
@@ -1540,6 +1627,7 @@ impl Kept {
     /// its owner alone to read and write. Where it holds nothing, no
     /// file is left there: a set that names no secret's file has nothing
     /// beside it.
+    #[cfg(unix)]
     fn write_secrets(&self) -> Result<(), SetError> {
         let unwritten = |source: io::Error| SetError::Secrets {
             source: Box::new(SetError::Write {
@@ -1569,6 +1657,7 @@ impl Kept {
     /// Write `text` into the new file `new` of the sets' directory, at
     /// `mode` from its first byte, whatever the umask, and rename it
     /// over `over`.
+    #[cfg(unix)]
     fn write_whole(&self, text: &str, new: &str, over: &str, mode: u32) -> io::Result<()> {
         // One a killed writer left is no part of anything.
         match unlinkat(&self.dir, new, UnlinkatFlags::NoRemoveDir) {
@@ -1740,7 +1829,10 @@ pub fn starts_as_root_for_a_worker(args: &[std::ffi::OsString]) -> bool {
 /// ([`Sets::read_secrets_wrote`]), which reads the line down a pipe of
 /// the two alone. One that is not root itself cannot read the file.
 pub fn say_secrets_wrote(name: &SetName) -> i32 {
-    match Sets::of_the_machine().secrets_wrote(name) {
+    let wrote = Sets::of_the_machine()
+        .map_err(SetError::from)
+        .and_then(|sets| sets.secrets_wrote(name));
+    match wrote {
         Ok(wrote) => {
             let line = serde_json::to_string(&wrote).expect("what lusid wrote is written as JSON");
             let mut stdout = io::stdout().lock();
@@ -1788,7 +1880,10 @@ fn kept_line(name: &SetName) -> String {
 ///
 /// The read of stdin blocks this thread, which runs nothing else.
 pub fn keep_until_let_go(name: &SetName, plan: &str) -> i32 {
-    let mut kept = match Sets::of_the_machine().keep(name, plan) {
+    let kept = Sets::of_the_machine()
+        .map_err(SetError::from)
+        .and_then(|sets| sets.keep(name, plan));
+    let mut kept = match kept {
         Ok(kept) => kept,
         Err(error) => {
             // A stderr that has gone changes no exit.
@@ -1943,6 +2038,23 @@ impl Keeper {
 mod tests {
     use super::*;
 
+    /// Where this build's system keeps a machine's sets.
+    // Rests on a build that holds where a machine's sets lie, which one
+    // for Windows does not yet, as the tests that use it do.
+    #[cfg(unix)]
+    const THIS_SYSTEM_S: &str = match SETS_DIR {
+        Ok(dir) => dir,
+        Err(_) => panic!("this build's system has no case"),
+    };
+
+    /// The machine's own sets on this build's system.
+    // Rests on a build that holds where a machine's sets lie, which one
+    // for Windows does not yet, as the tests that use it do.
+    #[cfg(unix)]
+    fn the_machine_s() -> Sets {
+        Sets::of_the_machine().expect("this build's system has a case")
+    }
+
     #[test]
     fn a_set_s_name_is_one_word_of_an_id_s_alphabet() {
         for name in ["wormfarm", "wormfarm-nas", "infra-desk-system", "9", "a-"] {
@@ -1955,6 +2067,25 @@ mod tests {
         name.parse().expect("a set's name")
     }
 
+    #[test]
+    fn where_a_machine_s_sets_lie_is_a_case_of_each_system_and_windows_is_refused_by_name() {
+        assert_eq!(machines_sets_dir(OsKind::Linux), Ok("/var/lib/lusid/sets"));
+        assert_eq!(
+            machines_sets_dir(OsKind::Macos),
+            Ok("/Library/Application Support/lusid/sets")
+        );
+        assert_eq!(
+            machines_sets_dir(OsKind::Windows).unwrap_err().to_string(),
+            "lusid has no Windows case of where a machine's sets lie yet"
+        );
+
+        // This build's constant is its own system's case.
+        assert_eq!(SETS_DIR, machines_sets_dir(OsKind::BUILT_FOR));
+    }
+
+    // Rests on a build that holds where a machine's sets lie, which one for
+    // Windows does not yet.
+    #[cfg(unix)]
     #[test]
     fn the_machine_s_sets_and_a_standard_user_s_have_a_place_on_linux_and_on_macos() {
         use lusid_ctx::Paths;
@@ -1985,23 +2116,17 @@ mod tests {
             ),
         ];
         for (os, roots, users, machines, a_users) in cases {
-            assert_eq!(machines_sets_dir(os), machines, "{os}");
+            assert_eq!(machines_sets_dir(os), Ok(machines), "{os}");
             // The machine's sets lie in root's state directory there, so
             // one directory of the machine's holds its sets and root's
             // records.
-            assert_eq!(
-                Path::new(machines_sets_dir(os)),
-                roots.state_dir().join("sets"),
-                "{os}"
-            );
-            let of_a_user = Sets::of_a_user(users.state_dir(), Sets::of_the_machine());
+            assert_eq!(Path::new(machines), roots.state_dir().join("sets"), "{os}");
+            let of_a_user = Sets::of_a_user(users.state_dir(), the_machine_s());
             assert_eq!(of_a_user.dir, Path::new(a_users), "{os}");
             assert_eq!(of_a_user.owner, Owner::ThisUser, "{os}");
         }
 
-        // This build's constant is its own system's case.
-        assert_eq!(SETS_DIR, machines_sets_dir(OsKind::BUILT_FOR));
-        assert_eq!(Sets::of_the_machine().dir, Path::new(SETS_DIR));
+        assert_eq!(the_machine_s().dir, Path::new(THIS_SYSTEM_S));
     }
 
     /// Where a run's set lies rests on the side it was told and on
@@ -2009,6 +2134,9 @@ mod tests {
     /// none, whoever the worker is, and a directory under the worker's
     /// state directory for a user's, which reads the machine's beside
     /// it. A user's run by root, or into a root, is refused by name.
+    // Rests on a build that holds where a machine's sets lie, which one for
+    // Windows does not yet.
+    #[cfg(unix)]
     #[test]
     fn a_run_told_no_side_keeps_the_machine_s_sets_and_a_user_s_keeps_sets_under_its_state_directory_and_is_refused_as_root_and_offline()
      {
@@ -2017,7 +2145,7 @@ mod tests {
             Sets::of_a_run(side, handed.map(PathBuf::from), state, uid, offline)
         };
         for uid in [0, 1000] {
-            assert_eq!(of(None, None, uid, false).unwrap(), Sets::of_the_machine());
+            assert_eq!(of(None, None, uid, false).unwrap(), the_machine_s());
             let handed = of(None, Some("/tmp/sets"), uid, true).unwrap();
             assert_eq!(handed, Sets::handed("/tmp/sets".into()));
         }
@@ -2025,7 +2153,7 @@ mod tests {
         let user_s = of(Some(Side::User), None, 1000, false).unwrap();
         assert_eq!(user_s.dir, state.join("sets"));
         assert_eq!(user_s.owner, Owner::ThisUser);
-        assert_eq!(user_s.machines, Some(Box::new(Sets::of_the_machine())));
+        assert_eq!(user_s.machines, Some(Box::new(the_machine_s())));
         assert!(!user_s.need_root(), "a user writes their own sets");
         // A test's door stands in for the machine's sets, and never for
         // the user's own.
@@ -2043,7 +2171,7 @@ mod tests {
         // machine that is not booted too.
         for uid in [0, 1000] {
             let machine_s = of(Some(Side::Machine), None, uid, false).unwrap();
-            assert_eq!(machine_s, Sets::of_the_machine());
+            assert_eq!(machine_s, the_machine_s());
             let offline = of(Some(Side::Machine), None, uid, true).unwrap_err();
             assert!(offline.to_string().contains("--side machine"), "{offline}");
         }
@@ -2053,6 +2181,9 @@ mod tests {
     /// sets of its own directory, the machine's set of its own name
     /// among them, each said as the machine's. A set of the machine's
     /// that does not read refuses it, as another set of its own does.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_user_s_sets_give_the_machine_s_sets_among_the_others_each_said_as_the_machine_s_and_are_refused_one_that_does_not_read()
      {
@@ -2105,6 +2236,9 @@ mod tests {
     }
 
     /// The names of what `dir` holds, in order.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = std::fs::read_dir(dir)
             .expect("read the directory")
@@ -2120,6 +2254,9 @@ mod tests {
         names
     }
 
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_set_that_is_kept_reads_back_as_it_was_written_and_one_that_was_never_kept_reads_as_none() {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
@@ -2162,6 +2299,9 @@ mod tests {
     /// takes where the plan declares it from the apply that applied it
     /// last. A new entry stands after those the set holds. The next
     /// writer of the set finds them all.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_recorded_entry_keeps_its_first_reading_and_its_place_and_the_next_writer_keeps_every_entry()
      {
@@ -2379,6 +2519,9 @@ mod tests {
     /// The mode and the text of the file beside the set `web` in `sets`
     /// that holds what lusid wrote of each secret's file, and `None`
     /// where no such file is there.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     fn secrets_file(sets: &Path) -> Option<(u32, String)> {
         let path = sets.join("web.secrets");
         let mode = std::fs::metadata(&path).ok()?.mode() & 0o7777;
@@ -2386,6 +2529,9 @@ mod tests {
     }
 
     /// The entry of a file of a secret's content, as a set holds it.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     fn secret(key: &str) -> Entry {
         Entry {
             wrote: Some(Wrote::Secret),
@@ -2396,6 +2542,9 @@ mod tests {
 
     /// What a keeper is handed of the secret's file `key`: the digest of
     /// `bytes`.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     fn wrote_of(key: &str, bytes: &[u8]) -> SecretsWrote {
         let mut wrote = SecretsWrote::default();
         wrote.hold(key.parse().expect("a key"), Wrote::bytes(bytes));
@@ -2409,6 +2558,9 @@ mod tests {
     /// secret, or with no digest handed, keeps none, and one forgotten
     /// has none left. A set that names no secret's file has nothing
     /// beside it.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn what_lusid_wrote_of_a_secret_s_file_is_kept_beside_the_set_for_its_owner_alone_and_goes_with_its_entry()
      {
@@ -2487,6 +2639,9 @@ mod tests {
     /// one thing more: nobody but its owner reads it. Each refusal names
     /// the file, and none reads as a file that holds nothing, which
     /// would leave a secret's file with nothing said.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn the_file_beside_a_set_is_refused_where_another_user_reads_it_or_it_is_no_file_of_this_set_s()
     {
@@ -2553,6 +2708,9 @@ mod tests {
     /// What the start that keeps a set as root answers a line with: how
     /// many entries it recorded or forgot, and for a line that asks for
     /// nothing, why not, with the set left as it was.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_line_of_entries_is_recorded_or_forgotten_and_answered_with_their_count_and_a_line_that_asks_nothing_is_answered_with_why()
      {
@@ -2613,6 +2771,9 @@ mod tests {
     /// the rest in their places, on disk. Where the set holds one of them
     /// otherwise than named, or no more, another run wrote the set since
     /// the read: nothing is forgotten, and the refusal names the key.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_writer_forgets_the_entries_it_is_named_and_none_where_the_set_holds_one_otherwise() {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
@@ -2657,6 +2818,9 @@ mod tests {
     /// hold by then, and refuses where the run's own set no longer
     /// holds an entry as the run first read it. A set written between
     /// the first read and the lock is in it.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn the_sets_read_again_by_their_writer_hold_the_run_s_own_to_what_it_first_read_and_give_what_the_others_hold_by_then()
      {
@@ -2699,6 +2863,9 @@ mod tests {
         drop(kept);
     }
 
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_machine_s_sets_take_one_writer_at_a_time_and_a_writer_leaves_nothing_beside_its_set() {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
@@ -2734,6 +2901,9 @@ mod tests {
     /// A writer that was killed mid-write leaves the file it was writing
     /// the set into, and no lock: the file is never read as the set, and
     /// the next writer writes over it.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn what_a_killed_writer_left_beside_a_set_stands_in_no_later_writer_s_way() {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
@@ -2760,6 +2930,9 @@ mod tests {
     /// A link under a set's name leads where whoever made it chose, and
     /// a directory there is no set: each is refused, and never followed
     /// or read as no set.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn a_link_or_a_directory_under_a_set_s_name_is_refused_as_no_real_file() {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
@@ -2787,6 +2960,9 @@ mod tests {
 
     /// A sets' directory in a scratch directory that holds the sets
     /// `web`, with `/web` and `/both`, and `nas`, with `/nas` and `/both`.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     fn two_sets() -> (tempfile::TempDir, Sets) {
         let scratch = tempfile::TempDir::new().expect("create the temp dir");
         let sets = Sets::handed(scratch.path().join("sets"));
@@ -2808,6 +2984,9 @@ mod tests {
     /// has not landed from is no set, and neither is one that ends as no
     /// set does. With no directory there is no other set, and nothing is
     /// made.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn the_other_sets_of_a_directory_give_their_keys_with_each_set_s_name_and_a_new_file_is_no_set()
     {
@@ -2839,6 +3018,9 @@ mod tests {
     /// says another name than its file's, a link, a file others can
     /// write, and a file named as a set by no set's name. The run's own
     /// set is not read here, whatever it holds.
+    // Rests on a sets' directory held to its owner and its mode, which Unix
+    // alone has.
+    #[cfg(unix)]
     #[test]
     fn another_set_that_cannot_be_read_refuses_by_its_file_s_name_and_is_never_read_as_holding_nothing()
      {
@@ -2912,17 +3094,20 @@ mod tests {
     /// not root is refused a write of its own by the directory's name,
     /// before it makes or reads anything: an apply by one keeps its set
     /// as root. A directory a test handed the worker is the worker's own.
+    // Rests on a build that holds where a machine's sets lie, which one for
+    // Windows does not yet.
+    #[cfg(unix)]
     #[test]
     fn a_worker_that_is_not_root_may_not_write_the_machine_s_sets_and_the_refusal_names_the_directory()
      {
-        let machine = Sets::of_the_machine();
+        let machine = the_machine_s();
         assert!(machine.may_be_written_by(0).is_ok());
         let refused = machine.may_be_written_by(1000).expect_err("refused");
         assert!(
-            matches!(&refused, SetError::NotRoot { dir, uid: 1000 } if dir == Path::new(SETS_DIR)),
+            matches!(&refused, SetError::NotRoot { dir, uid: 1000 } if dir == Path::new(THIS_SYSTEM_S)),
             "{refused:?}"
         );
-        assert!(refused.to_string().contains(SETS_DIR), "{refused}");
+        assert!(refused.to_string().contains(THIS_SYSTEM_S), "{refused}");
 
         let handed = Sets::handed(PathBuf::from("/scratch/sets"));
         assert!(handed.may_be_written_by(1000).is_ok());

@@ -100,6 +100,24 @@ impl Display for OsKind {
     }
 }
 
+/// A piece of lusid that no build for Windows holds yet: what a run there
+/// is refused with, by the piece's name. The piece's own code is left out
+/// of that build, and the build takes no other system's case of it.
+#[derive(Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("lusid has no Windows case of {piece} yet")]
+pub struct NoWindowsCase {
+    /// What is not built, as a reader would name it: "a file's mode".
+    pub piece: &'static str,
+}
+
+/// For a function that fails with the system's own error: the refusal as
+/// one, of the kind `Unsupported`, which says the piece's name.
+impl From<NoWindowsCase> for std::io::Error {
+    fn from(refused: NoWindowsCase) -> Self {
+        std::io::Error::new(std::io::ErrorKind::Unsupported, refused)
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum GetOsError {
     #[error("failed to get OS on Linux: {0}")]

@@ -33,12 +33,17 @@
 //! at a time, and a file's bytes by their count, so the first answer is
 //! still on the stdin for whoever reads it after.
 
+#[cfg(unix)]
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::{
-    fs::{self, DirBuilder, OpenOptions, Permissions},
-    io::{self, Read as _},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs, io,
     path::{Path, PathBuf},
     str::FromStr,
+};
+#[cfg(unix)]
+use std::{
+    fs::{DirBuilder, OpenOptions, Permissions},
+    io::Read as _,
 };
 
 use serde::{Deserialize, de::DeserializeOwned};
@@ -927,6 +932,7 @@ impl RunRequest {
 /// Write the file `place` under `dir`, of `bytes` bytes of `input`, with
 /// the mode `mode`: `Ok(false)` where the input ended inside it. A name
 /// that is taken is refused, so no file of a session is written twice.
+#[cfg(unix)]
 fn land(
     input: &mut impl io::Read,
     dir: &Path,
@@ -956,6 +962,7 @@ fn land(
 /// is there, as a file in it made it, is given the mode: so a directory's
 /// header may come after the files in it, and a directory its own user
 /// cannot write still takes them.
+#[cfg(unix)]
 fn land_directory(dir: &Path, place: &Path, mode: u32) -> io::Result<()> {
     let path = dir.join(place);
     DirBuilder::new()
@@ -963,6 +970,33 @@ fn land_directory(dir: &Path, place: &Path, mode: u32) -> io::Result<()> {
         .mode(0o755)
         .create(&path)?;
     fs::set_permissions(&path, Permissions::from_mode(mode))
+}
+
+/// What a build for Windows refuses a session's file with: each lands at
+/// a mode, in a directory made at one.
+#[cfg(windows)]
+fn no_landing() -> io::Error {
+    io::Error::from(lusid_system::NoWindowsCase {
+        piece: "a session's file landed at its mode",
+    })
+}
+
+/// Windows's case: refused, by name, before anything is read or made.
+#[cfg(windows)]
+fn land(
+    _input: &mut impl io::Read,
+    _dir: &Path,
+    _place: &Path,
+    _mode: u32,
+    _bytes: u64,
+) -> io::Result<bool> {
+    Err(no_landing())
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+fn land_directory(_dir: &Path, _place: &Path, _mode: u32) -> io::Result<()> {
+    Err(no_landing())
 }
 
 /// Read the rest of a session's opening from `input`, once its version is
@@ -1043,6 +1077,8 @@ pub fn read_rest(input: &mut impl io::Read, dir: &Path) -> Result<Request, Openi
 
 #[cfg(test)]
 mod tests {
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
     use serde_json::json;
@@ -1077,6 +1113,8 @@ mod tests {
     /// An opening after its version: the request, then `files`, each a
     /// name, a mode and its bytes, then the line that begins. A name that
     /// ends in `/` is a directory's.
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     fn opening(request: &[u8], files: &[(&str, &str, &[u8])]) -> Vec<u8> {
         let mut bytes = Vec::new();
         let files = [&[(REQUEST_FILE, "0600", request)], files].concat();
@@ -1098,6 +1136,8 @@ mod tests {
     }
 
     /// Every file under `dir`, by its place there, sorted.
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     fn files_under(dir: &Path) -> Vec<String> {
         fn walk(dir: &Path, under: &Path, found: &mut Vec<String>) {
             for entry in fs::read_dir(dir).expect("read a directory") {
@@ -1120,6 +1160,8 @@ mod tests {
         found
     }
 
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_session_of_the_worker_s_own_version_is_taken_and_nothing_after_its_first_line_is_read() {
         let text = format!("{{\"version\":{STREAM_VERSION}}}\nthe request");
@@ -1488,6 +1530,8 @@ mod tests {
         }
     }
 
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn an_opening_lands_each_file_at_its_place_with_its_mode_and_reads_nothing_past_the_line_that_begins()
      {
@@ -1547,12 +1591,16 @@ mod tests {
 
     /// What is under `dir` once `bytes`, an opening after its version, is
     /// refused, and the refusal.
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     fn refused(bytes: &[u8]) -> (OpeningError, Vec<String>) {
         let scratch = scratch();
         let error = read_rest(&mut &*bytes, scratch.path()).expect_err("the opening is refused");
         (error, files_under(scratch.path()))
     }
 
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_request_with_a_key_the_worker_does_not_know_is_refused_by_name_and_no_file_is_written_after_it()
      {
@@ -1575,6 +1623,8 @@ mod tests {
         );
     }
 
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_file_whose_name_is_no_place_under_the_run_s_directory_is_refused_by_name_and_no_file_is_written_after_it()
      {
@@ -1607,6 +1657,8 @@ mod tests {
         }
     }
 
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn an_opening_that_is_cut_before_the_line_that_begins_is_refused_as_one_that_never_began() {
         let whole = opening(
@@ -1636,6 +1688,8 @@ mod tests {
         assert!(files.is_empty());
     }
 
+    // Rests on a file landed at its mode, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn an_opening_whose_first_file_is_not_the_request_or_that_writes_a_file_twice_is_refused() {
         let plan: (&str, &str, &[u8]) = ("project/plan.lusid", "0644", b"name: \"web\"\n");
@@ -1662,6 +1716,9 @@ mod tests {
         assert_eq!(files, ["request.json"], "a read takes no file");
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_requested_run_reads_its_project_its_lock_and_its_change_set_in_the_session_s_directory_carries_on_and_is_never_offline()
      {

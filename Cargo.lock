@@ -2693,6 +2693,7 @@ dependencies = [
  "lusid-causality",
  "lusid-cmd",
  "lusid-ctx",
+ "lusid-fs",
  "lusid-operation",
  "lusid-params",
  "lusid-plan",
@@ -2756,6 +2757,7 @@ version = "0.2.0"
 dependencies = [
  "lusid-http",
  "lusid-secrets",
+ "lusid-system",
  "nix 0.31.3",
  "thiserror 2.0.18",
  "tracing",

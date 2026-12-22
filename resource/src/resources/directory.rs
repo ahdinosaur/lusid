@@ -942,7 +942,6 @@ impl ResourceType for Directory {
                     DirectoryState::UserIncorrect
                 } else {
                     let actual_user = probe::get_owner_user(path.as_path(), *sudo).await?;
-                    let actual_user = actual_user.map(|u| u.name.to_string());
                     if actual_user.as_deref() == Some(user.as_str()) {
                         DirectoryState::UserCorrect
                     } else {
@@ -956,7 +955,6 @@ impl ResourceType for Directory {
                     DirectoryState::GroupIncorrect
                 } else {
                     let actual_group = probe::get_owner_group(path.as_path(), *sudo).await?;
-                    let actual_group = actual_group.map(|g| g.name.to_string());
                     if actual_group.as_deref() == Some(group.as_str()) {
                         DirectoryState::GroupCorrect
                     } else {
@@ -1193,6 +1191,8 @@ mod tests {
 
     // --- Linked state probe (lexical symlink target) --------------------
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn linked_correct_dir_symlink_reports_linked() {
         let dir = tempdir().unwrap();
@@ -1207,6 +1207,8 @@ mod tests {
         assert!(matches!(state, DirectoryState::Linked));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn linked_wrong_symlink_target_reports_not_linked() {
         let dir = tempdir().unwrap();
@@ -1228,6 +1230,8 @@ mod tests {
         ));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_probe_of_a_linked_directory_tells_a_missing_path_from_one_that_holds_something() {
         let dir = tempdir().unwrap();
@@ -1307,6 +1311,8 @@ mod tests {
         true
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn keep_only_removes_each_unnamed_entry_and_a_second_apply_changes_nothing() {
         let dir = tempdir().unwrap();
@@ -1940,6 +1946,8 @@ mod first_tests {
 mod undo_tests {
     use super::*;
     use crate::Did;
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     use tempfile::tempdir;
 
     fn made(key: &AtomKey, sudo: bool, did: Did) -> Undo<DirectoryResource> {
@@ -1961,6 +1969,8 @@ mod undo_tests {
         }
     }
 
+    // Rests on a link, as the tests that use it do.
+    #[cfg(unix)]
     async fn probed(dir: &Path, undo: &DirectoryResource) -> String {
         let mut ctx = Context::create(dir).unwrap();
         Directory::state(&mut ctx, undo).await.unwrap().to_string()
@@ -2025,6 +2035,8 @@ mod undo_tests {
     /// directory, one that holds entries, or something that is no
     /// directory. It lists no more of a directory than one entry past
     /// what the run takes from it.
+    // Rests on a link's probe, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_undo_s_probe_reads_an_empty_directory_one_that_holds_entries_and_what_is_no_directory()
      {
@@ -2061,6 +2073,8 @@ mod undo_tests {
     /// there that is no directory, whether it leads to an empty
     /// directory, to one that holds a file or to nothing, so the undo
     /// has no change and what the link leads to is never removed.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_undo_s_probe_follows_no_link_and_a_link_at_the_path_is_left_with_what_it_leads_to()
     {

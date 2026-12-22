@@ -81,19 +81,23 @@
 //! by then, the run finds no road in its own and ends before it reads
 //! anything.
 
+#[cfg(unix)]
+use std::fs::Metadata;
+#[cfg(unix)]
+use std::os::{
+    fd::AsFd,
+    unix::fs::{FileTypeExt, MetadataExt},
+};
 use std::{
-    fs::{File, Metadata},
+    fs::File,
     io::{self, BufRead, PipeReader, PipeWriter, Read, Write},
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::fs::{FileTypeExt, MetadataExt},
-    },
     path::PathBuf,
     sync::mpsc,
     thread::JoinHandle,
     time::{Duration, Instant},
 };
 
+#[cfg(unix)]
 use nix::{
     errno::Errno,
     fcntl::{AtFlags, FcntlArg, OFlag, fcntl, openat},
@@ -113,11 +117,13 @@ use lusid_apply_stdio::{
     ASK_LIMIT, AckAction, AskAnswer, AskToken, CancelRun, RunName, SudoPassword,
 };
 use lusid_secrets::Secret;
+#[cfg(unix)]
 use lusid_system::OsKind;
 
 use crate::record::Held;
 
 /// What a road's file name ends in, after the run's name.
+#[cfg(unix)]
 const ROAD_SUFFIX: &str = ".answers";
 
 /// The most bytes a line holds, its newline among them: the length
@@ -135,6 +141,7 @@ const _: () = assert!(LINE_MAX == nix::libc::PIPE_BUF);
 /// The name of the road of the run `run`, in the records' directory. It
 /// is built from a [`RunName`] alone, as a record's is, so it names a file
 /// of that directory itself.
+#[cfg(unix)]
 fn road_name(run: &RunName) -> String {
     format!("{run}{ROAD_SUFFIX}")
 }
@@ -149,6 +156,9 @@ fn road_name(run: &RunName) -> String {
 /// comes later, at an ask.
 #[derive(Error, Debug)]
 pub enum AnswersError {
+    #[error(transparent)]
+    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
+
     /// The records' directory cannot be listed for the roads that runs
     /// which were killed left in it. The run holds the directory open,
     /// and has just made sure of it, so something changed it since: look
@@ -381,9 +391,16 @@ impl Answers {
     }
 
     /// The worker's own stdin, as a file of this process's own to read.
+    #[cfg(unix)]
     pub(crate) fn stdin() -> Result<File, AnswersError> {
         let stdin = io::stdin().as_fd().try_clone_to_owned();
         stdin.map(File::from).map_err(AnswersError::Stdin)
+    }
+
+    /// Windows's case: refused, by name.
+    #[cfg(windows)]
+    pub(crate) fn stdin() -> Result<File, AnswersError> {
+        Err(A_WAIT.into())
     }
 
     /// Read the front ends until something ends the wait. `asked` is the
@@ -432,7 +449,7 @@ impl Answers {
             // look ends the ask. An ask never waits with no limit.
             let left = left_of_the_ask(written, self.clock.now()).unwrap_or(Duration::ZERO);
             let limit = asked.map(|_| left);
-            match self.wait(wake.as_fd(), limit) {
+            match self.wait(wake, limit) {
                 Ok(true) => return Heard::Woken,
                 Ok(false) => {}
                 Err(error) if asked.is_some() => {
@@ -524,12 +541,13 @@ impl Answers {
     /// left, or `wake` is readable or closed, which `true` says, or
     /// `limit` has passed, where there is one. This is the one wait of the
     /// run on its front ends.
-    fn wait(&self, wake: BorrowedFd<'_>, limit: Option<Duration>) -> io::Result<bool> {
+    #[cfg(unix)]
+    fn wait(&self, wake: &PipeReader, limit: Option<Duration>) -> io::Result<bool> {
         let fronts = [
             self.stdin.as_ref(),
             self.road.as_ref().map(|road| &road.front),
         ];
-        let mut waited = vec![PollFd::new(wake, PollFlags::POLLIN)];
+        let mut waited = vec![PollFd::new(wake.as_fd(), PollFlags::POLLIN)];
         waited.extend(
             fronts
                 .iter()
@@ -542,12 +560,27 @@ impl Answers {
             Err(error) => Err(error.into()),
         }
     }
+
+    /// Windows's case: refused, by name.
+    #[cfg(windows)]
+    fn wait(&self, _wake: &PipeReader, _limit: Option<Duration>) -> io::Result<bool> {
+        Err(io::Error::from(A_WAIT))
+    }
 }
+
+/// What a build for Windows refuses the run's wait on its front ends with:
+/// the wait is poll(2)'s, over the worker's stdin, the road and the pipe
+/// that wakes it.
+#[cfg(windows)]
+const A_WAIT: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
+    piece: "a run's wait on whoever answers it",
+};
 
 /// What `poll` is given to wait `limit` at most, and with no limit where
 /// there is none. It is rounded up to the next millisecond, so a wait
 /// that ends by it ends past the limit, and the run does not spin through
 /// the limit's last millisecond.
+#[cfg(unix)]
 fn poll_timeout(limit: Option<Duration>) -> PollTimeout {
     let Some(limit) = limit else {
         return PollTimeout::NONE;
@@ -607,6 +640,7 @@ impl Front {
     }
 
     /// A file whose read never waits.
+    #[cfg(unix)]
     fn unwaited(file: File) -> Self {
         Self {
             file,
@@ -641,7 +675,15 @@ impl Front {
     /// One read that does not wait: how many bytes it gave, with 0 for a
     /// file nobody holds open to write, or `None` where nothing is there
     /// to read now and someone does.
+    ///
+    /// Windows: a front end that is waited for is refused, by name, since
+    /// lusid has no wait there. No other is ever made there.
     fn read_now(&mut self, chunk: &mut [u8]) -> io::Result<Option<usize>> {
+        #[cfg(windows)]
+        if self.waits {
+            return Err(io::Error::from(A_WAIT));
+        }
+        #[cfg(unix)]
         if self.waits {
             let mut ready = [PollFd::new(self.file.as_fd(), PollFlags::POLLIN)];
             match poll(&mut ready, PollTimeout::ZERO) {
@@ -821,6 +863,7 @@ fn said_by_the_lines_of(
 /// run's start writes its answers into, and a cancel is written into. The
 /// run holds its read end from its start to its end, and removes the FIFO
 /// as this is dropped.
+#[cfg(unix)]
 pub(crate) struct Road {
     /// The records' directory the road was made in, held open since it
     /// was checked. The road is opened again and removed through this.
@@ -836,6 +879,7 @@ pub(crate) struct Road {
     front: Front,
 }
 
+#[cfg(unix)]
 impl Road {
     /// Make the road of the run `run` in the records' directory `dir`,
     /// and open it to read.
@@ -923,6 +967,7 @@ impl Road {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Road {
     fn drop(&mut self) {
         // Only the road this run made is removed: what else stands under
@@ -937,8 +982,38 @@ impl Drop for Road {
     }
 }
 
+/// Windows's case of a run's road: lusid makes none there yet. A road is
+/// made in a records' directory that is held, and no build for Windows
+/// holds one ([`Held`]), so no value of this is ever made.
+#[cfg(windows)]
+pub(crate) enum Road {}
+
+#[cfg(windows)]
+impl Road {
+    /// Never reached: no `dir` is ever held to make a road in.
+    pub(crate) fn open(dir: Held, _run: &RunName) -> Result<Self, AnswersError> {
+        match dir {}
+    }
+
+    fn path(&self) -> PathBuf {
+        match *self {}
+    }
+
+    fn take(&mut self, _asked: Option<Standing<'_>>) -> io::Result<Took> {
+        match *self {}
+    }
+}
+
+/// Windows's case: never reached, since no `dir` is ever held there to
+/// attach through.
+#[cfg(windows)]
+pub(crate) fn attach(dir: &Held, _run: &RunName) -> io::Result<Option<File>> {
+    match *dir {}
+}
+
 /// The mode a road is made with: its owner reads and writes it, and
 /// nobody else does either.
+#[cfg(unix)]
 const ROAD_MODE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
 
 /// Make the FIFO of a road under `name` in `dir`, as a worker built for
@@ -948,6 +1023,7 @@ const ROAD_MODE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
 ///
 /// A worker built for Windows makes none yet, and is refused by name: it
 /// takes neither of the other cases.
+#[cfg(unix)]
 fn make_fifo(os: OsKind, dir: &Held, name: &str) -> io::Result<()> {
     match os {
         OsKind::Linux => fifo_through(dir, name),
@@ -968,7 +1044,7 @@ fn fifo_through(dir: &Held, name: &str) -> io::Result<()> {
 
 /// `nix` has `mkfifoat` on no Apple target, and no worker built for
 /// another system takes Linux's case.
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn fifo_through(_dir: &Held, _name: &str) -> io::Result<()> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
@@ -985,6 +1061,7 @@ fn fifo_through(_dir: &Held, _name: &str) -> io::Result<()> {
 /// run's road: the run opens its road through the directory it holds,
 /// and one that is not there is refused here, by name. The stray FIFO is
 /// left: this module removes nothing by a path.
+#[cfg(unix)]
 fn fifo_by_path(dir: &Held, name: &str) -> io::Result<()> {
     let path = dir.path().join(name);
     mkfifo(&path, ROAD_MODE)?;
@@ -1000,6 +1077,7 @@ fn fifo_by_path(dir: &Held, name: &str) -> io::Result<()> {
 
 /// Open the FIFO under `name` in `dir` to read, with reads that never
 /// wait. The open does not wait for a front end either.
+#[cfg(unix)]
 fn open_to_read(dir: &Held, name: &str) -> io::Result<File> {
     let flags = OFlag::O_RDONLY | OFlag::O_NONBLOCK | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
     Ok(openat(dir, name, flags, Mode::empty())?.into())
@@ -1009,6 +1087,7 @@ fn open_to_read(dir: &Held, name: &str) -> io::Result<File> {
 /// only this user and root can write on: a FIFO, this user's, with mode
 /// `0600`. The open file is read (fstat(2)), not what stands under its
 /// name. Returns what was read of it.
+#[cfg(unix)]
 fn held_as_a_road(road: &File, dir: &Held, name: &str) -> io::Result<Metadata> {
     let found = road.metadata()?;
     let uid = geteuid().as_raw();
@@ -1035,6 +1114,7 @@ fn held_as_a_road(road: &File, dir: &Held, name: &str) -> io::Result<Metadata> {
 ///
 /// The directory is listed, each record's lock is read and each road is
 /// removed through `dir` as it is held.
+#[cfg(unix)]
 fn clear_left(dir: &Held) -> Result<(), AnswersError> {
     let unread = |source: Errno| AnswersError::ReadDir {
         dir: dir.path().to_owned(),
@@ -1088,6 +1168,7 @@ fn clear_left(dir: &Held) -> Result<(), AnswersError> {
 /// attached to: whoever answers by this start is told an ask by the run's
 /// record, and their yes goes nowhere another user could have put in the
 /// road's place.
+#[cfg(unix)]
 pub(crate) fn attach(dir: &Held, run: &RunName) -> io::Result<Option<File>> {
     let name = road_name(run);
     // The open does not wait for a reader: with none it is refused, as a
@@ -1408,6 +1489,230 @@ fn read_line(from: &mut impl BufRead, line: &mut Vec<u8>) -> io::Result<Line> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    /// The token of the ask a test calls `ask`: each of its bytes is that
+    /// number. A run's own is random, and a test names the asks it stands
+    /// at, so that a line can hold the token of this ask or of another.
+    pub(super) fn token(ask: u8) -> AskToken {
+        AskToken::of([ask; AskToken::BYTES])
+    }
+
+    /// A yes to the ask `ask`, as a front end that read it writes one.
+    pub(super) fn yes(ask: u8) -> String {
+        answer(ask, AckAction::Apply)
+    }
+
+    /// A no to the ask `ask`.
+    pub(super) fn no(ask: u8) -> String {
+        answer(ask, AckAction::Abort)
+    }
+
+    fn answer(ask: u8, action: AckAction) -> String {
+        let answer = AskAnswer {
+            token: token(ask),
+            action,
+        };
+        format!("{}\n", serde_json::to_string(&answer).unwrap())
+    }
+
+    /// A yes to the ask 1.
+    pub(super) const YES: &str =
+        "{\"token\":\"01010101010101010101010101010101\",\"action\":\"apply\"}\n";
+
+    /// A password's line for the ask `ask`, as a front end writes one.
+    pub(super) fn password_for(ask: u8, password: &str) -> String {
+        SudoPassword::line(&token(ask), password)
+            .unwrap()
+            .to_string()
+    }
+
+    /// Everything logged on this thread while `run` runs, at every level.
+    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct Kept(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Kept {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        impl tracing_subscriber::fmt::MakeWriter<'_> for Kept {
+            type Writer = Kept;
+
+            fn make_writer(&self) -> Kept {
+                self.clone()
+            }
+        }
+
+        let kept = Kept::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .with_writer(kept.clone())
+            .finish();
+        let returned = tracing::subscriber::with_default(subscriber, run);
+        let log = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
+        (returned, log)
+    }
+
+    /// One look at `lines` for the ask 1, which wants a password.
+    fn said_at_the_password_s_ask(lines: &str) -> Option<Took> {
+        let mut buffered = lines.as_bytes().to_vec();
+        let asked = token(1);
+        said_in(
+            &mut buffered,
+            &mut false,
+            Some(Standing::of(&asked, Wants::Password)),
+        )
+    }
+
+    /// The rest of a line too long to be one is no line of its own: read
+    /// in two pieces with no ask standing, its end is no cancel and no
+    /// answer to the ask that then stands.
+    #[test]
+    fn the_rest_of_a_line_too_long_is_no_line_of_its_own() {
+        for tail in [CancelRun::LINE, YES] {
+            let mut overlong = false;
+            let mut buffered = vec![b' '; LINE_MAX];
+            assert_eq!(said_in(&mut buffered, &mut overlong, None), None);
+            assert!(overlong, "the line's newline is still to come");
+
+            buffered.extend_from_slice(tail.as_bytes());
+            assert_eq!(
+                said_in(
+                    &mut buffered,
+                    &mut overlong,
+                    Some(Standing::of(&token(1), Wants::Approval))
+                ),
+                None
+            );
+            assert!(!overlong);
+
+            // The line after it is read as itself.
+            buffered.extend_from_slice(tail.as_bytes());
+            assert!(
+                said_in(
+                    &mut buffered,
+                    &mut overlong,
+                    Some(Standing::of(&token(1), Wants::Approval))
+                )
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_a_line_too_long_and_a_password_sudo_would_cut_are_no_answer_and_a_password_for_another_ask_is_dropped()
+     {
+        assert_eq!(
+            said_at_the_password_s_ask(&no(1)),
+            Some(Took::Answer(Answered::No))
+        );
+        assert_eq!(
+            said_at_the_password_s_ask(&yes(1)),
+            Some(Took::Answer(Answered::NotAnAnswer))
+        );
+        assert_eq!(said_at_the_password_s_ask(&password_for(2, "x")), None);
+        assert_eq!(said_at_the_password_s_ask(&yes(2)), None);
+        // A password that makes its line longer than a line can be.
+        let too_long = format!(
+            "{{\"token\":\"{}\",\"action\":\"password\",\"password\":\"{}\"}}\n",
+            "01".repeat(AskToken::BYTES),
+            "x".repeat(LINE_MAX)
+        );
+        assert_eq!(
+            said_at_the_password_s_ask(&too_long),
+            Some(Took::Answer(Answered::NotAnAnswer))
+        );
+        // A password `sudo` would take a part of.
+        for cut in ["first\nsecond", "first\rsecond", "first\0second"] {
+            assert_eq!(
+                said_at_the_password_s_ask(&password_for(1, cut)),
+                Some(Took::Answer(Answered::NotAnAnswer)),
+                "{cut:?}"
+            );
+        }
+        // And an ask about a change takes no password for its answer.
+        let mut buffered = password_for(1, "x").into_bytes();
+        let asked = token(1);
+        assert_eq!(
+            said_in(
+                &mut buffered,
+                &mut false,
+                Some(Standing::of(&asked, Wants::Approval))
+            ),
+            None
+        );
+    }
+
+    /// Any line a front end wrote may hold a password: one that is a good
+    /// answer, one that fails to read, which the error of the read would
+    /// quote, and one that comes while no ask stands. The log says that
+    /// each came, and nothing of what it held.
+    #[test]
+    fn no_line_a_front_end_wrote_is_logged_whether_it_is_a_good_answer_fails_to_read_or_came_while_no_ask_stood()
+     {
+        const SECRET: &str = "hunter2-hunter2";
+        let whole = password_for(1, SECRET);
+        let lines = [
+            whole.clone(),
+            password_for(2, SECRET),
+            // Each fails to read, and an error of the read quotes it.
+            format!("{SECRET}\n"),
+            format!("\"{SECRET}\"\n"),
+            format!(
+                "{{\"token\":\"{0}\",\"action\":\"{SECRET}\"}}\n",
+                "01".repeat(16)
+            ),
+            format!("{{\"{SECRET}\":1}}\n"),
+            whole.replace("}\n", ",\"more\":1}\n"),
+            whole.replace("\"password\":", "\"password\":1,\"x\":"),
+            format!("{SECRET}{}\n", "x".repeat(LINE_MAX)),
+        ];
+        let asked = token(1);
+        let standing = [
+            None,
+            Some(Standing::of(&asked, Wants::Approval)),
+            Some(Standing::of(&asked, Wants::Password)),
+        ];
+        let ((), log) = logged(|| {
+            for line in &lines {
+                for asked in standing {
+                    let mut buffered = line.clone().into_bytes();
+                    let _ = said_in(&mut buffered, &mut false, asked);
+                    assert!(buffered.is_empty(), "{line}");
+                }
+            }
+        });
+
+        assert!(!log.contains(SECRET), "{log}");
+        assert!(!log.contains("hunter2"), "{log}");
+        // The log did hear of them.
+        for said in [
+            "dropped a password's line",
+            "is no answer, which is read as a no",
+            "dropped a line a front end wrote that is no answer and no cancel",
+            "longer than a line can be",
+        ] {
+            assert!(log.contains(said), "{said}: {log}");
+        }
+    }
+}
+
+// Rests on a run's road and its wait on whoever answers, each test here,
+// which Unix alone has. A test that needs neither goes in `tests`, which
+// every system builds.
+#[cfg(all(test, unix))]
+mod unix_tests {
     use std::{
         fs::{DirBuilder, OpenOptions},
         io::PipeWriter,
@@ -1421,8 +1726,12 @@ mod tests {
 
     use lusid_apply_stdio::RunKind;
 
+    use super::tests::{YES, no, password_for, token, yes};
     use super::*;
     use crate::record::RecordError;
+
+    /// A no to the ask 1.
+    const NO: &str = "{\"token\":\"01010101010101010101010101010101\",\"action\":\"abort\"}\n";
 
     /// How long an ask may wait in a test. Each is answered at once, so
     /// only one that hangs meets it.
@@ -1587,35 +1896,6 @@ mod tests {
 
     /// The least a clock goes forward by that a test can tell.
     const TICK: Duration = Duration::from_millis(1);
-
-    /// The token of the ask a test calls `ask`: each of its bytes is that
-    /// number. A run's own is random, and a test names the asks it stands
-    /// at, so that a line can hold the token of this ask or of another.
-    fn token(ask: u8) -> AskToken {
-        AskToken::of([ask; AskToken::BYTES])
-    }
-
-    /// A yes to the ask `ask`, as a front end that read it writes one.
-    fn yes(ask: u8) -> String {
-        answer(ask, AckAction::Apply)
-    }
-
-    /// A no to the ask `ask`.
-    fn no(ask: u8) -> String {
-        answer(ask, AckAction::Abort)
-    }
-
-    fn answer(ask: u8, action: AckAction) -> String {
-        let answer = AskAnswer {
-            token: token(ask),
-            action,
-        };
-        format!("{}\n", serde_json::to_string(&answer).unwrap())
-    }
-
-    /// A yes and a no to the ask 1.
-    const YES: &str = "{\"token\":\"01010101010101010101010101010101\",\"action\":\"apply\"}\n";
-    const NO: &str = "{\"token\":\"01010101010101010101010101010101\",\"action\":\"abort\"}\n";
 
     /// A line that says yes to an epoch and holds no token. An epoch names
     /// no ask: anyone could count it ahead.
@@ -2516,41 +2796,6 @@ mod tests {
         assert_eq!(answers.next(1), Answered::Nobody);
     }
 
-    /// The rest of a line too long to be one is no line of its own: read
-    /// in two pieces with no ask standing, its end is no cancel and no
-    /// answer to the ask that then stands.
-    #[test]
-    fn the_rest_of_a_line_too_long_is_no_line_of_its_own() {
-        for tail in [CancelRun::LINE, YES] {
-            let mut overlong = false;
-            let mut buffered = vec![b' '; LINE_MAX];
-            assert_eq!(said_in(&mut buffered, &mut overlong, None), None);
-            assert!(overlong, "the line's newline is still to come");
-
-            buffered.extend_from_slice(tail.as_bytes());
-            assert_eq!(
-                said_in(
-                    &mut buffered,
-                    &mut overlong,
-                    Some(Standing::of(&token(1), Wants::Approval))
-                ),
-                None
-            );
-            assert!(!overlong);
-
-            // The line after it is read as itself.
-            buffered.extend_from_slice(tail.as_bytes());
-            assert!(
-                said_in(
-                    &mut buffered,
-                    &mut overlong,
-                    Some(Standing::of(&token(1), Wants::Approval))
-                )
-                .is_some()
-            );
-        }
-    }
-
     /// The road of a run in flight is left as the next road is made: a
     /// preview begins beside an apply. A run holds its record's lock, so
     /// here the test holds it.
@@ -2639,56 +2884,12 @@ mod tests {
         assert_eq!(answers.heard(3, written), Heard::Answered(Answered::Nobody));
     }
 
-    /// A password's line for the ask `ask`, as a front end writes one.
-    fn password_for(ask: u8, password: &str) -> String {
-        SudoPassword::line(&token(ask), password)
-            .unwrap()
-            .to_string()
-    }
-
     /// The password `heard` holds.
     fn given(heard: Heard) -> String {
         match heard {
             Heard::Password(Password(password)) => password.expose_secret().clone(),
             other => panic!("the ask was ended by {other:?}"),
         }
-    }
-
-    /// Everything logged on this thread while `run` runs, at every level.
-    fn logged<T>(run: impl FnOnce() -> T) -> (T, String) {
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct Kept(Arc<Mutex<Vec<u8>>>);
-
-        impl Write for Kept {
-            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> io::Result<()> {
-                Ok(())
-            }
-        }
-
-        impl tracing_subscriber::fmt::MakeWriter<'_> for Kept {
-            type Writer = Kept;
-
-            fn make_writer(&self) -> Kept {
-                self.clone()
-            }
-        }
-
-        let kept = Kept::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .with_writer(kept.clone())
-            .finish();
-        let returned = tracing::subscriber::with_default(subscriber, run);
-        let log = String::from_utf8(kept.0.lock().unwrap().clone()).unwrap();
-        (returned, log)
     }
 
     #[test]
@@ -2843,114 +3044,6 @@ mod tests {
         assert_eq!(answers.password_stands_at(1, Duration::ZERO), None);
         assert!(cancel_at(dir.path(), &run).unwrap());
         assert_eq!(answers.heard_for_a_password(1), Heard::Cancel);
-    }
-
-    /// One look at `lines` for the ask 1, which wants a password.
-    fn said_at_the_password_s_ask(lines: &str) -> Option<Took> {
-        let mut buffered = lines.as_bytes().to_vec();
-        let asked = token(1);
-        said_in(
-            &mut buffered,
-            &mut false,
-            Some(Standing::of(&asked, Wants::Password)),
-        )
-    }
-
-    #[test]
-    fn at_the_password_s_ask_an_abort_is_a_no_a_yes_a_line_too_long_and_a_password_sudo_would_cut_are_no_answer_and_a_password_for_another_ask_is_dropped()
-     {
-        assert_eq!(
-            said_at_the_password_s_ask(&no(1)),
-            Some(Took::Answer(Answered::No))
-        );
-        assert_eq!(
-            said_at_the_password_s_ask(&yes(1)),
-            Some(Took::Answer(Answered::NotAnAnswer))
-        );
-        assert_eq!(said_at_the_password_s_ask(&password_for(2, "x")), None);
-        assert_eq!(said_at_the_password_s_ask(&yes(2)), None);
-        // A password that makes its line longer than a line can be.
-        let too_long = format!(
-            "{{\"token\":\"{}\",\"action\":\"password\",\"password\":\"{}\"}}\n",
-            "01".repeat(AskToken::BYTES),
-            "x".repeat(LINE_MAX)
-        );
-        assert_eq!(
-            said_at_the_password_s_ask(&too_long),
-            Some(Took::Answer(Answered::NotAnAnswer))
-        );
-        // A password `sudo` would take a part of.
-        for cut in ["first\nsecond", "first\rsecond", "first\0second"] {
-            assert_eq!(
-                said_at_the_password_s_ask(&password_for(1, cut)),
-                Some(Took::Answer(Answered::NotAnAnswer)),
-                "{cut:?}"
-            );
-        }
-        // And an ask about a change takes no password for its answer.
-        let mut buffered = password_for(1, "x").into_bytes();
-        let asked = token(1);
-        assert_eq!(
-            said_in(
-                &mut buffered,
-                &mut false,
-                Some(Standing::of(&asked, Wants::Approval))
-            ),
-            None
-        );
-    }
-
-    /// Any line a front end wrote may hold a password: one that is a good
-    /// answer, one that fails to read, which the error of the read would
-    /// quote, and one that comes while no ask stands. The log says that
-    /// each came, and nothing of what it held.
-    #[test]
-    fn no_line_a_front_end_wrote_is_logged_whether_it_is_a_good_answer_fails_to_read_or_came_while_no_ask_stood()
-     {
-        const SECRET: &str = "hunter2-hunter2";
-        let whole = password_for(1, SECRET);
-        let lines = [
-            whole.clone(),
-            password_for(2, SECRET),
-            // Each fails to read, and an error of the read quotes it.
-            format!("{SECRET}\n"),
-            format!("\"{SECRET}\"\n"),
-            format!(
-                "{{\"token\":\"{0}\",\"action\":\"{SECRET}\"}}\n",
-                "01".repeat(16)
-            ),
-            format!("{{\"{SECRET}\":1}}\n"),
-            whole.replace("}\n", ",\"more\":1}\n"),
-            whole.replace("\"password\":", "\"password\":1,\"x\":"),
-            format!("{SECRET}{}\n", "x".repeat(LINE_MAX)),
-        ];
-        let asked = token(1);
-        let standing = [
-            None,
-            Some(Standing::of(&asked, Wants::Approval)),
-            Some(Standing::of(&asked, Wants::Password)),
-        ];
-        let ((), log) = logged(|| {
-            for line in &lines {
-                for asked in standing {
-                    let mut buffered = line.clone().into_bytes();
-                    let _ = said_in(&mut buffered, &mut false, asked);
-                    assert!(buffered.is_empty(), "{line}");
-                }
-            }
-        });
-
-        assert!(!log.contains(SECRET), "{log}");
-        assert!(!log.contains("hunter2"), "{log}");
-        // The log did hear of them.
-        for said in [
-            "dropped a password's line",
-            "is no answer, which is read as a no",
-            "dropped a line a front end wrote that is no answer and no cancel",
-            "longer than a line can be",
-        ] {
-            assert!(log.contains(said), "{said}: {log}");
-        }
     }
 
     /// The limit of the run's wait is what is left of the time, by the

@@ -186,6 +186,50 @@ The workflow [`macos.yml`](../.github/workflows/macos.yml) runs the same two rec
 
 GitHub starts a workflow by hand only once its file is on the default branch, so `macos.yml` is on `main` before its first run.
 
+### On Windows
+
+The worker, `lusid-apply`, and the crates under it build for Windows. `lusid` itself does not yet, so no recipe of the `justfile` runs there: `just test` builds the whole workspace. Two commands build and test what builds:
+
+```powershell
+cargo build -p lusid-apply --locked
+cargo nextest run -p lusid-apply -p lusid-apply-stdio -p lusid-causality -p lusid-cmd -p lusid-ctx -p lusid-fs -p lusid-http -p lusid-operation -p lusid-params -p lusid-plan -p lusid-resource -p lusid-secrets -p lusid-store -p lusid-system -p lusid-tree -p rimu-interop --all-features --locked
+```
+
+The packages are the worker and each crate it builds on, which `cargo tree -p lusid-apply` lists.
+
+A worker built for Windows applies nothing yet. Started there, it ends with a refusal that names the first piece with no Windows case, and exits non-zero:
+
+```
+ERROR lusid_apply: lusid has no Windows case of the helper a worker names to `sudo`
+```
+
+Each piece that rests on Unix is left out of the build, and refuses by name where a run would reach it. [`AGENTS.md`](../AGENTS.md), "Reaching a machine", says how such a piece is written.
+
+A Windows machine needs, before the first build:
+
+- `rustup`, which installs the toolchain `rust-toolchain.toml` pins as the first `cargo` runs.
+- Microsoft's C++ build tools with a Windows SDK. Three crates under the worker build with them: `psm` is assembled by its `ml64.exe`, and `stacker` and `aws-lc-sys` are compiled by its `cl.exe`. `aws-lc-sys` takes its assembly from the objects it ships, so it needs no NASM.
+- `cargo-nextest`, as the [README's prerequisites](../README.md#development) say.
+- `git`, which the tests of the `git` type run.
+
+A test that rests on what Unix alone has, such as a link, a mode, an owner or `sh`, is not built on Windows: it carries `#[cfg(unix)]`, under a comment that says what it rests on. The worker's own suite, `lusid-apply/tests/main`, is marked once: it runs a plan to its end, which no worker built for Windows does. `git grep -n -B3 -e 'cfg(unix)' -e 'cfg(all(test, unix))'` lists each. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
+
+No push runs anything on Windows. A change is proven there by the two commands run on a Windows machine, reached over SSH from the machine the work is done on. The commands below are for a machine whose SSH server starts PowerShell, which joins commands with `;`. Windows's own default there is `cmd.exe`, which does not take them as written:
+
+```sh
+ssh <windows> 'New-Item -ItemType Directory -Force <scratch>\lusid | Out-Null'
+tar -cf - --exclude target --exclude .git . | ssh <windows> 'tar -xf - -C <scratch>/lusid'
+ssh <windows> 'cd <scratch>\lusid; $env:RUSTFLAGS = "-Dwarnings"; cargo build -p lusid-apply --locked; exit $LASTEXITCODE'
+```
+
+- `<windows>` is the machine as `ssh` names it, and `<scratch>` a directory there of the run's own, removed once the work is done.
+- The copy is the checkout as it stands, uncommitted work included. `tar` leaves on the machine a file that was removed here, so remove it there by name.
+- `$env:RUSTFLAGS = "-Dwarnings"` fails the build on a warning of the compiler's, as CI does on Linux. A build for Windows compiles lines no build for Linux does, so a warning there is seen nowhere else.
+- Windows ends no command at a time limit of its own, and ending the SSH client ends nothing on the machine. A machine that others share runs each command under a limit of its own making.
+- The test command takes `--no-fail-fast` to run every test past the first that fails.
+
+A green run proves that the worker and the crates under it build for Windows with no warning of the compiler's, and that every test built there passes on that machine. It applies no plan, and the tests leave nothing of lusid's under the user's profile.
+
 ### The macos example
 
 [`examples/macos`](../examples/macos/) is one description of a Mac that uses each resource type that is for macOS alone, `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item. The suite proves the probes of `brew`, `defaults`, `launchd` and `user` over recorded readings, on any system. The example is what runs their probes and their operations on a real Mac, so a change to one of them is proven there.

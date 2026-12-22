@@ -237,6 +237,9 @@ setup: (params, ctx) => []
 
     /// Once joined to the plan file's directory an absolute path and a
     /// relative one are one value, so the call refuses it, at the argument.
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn host_path_refuses_an_absolute_path_wherever_it_leads_and_a_value_that_is_no_string() {
         let absolute = |path: &str| Value::String(path.into());

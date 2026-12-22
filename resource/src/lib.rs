@@ -1837,6 +1837,8 @@ mod tests {
         ));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn file_sourced_follows_symlinks_to_files() {
         // A symlink-to-file is fine: the bytes still resolve to a regular
@@ -1984,6 +1986,8 @@ mod tests {
         absent.validate_host_paths(root()).await.expect("no-op");
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn file_sourced_errors_when_source_is_a_symlink_to_a_directory() {
         let dir = tempdir().unwrap();
@@ -2006,6 +2010,8 @@ mod tests {
     /// level `FsError::Metadata` - the operator's mental model is "the
     /// source isn't there", and where exactly the chain breaks isn't useful
     /// at the diagnostic layer.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn file_sourced_dangling_symlink_reports_missing() {
         let dir = tempdir().unwrap();
@@ -2023,6 +2029,8 @@ mod tests {
         ));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn directory_sourced_dangling_symlink_reports_missing() {
         let dir = tempdir().unwrap();
@@ -2272,6 +2280,9 @@ mod dispatch_tests {
         }
     }
 
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn resources_tag_is_secret_when_source_under_secrets_dir() {
         let params = ResourceParams::File(FileParams::Sourced {

@@ -252,7 +252,7 @@ The `lusid-apply` worker is baked into the binary at build time (see [`build.rs`
 
 ## What a build holds
 
-A build for macOS holds the local mode alone, and [`src/holds.rs`](./src/holds.rs) says what each system's build holds. A build for Windows holds what a Mac's does. None exists yet: the worker does not build there, and each piece that differs by system refuses its Windows case by name.
+A build for macOS holds the local mode alone, and [`src/holds.rs`](./src/holds.rs) says what each system's build holds. A build for Windows holds what a Mac's does. None exists yet: `lusid` does not build there. Its worker does, and each piece that differs by system refuses its Windows case by name, so a worker started on Windows ends with the first such refusal.
 
 - **The condition is the build's target**, never a cargo feature: `just test` builds with `--all-features`. `lusid-ssh` and `lusid-vm` are dependencies under `cfg(target_os = "linux")` in `Cargo.toml`, so a build for macOS or for Windows links neither.
 - **What the target leaves out** is each item that names one of the two crates, and the way into a root, which rests on Linux. Each is under the same condition.

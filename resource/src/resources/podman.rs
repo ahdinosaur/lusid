@@ -1424,9 +1424,6 @@ mod tests {
 
 #[cfg(test)]
 mod exists_tests {
-    use std::os::unix::process::ExitStatusExt;
-    use std::process::ExitStatus;
-
     use super::*;
 
     const COMMAND: &str = "podman container exists redis";
@@ -1434,12 +1431,14 @@ mod exists_tests {
     /// The outcome of a command that exited with `code`.
     fn exited(code: i32, stderr: &str) -> CommandOutcome {
         CommandOutcome {
-            status: ExitStatus::from_raw(code << 8),
+            status: lusid_cmd::exited_with(code),
             stdout: Vec::new(),
             stderr: stderr.into(),
         }
     }
 
+    // Rests on how Unix writes a wait status, `exit status: 125`.
+    #[cfg(unix)]
     #[test]
     fn an_exists_that_could_not_look_is_an_error_that_holds_what_podman_said() {
         let error = read_exists(COMMAND, &exited(125, "Error: no storage\n"))
@@ -1450,10 +1449,14 @@ mod exists_tests {
         assert!(message.contains("Error: no storage"), "{message}");
     }
 
+    // Rests on a wait status that holds a signal, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn an_exists_that_a_signal_ended_or_that_exited_with_any_other_code_is_an_error() {
+        use std::os::unix::process::ExitStatusExt as _;
+
         let killed = CommandOutcome {
-            status: ExitStatus::from_raw(9),
+            status: std::process::ExitStatus::from_raw(9),
             stdout: Vec::new(),
             stderr: Vec::new(),
         };

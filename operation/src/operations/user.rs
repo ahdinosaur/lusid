@@ -11,6 +11,7 @@
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
+use lusid_fs::LookupError;
 use lusid_system::OsKind;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -201,7 +202,19 @@ fn processes_in(proc: &Path, uid: u32) -> io::Result<Vec<Process>> {
 /// directory is gone, or the read of an open file says there is no such
 /// process.
 fn has_ended(error: &io::Error) -> bool {
-    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(nix::libc::ESRCH)
+    error.kind() == io::ErrorKind::NotFound || is_no_such_process(error)
+}
+
+/// Whether `error` is the system's "no such process" (`ESRCH`).
+#[cfg(unix)]
+fn is_no_such_process(error: &io::Error) -> bool {
+    error.raw_os_error() == Some(nix::libc::ESRCH)
+}
+
+/// No build for Windows reads a `/proc`, so no read there fails so.
+#[cfg(windows)]
+fn is_no_such_process(_error: &io::Error) -> bool {
+    false
 }
 
 /// The command's name from a process's `status` file, where the process is
@@ -261,7 +274,7 @@ pub enum UserApplyError {
     LookupUser {
         name: String,
         #[source]
-        source: nix::Error,
+        source: LookupError,
     },
 
     /// The account went between the probe and the operation. The next
@@ -326,7 +339,7 @@ pub enum UserApplyError {
     LookupGroup {
         group: String,
         #[source]
-        source: nix::Error,
+        source: LookupError,
     },
 
     /// The item's primary group is not on the machine. On macOS lusid
@@ -444,8 +457,8 @@ impl UserOperation {
     /// an account's home, each asked only where a step needs it.
     fn for_macos(
         &self,
-        gid_of: impl Fn(&str) -> nix::Result<Option<u32>>,
-        home_of: impl Fn(&str) -> nix::Result<Option<PathBuf>>,
+        gid_of: impl Fn(&str) -> Result<Option<u32>, LookupError>,
+        home_of: impl Fn(&str) -> Result<Option<PathBuf>, LookupError>,
     ) -> Result<Vec<macos::Step>, UserApplyError> {
         let gid = |group: &str| macos::gid_of(group, gid_of(group));
         match self {
@@ -515,13 +528,7 @@ impl UserOperation {
                 Ok(cmd)
             }
             OsKind::Macos => {
-                let steps = self.for_macos(
-                    |group| {
-                        nix::unistd::Group::from_name(group)
-                            .map(|group| group.map(|group| group.gid.as_raw()))
-                    },
-                    |name| nix::unistd::User::from_name(name).map(|user| user.map(|user| user.dir)),
-                )?;
+                let steps = self.for_macos(lusid_fs::gid_of_group, lusid_fs::home_of_user)?;
                 let mut cmd = Command::new("sh");
                 cmd.args(["-c", &macos::script_of(&steps)]);
                 Ok(cmd)
@@ -533,13 +540,14 @@ impl UserOperation {
 
 /// The script that ends an account's processes on `os`, which takes the
 /// account's name, its uid and the seconds each step is given.
-fn end_processes_script(os: OsKind) -> String {
+///
+/// Windows: lusid ends no account's processes there yet. The case takes
+/// neither of the others, and refuses by name.
+fn end_processes_script(os: OsKind) -> Result<String, UserApplyError> {
     match os {
-        OsKind::Linux => END_PROCESSES_SCRIPT.to_string(),
-        OsKind::Macos => macos::end_processes_script(),
-        OsKind::Windows => {
-            panic!("lusid has no Windows case of the script that ends an account's processes")
-        }
+        OsKind::Linux => Ok(END_PROCESSES_SCRIPT.to_string()),
+        OsKind::Macos => Ok(macos::end_processes_script()),
+        OsKind::Windows => Err(UserApplyError::NotOnWindows),
     }
 }
 
@@ -548,7 +556,7 @@ fn end_processes_script(os: OsKind) -> String {
 /// and the run's own are refused: the script that ends them is one of them.
 fn uid_to_end(
     name: &str,
-    lookup: nix::Result<Option<u32>>,
+    lookup: Result<Option<u32>, LookupError>,
     run_as: &[u32],
 ) -> Result<u32, UserApplyError> {
     let name = || name.to_string();
@@ -643,17 +651,15 @@ impl OperationType for User {
                 if lusid_cmd::is_told_offline() {
                     return Err(UserApplyError::EndProcessesOffline { name: name.clone() });
                 }
+                let script = end_processes_script(OsKind::BUILT_FOR)?;
+                let run_as = lusid_fs::real_uid().map_err(|_| UserApplyError::NotOnWindows)?;
                 let uid = uid_to_end(
                     name,
-                    nix::unistd::User::from_name(name)
-                        .map(|user| user.map(|user| user.uid.as_raw())),
-                    &the_run_s_uids(
-                        nix::unistd::getuid().as_raw(),
-                        std::env::var("SUDO_UID").ok().as_deref(),
-                    ),
+                    lusid_fs::uid_of_user(name),
+                    &the_run_s_uids(run_as, std::env::var("SUDO_UID").ok().as_deref()),
                 )?;
                 let mut cmd = Command::new("sh");
-                cmd.args(["-c", &end_processes_script(OsKind::BUILT_FOR), "sh", name])
+                cmd.args(["-c", &script, "sh", name])
                     .arg(uid.to_string())
                     .arg(PROCESSES_END_WITHIN_SECONDS.to_string());
                 let name = name.clone();
@@ -669,8 +675,6 @@ impl OperationType for User {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::process::ExitStatusExt;
-
     use super::*;
 
     const STATUS: &str = "Name:\tsleep\nUmask:\t0022\nState:\tS (sleeping)\nPid:\t1309\nUid:\t1001\t1002\t1003\t1004\nGid:\t1001\t1001\t1001\t1001\n";
@@ -728,6 +732,8 @@ mod tests {
         );
     }
 
+    // Rests on a lookup's own error, `nix`'s errno, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_processes_of_root_and_of_the_run_s_own_account_are_never_ended() {
         assert!(matches!(
@@ -760,7 +766,7 @@ mod tests {
     #[test]
     fn a_process_that_outlives_its_kill_fails_the_operation_by_the_account_and_the_process() {
         assert!(END_PROCESSES_SCRIPT.contains(&format!("|| exit {OUTLIVED}\n")));
-        let exit = |code: i32| ExitStatus::from_raw(code << 8);
+        let exit = lusid_cmd::exited_with;
         let left = || {
             Ok(vec![Process {
                 pid: 1309,
@@ -870,7 +876,8 @@ mod tests {
             })
         };
         let home = |_: &str| Ok(Some(PathBuf::from("/Users/ada")));
-        let unasked = |_: &str| -> nix::Result<Option<PathBuf>> { panic!("no home is looked up") };
+        let unasked =
+            |_: &str| -> Result<Option<PathBuf>, LookupError> { panic!("no home is looked up") };
         let lines = |steps: Vec<macos::Step>| -> Vec<String> {
             steps.iter().map(|step| step.join(" ")).collect()
         };
@@ -944,12 +951,18 @@ mod tests {
 
     #[test]
     fn the_script_that_ends_an_account_s_processes_is_each_system_s_own() {
-        assert_eq!(end_processes_script(OsKind::Linux), END_PROCESSES_SCRIPT);
-        let macos = end_processes_script(OsKind::Macos);
+        let script = |os| end_processes_script(os).expect("the system has a script");
+        assert_eq!(script(OsKind::Linux), END_PROCESSES_SCRIPT);
+        let macos = script(OsKind::Macos);
         assert!(
             macos.contains("ps -A") && !macos.contains("/proc"),
             "{macos}"
         );
         assert!(!END_PROCESSES_SCRIPT.contains("ps -A"));
+        let windows = end_processes_script(OsKind::Windows);
+        assert!(
+            matches!(windows, Err(UserApplyError::NotOnWindows)),
+            "{windows:?}"
+        );
     }
 }

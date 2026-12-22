@@ -8,19 +8,23 @@
 //! the open file's and not the process's, so two runs of one test process
 //! hold two.
 
+#[cfg(unix)]
+use std::fs::Metadata;
+#[cfg(unix)]
+use std::os::{
+    fd::{AsFd, BorrowedFd},
+    unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+};
 use std::{
-    fs::{Metadata, TryLockError},
+    fs::TryLockError,
     io,
-    os::{
-        fd::{AsFd, BorrowedFd},
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
     path::{Path, PathBuf},
 };
 
 use jiff::Timestamp;
 use lusid_apply_stdio::{NoLaterName, RunKind, RunName};
 use lusid_ctx::Paths;
+#[cfg(unix)]
 use nix::{
     dir::Dir,
     errno::Errno,
@@ -43,11 +47,13 @@ pub const RECORDS_KEPT: usize = 100;
 
 /// What a record's file name ends in, after the run's name: the file holds
 /// one JSON object a line.
+#[cfg(unix)]
 const RECORD_SUFFIX: &str = ".jsonl";
 
 /// The file in the records' directory whose lock a run holds while it
 /// begins, and a listing while it reads which runs are in flight. It holds
 /// nothing. Its name is no record's, so nothing drops it.
+#[cfg(unix)]
 const BEGIN_LOCK: &str = "begin.lock";
 
 /// The directory the records of this machine's runs are kept in, as the
@@ -69,6 +75,7 @@ pub fn make_private_dir(dir: &Path) -> Result<(), RecordError> {
 /// records' directory. It is built from a [`RunName`] alone, never from a
 /// text that was not read as one, so it names a file of that directory
 /// itself.
+#[cfg(unix)]
 fn record_name(name: &RunName) -> String {
     format!("{name}{RECORD_SUFFIX}")
 }
@@ -77,6 +84,9 @@ fn record_name(name: &RunName) -> String {
 /// file in it.
 #[derive(Error, Debug)]
 pub enum RecordError {
+    #[error(transparent)]
+    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
+
     /// The directory, or one above it, is not there and cannot be made:
     /// the user of this run may not write where it would stand, or a file
     /// stands in its way. Make it for that user, or free its place.
@@ -359,7 +369,7 @@ impl Record {
         if let Err(source) = dir.sync() {
             let _ = dir.remove_record(&name);
             return Err(RecordError::SyncDir {
-                dir: dir.path.clone(),
+                dir: dir.path().to_owned(),
                 source,
             });
         }
@@ -447,7 +457,7 @@ impl Record {
 
     /// The record of a run, kept in `file` and named `path`, for a test to
     /// write through to a file of its own.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn in_file(path: PathBuf, file: std::os::fd::OwnedFd) -> Self {
         Record {
             path,
@@ -465,7 +475,7 @@ impl Record {
     /// `fcntl` with `F_FULLFSYNC` (`File::fsync` in
     /// `library/std/src/sys/fs/unix.rs`, read in the source of the nightly
     /// of 2026-11-24 and not in the pinned release's).
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(crate) fn a_pipe_refuses_a_sync_with(os: lusid_system::OsKind) -> i32 {
         match os {
             lusid_system::OsKind::Linux => libc::EINVAL,
@@ -478,6 +488,7 @@ impl Record {
 }
 
 /// Whether a run holds its lock on `record`, which was opened to ask.
+#[cfg(unix)]
 fn locked_by_its_run(record: &std::fs::File) -> io::Result<bool> {
     // A shared lock is refused only where the run holds its own, and is
     // given back as `record` closes.
@@ -490,6 +501,7 @@ fn locked_by_its_run(record: &std::fs::File) -> io::Result<bool> {
 
 /// Hold that `found`, which was read of what stands or stood at `dir`, is
 /// a directory of this user's with no bit for its group or for others.
+#[cfg(unix)]
 fn private(dir: &Path, found: &Metadata) -> Result<(), RecordError> {
     let uid = nix::unistd::geteuid().as_raw();
     let mode = found.mode() & 0o7777;
@@ -518,6 +530,7 @@ fn private(dir: &Path, found: &Metadata) -> Result<(), RecordError> {
 /// ([`Held::open`]), and lists, locks, reads, follows and attaches through
 /// it ([`attach`](crate::answers::attach)). Neither opens a file of the
 /// directory by a path.
+#[cfg(unix)]
 #[derive(Debug)]
 pub(crate) struct Held {
     dir: std::fs::File,
@@ -527,6 +540,7 @@ pub(crate) struct Held {
     path: PathBuf,
 }
 
+#[cfg(unix)]
 impl Held {
     /// Make `dir`, and what is missing above it, for this user alone, and
     /// hold it open: a run's one open of its records' directory. A `dir`
@@ -712,6 +726,7 @@ impl Held {
     }
 }
 
+#[cfg(unix)]
 impl AsFd for Held {
     fn as_fd(&self) -> BorrowedFd<'_> {
         self.dir.as_fd()
@@ -723,6 +738,7 @@ impl AsFd for Held {
 /// there is read for the message alone, and is refused whatever it reads
 /// as. `None` for any other failure, and where nothing that explains it
 /// stands there now.
+#[cfg(unix)]
 fn not_a_directory(dir: &Path, refused: &io::Error) -> Option<RecordError> {
     let raw = refused.raw_os_error()?;
     if raw != libc::ELOOP && raw != libc::ENOTDIR {
@@ -733,8 +749,119 @@ fn not_a_directory(dir: &Path, refused: &io::Error) -> Option<RecordError> {
     private(dir, &found).err()
 }
 
+/// Windows's case of a records' directory held open: lusid holds none
+/// there yet. Each way to make one refuses by name, so no value of this
+/// is ever made, and nothing reaches what is opened through one.
+#[cfg(windows)]
+#[derive(Debug)]
+pub(crate) enum Held {}
+
+/// What a build for Windows refuses the records' directory with: no mode
+/// and no owner hold a directory to one user there, and nothing is opened
+/// through a directory that is held open.
+#[cfg(windows)]
+const NO_RECORDS_DIR: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
+    piece: "a directory of a user's alone that holds the records of its runs",
+};
+
+#[cfg(windows)]
+impl Held {
+    /// Refused, by name.
+    pub(crate) fn make(_dir: &Path) -> Result<Self, RecordError> {
+        Err(NO_RECORDS_DIR.into())
+    }
+
+    /// Refused, by name.
+    pub(crate) fn open(_dir: &Path) -> Result<Self, RecordError> {
+        Err(NO_RECORDS_DIR.into())
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        match *self {}
+    }
+
+    pub(crate) fn record_path(&self, _name: &RunName) -> PathBuf {
+        match *self {}
+    }
+
+    pub(crate) fn kept(&self) -> Result<Vec<RunName>, RecordError> {
+        match *self {}
+    }
+
+    fn create_record(&self, _name: &RunName) -> io::Result<std::fs::File> {
+        match *self {}
+    }
+
+    pub(crate) fn open_record(&self, _name: &RunName) -> io::Result<std::fs::File> {
+        match *self {}
+    }
+
+    fn sync(&self) -> io::Result<()> {
+        match *self {}
+    }
+
+    fn remove_record(&self, _name: &RunName) -> io::Result<()> {
+        match *self {}
+    }
+
+    pub(crate) fn in_flight(&self, _name: &RunName) -> io::Result<bool> {
+        match *self {}
+    }
+
+    async fn begin_lock(&self) -> Result<std::fs::File, RecordError> {
+        match *self {}
+    }
+
+    pub(crate) async fn listing_lock(&self) -> Result<std::fs::File, RecordError> {
+        match *self {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn after_a_write_to_the_record_fails_no_later_line_is_written_to_it() {
+        let scratch = TempDir::new().unwrap();
+        let path = scratch.path().join("record.jsonl");
+        std::fs::write(&path, "").unwrap();
+        // A file opened for reading alone refuses a write.
+        let mut record = Record {
+            path: path.clone(),
+            file: File::open(&path).await.unwrap(),
+            failed: false,
+        };
+
+        let refusal = record.write_line(b"{\"seq\":0}\n").await.unwrap_err();
+        assert!(
+            matches!(&refusal, RecordError::Write { path: named, .. } if named == &path),
+            "{refusal:?}"
+        );
+
+        // The file would now take a line: the record writes none to it.
+        record.file = tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .await
+            .unwrap();
+        let refusal = record.write_line(b"{\"seq\":1}\n").await.unwrap_err();
+
+        assert!(
+            matches!(&refusal, RecordError::Ended { path: named } if named == &path),
+            "{refusal:?}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
+    }
+}
+
+// Rests on a records' directory held open, of one user alone by its owner
+// and mode, each test here, which Unix alone has. A test that needs
+// neither goes in `tests`, which every system builds.
+#[cfg(all(test, unix))]
+mod unix_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use tempfile::TempDir;
@@ -1219,39 +1346,6 @@ mod tests {
                 "99991230-220000-999-apply.jsonl",
             ]
         );
-    }
-
-    #[tokio::test]
-    async fn after_a_write_to_the_record_fails_no_later_line_is_written_to_it() {
-        let scratch = TempDir::new().unwrap();
-        let path = scratch.path().join("record.jsonl");
-        std::fs::write(&path, "").unwrap();
-        // A file opened for reading alone refuses a write.
-        let mut record = Record {
-            path: path.clone(),
-            file: File::open(&path).await.unwrap(),
-            failed: false,
-        };
-
-        let refusal = record.write_line(b"{\"seq\":0}\n").await.unwrap_err();
-        assert!(
-            matches!(&refusal, RecordError::Write { path: named, .. } if named == &path),
-            "{refusal:?}"
-        );
-
-        // The file would now take a line: the record writes none to it.
-        record.file = tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .await
-            .unwrap();
-        let refusal = record.write_line(b"{\"seq\":1}\n").await.unwrap_err();
-
-        assert!(
-            matches!(&refusal, RecordError::Ended { path: named } if named == &path),
-            "{refusal:?}"
-        );
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
     /// A pipe takes a write and refuses a sync

@@ -15,7 +15,10 @@ use std::{
     ffi::OsString,
     path::{Path, PathBuf},
 };
+
 use thiserror::Error;
+
+use lusid_system::{OsKind, is_absolute};
 
 const PROJECT_NAME: &str = "lusid";
 
@@ -92,20 +95,22 @@ fn read_var(
 }
 
 /// `value`, the value of the variable `name`, as a directory: refused where
-/// it is no absolute path.
-fn absolute(name: &'static str, value: String) -> Result<PathBuf, PathsError> {
-    if Path::new(&value).is_absolute() {
+/// it is no absolute path as a machine of `os` writes one. The rule is
+/// that system's and not this build's, so a system's case reads a
+/// variable one way on every system it is built on.
+fn absolute(os: OsKind, name: &'static str, value: String) -> Result<PathBuf, PathsError> {
+    if is_absolute(os, &value) {
         Ok(value.into())
     } else {
         Err(PathsError::NotAbsolute { name, value })
     }
 }
 
-/// The directory `HOME` names, as `var` reads it: refused where it is not
-/// set, and where it is no absolute path.
-fn home(var: impl Fn(&str) -> Result<String, VarError>) -> Result<PathBuf, PathsError> {
+/// The directory `HOME` names on a machine of `os`, as `var` reads it:
+/// refused where it is not set, and where it is no absolute path.
+fn home(os: OsKind, var: impl Fn(&str) -> Result<String, VarError>) -> Result<PathBuf, PathsError> {
     let value = read_var(var, "HOME")?.ok_or(PathsError::NotSet { name: "HOME" })?;
-    absolute("HOME", value)
+    absolute(os, "HOME", value)
 }
 
 /// The directory the XDG variable `name` gives, as `var` reads it, and
@@ -118,7 +123,7 @@ fn xdg(
     match read_var(var, name)? {
         None => Ok(None),
         Some(value) if value.is_empty() => Ok(None),
-        Some(value) => absolute(name, value).map(Some),
+        Some(value) => absolute(OsKind::Linux, name, value).map(Some),
     }
 }
 
@@ -160,7 +165,7 @@ impl Paths {
     ) -> Result<PathBuf, PathsError> {
         let dir = match xdg(&var, "XDG_CACHE_HOME")? {
             Some(dir) => dir,
-            None => home(&var)?.join(".cache"),
+            None => home(OsKind::Linux, &var)?.join(".cache"),
         };
         Ok(dir.join(PROJECT_NAME))
     }
@@ -189,7 +194,7 @@ impl Paths {
         uid: u32,
     ) -> Result<Paths, PathsError> {
         let xdg = |name: &'static str| xdg(&var, name);
-        let home_dir = || home(&var);
+        let home_dir = || home(OsKind::Linux, &var);
 
         let data_dirs = match xdg("XDG_DATA_HOME")? {
             Some(dir) => dir,
@@ -234,7 +239,10 @@ impl Paths {
     pub fn macos_cache_dir(
         var: impl Fn(&str) -> Result<String, VarError>,
     ) -> Result<PathBuf, PathsError> {
-        Ok(home(var)?.join("Library").join("Caches").join(PROJECT_NAME))
+        Ok(home(OsKind::Macos, var)?
+            .join("Library")
+            .join("Caches")
+            .join(PROJECT_NAME))
     }
 
     /// The macOS paths, from the environment `var` reads and the process's
@@ -261,7 +269,7 @@ impl Paths {
         var: impl Fn(&str) -> Result<String, VarError>,
         uid: u32,
     ) -> Result<Paths, PathsError> {
-        let library = home(&var)?.join("Library");
+        let library = home(OsKind::Macos, &var)?.join("Library");
         let support = library.join("Application Support").join(PROJECT_NAME);
         let caches = Self::macos_cache_dir(&var)?;
         let state_dir = if uid == 0 {

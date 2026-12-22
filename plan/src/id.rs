@@ -263,6 +263,9 @@ mod tests {
         PlanId::within(Path::new(root), Path::new(location)).map(|id| id.name())
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_plan_file_is_named_by_its_location_within_the_project() {
         assert_eq!(
@@ -295,6 +298,9 @@ mod tests {
         assert_eq!(named("/project", "/project/plans/.."), no_file);
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_module_is_resolved_against_the_name_of_the_file_that_calls_it() {
         let root = Path::new("/project");
@@ -344,6 +350,9 @@ mod tests {
         }
     }
 
+    // Rests on `/` as the separator of a path on the machine lusid runs on,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_source_id_is_the_location_and_reads_back_as_the_name() {
         let root = Path::new("/var/lib/lusid/stage/project");
@@ -356,6 +365,8 @@ mod tests {
         assert_eq!(PlanId::of_source(root, &source), Ok(id));
     }
 
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_module_whose_dot_dot_follows_a_symlink_names_the_symlink_within_the_project() {
         let dir = tempfile::tempdir().expect("create the temp dir");

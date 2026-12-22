@@ -18,17 +18,17 @@ use std::{collections::BTreeSet, fmt::Display};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::CommandError;
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::{
         file::FilePath,
-        user::{UserOperation, macos::is_record_name, processes_of},
+        user::{UserOperation, macos::is_record_name},
     },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
-use lusid_system::OsKind;
+use lusid_system::{NoWindowsCase, OsKind};
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -172,6 +172,9 @@ pub enum UserRefusal {
 
     /// A `name` lusid does not write into a record's path, on macOS.
     NameOnMacos,
+
+    /// Any item, on Windows: lusid has no case of an account there yet.
+    OnWindows,
 }
 
 impl UserRefusal {
@@ -181,7 +184,7 @@ impl UserRefusal {
         match self {
             UserRefusal::SystemOnMacos => "system",
             UserRefusal::NoUidOnMacos => "uid",
-            UserRefusal::NameOnMacos => "name",
+            UserRefusal::NameOnMacos | UserRefusal::OnWindows => "name",
         }
     }
 }
@@ -198,6 +201,9 @@ impl Display for UserRefusal {
             UserRefusal::NameOnMacos => {
                 "takes for macos only a `name` of a letter or `_`, then letters, digits, `_`, `-` and `.`: the name is a part of the account's record"
             }
+            UserRefusal::OnWindows => {
+                "takes no `name` for windows yet: lusid has no Windows case of an account"
+            }
         })
     }
 }
@@ -210,12 +216,13 @@ impl UserParams {
     /// `home` and `shell` each have their meaning on macOS.
     ///
     /// The type is not for Windows, so a plan for it is refused whole
-    /// before its params are read, and none reaches this.
+    /// before its params are read, and none reaches this. One that did
+    /// is refused here, by name.
     pub fn refused_on(&self, os: OsKind) -> Option<UserRefusal> {
         match os {
             OsKind::Linux => return None,
             OsKind::Macos => {}
-            OsKind::Windows => panic!("lusid has no Windows case of what a `user` item may write"),
+            OsKind::Windows => return Some(UserRefusal::OnWindows),
         }
         let (UserParams::Present { name, .. } | UserParams::Absent { name, .. }) = self;
         if !is_record_name(name) {
@@ -318,6 +325,9 @@ pub enum UserStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
 
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
+
     /// The lookup in the passwd database failed, so the probe cannot say
     /// whether the user is there. The cause is the machine's: its
     /// `nsswitch.conf`, or a service that file names.
@@ -325,7 +335,7 @@ pub enum UserStateError {
     LookupUser {
         name: String,
         #[source]
-        source: nix::Error,
+        source: lusid_fs::LookupError,
     },
 
     /// The lookup of the user's primary group in the group database
@@ -334,7 +344,7 @@ pub enum UserStateError {
     LookupGroup {
         gid: u32,
         #[source]
-        source: nix::Error,
+        source: lusid_fs::LookupError,
     },
 
     /// The machine's processes could not be read, `/proc` on Linux and
@@ -503,6 +513,20 @@ impl ResourceType for User {
         matches!(error, UserStateError::Command(error) if error.program_not_found())
     }
 
+    /// Windows's case: refused, by name. The type is not for Windows, so
+    /// no plan reaches it.
+    #[cfg(windows)]
+    async fn state(
+        _ctx: &mut Context,
+        _resource: &Self::Resource,
+    ) -> Result<Self::State, Self::StateError> {
+        Err(NoWindowsCase {
+            piece: "a `user` item's probe",
+        }
+        .into())
+    }
+
+    #[cfg(unix)]
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
@@ -525,10 +549,13 @@ impl ResourceType for User {
         // A root that is not booted runs nothing, and its `/proc` may be
         // that of the machine it is built on.
         let runs_a_process = if wanted_gone && !lusid_cmd::is_told_offline() {
-            let processes = processes_of(uid).map_err(|source| UserStateError::Processes {
-                name: name.clone(),
-                source,
-            })?;
+            let processes =
+                lusid_operation::operations::user::processes_of(uid).map_err(|source| {
+                    UserStateError::Processes {
+                        name: name.clone(),
+                        source,
+                    }
+                })?;
             Some(!processes.is_empty())
         } else {
             None
@@ -761,6 +788,7 @@ impl ResourceType for User {
 ///
 /// `getent passwd` cannot stand in for this: it exits 2 for a lookup that
 /// failed as it does for a user that is not there.
+#[cfg(unix)]
 fn read_user(
     name: &str,
     lookup: nix::Result<Option<nix::unistd::User>>,
@@ -774,6 +802,7 @@ fn read_user(
 /// The name of a user's primary group, from what a lookup of its `gid` in
 /// the group database said, as `getgrgid_r` gives it. A lookup that could
 /// not look is an error here too.
+#[cfg(unix)]
 fn read_primary_group(
     gid: u32,
     lookup: nix::Result<Option<nix::unistd::Group>>,
@@ -794,11 +823,15 @@ fn read_primary_group(
 // Note(cc): of the readings of `id -Gn` in `macos_tests`, the administrator's
 // was taken from a Mac and the standard user's is written by form. Trigger
 // to replace it: a Mac that holds an account with no admin rights.
+#[cfg(unix)]
 async fn get_supplementary_groups(
     name: &str,
     primary_group: &str,
 ) -> Result<Vec<String>, UserStateError> {
-    let stdout = Command::new("id").args(["-Gn", name]).run().await?;
+    let stdout = lusid_cmd::Command::new("id")
+        .args(["-Gn", name])
+        .run()
+        .await?;
     Ok(groups_beside(
         &String::from_utf8_lossy(&stdout),
         primary_group,
@@ -807,6 +840,9 @@ async fn get_supplementary_groups(
 
 /// The groups `id -Gn` printed, less the primary one: names with white
 /// space between them, on Linux and on macOS alike.
+// A build for Windows leaves the probe that calls it out, and builds it for
+// its tests alone.
+#[cfg(any(unix, test))]
 fn groups_beside(printed: &str, primary_group: &str) -> Vec<String> {
     printed
         .split_whitespace()
@@ -883,7 +919,9 @@ mod key_tests {
     }
 }
 
-#[cfg(test)]
+// Rests on the user database's own entry and error, `nix`'s, each test
+// here, which Unix alone has.
+#[cfg(all(test, unix))]
 mod probe_tests {
     use nix::errno::Errno;
 
@@ -1321,10 +1359,15 @@ mod macos_tests {
         ] {
             assert_eq!(on(&params, OsKind::Linux), None);
         }
+        // Windows takes none of them yet, whatever the item writes.
+        for params in [present("ada", Some(502), None), absent("ada")] {
+            assert_eq!(on(&params, OsKind::Windows), Some(UserRefusal::OnWindows));
+        }
         for refusal in [
             UserRefusal::SystemOnMacos,
             UserRefusal::NoUidOnMacos,
             UserRefusal::NameOnMacos,
+            UserRefusal::OnWindows,
         ] {
             assert!(
                 refusal

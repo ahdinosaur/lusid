@@ -79,6 +79,7 @@ use rimu_interop::{ToRimuError, to_rimu};
 use secrecy::ExposeSecret;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(unix)]
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
@@ -502,6 +503,10 @@ pub enum ChangeSetRefusal {
 pub enum ApplyError {
     #[error(transparent)]
     Context(#[from] ContextError),
+
+    /// The run reached a piece that no build for Windows holds yet.
+    #[error(transparent)]
+    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
 
     /// This machine's OS could not be read, from `/etc/os-release` on
     /// Linux or from `sw_vers` on a Mac, or is one lusid does not know,
@@ -1498,6 +1503,7 @@ fn error_ending(
             RunErrorKind::ApplyInFlight { run: run.clone() }
         }
         ApplyError::Context(_)
+        | ApplyError::NoWindowsCase(_)
         | ApplyError::GetOs(_)
         | ApplyError::OtherOs { .. }
         | ApplyError::JsonParameters(_)
@@ -2233,7 +2239,8 @@ async fn run(
     // root, before any probe and before its set is read. On a machine
     // that is not booted the worker is root by design, and such an atom
     // is refused there as what cannot be applied offline.
-    let refused = never_as_root(!offline && nix::unistd::geteuid().is_root(), &run);
+    let euid = lusid_fs::effective_uid()?;
+    let refused = never_as_root(!offline && euid == 0, &run);
     if !refused.is_empty() {
         return Err(ApplyError::NeverAsRoot { refused });
     }
@@ -2258,13 +2265,7 @@ async fn run(
         .any(|effect| matches!(effect, Effect::End(Ending::RefusedOffline { .. })));
     // A run told it is a user's own keeps a set of that user's, under
     // the worker's state directory, and one told nothing the machine's.
-    let sets = Sets::of_a_run(
-        side,
-        sets,
-        ctx.paths().state_dir(),
-        nix::unistd::geteuid().as_raw(),
-        offline,
-    )?;
+    let sets = Sets::of_a_run(side, sets, ctx.paths().state_dir(), euid, offline)?;
     // A user's run starts no `sudo`: the core refuses one that was asked
     // for what needs root, before its lock, its list and its set are
     // read.
@@ -3146,6 +3147,7 @@ impl ToldToStop {
 /// worker killed outright, by `SIGKILL`, writes none.
 ///
 /// Must be called on the runtime.
+#[cfg(unix)]
 fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
@@ -3166,6 +3168,14 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
         );
     });
     Ok(signalled)
+}
+
+/// Windows's case: refused, by name. No signal stops a run there.
+#[cfg(windows)]
+fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
+    Err(std::io::Error::from(lusid_system::NoWindowsCase {
+        piece: "a signal that stops a run",
+    }))
 }
 
 /// Authenticate the run to `sudo`, once, before its first effect: start
@@ -4363,7 +4373,7 @@ mod tests {
             ),
             (
                 SetError::NotRoot {
-                    dir: PathBuf::from(SETS_DIR),
+                    dir: PathBuf::from("/var/lib/lusid/sets"),
                     uid: 1000,
                 }
                 .into(),
@@ -5787,6 +5797,8 @@ setup: (params, system) => []
     /// at no line before. A pipe takes a write and refuses a sync, so a run
     /// whose record is a pipe has each line before the final one written
     /// with no error, and fails the sync of the final one, which is written.
+    // Rests on the error a pipe refuses a sync with, as Unix gives it.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_record_is_synced_to_the_disk_once_its_final_event_is_written_and_at_no_line_before()
     {

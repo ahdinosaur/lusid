@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 lusid-http = { path = "../http", version = "0.2" }
 lusid-secrets = { path = "../secrets", version = "0.2" }
+lusid-system = { path = "../system", version = "0.2" }
 nix.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

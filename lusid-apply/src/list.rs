@@ -431,9 +431,15 @@ pub(crate) fn is_a_command(key: &AtomKey) -> bool {
 /// Whether the thing of `key` is the list's own file or lies above it:
 /// a key of any type and any aspect whose name is the list's path or a
 /// directory on the way to it.
+///
+/// The name is held to the rule a key's path is written by, Linux's
+/// (`parse_target_path` in `lusid-params`), and never to this build's:
+/// a build whose own rule calls `/etc` no absolute path would let a
+/// change to the list through.
 fn is_at_the_list(key: &AtomKey) -> bool {
-    let name = Path::new(key.name());
-    name.is_absolute() && Path::new(LIST_PATH).starts_with(name)
+    let name = key.name();
+    lusid_system::is_absolute(lusid_system::OsKind::Linux, name)
+        && Path::new(LIST_PATH).starts_with(name)
 }
 
 #[cfg(test)]

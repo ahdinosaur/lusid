@@ -475,7 +475,10 @@ pub(crate) fn the_set_as_root_s() -> Vec<String> {
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
 pub(crate) fn the_machine_s_set() -> String {
-    format!("{}/{SET}.json", lusid_apply::SETS_DIR)
+    format!(
+        "{}/{SET}.json",
+        lusid_apply::SETS_DIR.expect("the system has a case")
+    )
 }
 
 /// The message a run failed with.
@@ -587,7 +590,7 @@ fn where_sudo_is_refused_an_apply_by_a_worker_that_is_not_root_ends_before_any_p
         let message = failed_with(&refused);
         let road_out = "`side = \"user\"` in the machine's entry";
         for named in [
-            lusid_apply::SETS_DIR,
+            lusid_apply::SETS_DIR.expect("the system has a case"),
             "is root's alone to write",
             road_out,
             said,

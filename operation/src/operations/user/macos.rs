@@ -36,6 +36,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use lusid_fs::LookupError;
+
 use super::{Process, UserApplyError};
 
 /// One start of a program: its name, then its arguments.
@@ -49,8 +51,10 @@ pub(super) const DEFAULT_GROUP: &str = "staff";
 const DEFAULT_SHELL: &str = "/bin/zsh";
 
 /// The home of the account `name` whose item names none: `dscl` picks none.
+/// It is a path on a Mac, so it is put together as text, and never by the
+/// rule of the system this is built for.
 fn default_home(name: &str) -> PathBuf {
-    Path::new("/Users").join(name)
+    PathBuf::from(format!("/Users/{name}"))
 }
 
 /// Whether `name` is one lusid writes into a record's path, for an account
@@ -231,7 +235,10 @@ pub(super) fn delete_steps(name: &str, home: Option<&Path>) -> Result<Vec<Step>,
 }
 
 /// The id of the group `group`, from what a lookup of it said.
-pub(super) fn gid_of(group: &str, lookup: nix::Result<Option<u32>>) -> Result<u32, UserApplyError> {
+pub(super) fn gid_of(
+    group: &str,
+    lookup: Result<Option<u32>, LookupError>,
+) -> Result<u32, UserApplyError> {
     let group = || group.to_string();
     lookup
         .map_err(|source| UserApplyError::LookupGroup {
@@ -250,7 +257,7 @@ pub(super) fn gid_of(group: &str, lookup: nix::Result<Option<u32>>) -> Result<u3
 /// home such as `/var/empty` is one many accounts share.
 pub(super) fn home_to_remove(
     name: &str,
-    lookup: nix::Result<Option<PathBuf>>,
+    lookup: Result<Option<PathBuf>, LookupError>,
 ) -> Result<Option<PathBuf>, UserApplyError> {
     let Some(home) = lookup.map_err(|source| UserApplyError::LookupUser {
         name: name.to_string(),
@@ -388,6 +395,8 @@ pub(super) fn processes_listed(uid: u32) -> io::Result<Vec<Process>> {
 
 #[cfg(test)]
 mod tests {
+    // Rests on a lookup's own error, `nix`'s errno, as the tests that use it do.
+    #[cfg(unix)]
     use nix::errno::Errno;
 
     use super::*;
@@ -598,6 +607,8 @@ mod tests {
         );
     }
 
+    // Rests on a lookup's own error, `nix`'s errno, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_home_removed_with_an_account_for_macos_is_never_the_root_or_a_path_of_two_spellings() {
         let home = |path: &str| home_to_remove("ada", Ok(Some(PathBuf::from(path))));
@@ -637,6 +648,8 @@ mod tests {
         );
     }
 
+    // Rests on a lookup's own error, `nix`'s errno, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_primary_group_of_an_account_for_macos_is_looked_up_and_one_that_is_not_there_is_refused()
     {
@@ -656,6 +669,8 @@ mod tests {
     /// The script, run by this machine's `sh` over programs every system
     /// has: each word reaches its program as one argument, and nothing runs
     /// after the step that fails.
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_script_of_the_steps_for_macos_hands_each_word_on_whole_and_stops_at_the_first_failure() {
         let steps = [
@@ -749,6 +764,8 @@ mod tests {
     /// The listing the probe and the operation read on macOS, made for
     /// real: this machine's `ps` takes the same words, and lists the test's
     /// own process under its own uid.
+    // Rests on `ps` and a uid, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn this_machine_s_ps_lists_the_test_s_own_process() {
         let found = processes_listed(nix::unistd::getuid().as_raw()).expect("ps runs");
@@ -762,6 +779,8 @@ mod tests {
 
     /// The shell function the ending script counts with, run for real: it
     /// prints the pid of the shell that runs it, which is this user's.
+    // Rests on `sh` and a uid, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_shell_function_that_lists_an_account_s_processes_prints_its_own_shell_s_pid() {
         let script = format!("uid=$1\n{RUNNING}\necho \"shell $$\"\nrunning\n");
@@ -780,6 +799,8 @@ mod tests {
         assert!(lines.any(|pid| pid == shell), "{stdout}");
     }
 
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_script_that_ends_an_account_s_processes_on_macos_takes_its_launchd_domains_down_first() {
         let script = end_processes_script();
