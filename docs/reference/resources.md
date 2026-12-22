@@ -1172,4 +1172,4 @@ What a person does before:
 - **The home that is removed** is the one the record names, and only where its last part is the account's name, as `/Users/ada` is. Any other home is refused, and the account is left: a home such as `/var/empty` is one many accounts share. Remove such an account with `remove_home: false`.
 - **The account's name stays in each group's list of members.** `dscl` removes the record alone. An account made later under the same name is in those groups: take the name out by hand with `dseditgroup -o edit -d <name> -t user <group>`.
 
-The probe was run on a Mac, macOS 26.6.2, over the Mac's own account and over a name no account has. No step that changes an account was run on one yet.
+The probe was run on a Mac, macOS 26.6.2, over the Mac's own account and over a name no account has. An account was made there with its home, and removed with it, by a person who applied the machine's side of the [macos example](../../examples/macos/): the next probe read the account `dscl` made, and macOS refused neither change. No run there has added an account to a group, or changed an account that was already there.

@@ -12,7 +12,7 @@
 //! read from `id -Gn`, which id(1) of macOS has as Linux's does. Read on
 //! a Mac, macOS 26.6.2: the lookup answers for a local account, `gecos` is
 //! its record's `RealName`, and an account no record has reads as absent.
-//! Not verified: that the lookup answers for a record `dscl` made.
+//! It answers for a record `dscl` made too, with its uid and its home.
 
 use std::{collections::BTreeSet, fmt::Display};
 
