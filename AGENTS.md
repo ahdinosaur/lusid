@@ -716,7 +716,7 @@ This project runs privileged operations (`sudo apt-get`, `sudo pacman`, filesyst
 - Add tests for specific edge cases, not for the sake of count.
 - Remove redundant tests.
 - A test that rests on what Linux alone has is marked for Linux, and is then not built on a Mac:
-  - The mark is `#[cfg(target_os = "linux")]` above the test, under a comment that starts `// Rests on` and names the Linux thing: a user namespace, `/proc`, a tool of util-linux, a flag GNU's tool alone has, a resource type for Linux alone, an answer only a build for Linux gives. A file or a test module whose every test rests on one thing is marked once, on its `mod` line or by `#![cfg(target_os = "linux")]`.
+  - The mark is `#[cfg(target_os = "linux")]` above the test, under a comment that starts `// Rests on` and names the Linux thing: a user namespace, `/proc`, a tool of util-linux, a flag GNU's tool alone has, a resource type for Linux alone, an answer only a build for Linux gives. A file whose every test rests on one thing is marked once, on its `mod` line or by `#![cfg(target_os = "linux")]`.
   - A test that names an item a Mac's build leaves out takes that item's own condition, `#[cfg(not(target_os = "macos"))]`, under the same comment, as "Reaching a machine" says of the item. So does a module a Mac's build leaves out, with its tests: `lusid/src/root.rs`.
   - No test is skipped at run time: no `#[ignore]`, and no early return on a system. A test either is built and runs, or is not built.
   - A test that needs no Linux thing stays in, so the run on a Mac proves it there. Where a harness reads back what a run wrote, it reads the place this system's build writes, picked in one small function.
