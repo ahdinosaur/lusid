@@ -455,6 +455,23 @@ impl Record {
             failed: false,
         }
     }
+
+    /// The error a pipe refuses a sync with on `os`, for a test whose
+    /// record is a pipe: its stand-in for a disk that refuses to keep what
+    /// was written.
+    ///
+    /// Linux: `EINVAL`, fsync(2)'s for what cannot be synced. macOS:
+    /// `EBADF`, as a run on macOS 26.6.2 gave it. std syncs there by
+    /// `fcntl` with `F_FULLFSYNC` (`File::fsync` in
+    /// `library/std/src/sys/fs/unix.rs`, read in the source of the nightly
+    /// of 2026-11-24 and not in the pinned release's).
+    #[cfg(test)]
+    pub(crate) fn a_pipe_refuses_a_sync_with(os: lusid_system::OsKind) -> i32 {
+        match os {
+            lusid_system::OsKind::Linux => libc::EINVAL,
+            lusid_system::OsKind::Macos => libc::EBADF,
+        }
+    }
 }
 
 /// Whether a run holds its lock on `record`, which was opened to ask.
@@ -1234,20 +1251,22 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "");
     }
 
-    /// A pipe takes a write and refuses a sync (fsync(2), `EINVAL`), so it
-    /// stands in for a disk that refuses to keep what was written.
+    /// A pipe takes a write and refuses a sync
+    /// ([`Record::a_pipe_refuses_a_sync_with`]), so it stands in for a
+    /// disk that refuses to keep what was written.
     #[tokio::test]
     async fn a_record_whose_final_line_cannot_be_synced_takes_no_later_line() {
         let (mut reader, writer) = io::pipe().unwrap();
         let path = PathBuf::from("record.jsonl");
         let mut record = Record::in_file(path.clone(), writer.into());
+        let refused = Record::a_pipe_refuses_a_sync_with(lusid_system::OsKind::BUILT_FOR);
 
         let refusal = record.write_final_line(b"{\"seq\":0}\n").await.unwrap_err();
         assert!(
             matches!(
                 &refusal,
                 RecordError::Sync { path: named, source }
-                    if named == &path && source.raw_os_error() == Some(libc::EINVAL)
+                    if named == &path && source.raw_os_error() == Some(refused)
             ),
             "{refusal:?}"
         );

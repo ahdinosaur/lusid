@@ -684,8 +684,9 @@ mod tests {
         }
     }
 
-    /// The readings are written out by stat(1)'s page for macOS, a line
-    /// of the mode in hex and the two ids. No Mac was read for them.
+    /// The file's reading and the link's were recorded on a Mac, of macOS
+    /// 26.6.2, as `stat -L -f '%Xp %u %g'` printed them there byte for
+    /// byte. The directory's is in their form, root's.
     #[test]
     fn a_macos_stat_reading_parses_for_a_file_and_a_directory_and_is_refused_for_a_link_and_a_path_that_is_not_there()
      {
@@ -744,25 +745,51 @@ mod tests {
         assert_eq!(read(OsKind::Macos, StatField::Gid, reading), 20);
     }
 
-    // Rests on GNU's `stat`, which alone takes `-c`.
-    #[cfg(target_os = "linux")]
+    /// `field` of `path` as this machine's own `stat` reads it, with no
+    /// `sudo`: the case of the system this build is for.
+    async fn stat_here(field: StatField, path: &Path) -> Result<u32, ProbeError> {
+        let os = OsKind::BUILT_FOR;
+        let out = stat_command(os, field, path).run().await?;
+        parse_stat(os, field, path, &out)
+    }
+
     #[tokio::test]
-    async fn stat_for_linux_reads_what_the_path_without_sudo_reads() {
+    async fn stat_for_this_system_reads_what_the_path_without_sudo_reads() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("f");
         tokio::fs::write(&file, b"x").await.unwrap();
-        let read = async |field| {
-            let out = stat_command(OsKind::Linux, field, &file).run().await?;
-            parse_stat(OsKind::Linux, field, &file, &out)
-        };
         assert_eq!(
-            read(StatField::Mode).await.unwrap(),
+            stat_here(StatField::Mode, &file).await.unwrap(),
             fs::get_mode(&file).await.unwrap()
         );
         let uid = fs::get_owner_user(&file).await.unwrap().unwrap().uid;
-        assert_eq!(read(StatField::Uid).await.unwrap(), uid.as_raw());
+        assert_eq!(
+            stat_here(StatField::Uid, &file).await.unwrap(),
+            uid.as_raw()
+        );
         let gid = fs::get_owner_group(&file).await.unwrap().unwrap().gid;
-        assert_eq!(read(StatField::Gid).await.unwrap(), gid.as_raw());
+        assert_eq!(
+            stat_here(StatField::Gid, &file).await.unwrap(),
+            gid.as_raw()
+        );
+    }
+
+    /// GNU's `stat -L` fails on such a link. A Mac's reads the link
+    /// itself, and the reading is refused by its kind.
+    #[tokio::test]
+    async fn stat_for_this_system_reads_nothing_of_a_link_that_leads_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("to-nowhere");
+        tokio::fs::symlink("nowhere", &link).await.unwrap();
+
+        for field in [StatField::Mode, StatField::Uid, StatField::Gid] {
+            let refused = stat_here(field, &link).await.unwrap_err();
+            let as_this_system_does = match OsKind::BUILT_FOR {
+                OsKind::Linux => matches!(refused, ProbeError::Command(_)),
+                OsKind::Macos => matches!(refused, ProbeError::LeadsNowhere { .. }),
+            };
+            assert!(as_this_system_does, "{refused:?}");
+        }
     }
 
     #[test]

@@ -6,8 +6,18 @@
 //! run, of the front end that reads its stdout. A run can go a long time
 //! with nothing to write, at a command that takes an hour, and a reader
 //! that goes then would be missed until the next line. So the pipe itself
-//! is watched: its write end is in error once its last reader has closed
-//! (Linux man-pages 6.9.1, `epoll_ctl(2)`, `EPOLLERR`).
+//! is watched: the kernel says of its write end once its last reader has
+//! closed, each system its own way.
+//!
+//! - Linux: the write end is in error (Linux man-pages 6.9.1,
+//!   `epoll_ctl(2)`, `EPOLLERR`).
+//! - macOS: the filter for writing sets `EV_EOF` (kqueue(2) there,
+//!   `EVFILT_WRITE`: "The filter will set EV_EOF when the reader
+//!   disconnects").
+//!
+//! `mio` reads both as the write side being closed (`mio` 1.2.0,
+//! `is_write_closed` in `src/sys/unix/selector/epoll.rs` and `kqueue.rs`),
+//! so that is what the watch waits for, under an interest in writing.
 //!
 //! Only a pipe is watched. A file and a terminal have no reader that goes,
 //! and a socket says it another way, which a write to it still finds.
@@ -64,17 +74,33 @@ impl Future for Gone {
 /// pipe's own and `writer` would have it too. A
 /// writer that cannot be watched is said in the log, and is then known to
 /// have lost its reader by a failed write alone.
+///
+/// A pipe with room is ready for a write, which the watch is told too and
+/// writes nothing on: it forgets that and waits for the kernel's next
+/// word of the pipe, until that word is that the reader has gone. A
+/// reader that goes between the look and the forgetting is not lost:
+/// tokio never clears a closed state, and clears nothing the kernel said
+/// after the look (`tokio` 1.52.3, `clear_readiness` in
+/// `src/runtime/io/scheduled_io.rs`).
 pub fn reader_gone(writer: impl AsFd) -> Gone {
     let pipe = pipe_of(writer);
     Gone::once(async move {
         let watched = pipe.and_then(|pipe| {
-            pipe.map(|pipe| AsyncFd::with_interest(pipe, Interest::ERROR))
+            pipe.map(|pipe| AsyncFd::with_interest(pipe, Interest::WRITABLE))
                 .transpose()
         });
         match watched {
-            Ok(Some(watched)) => match watched.ready(Interest::ERROR).await {
-                Ok(_) => return io::ErrorKind::BrokenPipe.into(),
-                Err(error) => not_watched(&error),
+            Ok(Some(watched)) => loop {
+                match watched.writable().await {
+                    Ok(told) if told.ready().is_write_closed() => {
+                        return io::ErrorKind::BrokenPipe.into();
+                    }
+                    Ok(mut told) => told.clear_ready(),
+                    Err(error) => {
+                        not_watched(&error);
+                        break;
+                    }
+                }
             },
             Ok(None) => {}
             Err(error) => not_watched(&error),
@@ -154,6 +180,32 @@ mod tests {
         drop(reader);
         assert!(waits(&mut gone).await, "one holder is there");
         drop(second);
+
+        let error = tokio::time::timeout(BUDGET, gone)
+            .await
+            .expect("the watch saw the reader gone");
+        assert_eq!(error.kind(), io::ErrorKind::BrokenPipe);
+    }
+
+    /// A pipe with no room is not ready for a write, so the first word the
+    /// kernel has of it is that its reader has gone.
+    #[tokio::test]
+    async fn a_pipe_with_no_room_whose_reader_goes_is_known_too() {
+        use std::io::Write;
+
+        let (reader, mut writer) = io::pipe().expect("make a pipe");
+        crate::session::never_wait_on(&writer).expect("have no write to the pipe wait");
+        loop {
+            match writer.write(&[0; 4096]) {
+                Ok(_) => {}
+                Err(full) if full.kind() == io::ErrorKind::WouldBlock => break,
+                Err(other) => panic!("fill the pipe: {other}"),
+            }
+        }
+        let mut gone = reader_gone(&writer);
+
+        assert!(waits(&mut gone).await, "the reader is there");
+        drop(reader);
 
         let error = tokio::time::timeout(BUDGET, gone)
             .await

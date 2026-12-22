@@ -163,14 +163,28 @@ just test
 
 A test that rests on what Linux alone has, such as a user namespace or `/proc`, is not built on a Mac: it carries `#[cfg(target_os = "linux")]`, under a comment that says what it rests on. A test of code a Mac's build leaves out carries that code's condition, `#[cfg(not(target_os = "macos"))]`. `git grep -n -B2 -e 'cfg(target_os = "linux")' -e 'cfg(not(target_os = "macos"))'` lists both. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
 
-No push runs anything on a Mac: CI on a push is Linux alone. The workflow [`macos.yml`](../.github/workflows/macos.yml) runs those two recipes on GitHub's hosted runner for macOS 15, which is arm64, and is started by hand:
+No push runs anything on a Mac: CI on a push is Linux alone. A change is proven on a Mac by those two recipes run on one, reached over SSH from the machine the work is done on:
+
+```sh
+ssh <mac> 'mkdir -p <scratch>/lusid'
+rsync -a --delete --exclude target/ ./ <mac>:<scratch>/lusid/
+ssh <mac> 'cd <scratch>/lusid && RUSTFLAGS=-Dwarnings just build-here && RUSTFLAGS=-Dwarnings just test'
+```
+
+- `<mac>` is the Mac as `ssh` names it, and `<scratch>` a directory there of the run's own, removed once the work is done.
+- The copy is the checkout as it stands, uncommitted work included, so a fix is tried on the Mac before it is committed.
+- `RUSTFLAGS=-Dwarnings` fails the build on a warning of the compiler's, as CI does on Linux.
+- The Mac holds the toolchain `rust-toolchain.toml` pins, `just` and `cargo-nextest`. A Mac whose `stable` is the pinned release, with no toolchain of that name, runs both recipes under `RUSTUP_TOOLCHAIN=stable`, so that rustup installs nothing there.
+- `just test --no-fail-fast` runs every test past the first that fails, which lists every failure of a first run.
+
+A green run proves that `lusid` and its worker build for a Mac with no warning of the compiler's, and that every test built there passes on that Mac. It applies no plan to it, and the tests leave nothing under the user's `~/Library/Application Support/lusid` or `~/Library/Caches/lusid`.
+
+The workflow [`macos.yml`](../.github/workflows/macos.yml) runs the same two recipes on GitHub's hosted runner for macOS 15, which is arm64. It is started by hand, and no proof rests on it:
 
 - On GitHub: the repository's Actions tab, the workflow "macOS", "Run workflow", on the branch to test.
 - With the `gh` CLI: `gh workflow run macos.yml --ref <branch>`, then `gh run watch`.
 
 GitHub starts a workflow by hand only once its file is on the default branch, so `macos.yml` is on `main` before its first run.
-
-A green run proves that `lusid` and its worker build for a Mac with no warning of the compiler's, and that every test built there passes on that runner. It applies no plan to the runner.
 
 The `justfile` has shortcuts for the examples - e.g. `just nginx-cluster-apply-a` chains the worker build, CLI build, and apply.
 

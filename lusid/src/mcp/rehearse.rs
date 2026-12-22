@@ -710,6 +710,12 @@ impl<V: DevVms> Server<V> {
     }
 }
 
+/// The tests of what reaches a dev VM: a tool over a stand-in for the
+/// VMs, and the server's own boot. A test that reaches none is in
+/// [`no_vm_tests`], which every build runs.
+// Rests on a build for Linux, which alone holds the dev VM: a build for
+// macOS refuses a tool before it asks for a boot, and leaves the boot out.
+#[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
     use std::collections::VecDeque;
@@ -1013,29 +1019,6 @@ setup: (params, system) =>
         let content = serde_json::to_value(&result.content).expect("the content encodes");
         let text = content[0]["text"].as_str().expect("a tool error's text");
         text.to_owned()
-    }
-
-    #[test]
-    fn the_description_of_each_tool_that_reaches_a_dev_vm_names_the_wait_a_call_makes_on_a_boot() {
-        let tools = Server::<StandInVms>::tool_router().list_all();
-        let wait = format!("waits up to {} seconds", BOOT_WAIT.as_secs());
-        let reach_a_dev_vm = [
-            "plan_tree",
-            "plan_preview",
-            "change_set_apply",
-            "plan_rehearse",
-            "dev_run_cancel",
-            "runs_list",
-            "run_events",
-            "operation_output",
-        ];
-
-        for name in reach_a_dev_vm {
-            let tool = tools.iter().find(|tool| tool.name == name);
-            let tool = tool.unwrap_or_else(|| panic!("the server has {name}"));
-            let description = tool.description.as_deref().unwrap_or_default();
-            assert!(description.contains(&wait), "{name}: {description:?}");
-        }
     }
 
     #[tokio::test]
@@ -1966,8 +1949,6 @@ setup: (params, system) =>
     /// The server's boot is handed its identity, whatever the call that
     /// waits on it. The refusal is its first step: nothing of a VM is
     /// made, started or reached on this machine, where the test has none.
-    // Rests on `booted_and_ready`, which a build for macOS leaves out.
-    #[cfg(not(target_os = "macos"))]
     #[tokio::test]
     async fn the_server_s_boot_of_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {
@@ -2006,6 +1987,35 @@ os = { type = "linux", linux = "debian", debian = 13 }
             matches!(refused, AppError::IdentityInTheShare { .. }),
             "{refused:?}"
         );
+    }
+}
+
+/// The tests that reach no dev VM, which a build for every system runs.
+#[cfg(test)]
+mod no_vm_tests {
+    use super::*;
+
+    #[test]
+    fn the_description_of_each_tool_that_reaches_a_dev_vm_names_the_wait_a_call_makes_on_a_boot() {
+        let tools = Server::<NoVms>::tool_router().list_all();
+        let wait = format!("waits up to {} seconds", BOOT_WAIT.as_secs());
+        let reach_a_dev_vm = [
+            "plan_tree",
+            "plan_preview",
+            "change_set_apply",
+            "plan_rehearse",
+            "dev_run_cancel",
+            "runs_list",
+            "run_events",
+            "operation_output",
+        ];
+
+        for name in reach_a_dev_vm {
+            let tool = tools.iter().find(|tool| tool.name == name);
+            let tool = tool.unwrap_or_else(|| panic!("the server has {name}"));
+            let description = tool.description.as_deref().unwrap_or_default();
+            assert!(description.contains(&wait), "{name}: {description:?}");
+        }
     }
 
     #[tokio::test]

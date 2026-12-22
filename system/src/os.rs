@@ -446,13 +446,20 @@ mod tests {
         );
     }
 
-    /// No reading here was recorded on a Mac. `13.0` is the example
-    /// Apple's `sw_vers(1)` gives for `-productVersion`. The others are
-    /// in its form, one line with its newline: a major and a minor, and
-    /// a patch where the release has one.
+    /// `26.6.2` is a reading recorded on a Mac, of macOS 26.6.2: what
+    /// `/usr/bin/sw_vers -productVersion` printed there, byte for byte.
+    /// `13.0` is the example Apple's `sw_vers(1)` gives for
+    /// `-productVersion`. The others are in its form, one line with its
+    /// newline: a major and a minor, and a patch where the release has
+    /// one.
     #[test]
     fn a_mac_s_reading_gives_its_major_version() {
-        for (reading, major) in [("15.5\n", 15), ("14.6.1\n", 14), ("13.0\n", 13)] {
+        for (reading, major) in [
+            ("26.6.2\n", 26),
+            ("15.5\n", 15),
+            ("14.6.1\n", 14),
+            ("13.0\n", 13),
+        ] {
             assert_eq!(
                 macos_version_of_sw_vers(reading).unwrap(),
                 major,

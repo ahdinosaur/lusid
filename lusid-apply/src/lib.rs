@@ -5812,11 +5812,12 @@ setup: (params, system) => []
         let ending = AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false });
         let refusal = write_next(&mut stream, ending).await.unwrap_err();
 
+        let refused = Record::a_pipe_refuses_a_sync_with(lusid_system::OsKind::BUILT_FOR);
         assert!(
             matches!(
                 &refusal,
                 ApplyError::Record(RecordError::Sync { path: named, source })
-                    if named == &path && source.raw_os_error() == Some(nix::libc::EINVAL)
+                    if named == &path && source.raw_os_error() == Some(refused)
             ),
             "{refusal:?}"
         );
