@@ -18,7 +18,6 @@ use std::{
     borrow::Cow,
     ffi::OsString,
     fmt::Write as _,
-    os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
     pin::Pin,
 };
@@ -78,6 +77,10 @@ pub(crate) enum WayIn {
 ///   `lusid` was built for. It is refused first, as each road that picks
 ///   a way refuses it, so a build says one thing of a way whatever the
 ///   entry declares.
+/// - The last way is a worker `lusid` starts on this machine. A build for
+///   `os` that starts none refuses it
+///   ([`holds::refuses_the_local_way`](crate::holds::refuses_the_local_way)),
+///   once the entry is known to be this machine's.
 pub(crate) fn way_in(
     os: OsKind,
     machine_id: &str,
@@ -105,6 +108,7 @@ pub(crate) fn way_in(
             this_hostname: this_hostname.clone(),
         });
     }
+    crate::holds::refuses_the_local_way(os, machine_id)?;
     Ok(WayIn::Local)
 }
 
@@ -304,7 +308,10 @@ pub(crate) fn project_of_a_run(machine: &Machine) -> Project {
 /// name an earlier `lusid` kept a VM under: `dev_vm` in `lusid/src/lib.rs`
 /// hands `lusid-vm` both.
 pub(crate) fn dev_vm_id(machine_id: &str, project: &Path) -> String {
-    let digest = Sha256::digest(project.as_os_str().as_bytes());
+    // The path's own bytes on Unix, where alone a dev VM is made. std
+    // promises no form for them: the test that holds an id as text would
+    // fail on another.
+    let digest = Sha256::digest(project.as_os_str().as_encoded_bytes());
     let mut id = format!("{machine_id}-");
     for byte in &digest[..4] {
         // A write to a `String` does not fail.
@@ -659,6 +666,16 @@ impl Job<'_> {
     /// nothing of a plan: no project, no declared facts, no secrets and no
     /// change set. One that follows a run as a front end that answers its
     /// asks is told so as `--answers`, as the worker of a run is.
+    ///
+    /// Note(cc): a path of the worker's machine is put together here, in
+    /// [`staged`](Self::staged) and in the steps of the dev and the remote
+    /// way by `Path::join`, so by the rule of the machine `lusid` runs on.
+    /// The two are one machine by the local way, and both are Unix by
+    /// every other way a build holds. A build for Windows would join a
+    /// Linux machine's path with `\`, and the tests of those lines and
+    /// steps are not built there for it. Trigger: a build for Windows that
+    /// holds another way than the local one, which joins such a path by
+    /// the worker's system.
     pub fn command(
         &self,
         worker: impl Into<OsString>,
@@ -1891,6 +1908,8 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     /// and an entry that declares Windows has the local way alone in
     /// every build: a build for Linux refuses the entry by the entry's
     /// system, and a build that holds no other way refuses the way first.
+    /// The local way is a worker's, which a build for Windows does not
+    /// start yet: it refuses that way too, by the worker's name.
     #[test]
     fn a_windows_entry_has_the_local_way_alone_and_a_build_for_windows_takes_no_other() {
         let windows_entry = |hostname: &str, remote: bool| Machine {
@@ -1901,8 +1920,32 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         let with_remote = windows_entry("desk-a", true);
         let windows = OsKind::Windows;
 
+        for os in [OsKind::Linux, OsKind::Macos] {
+            assert_eq!(way_of_a_build_for(os, &here, false).unwrap(), WayIn::Local);
+        }
+        for machine in [&here, &entry(THIS_HOSTNAME, false)] {
+            let refused = way_of_a_build_for(windows, machine, false).unwrap_err();
+            assert!(
+                matches!(&refused, ConfigError::NoWorkerInThisBuild { machine_id, .. }
+                    if machine_id == "web"),
+                "{refused:?}"
+            );
+            assert_eq!(
+                refused.to_string(),
+                "machine \"web\" would be reached on this machine, by a worker lusid starts \
+                 here, which this build of lusid does not hold: lusid has no Windows case of a \
+                 worker started on the machine lusid runs on yet. `lusid check` reads its plan \
+                 with no worker"
+            );
+        }
+        // An entry of another machine is refused as that in every build.
+        let elsewhere = windows_entry("desk-b", false);
         for os in OsKind::all() {
-            assert_eq!(way_of_a_build_for(*os, &here, false).unwrap(), WayIn::Local);
+            let refused = way_of_a_build_for(*os, &elsewhere, false).unwrap_err();
+            assert!(
+                matches!(refused, ConfigError::NotThisMachine { .. }),
+                "{os}: {refused:?}"
+            );
         }
         for (machine, dev, refused) in [
             (&here, true, OtherWay::DevVm),

@@ -85,7 +85,7 @@ just build-here   # builds the worker for this machine, then the CLI with it emb
 
 You get `./target/release/lusid` with one worker embedded, the one built for this machine's system and architecture. It needs no cross-compile toolchain.
 
-This is how lusid is built on a Mac: [How to install lusid on a Mac](./installing-on-a-mac.md) says what to install first. A build for macOS holds the local mode alone: a run on the Mac it runs on. See [A build for macOS](./reference/cli.md#a-build-for-macos) for what it refuses. On Linux the recipe gives a `lusid` that runs a plan on this machine, and has no worker for a machine of the other architecture.
+This is how lusid is built on a Mac: [How to install lusid on a Mac](./installing-on-a-mac.md) says what to install first. A build for macOS holds the local mode alone: a run on the Mac it runs on. See [A build that holds the local mode alone](./reference/cli.md#a-build-that-holds-the-local-mode-alone) for what it refuses. On Linux the recipe gives a `lusid` that runs a plan on this machine, and has no worker for a machine of the other architecture.
 
 ## For dev VMs (local QEMU)
 

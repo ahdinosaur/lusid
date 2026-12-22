@@ -188,16 +188,21 @@ GitHub starts a workflow by hand only once its file is on the default branch, so
 
 ### On Windows
 
-The worker, `lusid-apply`, and the crates under it build for Windows. `lusid` itself does not yet, so no recipe of the `justfile` runs there: `just test` builds the whole workspace. Two commands build and test what builds:
+`lusid` and its worker build for Windows, and two recipes build and test them, the same two as on a Mac:
 
 ```powershell
-cargo build -p lusid-apply --locked
-cargo nextest run -p lusid-apply -p lusid-apply-stdio -p lusid-causality -p lusid-cmd -p lusid-ctx -p lusid-fs -p lusid-http -p lusid-operation -p lusid-params -p lusid-plan -p lusid-resource -p lusid-secrets -p lusid-store -p lusid-system -p lusid-tree -p rimu-interop --all-features --locked
+just build-here
+just test
 ```
 
-The packages are the worker and each crate it builds on, which `cargo tree -p lusid-apply` lists.
+Each has a Windows form in the `justfile`, under `[windows]`, beside the form for Linux and a Mac, under `[unix]`:
 
-A worker built for Windows applies nothing yet. Started there, it ends with a refusal that names the first piece with no Windows case, and exits non-zero:
+- **A recipe's lines are PowerShell's on Windows** (`set windows-shell`). `just` runs a recipe with `sh` unless it is told another shell, and Git for Windows puts no `sh` on the `PATH` by default: there `just` 1.42.4 ends with "could not find the shell". PowerShell is Windows's own, `powershell.exe` under its `System32`.
+- **`just build-here`** gives `.\target\release\lusid.exe`, with the one worker of this machine embedded. Its second line takes `LUSID_APPLY_BINARIES_DIR` out of cargo's environment and names the worker cargo built, as `env -u` does in the other form.
+- **`just test`** runs the tests of the whole workspace but `lusid-ssh` and `lusid-vm`, which no build for Windows holds, then the doctests. Extra arguments go to `cargo nextest run`, as on every system.
+- Every other recipe of the `justfile` is written for `sh`, and is for Linux or for a Mac.
+
+A `lusid` built for Windows holds the local mode alone, and starts no worker yet. `lusid check` reads a project's plans there, and `preview`, `apply` and `runs` are refused by name. [The CLI reference](./reference/cli.md#a-build-for-windows) says what it does with each command. A worker started by hand ends with a refusal that names the first piece with no Windows case, and exits non-zero:
 
 ```
 ERROR lusid_apply: lusid has no Windows case of the helper a worker names to `sudo`
@@ -209,26 +214,26 @@ A Windows machine needs, before the first build:
 
 - `rustup`, which installs the toolchain `rust-toolchain.toml` pins as the first `cargo` runs.
 - Microsoft's C++ build tools with a Windows SDK. Three crates under the worker build with them: `psm` is assembled by its `ml64.exe`, and `stacker` and `aws-lc-sys` are compiled by its `cl.exe`. `aws-lc-sys` takes its assembly from the objects it ships, so it needs no NASM.
-- `cargo-nextest`, as the [README's prerequisites](../README.md#development) say.
+- `just`, and `cargo-nextest`, as the [README's prerequisites](../README.md#development) say.
 - `git`, which the tests of the `git` type run.
 
-A test that rests on what Unix alone has, such as a link, a mode, an owner or `sh`, is not built on Windows: it carries `#[cfg(unix)]`, under a comment that says what it rests on. The worker's own suite, `lusid-apply/tests/main`, is marked once: it runs a plan to its end, which no worker built for Windows does. `git grep -n -B3 -e 'cfg(unix)' -e 'cfg(all(test, unix))'` lists each. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
+A test that rests on what Unix alone has, such as a link, a mode, an owner or `sh`, is not built on Windows: it carries `#[cfg(unix)]`, under a comment that says what it rests on. Two suites are marked once: the worker's, `lusid-apply/tests/main`, which runs a plan to its end, and the `lusid` binary's, `lusid/tests/main`, whose harness has no Windows case of lusid's directories yet. `git grep -n -B6 -e 'cfg(unix)' -e 'cfg(all(test, unix))'` lists each. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
 
-No push runs anything on Windows. A change is proven there by the two commands run on a Windows machine, reached over SSH from the machine the work is done on. The commands below are for a machine whose SSH server starts PowerShell, which joins commands with `;`. Windows's own default there is `cmd.exe`, which does not take them as written:
+No push runs anything on Windows. A change is proven there by the two recipes run on a Windows machine, reached over SSH from the machine the work is done on. The commands below are for a machine whose SSH server starts PowerShell, which joins commands with `;`. Windows's own default there is `cmd.exe`, which does not take them as written:
 
 ```sh
 ssh <windows> 'New-Item -ItemType Directory -Force <scratch>\lusid | Out-Null'
 tar -cf - --exclude target --exclude .git . | ssh <windows> 'tar -xf - -C <scratch>/lusid'
-ssh <windows> 'cd <scratch>\lusid; $env:RUSTFLAGS = "-Dwarnings"; cargo build -p lusid-apply --locked; exit $LASTEXITCODE'
+ssh <windows> 'cd <scratch>\lusid; $env:RUSTFLAGS = "-Dwarnings"; just build-here; if ($LASTEXITCODE -eq 0) { just test }; exit $LASTEXITCODE'
 ```
 
 - `<windows>` is the machine as `ssh` names it, and `<scratch>` a directory there of the run's own, removed once the work is done.
 - The copy is the checkout as it stands, uncommitted work included. `tar` leaves on the machine a file that was removed here, so remove it there by name.
 - `$env:RUSTFLAGS = "-Dwarnings"` fails the build on a warning of the compiler's, as CI does on Linux. A build for Windows compiles lines no build for Linux does, so a warning there is seen nowhere else.
 - Windows ends no command at a time limit of its own, and ending the SSH client ends nothing on the machine. A machine that others share runs each command under a limit of its own making.
-- The test command takes `--no-fail-fast` to run every test past the first that fails.
+- `just test --no-fail-fast` runs every test past the first that fails.
 
-A green run proves that the worker and the crates under it build for Windows with no warning of the compiler's, and that every test built there passes on that machine. It applies no plan, and the tests leave nothing of lusid's under the user's profile.
+A green run proves that `lusid` and its worker build for Windows with no warning of the compiler's, and that every test built there passes on that machine. It applies no plan, and the tests leave nothing of lusid's under the user's profile.
 
 ### The macos example
 

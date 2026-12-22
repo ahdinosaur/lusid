@@ -1,12 +1,7 @@
 //! Parse `.lusid` Rimu source into a [`Plan`] value (with spans preserved for
 //! diagnostics).
 
-use std::{
-    cell::RefCell,
-    fmt,
-    path::{Path, PathBuf},
-    rc::Rc,
-};
+use std::{cell::RefCell, fmt, path::PathBuf, rc::Rc};
 
 use displaydoc::Display;
 use rimu::{
@@ -17,6 +12,7 @@ use rimu_value::NativeFunction;
 use thiserror::Error;
 
 use lusid_params::innermost_span;
+use lusid_system::{OsKind, is_relative};
 
 use crate::{
     eval::rimu_eval_error_span,
@@ -110,7 +106,7 @@ fn host_path() -> Function {
         let Value::String(written) = arg else {
             return Err(refused(arg.into()));
         };
-        if Path::new(&written).is_absolute() {
+        if !is_relative(OsKind::BUILT_FOR, &written) {
             return Err(refused(SerdeValue::String(written)));
         }
         // A plan file is read at a location under the project's
@@ -237,9 +233,6 @@ setup: (params, ctx) => []
 
     /// Once joined to the plan file's directory an absolute path and a
     /// relative one are one value, so the call refuses it, at the argument.
-    // Rests on a path that starts with `/` being absolute on the machine
-    // lusid runs on, which Unix alone has.
-    #[cfg(unix)]
     #[test]
     fn host_path_refuses_an_absolute_path_wherever_it_leads_and_a_value_that_is_no_string() {
         let absolute = |path: &str| Value::String(path.into());

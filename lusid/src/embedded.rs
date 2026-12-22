@@ -293,17 +293,17 @@ mod tests {
             [("windows", "aarch64", "aarch64")]
         );
 
-        // Each system's warning names what embeds its worker.
+        // Each system's warning names what embeds its worker: the recipe
+        // that stages a worker of each arch for Linux, and the one that
+        // embeds the worker it builds for a build of the local mode alone.
         assert!(build::how_to_embed("linux").contains("just build-lusid-apply"));
-        assert!(build::how_to_embed("macos").contains("just build-here"));
-    }
-
-    /// Nothing embeds a worker for Windows yet, so the warning's case
-    /// refuses by name and takes neither Linux's words nor the Mac's.
-    #[test]
-    #[should_panic(expected = "lusid has no Windows case of what embeds a worker yet")]
-    fn the_warning_of_a_build_for_windows_takes_no_other_system_s_words() {
-        build::how_to_embed("windows");
+        for os in ["macos", "windows"] {
+            assert!(build::how_to_embed(os).contains("just build-here"), "{os}");
+            assert!(
+                !build::how_to_embed(os).contains("build-lusid-apply"),
+                "{os}"
+            );
+        }
     }
 
     #[test]

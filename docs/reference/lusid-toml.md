@@ -204,7 +204,7 @@ A Windows entry is one with no `remote`, as a macOS entry is. Today it is declar
 - With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Windows machine over SSH, has no dev VM for one and builds no root of one.
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
-- No build of lusid runs on Windows yet, so nothing applies the entry.
+- A build of lusid for Windows reads the entry and [starts no worker yet](./cli.md#a-build-for-windows), so nothing applies it.
 - The form is provisional. `windows` is the release alone, and a release of Windows Server has no number of this kind. The form is held to what a Windows machine says of itself when lusid first reads one, and may change then.
 
 ### `user`

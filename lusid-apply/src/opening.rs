@@ -1716,9 +1716,6 @@ mod tests {
         assert_eq!(files, ["request.json"], "a read takes no file");
     }
 
-    // Rests on `/` as the separator of a path on the machine lusid runs on,
-    // which Unix alone has.
-    #[cfg(unix)]
     #[test]
     fn a_requested_run_reads_its_project_its_lock_and_its_change_set_in_the_session_s_directory_carries_on_and_is_never_offline()
      {

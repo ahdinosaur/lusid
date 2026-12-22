@@ -1,5 +1,6 @@
 //! How a `lusid-apply` worker ended, and the code `lusid` exits with for it.
 
+#[cfg(unix)]
 use std::os::unix::process::ExitStatusExt;
 use std::process::ExitStatus;
 
@@ -7,6 +8,7 @@ use thiserror::Error;
 
 #[cfg(target_os = "linux")]
 use lusid_ssh::ChannelExit;
+use lusid_system::NoWindowsCase;
 
 /// A worker that ended any way but cleanly: what a path that starts a worker
 /// returns for the worker's exit, so that `lusid` exits non-zero over it.
@@ -37,6 +39,11 @@ pub enum WorkerFailure {
     /// place of this failure (`left_or` in the crate root).
     #[error("lusid-apply ended with no exit status")]
     NoStatus,
+
+    /// How the worker ended is not read: the build is for Windows, which
+    /// holds no reading of a child's end yet.
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 }
 
 /// How a worker ended, as the machine it ran on reports it.
@@ -113,6 +120,7 @@ impl WorkerFailure {
     }
 
     /// `Ok` for a worker that exited 0, and the failure for any other end.
+    #[cfg(unix)]
     pub fn from_status(status: ExitStatus) -> Result<(), Self> {
         match (status.code(), status.signal()) {
             (Some(0), _) => Ok(()),
@@ -120,6 +128,16 @@ impl WorkerFailure {
             (None, Some(signal)) => Err(Self::Signaled { signal }),
             (None, None) => Err(Self::NoStatus),
         }
+    }
+
+    /// Windows's case: refused, by name. A child there ends by no signal,
+    /// and what its status says of a worker that was ended is not read.
+    #[cfg(windows)]
+    pub fn from_status(_status: ExitStatus) -> Result<(), Self> {
+        Err(NoWindowsCase {
+            piece: "how a worker on this machine ended",
+        }
+        .into())
     }
 
     /// `Ok` for a worker whose SSH channel reported the exit status 0, and
@@ -150,7 +168,7 @@ impl WorkerFailure {
             Self::Exited { code } if (1..=255).contains(code) => *code,
             Self::Exited { .. } => 1,
             Self::Signaled { signal } => 128 + signal,
-            Self::SignaledUnknown { .. } | Self::NoStatus => 1,
+            Self::SignaledUnknown { .. } | Self::NoStatus | Self::NoWindowsCase(_) => 1,
         }
     }
 }

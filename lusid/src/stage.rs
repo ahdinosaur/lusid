@@ -499,6 +499,8 @@ setup: (params, system) =>
     /// plan reads through a symlink below a directory that is staged whole
     /// is staged for itself, and a symlink that nothing is read through
     /// is left out.
+    // Rests on a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn what_a_plan_reads_through_a_symlink_inside_a_directory_that_is_staged_whole_is_staged_for_itself()
      {
@@ -596,6 +598,8 @@ setup: (params, system) =>
 
     /// The guest of a VM that mounts the project follows a symlink in its
     /// own disk, which holds the project and nothing else of this machine.
+    // Rests on a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn what_a_plan_reads_through_a_symlink_to_outside_the_project_is_outside_the_mount_and_what_it_reads_inside_it_or_not_at_all_is_not()
      {
@@ -683,6 +687,8 @@ setup: (params, system) =>
 
     /// The staged copy holds no symlink, so the worker would take the `..`
     /// out by the text, and mark the files of another directory.
+    // Rests on a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_secrets_directory_with_a_dot_dot_after_a_symlink_starts_no_staged_run() {
         let project = tempfile::TempDir::new().expect("create the scratch project");

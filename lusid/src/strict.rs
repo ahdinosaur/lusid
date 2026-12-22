@@ -19,7 +19,6 @@
 
 use std::{
     collections::BTreeSet,
-    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -29,12 +28,30 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufRea
 
 use lusid_apply_stdio::{LINE_MAX, RunEnding, STREAM_VERSION, StreamError, StreamReader};
 use lusid_secrets::ReencryptedSecret;
+use lusid_system::NoWindowsCase;
 
 use crate::leave::Watched;
 use crate::reach::{
     CHANGE_SET_FILE, Job, Ran, Session, Volume, Way, Worker, WorkerCommand, end, exit_of,
 };
 use crate::{AppError, Forwarding, followed_through_its_record};
+
+/// The mode of the file `found` is of, its nine permission bits among
+/// it.
+#[cfg(unix)]
+fn mode_of(found: &std::fs::Metadata) -> Result<u32, NoWindowsCase> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    Ok(found.permissions().mode())
+}
+
+/// Windows's case: refused, by name. A file there has no mode.
+#[cfg(windows)]
+fn mode_of(_found: &std::fs::Metadata) -> Result<u32, NoWindowsCase> {
+    Err(NoWindowsCase {
+        piece: "a file's mode",
+    })
+}
 
 /// The request's name among a session's files, the first of them, and the
 /// two directories its other files lie under: as the box's worker names
@@ -258,7 +275,8 @@ impl<'a> Opening<'a> {
         };
         let content = tokio::fs::read(local).await.map_err(unread)?;
         let found = tokio::fs::metadata(local).await.map_err(unread)?;
-        self.file(name, found.permissions().mode(), &content).await
+        let mode = mode_of(&found).map_err(|refused| unread(refused.into()))?;
+        self.file(name, mode, &content).await
     }
 
     /// Send the directory at `local` on this machine as `name`, and all
@@ -553,6 +571,8 @@ impl Session for Forced {
 
 #[cfg(test)]
 mod tests {
+    // Rests on a mode, as the tests that use it do.
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;
 
     use lusid_apply::{EntryList, Read, Request, RequestedApproval, What};
@@ -665,6 +685,8 @@ remote = { host = "web-a.invalid", strict = true }
     /// A scratch project: the plan file in `plans`, beside it a script
     /// that may be run, an empty directory and a symlink, and outside
     /// that directory a source and the lock.
+    // Rests on a mode and a symlink, as the tests that use it do.
+    #[cfg(unix)]
     fn project() -> tempfile::TempDir {
         let project = tempfile::TempDir::new().expect("create the scratch project");
         let at = |place: &str| project.path().join(place);
@@ -687,6 +709,8 @@ remote = { host = "web-a.invalid", strict = true }
 
     /// Every file and directory under `dir`, by its place there, a
     /// directory with a `/` after it, each with its nine permission bits.
+    // Rests on a mode and a symlink, as the tests that use it do.
+    #[cfg(unix)]
     fn listing(dir: &Path) -> Vec<(String, u32)> {
         fn walk(root: &Path, dir: &Path, found: &mut Vec<(String, u32)>) {
             for entry in std::fs::read_dir(dir).unwrap() {
@@ -708,6 +732,8 @@ remote = { host = "web-a.invalid", strict = true }
         found
     }
 
+    // Rests on a mode and a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn the_way_to_a_strict_entry_stages_nothing_and_starts_one_command_which_is_sent_the_run_whole_on_its_stdin()
      {
@@ -784,6 +810,8 @@ remote = { host = "web-a.invalid", strict = true }
 
     /// A run that named itself is followed by a second session of the
     /// same command, whose request is the read that follows it.
+    // Rests on a mode and a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_run_a_strict_box_named_is_followed_by_a_second_session_of_the_one_command() {
         let project = project();
@@ -829,6 +857,8 @@ remote = { host = "web-a.invalid", strict = true }
         );
     }
 
+    // Rests on a mode and a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_strict_box_of_another_version_is_refused_with_both_versions_and_one_that_is_not_strict_by_name_and_neither_is_sent_anything()
      {
@@ -909,6 +939,8 @@ remote = { host = "web-a.invalid", strict = true }
     }
 
     /// A read sends its request and no file, and decrypts no secret.
+    // Rests on a mode and a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_read_of_a_strict_box_s_records_is_a_session_whose_opening_holds_the_request_alone() {
         const LISTING: &str = "{\"runs\":[]}\n";
@@ -946,6 +978,8 @@ remote = { host = "web-a.invalid", strict = true }
 
     /// A file that cannot be read here fails the start, with the line
     /// that begins never sent: the box begins no run.
+    // Rests on a mode and a symlink, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_file_of_the_project_that_cannot_be_read_fails_the_start_before_the_line_that_begins()
     {

@@ -17,7 +17,7 @@ use lusid_apply::{EntryList, List, SetName, SetNameError, Side, SideError};
 use lusid_machine::Machine;
 use lusid_params::{DotDotAfterSymlink, resolve_by_text};
 use lusid_plan::{PlanId, PlanNameError};
-use lusid_system::{Arch, Hostname, Os, OsKind};
+use lusid_system::{Arch, Hostname, NoWindowsCase, Os, OsKind, is_relative};
 
 use crate::Cli;
 use crate::reach::{DevWorker, dev_worker};
@@ -165,6 +165,20 @@ pub enum ConfigError {
         machine_id: String,
         way: OtherWay,
         os: OsKind,
+    },
+
+    /// The machine is the one `lusid` runs on, and this build starts no
+    /// worker there. Refused where the way is picked, as a way a build
+    /// does not hold is, so nothing was started.
+    #[error(
+        "machine {machine_id:?} would be reached on this machine, by a worker lusid starts \
+         here, which this build of lusid does not hold: {refused}. `lusid check` reads its \
+         plan with no worker"
+    )]
+    NoWorkerInThisBuild {
+        machine_id: String,
+        #[source]
+        refused: NoWindowsCase,
     },
 
     /// An entry that names no managed set. The name is the one thing that
@@ -666,7 +680,7 @@ impl Config {
     /// as `../desk/plan.lusid` in a checkout named `desk`: the name it comes
     /// back by is another in the next clone ([`PlanId::as_written`]).
     fn plan_name(config_path: &Path, plan: &Path) -> Result<PlanId, PlanNameError> {
-        if plan.is_absolute() {
+        if !is_relative(OsKind::BUILT_FOR, &plan.to_string_lossy()) {
             return Err(PlanNameError::Absolute);
         }
         let root = config_path.parent().unwrap_or(config_path);

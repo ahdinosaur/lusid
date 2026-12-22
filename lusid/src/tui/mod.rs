@@ -12811,13 +12811,15 @@ mod tests {
     /// since the terminal is given back. It is a second Ctrl-C all the
     /// same: it waits on that cancel, sends none of its own, and leaves the
     /// run with exit 6.
+    // Rests on a signal, which Unix alone has.
+    #[cfg(unix)]
     #[tokio::test]
     async fn a_sigint_while_a_left_screen_waits_on_its_cancel_leaves_the_run_with_exit_6_and_starts_no_second_cancel()
      {
         let watched = crate::leave::Watched::of("web");
         watched.started(None);
         watched.said_its_name("20261206-023643-123-apply".parse().unwrap());
-        let _watching = crate::leave::watch(watched);
+        let _watching = crate::leave::watch(watched).expect("a build for Unix watches a run");
 
         // The person's stop, which tells every run by one counted cancel.
         let (cancel, calls, comes_back) = counted_cancel();

@@ -359,9 +359,6 @@ setup: (params, system) => []
         }
     }
 
-    // Rests on `/` as the separator of a path on the machine lusid runs on,
-    // which Unix alone has.
-    #[cfg(unix)]
     #[tokio::test]
     async fn an_item_s_source_that_is_not_there_is_a_host_path_error_at_its_place_in_its_plan_file()
     {

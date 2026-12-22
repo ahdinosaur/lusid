@@ -49,6 +49,8 @@ use indexmap::IndexMap;
 use rimu::{Number, Span, Spanned, Value};
 use thiserror::Error;
 
+use lusid_system::{OsKind, is_relative, name_in_project};
+
 use crate::{
     ParamsContext, SourceName, innermost_span,
     spelling::{leaves_project, resolve_by_text},
@@ -627,14 +629,19 @@ pub fn parse_host_path(value: Spanned<Value>, root: &Path) -> Result<PathBuf, Sp
     // project's. Every path a plan can give is joined under one of the
     // two, so the message holds no location on the worker's machine.
     let written = |path: &Path| {
-        [source_dir, Some(root)]
+        let under = [source_dir, Some(root)]
             .into_iter()
             .flatten()
             .filter_map(|dir| path.strip_prefix(dir).ok())
-            .find(|under| !under.as_os_str().is_empty())
-            .unwrap_or(path)
-            .to_string_lossy()
-            .into_owned()
+            .find(|under| !under.as_os_str().is_empty());
+        match under {
+            // With `/` between its parts on every system, as a plan
+            // writes it.
+            Some(under) => name_in_project(OsKind::BUILT_FOR, under),
+            None => path.to_path_buf(),
+        }
+        .to_string_lossy()
+        .into_owned()
     };
     let (path, string) = match value {
         Value::HostPath(path) => (path, None),
@@ -644,7 +651,7 @@ pub fn parse_host_path(value: Spanned<Value>, root: &Path) -> Result<PathBuf, Sp
             // an absolute *string* for a `host-path` field is
             // a bug at the call site (no source-dir to anchor against, no
             // path-typed sender to credit). Reject up front.
-            if value_path.is_absolute() {
+            if !is_relative(OsKind::BUILT_FOR, &s) {
                 return Err(Spanned::new(
                     ParseError::HostPathNotRelative { value: s },
                     span,
@@ -872,9 +879,6 @@ mod tests {
 
     /// The name a parser is given for the host-path `written` in the plan
     /// file `plans/web.lusid` of the project at `root`.
-    // Rests on `/` as the separator of a path on the machine lusid runs on,
-    // as the tests that use it do.
-    #[cfg(unix)]
     fn named(root: &str, written: &str) -> SourceName {
         let mut map: IndexMap<String, Spanned<Value>> = IndexMap::new();
         let plan_file = span(&format!("{root}/plans/web.lusid"));
@@ -886,9 +890,6 @@ mod tests {
         name.expect("a host path").take().0
     }
 
-    // Rests on `/` as the separator of a path on the machine lusid runs on,
-    // which Unix alone has.
-    #[cfg(unix)]
     #[test]
     fn a_host_path_field_is_named_by_its_place_in_the_project_whatever_the_project_s_root() {
         let in_project = SourceName::InProject("files/motd".into());
@@ -998,9 +999,6 @@ mod tests {
         );
     }
 
-    // Rests on a path that starts with `/` being absolute on the machine
-    // lusid runs on, which Unix alone has.
-    #[cfg(unix)]
     #[test]
     fn parse_host_path_rejects_absolute_string() {
         // An absolute string for a `host-path` field cannot be a flattened forwarded value.

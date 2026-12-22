@@ -32,13 +32,15 @@ use std::{
 };
 
 use serde::Deserialize;
+#[cfg(unix)]
+use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    signal::unix::{Signal, SignalKind, signal},
     sync::{Notify, watch},
 };
 
 use lusid_apply_stdio::RunName;
+use lusid_system::NoWindowsCase;
 
 use crate::{AppError, tui::Canceling};
 
@@ -344,9 +346,9 @@ impl Drop for Watching {
 /// 128 plus the signal's number, where the signal itself ended it before.
 /// A command that starts no worker's run never gets here, and keeps the
 /// system's own way with them.
-pub(crate) fn watch(run: Arc<Watched>) -> Watching {
+#[cfg(unix)]
+pub(crate) fn watch(run: Arc<Watched>) -> Result<Watching, NoWindowsCase> {
     static TAKEN: Once = Once::new();
-    static NEXT: AtomicU64 = AtomicU64::new(0);
 
     // The listeners are made here, at the call, so that a signal which
     // comes before the task is first polled is kept for it.
@@ -359,6 +361,28 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
             }));
         }
     });
+    Ok(watched(run))
+}
+
+/// Windows's case: refused, by name. A run that is watched says which run
+/// `lusid` leaves where a signal ends it, and Windows has no such signal.
+#[cfg(windows)]
+pub(crate) fn watch(_run: Arc<Watched>) -> Result<Watching, NoWindowsCase> {
+    Err(NO_SIGNALS)
+}
+
+/// What a build for Windows says where `lusid` would take the signals
+/// that end it.
+#[cfg(windows)]
+const NO_SIGNALS: NoWindowsCase = NoWindowsCase {
+    piece: "the signals that end lusid while it watches a run",
+};
+
+/// `run`, among the runs this process watches until what this returns is
+/// dropped.
+fn watched(run: Arc<Watched>) -> Watching {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     if let Ok(mut watching) = WATCHING.lock() {
         watching.push((number, run));
@@ -370,6 +394,7 @@ pub(crate) fn watch(run: Arc<Watched>) -> Watching {
 /// a service manager end a program with: `SIGINT`, `SIGHUP` and `SIGTERM`,
 /// in that order. `None`, with a warning, where one cannot be listened
 /// for.
+#[cfg(unix)]
 fn listeners() -> Option<(Signal, Signal, Signal)> {
     let listen = |kind: SignalKind| {
         signal(kind).inspect_err(|error| {
@@ -501,11 +526,13 @@ async fn stop_each(stop: &Stop) -> Result<(), AppError> {
 /// A signal that ends `lusid`, by its name and its number.
 pub(crate) type Ending = (&'static str, i32);
 
+#[cfg(unix)]
 pub(crate) fn sigint() -> Ending {
     ("SIGINT", SignalKind::interrupt().as_raw_value())
 }
 
 /// The signals that end `lusid`, as they come.
+#[cfg(unix)]
 enum Signals {
     /// The three [`listeners`] takes.
     Taken {
@@ -519,6 +546,7 @@ enum Signals {
     Sent(tokio::sync::mpsc::UnboundedReceiver<Ending>),
 }
 
+#[cfg(unix)]
 impl Signals {
     /// The next signal. A signal that comes while nothing waits on one is
     /// kept for the next call, so a call may be dropped.
@@ -555,6 +583,7 @@ impl Signals {
 /// lands over it. A terminal's own Ctrl-C raises no signal there: the
 /// screen reads the key and sends the cancel itself. Trigger: the first
 /// report of a screen written over so.
+#[cfg(unix)]
 async fn leave_on_a_signal(signals: Signals) {
     let code = left_on_a_signal(signals, PERSON_S_STOP.get()).await;
     std::process::exit(code);
@@ -563,6 +592,7 @@ async fn leave_on_a_signal(signals: Signals) {
 /// Wait for a signal that ends `lusid`, as [`leave_on_a_signal`] does, and
 /// return the code it exits with, with the line said of each run it
 /// leaves.
+#[cfg(unix)]
 async fn left_on_a_signal(signals: Signals, stop: Option<&'static Stop>) -> i32 {
     let ((name, number), watched) = left_by(signals, stop).await;
     if TERMINAL_TAKEN.load(Ordering::Relaxed) {
@@ -592,7 +622,7 @@ async fn left_on_a_signal(signals: Signals, stop: Option<&'static Stop>) -> i32 
 }
 
 /// As [`left_on_a_signal`], on the signals a test sends on `sent`.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn left_on_signals_sent(
     sent: tokio::sync::mpsc::UnboundedReceiver<Ending>,
     stop: &'static Stop,
@@ -636,6 +666,7 @@ pub(crate) fn is_leaving() -> bool {
 /// another, a session to open and the worker to stage, which a slow
 /// connection makes long. So one more signal while `lusid` waits leaves at
 /// once, and the cancel may then not be written.
+#[cfg(unix)]
 async fn left_by(mut signals: Signals, stop: Option<&'static Stop>) -> (Ending, Vec<Arc<Watched>>) {
     let mut by = signals.next().await;
 
@@ -772,9 +803,11 @@ pub(crate) fn left_in_flight(why: &str) -> Vec<LeftRun> {
 /// ends it as the system would. So it is called only where `lusid` has
 /// something to say as it goes, and its caller ends the process once the
 /// wait resolves.
-pub(crate) fn a_signal_that_ends_lusid() -> impl Future<Output = &'static str> {
+#[cfg(unix)]
+pub(crate) fn a_signal_that_ends_lusid() -> Result<impl Future<Output = &'static str>, NoWindowsCase>
+{
     let listeners = listeners();
-    async move {
+    Ok(async move {
         let Some((mut interrupt, mut hangup, mut terminate)) = listeners else {
             return std::future::pending().await;
         };
@@ -784,7 +817,14 @@ pub(crate) fn a_signal_that_ends_lusid() -> impl Future<Output = &'static str> {
             _ = hangup.recv() => "SIGHUP",
             _ = terminate.recv() => "SIGTERM",
         }
-    }
+    })
+}
+
+/// Windows's case: refused, by name.
+#[cfg(windows)]
+pub(crate) fn a_signal_that_ends_lusid() -> Result<impl Future<Output = &'static str>, NoWindowsCase>
+{
+    Err::<std::future::Pending<_>, _>(NO_SIGNALS)
 }
 
 /// A worker's stdout, read through to whoever renders it, with the run's

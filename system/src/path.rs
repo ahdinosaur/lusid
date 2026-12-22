@@ -2,7 +2,11 @@
 //!
 //! Each rule reads a path's text and a system, and nothing of the machine
 //! lusid runs on: a check on Linux holds a Windows entry's paths to the
-//! Windows case.
+//! Windows case. A path of the project is of the machine lusid runs on,
+//! so its rules are asked with the build's own system
+//! ([`is_relative`], [`name_in_project`]).
+
+use std::path::{Path, PathBuf};
 
 use crate::OsKind;
 
@@ -49,6 +53,46 @@ pub fn is_one_spelling(os: OsKind, path: &str) -> bool {
         OsKind::Windows => after_a_drive_s_root(path).is_some_and(|parts| {
             parts.is_empty() || (!parts.contains('/') && parts.split('\\').all(no_other_spelling))
         }),
+    }
+}
+
+/// Whether `path` is relative, as a machine of `os` reads one: joined to
+/// a directory, it leads from that directory.
+///
+/// Linux and macOS: it does not start with `/`.
+///
+/// Windows: it starts with no `\` and no `/`, and with no drive, a letter
+/// and `:`. So a path from a drive's root as `C:\x`, one from a drive's
+/// current directory as `C:x`, one from the current drive's root as `\x`
+/// or `/x`, a UNC path and a device path are each not relative: joined to
+/// a directory, each leads from elsewhere.
+pub fn is_relative(os: OsKind, path: &str) -> bool {
+    match os {
+        OsKind::Linux | OsKind::Macos => !path.starts_with('/'),
+        OsKind::Windows => {
+            let from_a_drive = matches!(
+                path.as_bytes(),
+                [letter, b':', ..] if letter.is_ascii_alphabetic()
+            );
+            !from_a_drive && !path.starts_with(['\\', '/'])
+        }
+    }
+}
+
+/// The name of a file within a project, from `location`: where it lies
+/// under the project's directory, as a machine of `os` writes a path. One
+/// file has one name on every system, its parts joined by `/`.
+///
+/// Linux and macOS: as written. `/` joins a path's parts there, and a `\`
+/// is a character of a part.
+///
+/// Windows: each `\` is a `/`. Either joins a path's parts there, and no
+/// part holds one. A location that is no unicode is named with its other
+/// units replaced.
+pub fn name_in_project(os: OsKind, location: &Path) -> PathBuf {
+    match os {
+        OsKind::Linux | OsKind::Macos => location.to_path_buf(),
+        OsKind::Windows => PathBuf::from(location.to_string_lossy().replace('\\', "/")),
     }
 }
 
@@ -132,6 +176,72 @@ mod tests {
         ] {
             assert!(!is_absolute(windows, path), "{named}: {path:?}");
             assert!(!is_one_spelling(windows, path), "{named}: {path:?}");
+        }
+    }
+
+    #[test]
+    fn a_path_that_leads_from_a_root_or_a_drive_is_not_relative_by_its_system_s_own_rule() {
+        for os in [OsKind::Linux, OsKind::Macos] {
+            for path in [
+                "",
+                "motd",
+                "files/motd",
+                "./motd",
+                "../motd",
+                r"C:\motd",
+                r"\motd",
+            ] {
+                assert!(is_relative(os, path), "{os}: {path:?}");
+            }
+            for path in ["/", "/etc/motd", "//etc"] {
+                assert!(!is_relative(os, path), "{os}: {path:?}");
+            }
+        }
+        let windows = OsKind::Windows;
+        for path in [
+            "",
+            "motd",
+            "files/motd",
+            r"files\motd",
+            r".\motd",
+            r"..\motd",
+            "1:motd",
+        ] {
+            assert!(is_relative(windows, path), "{path:?}");
+        }
+        for (path, named) in [
+            (r"C:\motd", "a path from a drive's root"),
+            ("c:/motd", "a path from a drive's root"),
+            ("C:motd", "a path from a drive's current directory"),
+            ("C:", "a drive"),
+            (r"\motd", "a path from the current drive's root"),
+            ("/motd", "a path from the current drive's root"),
+            (r"\\server\share\motd", "a UNC path"),
+            (r"\\?\C:\motd", "a device path"),
+        ] {
+            assert!(!is_relative(windows, path), "{named}: {path:?}");
+        }
+    }
+
+    #[test]
+    fn a_file_in_a_project_is_named_with_a_slash_between_its_parts_whichever_system_wrote_its_location()
+     {
+        let named = |os, location: &str| name_in_project(os, Path::new(location));
+        let name = PathBuf::from("plans/web.lusid");
+        assert_eq!(named(OsKind::Windows, r"plans\web.lusid").as_os_str(), name);
+        assert_eq!(named(OsKind::Windows, "plans/web.lusid").as_os_str(), name);
+        assert_eq!(
+            named(OsKind::Windows, r"plans\site/web.lusid").as_os_str(),
+            "plans/site/web.lusid"
+        );
+        for os in [OsKind::Linux, OsKind::Macos] {
+            assert_eq!(named(os, "plans/web.lusid").as_os_str(), name, "{os}");
+            // A `\` is a character of a file's name there.
+            assert_eq!(
+                named(os, r"plans/we\b.lusid").as_os_str(),
+                r"plans/we\b.lusid",
+                "{os}"
+            );
         }
     }
 

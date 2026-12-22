@@ -268,7 +268,7 @@ just build-lusid-apply           # builds lusid-apply, stages under ./embed/
 cargo build -p lusid --release   # picks up ./embed/ by default
 ```
 
-The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps. `just build-here` builds `lusid` for this machine alone, with its one worker embedded and no cross-compile toolchain, which is how a Mac builds it.
+The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps. `just build-here` builds `lusid` for this machine alone, with its one worker embedded and no cross-compile toolchain, which is how a Mac and a Windows machine build it.
 
 You get one binary at `./target/release/lusid`. The worker is extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/` on the first run on this machine (`~/Library/Caches/lusid/lusid-apply/<version>/<arch>/` on a Mac), and streamed over SFTP for a run in a dev VM or over SSH.
 

@@ -2,6 +2,12 @@
 # compile time. See `lusid/build.rs` and `lusid/src/embedded.rs`.
 export LUSID_APPLY_BINARIES_DIR := justfile_directory() / "embed"
 
+# On Windows a recipe's lines are PowerShell's, which is Windows's own:
+# `just` there finds no `sh` unless Git's own is put on the `PATH`.
+# `build-here` and `test` each have a Windows form below. Every other
+# recipe is written for `sh`, and is for Linux or for a Mac.
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
 # Show available recipes.
 default:
   @just --list
@@ -33,12 +39,22 @@ build-lusid-apply:
 # Builds `lusid-apply` first and embeds it straight from cargo's output
 # (`LUSID_APPLY_NATIVE_BINARY` in `lusid/build.rs`), so it needs no cross
 # compiler and nothing staged under `./embed/`. This is how a Mac builds
-# `lusid`, whose build holds the local mode alone. On Linux it gives a
-# `lusid` that runs a plan on this machine, and embeds no worker for a
-# machine of the other arch.
+# `lusid`, whose build holds the local mode alone, and Windows builds it
+# by the form under this one. On Linux it gives a `lusid` that runs a plan
+# on this machine, and embeds no worker for a machine of the other arch.
+[unix]
 build-here:
   cargo build -p lusid-apply --release --locked
   env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/release/lusid-apply cargo build -p lusid --release --locked
+
+# The second line takes `LUSID_APPLY_BINARIES_DIR` out of cargo's
+# environment and names the worker, as `env -u` does above.
+
+# The Windows form of `build-here`: `lusid` for this machine alone, in release, with its one worker embedded, as `.\target\release\lusid.exe`.
+[windows]
+build-here:
+  cargo build -p lusid-apply --release --locked
+  $env:LUSID_APPLY_BINARIES_DIR = $null; $env:LUSID_APPLY_NATIVE_BINARY = '{{ justfile_directory() }}\target\release\lusid-apply.exe'; cargo build -p lusid --release --locked
 
 # Run the whole test suite, the tests that run the `lusid` binary included.
 # Builds `lusid-apply` from the code as it stands, for this machine alone,
@@ -53,10 +69,18 @@ build-here:
 # `just test plan_mistake` for the tests with that in their name. nextest
 # runs no doctests, so `cargo test --doc` runs them after, every time and
 # with no extra arguments.
+[unix]
 test *args:
   cargo build -p lusid-apply --locked
   env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/debug/lusid-apply cargo nextest run --workspace --all-features --locked {{ args }}
   env -u LUSID_APPLY_BINARIES_DIR LUSID_APPLY_NATIVE_BINARY={{ justfile_directory() }}/target/debug/lusid-apply cargo test --doc --workspace --all-features --locked
+
+# The Windows form of `test`: the tests of the whole workspace but `lusid-ssh` and `lusid-vm`, which no build for Windows holds.
+[windows]
+test *args:
+  cargo build -p lusid-apply --locked
+  $env:LUSID_APPLY_BINARIES_DIR = $null; $env:LUSID_APPLY_NATIVE_BINARY = '{{ justfile_directory() }}\target\debug\lusid-apply.exe'; cargo nextest run --workspace --exclude lusid-ssh --exclude lusid-vm --all-features --locked {{ args }}
+  $env:LUSID_APPLY_BINARIES_DIR = $null; $env:LUSID_APPLY_NATIVE_BINARY = '{{ justfile_directory() }}\target\debug\lusid-apply.exe'; cargo test --doc --workspace --exclude lusid-ssh --exclude lusid-vm --all-features --locked
 
 # -----------------------------------------------------------------------------
 # Example: examples/nginx-cluster

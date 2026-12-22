@@ -18,7 +18,7 @@ use std::{
 
 use thiserror::Error;
 
-use lusid_system::{OsKind, is_absolute};
+use lusid_system::{NoWindowsCase, OsKind, is_absolute};
 
 const PROJECT_NAME: &str = "lusid";
 
@@ -79,6 +79,10 @@ pub enum PathsError {
         /// What it holds.
         value: String,
     },
+
+    /// The directory has no Windows case yet.
+    #[error(transparent)]
+    NoWindowsCase(#[from] NoWindowsCase),
 }
 
 /// The value of the variable `name`, as `var` reads it, or `None` where it
@@ -279,6 +283,17 @@ impl Paths {
         };
 
         Ok(Paths::new(support, caches.clone(), caches, state_dir))
+    }
+
+    /// Windows's case of the cache directory alone: refused, by name.
+    /// Whoever can write there writes the worker `lusid` starts, and
+    /// nothing holds a directory to its user on Windows yet.
+    #[cfg(target_os = "windows")]
+    pub fn create_cache_dir() -> Result<PathBuf, PathsError> {
+        Err(NoWindowsCase {
+            piece: "the cache directory lusid unpacks its worker into",
+        }
+        .into())
     }
 
     #[cfg(target_os = "windows")]

@@ -91,7 +91,7 @@ To call it as `lusid`, copy it to a directory on your `PATH`, such as `~/.cargo/
 
 ## What a Mac's lusid does
 
-- **It applies plans to the Mac it runs on, and to no other machine.** It reaches nothing over SSH and starts no dev VM: see [A build for macOS](./reference/cli.md#a-build-for-macos).
+- **It applies plans to the Mac it runs on, and to no other machine.** It reaches nothing over SSH and starts no dev VM: see [A build that holds the local mode alone](./reference/cli.md#a-build-that-holds-the-local-mode-alone).
 - **A Mac with a standard user and a separate administrator is applied twice** from one description, once by each: see [A machine with two accounts](./guides/apply-modes.md#a-machine-with-two-accounts). The `brew` items are the user's.
 
 ## Before an apply

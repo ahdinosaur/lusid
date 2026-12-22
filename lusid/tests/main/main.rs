@@ -1,6 +1,14 @@
 //! The tests that run the built `lusid` binary, as one program: each file
 //! here is a module of it, and [`harness`] is what they share.
 
+// Rests on the harness, which every module here names: its scratch
+// project gives lusid's directories by a function of the environment,
+// which Windows has none of yet, and most tests here start a worker,
+// which no build for Windows does yet. Two tests of `skill` and two of
+// `examples` run no `lusid` over a scratch project, and are left out with
+// their modules until the harness has its Windows case.
+#![cfg(unix)]
+
 mod approved_apply;
 mod atom_names;
 mod check;

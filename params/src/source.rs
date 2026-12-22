@@ -8,15 +8,18 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
+use lusid_system::{OsKind, name_in_project};
+
 /// A source a `host-path` names, by its name.
 ///
 /// `InProject` holds the source's location within the project, relative to
-/// the directory that holds `lusid.toml`, with no `.` and no `..` in it, as
-/// `files/motd`. The project's own directory is the empty path. So a source
-/// has the same name on every machine, by every way in and in every start
-/// of a run, and the name is what lusid sends and shows. Where the source
-/// is read from is another thing: [`location`](Self::location), under the
-/// project's directory as this machine holds it.
+/// the directory that holds `lusid.toml`, with no `.` and no `..` in it and
+/// a `/` between its parts on every system, as `files/motd`
+/// ([`name_in_project`]). The project's own directory is the empty path. So
+/// a source has the same name on every machine, by every way in and in
+/// every start of a run, and the name is what lusid sends and shows. Where
+/// the source is read from is another thing: [`location`](Self::location),
+/// under the project's directory as this machine holds it.
 ///
 /// `Outside` holds a source that is not in the project: the absolute path
 /// it is read at. No plan gives one: a `host-path` that leads outside the
@@ -54,7 +57,7 @@ impl SourceName {
     pub fn within(root: &Path, location: &Path) -> Self {
         let text = |path: &Path| Box::from(path.to_string_lossy());
         match location.strip_prefix(root) {
-            Ok(name) => SourceName::InProject(text(name)),
+            Ok(name) => SourceName::InProject(text(&name_in_project(OsKind::BUILT_FOR, name))),
             Err(_) => SourceName::Outside(text(location)),
         }
     }
@@ -107,6 +110,24 @@ mod tests {
             in_project.location(Path::new("/var/lib/lusid/stage/runs/b/project")),
             PathBuf::from("/var/lib/lusid/stage/runs/b/project/files/motd")
         );
+    }
+
+    /// The location is put together as this machine joins a path, which
+    /// is with `\` on Windows, and the name holds `/` all the same: in
+    /// the text lusid shows and in what it sends.
+    #[test]
+    fn a_source_in_a_directory_of_the_project_is_named_with_a_slash_on_every_system() {
+        let root = Path::new("repos").join("desk");
+        let location = root.join("files").join("motd");
+
+        let name = SourceName::within(&root, &location);
+
+        assert_eq!(name, SourceName::InProject("files/motd".into()));
+        assert_eq!(name.to_string(), "files/motd");
+        let sent = serde_json::to_string(&name).expect("a name");
+        assert_eq!(sent, r#"{"InProject":"files/motd"}"#);
+        // The name leads back to the source as this machine holds it.
+        assert_eq!(name.location(&root), location);
     }
 
     #[test]

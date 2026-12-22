@@ -44,16 +44,15 @@ pub(crate) fn wanted(os: &'static str, native_arch: &str) -> Vec<(&'static str, 
 }
 
 /// What embeds the worker a build for `os`, one of [`SYSTEMS`], found
-/// none of, for the warning to say. Nothing embeds a worker for Windows
-/// yet, and its case takes neither of the others.
+/// none of, for the warning to say. A build that holds the local mode
+/// alone is built by one recipe, which stages no file.
 pub(crate) fn how_to_embed(os: &str) -> &'static str {
     match os {
         "linux" => "run `just build-lusid-apply`",
-        "macos" => {
+        "macos" | "windows" => {
             "build `lusid` by `just build-here`, which embeds the worker it builds and \
              stages no file"
         }
-        "windows" => panic!("lusid has no Windows case of what embeds a worker yet"),
         other => panic!("{other} is no system lusid is built for"),
     }
 }

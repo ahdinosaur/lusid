@@ -17,17 +17,19 @@ use url::Url;
 
 use lusid_params::{DotDotAfterSymlink, leaves_project, resolve_by_text};
 use lusid_resource::AtomKey;
+use lusid_system::{OsKind, is_relative, name_in_project};
 
 use crate::path::PlanPath;
 
 /// A plan file, by its name.
 ///
 /// `Path` holds the file's location within the project, relative to the
-/// directory that holds `lusid.toml`, with no `.` and no `..` in it, as
-/// `plans/web.lusid`. So a path has the same name on every machine and by
-/// every way in, and the name is what lusid sends and shows. Where the file
-/// is read from is another thing: [`location`](Self::location), under the
-/// project's directory as this machine holds it.
+/// directory that holds `lusid.toml`, with no `.` and no `..` in it and a
+/// `/` between its parts on every system, as `plans/web.lusid`
+/// ([`name_in_project`]). So a path has the same name on every machine and
+/// by every way in, and the name is what lusid sends and shows. Where the
+/// file is read from is another thing: [`location`](Self::location), under
+/// the project's directory as this machine holds it.
 ///
 /// `Git` is declared but not yet wired through the store (see
 /// [`location`](Self::location)).
@@ -62,7 +64,10 @@ impl PlanNameError {
     /// `error`, with its symlink named within the project at `root` where
     /// it is in it.
     fn dot_dot(root: &Path, error: DotDotAfterSymlink) -> Self {
-        let symlink = error.symlink.strip_prefix(root).unwrap_or(&error.symlink);
+        let symlink = match error.symlink.strip_prefix(root) {
+            Ok(name) => name_in_project(OsKind::BUILT_FOR, name),
+            Err(_) => error.symlink,
+        };
         Self::DotDotAfterSymlink {
             symlink: symlink.to_string_lossy().into_owned(),
         }
@@ -85,7 +90,9 @@ impl PlanId {
             resolve_by_text(location).map_err(|error| PlanNameError::dot_dot(root, error))?;
         match location.strip_prefix(root) {
             Ok(name) if name.as_os_str().is_empty() => Err(PlanNameError::ProjectDirectory),
-            Ok(name) if name.file_name().is_some() => Ok(PlanId::Path(name.to_path_buf())),
+            Ok(name) if name.file_name().is_some() => {
+                Ok(PlanId::Path(name_in_project(OsKind::BUILT_FOR, name)))
+            }
             _ => Err(PlanNameError::OutsideProject),
         }
     }
@@ -111,12 +118,13 @@ impl PlanId {
     ///
     /// An absolute `module` is refused, though it may lie in the project
     /// here: the project is another directory on another machine, so the
-    /// path would name the file by one way in and nothing by the next. So
+    /// path would name the file by one way in and nothing by the next. It
+    /// is any that is not relative on this machine ([`is_relative`]). So
     /// is one that leaves the project and comes back, as
     /// `"../desk/tools.lusid"` from `plan.lusid` in a project named `desk`
     /// ([`as_written`](Self::as_written)).
     pub fn join(&self, root: &Path, module: &str) -> Result<PlanId, PlanNameError> {
-        if Path::new(module).is_absolute() {
+        if !is_relative(OsKind::BUILT_FOR, module) {
             return Err(PlanNameError::Absolute);
         }
         match self {
@@ -263,9 +271,6 @@ mod tests {
         PlanId::within(Path::new(root), Path::new(location)).map(|id| id.name())
     }
 
-    // Rests on `/` as the separator of a path on the machine lusid runs on,
-    // which Unix alone has.
-    #[cfg(unix)]
     #[test]
     fn a_plan_file_is_named_by_its_location_within_the_project() {
         assert_eq!(
@@ -283,6 +288,28 @@ mod tests {
         );
     }
 
+    /// The location is put together as this machine joins a path, which
+    /// is with `\` on Windows, and the name holds `/` all the same: in
+    /// the text lusid shows and in what it sends.
+    #[test]
+    fn a_plan_file_in_a_directory_of_the_project_is_named_with_a_slash_on_every_system() {
+        let root = Path::new("repos").join("desk");
+        let location = root.join("plans").join("web.lusid");
+
+        let id = PlanId::within(&root, &location).expect("the file is in the project");
+
+        assert_eq!(id.name(), "plans/web.lusid");
+        let sent = serde_json::to_string(&id).expect("a name");
+        assert_eq!(sent, r#"{"Path":"plans/web.lusid"}"#);
+        // The name leads back to the file as this machine holds it, and a
+        // module is resolved against it.
+        assert_eq!(id.location(&root), location);
+        let tools = id.join(&root, "../shared/tools.lusid");
+        assert_eq!(tools.map(|id| id.name()), Ok("shared/tools.lusid".into()));
+        let source = id.source_id(&root);
+        assert_eq!(PlanId::of_source(&root, &source), Ok(id));
+    }
+
     #[test]
     fn a_location_outside_the_project_has_no_name() {
         let outside = Err(PlanNameError::OutsideProject);
@@ -298,9 +325,6 @@ mod tests {
         assert_eq!(named("/project", "/project/plans/.."), no_file);
     }
 
-    // Rests on `/` as the separator of a path on the machine lusid runs on,
-    // which Unix alone has.
-    #[cfg(unix)]
     #[test]
     fn a_module_is_resolved_against_the_name_of_the_file_that_calls_it() {
         let root = Path::new("/project");
