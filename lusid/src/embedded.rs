@@ -37,8 +37,8 @@ use lusid_system::{Arch, OsKind};
 type Embedded = (OsKind, Arch, &'static [u8]);
 
 /// Every worker this build embeds. `build.rs` says which a build looks
-/// for: a build for Linux those of Linux, and a build for macOS the one
-/// of its own architecture.
+/// for: a build for Linux those of Linux, and a build for macOS or for
+/// Windows the one of its own architecture.
 static EMBEDDED: &[Embedded] = &[
     #[cfg(embedded_apply_linux_x86_64)]
     (
@@ -63,6 +63,18 @@ static EMBEDDED: &[Embedded] = &[
         OsKind::Macos,
         Arch::Aarch64,
         include_bytes!(env!("LUSID_APPLY_OUT_MACOS_AARCH64")),
+    ),
+    #[cfg(embedded_apply_windows_x86_64)]
+    (
+        OsKind::Windows,
+        Arch::X86_64,
+        include_bytes!(env!("LUSID_APPLY_OUT_WINDOWS_X86_64")),
+    ),
+    #[cfg(embedded_apply_windows_aarch64)]
+    (
+        OsKind::Windows,
+        Arch::Aarch64,
+        include_bytes!(env!("LUSID_APPLY_OUT_WINDOWS_AARCH64")),
     ),
 ];
 
@@ -230,7 +242,7 @@ mod tests {
     }
 
     #[test]
-    fn a_build_for_linux_looks_for_the_linux_worker_of_each_arch_and_a_build_for_macos_for_its_own_alone()
+    fn a_build_for_linux_looks_for_the_linux_worker_of_each_arch_and_a_build_for_macos_or_windows_for_its_own_alone()
      {
         // The script's names are `lusid-system`'s, which the workers
         // here are keyed by.
@@ -246,10 +258,13 @@ mod tests {
             .collect();
         assert_eq!(named, arches);
 
-        assert_eq!(build::built_for("linux"), "linux");
-        assert_eq!(build::built_for("macos"), "macos");
-        // A target that is no Mac's counts as Linux's.
-        assert_eq!(build::built_for("freebsd"), "linux");
+        // A build is for the system its target names, and a target that
+        // is none of them is for none: it takes no other system's case.
+        for os in OsKind::all() {
+            let named = os.to_string();
+            assert_eq!(build::built_for(&named), Some(named.as_str()));
+        }
+        assert_eq!(build::built_for("freebsd"), None);
 
         for native in ["x86_64", "aarch64"] {
             assert_eq!(
@@ -269,10 +284,26 @@ mod tests {
             build::wanted("macos", "x86_64"),
             [("macos", "x86-64", "x86_64")]
         );
+        assert_eq!(
+            build::wanted("windows", "x86_64"),
+            [("windows", "x86-64", "x86_64")]
+        );
+        assert_eq!(
+            build::wanted("windows", "aarch64"),
+            [("windows", "aarch64", "aarch64")]
+        );
 
         // Each system's warning names what embeds its worker.
         assert!(build::how_to_embed("linux").contains("just build-lusid-apply"));
         assert!(build::how_to_embed("macos").contains("just build-here"));
+    }
+
+    /// Nothing embeds a worker for Windows yet, so the warning's case
+    /// refuses by name and takes neither Linux's words nor the Mac's.
+    #[test]
+    #[should_panic(expected = "lusid has no Windows case of what embeds a worker yet")]
+    fn the_warning_of_a_build_for_windows_takes_no_other_system_s_words() {
+        build::how_to_embed("windows");
     }
 
     #[test]
@@ -286,7 +317,7 @@ mod tests {
                 (os, arch, named.as_bytes())
             })
             .collect();
-        assert_eq!(every.len(), 4, "two systems of two architectures");
+        assert_eq!(every.len(), 6, "three systems of two architectures");
         for (os, arch, bytes) in &every {
             assert_eq!(picked(&every, *os, *arch).unwrap(), *bytes, "{os} {arch}");
         }
@@ -302,11 +333,21 @@ mod tests {
             .collect();
         let mac = vec![every[3]];
         assert_eq!((mac[0].0, mac[0].1), (OsKind::Macos, Arch::Aarch64));
+        let windows = vec![every[4]];
+        assert_eq!(
+            (windows[0].0, windows[0].1),
+            (OsKind::Windows, Arch::X86_64)
+        );
         for (embedded, os, arch) in [
             (&linux, OsKind::Macos, Arch::X86_64),
             (&linux, OsKind::Macos, Arch::Aarch64),
+            (&linux, OsKind::Windows, Arch::X86_64),
             (&mac, OsKind::Linux, Arch::Aarch64),
             (&mac, OsKind::Macos, Arch::X86_64),
+            (&mac, OsKind::Windows, Arch::Aarch64),
+            (&windows, OsKind::Linux, Arch::X86_64),
+            (&windows, OsKind::Macos, Arch::X86_64),
+            (&windows, OsKind::Windows, Arch::Aarch64),
             (&Vec::new(), OsKind::Linux, Arch::X86_64),
         ] {
             let refused = picked(embedded, os, arch).unwrap_err();

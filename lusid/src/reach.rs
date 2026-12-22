@@ -31,9 +31,9 @@ use lusid_apply_stdio::{ChangeSet, RunName};
 use lusid_cmd::Command;
 use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use lusid_ssh::{Ssh, SshVolume};
-use lusid_system::{Hostname, Os, OsKind, System, User};
+use lusid_system::{Hostname, OsKind, System, User};
 
 use crate::config::{ConfigError, OtherWay};
 use crate::leave::Watched;
@@ -71,8 +71,8 @@ pub(crate) enum WayIn {
 ///   `strict = true` is a strict box, reached by sessions alone.
 /// - An entry with none is this machine, and is refused where its
 ///   `hostname` is not this machine's: nothing says how to reach it.
-/// - An entry that declares macOS has the last way alone: with `dev` or
-///   with a `remote` it is refused ([`refuses_a_mac`]).
+/// - An entry that declares macOS or Windows has the last way alone: with
+///   `dev` or with a `remote` it is refused ([`refuses_for_its_os`]).
 /// - A way a build for `os` does not hold is refused
 ///   ([`holds::refuses`](crate::holds::refuses)): `os` is the system this
 ///   `lusid` was built for. It is refused first, as each road that picks
@@ -87,12 +87,12 @@ pub(crate) fn way_in(
 ) -> Result<WayIn, ConfigError> {
     if dev {
         crate::holds::refuses(os, machine_id, OtherWay::DevVm)?;
-        refuses_a_mac(machine_id, machine, OtherWay::DevVm)?;
+        refuses_for_its_os(machine_id, machine, OtherWay::DevVm)?;
         return Ok(WayIn::Dev);
     }
     if let Some(remote) = &machine.remote {
         crate::holds::refuses(os, machine_id, OtherWay::Remote)?;
-        refuses_a_mac(machine_id, machine, OtherWay::Remote)?;
+        refuses_for_its_os(machine_id, machine, OtherWay::Remote)?;
         return Ok(match remote.strict {
             true => WayIn::Strict,
             false => WayIn::Remote,
@@ -108,22 +108,22 @@ pub(crate) fn way_in(
     Ok(WayIn::Local)
 }
 
-/// Refuse `way` for an entry that declares macOS, before the way is
-/// taken: a Mac's description is applied on that Mac alone, so a run
-/// reaches one by no VM, no root and no SSH. Called where each way is
+/// Refuse `way` for an entry that declares macOS or Windows, before the
+/// way is taken: a description for either is applied on the machine
+/// itself alone, so a run reaches one by no VM, no root and no SSH. An
+/// entry that declares a Linux has every way. Called where each way is
 /// picked: [`way_in`] for the dev VM's flag and a `remote`, the MCP tool
 /// that rehearses and `dev_vm` for the dev VM, and the read of a root.
-pub(crate) fn refuses_a_mac(
+pub(crate) fn refuses_for_its_os(
     machine_id: &str,
     machine: &Machine,
     way: OtherWay,
 ) -> Result<(), ConfigError> {
-    match machine.os {
-        Os::Macos { .. } => Err(ConfigError::NoWayToAMac {
-            machine_id: machine_id.to_owned(),
-            way,
-        }),
-        _ => Ok(()),
+    let machine_id = machine_id.to_owned();
+    match machine.os.kind() {
+        OsKind::Linux => Ok(()),
+        OsKind::Macos => Err(ConfigError::NoWayToAMac { machine_id, way }),
+        OsKind::Windows => Err(ConfigError::NoWayToWindows { machine_id, way }),
     }
 }
 
@@ -1308,7 +1308,7 @@ impl std::fmt::Debug for Volume {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl From<Volume> for SshVolume {
     fn from(volume: Volume) -> Self {
         match volume {
@@ -1417,7 +1417,7 @@ pub(crate) fn exit_of(end: &WorkerEnd) -> Option<u32> {
 /// `ssh`. The stdin is taken before the channel moves into the future
 /// that waits for its end, so the renderer keeps a writer for an epoch's
 /// answer while that future owns the channel.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn started_over(ssh: &mut Ssh, line: &str) -> Result<Worker, AppError> {
     let handle = ssh.command(line).await?;
     let stdin = Box::pin(handle.channel.stdin());
@@ -1431,7 +1431,7 @@ async fn started_over(ssh: &mut Ssh, line: &str) -> Result<Worker, AppError> {
     })
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl Session for Ssh {
     async fn run(&mut self, command: &str) -> Result<Ran, AppError> {
         ran(started_over(self, command).await?).await
@@ -1887,6 +1887,57 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         }
     }
 
+    /// A build for Windows holds the local mode alone, as a Mac's does,
+    /// and an entry that declares Windows has the local way alone in
+    /// every build: a build for Linux refuses the entry by the entry's
+    /// system, and a build that holds no other way refuses the way first.
+    #[test]
+    fn a_windows_entry_has_the_local_way_alone_and_a_build_for_windows_takes_no_other() {
+        let windows_entry = |hostname: &str, remote: bool| Machine {
+            os: lusid_system::Os::Windows { version: 11 },
+            ..entry(hostname, remote)
+        };
+        let here = windows_entry(THIS_HOSTNAME, false);
+        let with_remote = windows_entry("desk-a", true);
+        let windows = OsKind::Windows;
+
+        for os in OsKind::all() {
+            assert_eq!(way_of_a_build_for(*os, &here, false).unwrap(), WayIn::Local);
+        }
+        for (machine, dev, refused) in [
+            (&here, true, OtherWay::DevVm),
+            (&with_remote, true, OtherWay::DevVm),
+            (&with_remote, false, OtherWay::Remote),
+        ] {
+            // A build for Linux holds the way, and the entry has none of it.
+            match way_of_a_build_for(OsKind::Linux, machine, dev) {
+                Err(ConfigError::NoWayToWindows { machine_id, way }) => {
+                    assert_eq!((machine_id.as_str(), way), ("web", refused));
+                }
+                other => panic!("{refused:?} was not refused: {other:?}"),
+            }
+            // A build for Windows does not hold the way, whatever the
+            // entry declares.
+            for machine in [machine, &entry("web-a", machine.remote.is_some())] {
+                match way_of_a_build_for(windows, machine, dev) {
+                    Err(ConfigError::NotInThisBuild {
+                        machine_id,
+                        way,
+                        os,
+                    }) => {
+                        assert_eq!((machine_id.as_str(), way, os), ("web", refused, windows));
+                    }
+                    other => panic!("{refused:?} was not refused: {other:?}"),
+                }
+            }
+        }
+
+        // An entry that declares a Linux has every way.
+        for way in [OtherWay::Remote, OtherWay::DevVm, OtherWay::Root] {
+            assert!(refuses_for_its_os("web", &entry("web-a", true), way).is_ok());
+        }
+    }
+
     #[test]
     fn a_command_told_to_carry_on_holds_the_flag_after_its_other_words() {
         let words = vec!["--root".to_owned(), "/srv/project".to_owned()];
@@ -1954,7 +2005,7 @@ strict = false"#,
         User {
             name: name.to_owned(),
             home: PathBuf::from("/srv").join(name),
-            primary_group: name.to_owned(),
+            primary_group: Some(name.to_owned()),
         }
     }
 

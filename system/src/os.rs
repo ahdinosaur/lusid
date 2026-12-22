@@ -1,15 +1,17 @@
 //! OS detection. On Linux we parse `/etc/os-release` via the `etc-os-release` crate
 //! and map the `ID` to a known distro variant (Ubuntu / Debian / Arch for now).
 //! On a Mac we run Apple's `sw_vers` and keep the major version it prints.
+//! A Windows machine is declared and not yet read: [`Os::get`] refuses it by
+//! name.
 //!
 //! The serde shape uses nested internal tags: the outer `type: "linux"` discriminates
 //! [`Os`], and the inner `linux: "ubuntu"` discriminates [`Linux`]. Version fields
-//! are named after the system (`ubuntu: "22.04"`, `debian: 12`, `macos: 15`) so the
-//! plan-facing YAML reads naturally.
+//! are named after the system (`ubuntu: "22.04"`, `debian: 12`, `macos: 15`,
+//! `windows: 11`) so the plan-facing YAML reads naturally.
 //!
-//! [`Os::get`] alone picks a system's reading, by the build's target. The
-//! Mac's is parsed by a plain function built on every system, so its test
-//! runs wherever the suite does.
+//! [`Os::get`] alone picks a system's reading, by the system the build is
+//! for. The Mac's is parsed by a plain function built on every system, so
+//! its test runs wherever the suite does.
 
 use etc_os_release::{Error as OsReleaseError, OsRelease};
 use serde::{Deserialize, Serialize, de};
@@ -39,6 +41,16 @@ pub enum Os {
         #[serde(rename = "macos")]
         version: u8,
     },
+
+    /// A Windows machine, by its release alone: `11` for Windows 11. An
+    /// update within a release leaves the entry as it is. A release of
+    /// Windows Server has no number of this kind, and is not declared.
+    #[serde(rename = "windows")]
+    Windows {
+        #[serde(deserialize_with = "validate_windows_version_serde")]
+        #[serde(rename = "windows")]
+        version: u8,
+    },
 }
 
 /// A system a resource type says it is for: the `type` of an [`Os`],
@@ -51,16 +63,21 @@ pub enum Os {
 pub enum OsKind {
     Linux,
     Macos,
+    Windows,
 }
 
 impl OsKind {
-    /// The system this build is for, by its target. A build that is no
-    /// Mac's counts as Linux's: lusid and its worker are built for those
-    /// two alone, and a build runs only on the system it was built for.
-    pub const BUILT_FOR: OsKind = if cfg!(target_os = "macos") {
-        OsKind::Macos
-    } else {
+    /// The system this build is for, by its target. A build runs only on
+    /// the system it was built for. A target that is none of the three
+    /// does not compile: no build takes another system's case.
+    pub const BUILT_FOR: OsKind = if cfg!(target_os = "linux") {
         OsKind::Linux
+    } else if cfg!(target_os = "macos") {
+        OsKind::Macos
+    } else if cfg!(target_os = "windows") {
+        OsKind::Windows
+    } else {
+        panic!("lusid is built for Linux, macOS and Windows, and this target is none of them")
     };
 
     /// Every system, in the order they are declared. For a test that
@@ -69,7 +86,7 @@ impl OsKind {
     /// `lusid/src/embedded.rs` holds equal to this, and to the workers
     /// `EMBEDDED` lists there.
     pub const fn all() -> &'static [OsKind] {
-        &[OsKind::Linux, OsKind::Macos]
+        &[OsKind::Linux, OsKind::Macos, OsKind::Windows]
     }
 }
 
@@ -78,6 +95,7 @@ impl Display for OsKind {
         f.write_str(match self {
             OsKind::Linux => "linux",
             OsKind::Macos => "macos",
+            OsKind::Windows => "windows",
         })
     }
 }
@@ -92,10 +110,12 @@ pub enum GetOsError {
     #[error("failed to get OS on macOS: {0}")]
     Macos(#[from] GetMacosError),
 
-    /// This build's target is a system lusid has no reading for, so it
-    /// holds no declared OS against the machine.
-    #[error("lusid does not know the system {system}: it reads the OS of a Linux and of a Mac")]
-    UnknownSystem { system: &'static str },
+    /// This build is for Windows, whose reading lusid does not have yet,
+    /// so it holds no declared OS against the machine.
+    #[error(
+        "lusid does not read the OS of a Windows machine yet: it reads the OS of a Linux and of a Mac"
+    )]
+    WindowsNotRead,
 }
 
 impl Os {
@@ -105,22 +125,19 @@ impl Os {
         match self {
             Os::Linux(_) => OsKind::Linux,
             Os::Macos { .. } => OsKind::Macos,
+            Os::Windows { .. } => OsKind::Windows,
         }
     }
 
     /// The OS of the machine this build runs on. A build runs only on the
-    /// system it was built for, so its target says which reading to make.
+    /// system it was built for, so that system says which reading to make.
     pub async fn get() -> Result<Self, GetOsError> {
-        if cfg!(target_os = "linux") {
-            Ok(Os::Linux(Linux::get().await?))
-        } else if cfg!(target_os = "macos") {
-            Ok(Os::Macos {
+        match OsKind::BUILT_FOR {
+            OsKind::Linux => Ok(Os::Linux(Linux::get().await?)),
+            OsKind::Macos => Ok(Os::Macos {
                 version: get_macos_version()?,
-            })
-        } else {
-            Err(GetOsError::UnknownSystem {
-                system: std::env::consts::OS,
-            })
+            }),
+            OsKind::Windows => Err(GetOsError::WindowsNotRead),
         }
     }
 }
@@ -132,6 +149,14 @@ const SW_VERS: &str = "/usr/bin/sw_vers";
 /// The oldest macOS lusid reads. Every release before it is version 10,
 /// which one number does not tell apart.
 const OLDEST_MACOS: u8 = 11;
+
+/// The oldest Windows an entry declares. A build for
+/// `x86_64-pc-windows-msvc` runs on none older: rustc's platform support
+/// page gives that target as "64-bit MSVC (Windows 10+, Windows Server
+/// 2016+)" (`rustc/platform-support.html` of Rust 1.100.0, read in
+/// place of the pinned release's). The page lists a target for Windows 7
+/// beside it, which lusid is not built for.
+const OLDEST_WINDOWS: u8 = 10;
 
 /// Why a Mac's version could not be read from `sw_vers`.
 #[derive(Error, Debug)]
@@ -299,6 +324,7 @@ impl Display for Os {
         match self {
             Os::Linux(l) => write!(f, "linux-{}", l),
             Os::Macos { version } => write!(f, "macos-{}", version),
+            Os::Windows { version } => write!(f, "windows-{}", version),
         }
     }
 }
@@ -320,6 +346,26 @@ fn validate_macos_version(version: u8) -> Result<(), String> {
     } else {
         Err(format!(
             "invalid macOS version {version} (expected the major version, {OLDEST_MACOS} or later)"
+        ))
+    }
+}
+
+fn validate_windows_version_serde<'de, D>(deserializer: D) -> Result<u8, D::Error>
+where
+    D: de::Deserializer<'de>,
+{
+    let version = u8::deserialize(deserializer)?;
+    validate_windows_version(version).map_err(de::Error::custom)?;
+    Ok(version)
+}
+
+/// Validation for a declared Windows release.
+fn validate_windows_version(version: u8) -> Result<(), String> {
+    if version >= OLDEST_WINDOWS {
+        Ok(())
+    } else {
+        Err(format!(
+            "invalid Windows version {version} (expected the release, {OLDEST_WINDOWS} or later)"
         ))
     }
 }
@@ -362,7 +408,7 @@ mod tests {
     use serde_json::from_str;
 
     #[test]
-    fn every_linux_is_of_the_one_kind_and_a_mac_of_its_own() {
+    fn every_linux_is_of_the_one_kind_and_a_mac_and_a_windows_machine_each_of_its_own() {
         let ubuntu = Linux::Ubuntu {
             version: "24.04".into(),
         };
@@ -370,15 +416,22 @@ mod tests {
             assert_eq!(Os::Linux(linux).kind(), OsKind::Linux);
         }
         assert_eq!(Os::Macos { version: 15 }.kind(), OsKind::Macos);
+        assert_eq!(Os::Windows { version: 11 }.kind(), OsKind::Windows);
     }
 
     #[test]
     fn an_os_kind_is_written_as_its_lowercase_name() {
         assert_eq!(OsKind::Macos.to_string(), "macos");
+        assert_eq!(OsKind::Windows.to_string(), "windows");
         assert_eq!(
-            serde_json::to_value([OsKind::Linux, OsKind::Macos]).expect("encode"),
-            serde_json::json!(["linux", "macos"])
+            serde_json::to_value(OsKind::all()).expect("encode"),
+            serde_json::json!(["linux", "macos", "windows"])
         );
+    }
+
+    #[test]
+    fn this_build_is_for_the_system_its_target_names() {
+        assert_eq!(OsKind::BUILT_FOR.to_string(), std::env::consts::OS);
     }
 
     #[test]
@@ -442,6 +495,32 @@ mod tests {
         assert!(
             err.to_string()
                 .contains("invalid macOS version 10 (expected the major version, 11 or later)"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn windows_is_declared_by_its_release_and_written_back_as_declared() {
+        let j = r#"{"type":"windows","windows":11}"#;
+        let os: Os = from_str(j).unwrap();
+        assert_eq!(os, Os::Windows { version: 11 });
+        assert_eq!(os.to_string(), "windows-11");
+        assert_eq!(serde_json::to_string(&os).unwrap(), j);
+        assert_eq!(
+            from_str::<Os>(r#"{"type":"windows","windows":10}"#).unwrap(),
+            Os::Windows { version: 10 }
+        );
+    }
+
+    #[test]
+    fn windows_declared_with_no_release_or_one_before_10_is_refused_by_name() {
+        let err = from_str::<Os>(r#"{"type":"windows"}"#).unwrap_err();
+        assert!(err.to_string().contains("missing field `windows`"), "{err}");
+
+        let err = from_str::<Os>(r#"{"type":"windows","windows":8}"#).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid Windows version 8 (expected the release, 10 or later)"),
             "{err}"
         );
     }

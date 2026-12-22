@@ -10,12 +10,19 @@
 
 use std::path::PathBuf;
 
-use lusid_system::{Arch, CpuCount, DiskSize, Hostname, MemorySize, Os, User};
+use lusid_system::{
+    Arch, CpuCount, DeclaredUser, DiskSize, Hostname, MemorySize, Os, User, UserError,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Declarative spec of a machine we want to provision.
+///
+/// Read from text, its `user` is held to the rules of its `os`
+/// ([`DeclaredUser::on`]): the system the entry declares, and never the
+/// one lusid runs on.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "Declared")]
 pub struct Machine {
     pub hostname: Hostname,
     pub arch: Arch,
@@ -27,6 +34,41 @@ pub struct Machine {
     pub user: Option<User>,
     pub vm: Option<MachineVmOptions>,
     pub remote: Option<Remote>,
+}
+
+/// A machine as its text holds it, before its user is held to its `os`.
+#[derive(Deserialize)]
+struct Declared {
+    hostname: Hostname,
+    arch: Arch,
+    os: Os,
+    user: Option<DeclaredUser>,
+    vm: Option<MachineVmOptions>,
+    remote: Option<Remote>,
+}
+
+impl TryFrom<Declared> for Machine {
+    type Error = UserError;
+
+    fn try_from(declared: Declared) -> Result<Self, Self::Error> {
+        let Declared {
+            hostname,
+            arch,
+            os,
+            user,
+            vm,
+            remote,
+        } = declared;
+        let user = user.map(|user| user.on(os.kind())).transpose()?;
+        Ok(Self {
+            hostname,
+            arch,
+            os,
+            user,
+            vm,
+            remote,
+        })
+    }
 }
 
 /// VM-specific knobs when `Machine::vm` is `Some`. All fields are optional so
@@ -249,7 +291,7 @@ remote = { host = "web-a.lan", user = "mikey" }
         let user = m.user.expect("user field deserialized");
         assert_eq!(user.name, "deploy");
         assert_eq!(user.home, PathBuf::from("/srv/deploy"));
-        assert_eq!(user.primary_group, "www-data");
+        assert_eq!(user.primary_group.as_deref(), Some("www-data"));
         assert_eq!(m.remote.expect("remote field deserialized").user(), "mikey");
     }
 
@@ -305,11 +347,9 @@ user = {user}
         assert!(message.contains("`home`"), "{message}");
         assert!(message.contains("must be absolute"), "{message}");
         assert!(message.contains("srv/deploy"), "{message}");
-        // Placed at the entry's `user`, as a missing field of it is.
-        let missing = entry_with_user(r#"{ name = "deploy", home = "/srv/deploy" }"#).unwrap_err();
-        let start = |error: &toml::de::Error| error.span().map(|span| span.start);
-        assert!(start(&refused).is_some(), "{message}");
-        assert_eq!(start(&refused), start(&missing), "{message}");
+        // Raised for the machine as a whole, since the rule that holds a
+        // user reads the `os` beside it. `lusid.toml` places it at the
+        // machine's entry, which `lusid`'s config holds a test of.
 
         let empty = entry_with_home("").unwrap_err().to_string();
         assert!(empty.contains("`home`"), "{empty}");
@@ -352,6 +392,60 @@ user = {user}
                 .to_string();
         assert!(group.contains("`primary_group`"), "{group}");
         assert!(!group.contains("`name`"), "{group}");
+    }
+
+    /// A Windows entry whose `user` is the inline table `user`, read
+    /// from text.
+    fn windows_entry_with_user(user: &str) -> Result<Machine, toml::de::Error> {
+        toml::from_str(&format!(
+            r#"
+hostname = "desk"
+arch = "x86-64"
+os = {{ type = "windows", windows = 11 }}
+user = {user}
+"#
+        ))
+    }
+
+    /// The home is held to the case of the system the entry declares, on
+    /// whatever system the entry is read.
+    #[test]
+    fn a_windows_entry_declares_a_user_with_a_home_written_the_windows_way_and_no_primary_group() {
+        // As TOML spells a path in a literal string.
+        let machine = windows_entry_with_user(r#"{ name = "ada", home = 'C:\Users\ada' }"#)
+            .expect("a Windows entry");
+        let user = machine.user.expect("its user");
+        assert_eq!(user.name, "ada");
+        assert_eq!(user.home, PathBuf::from(r"C:\Users\ada"));
+        assert_eq!(user.primary_group, None);
+
+        let group = windows_entry_with_user(
+            r#"{ name = "ada", home = 'C:\Users\ada', primary_group = "Users" }"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(group.contains("takes no `primary_group`"), "{group}");
+
+        // One of each refusal, read from TOML: the rule's own tests are
+        // `lusid-system`'s.
+        for (home, why) in [
+            ("/home/ada", "must start at a drive's root"),
+            (r"C:\Users\ada\", "must be spelled one way"),
+        ] {
+            let refused =
+                windows_entry_with_user(&format!("{{ name = \"ada\", home = '{home}' }}"))
+                    .expect_err(&format!("{home:?} is taken"))
+                    .to_string();
+            assert!(refused.contains("`home`"), "{home:?}: {refused}");
+            assert!(refused.contains(why), "{home:?}: {refused}");
+        }
+
+        // A Linux entry takes no home written the Windows way.
+        let refused =
+            entry_with_user(r#"{ name = "ada", home = 'C:\Users\ada', primary_group = "ada" }"#)
+                .unwrap_err()
+                .to_string();
+        assert!(refused.contains("must be absolute"), "{refused}");
     }
 
     /// An entry whose `vm` is the inline table `vm`, read from text.

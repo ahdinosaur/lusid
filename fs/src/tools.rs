@@ -21,10 +21,14 @@ pub fn copy_tree_flags() -> &'static [&'static str] {
 /// here so the links hold by the arguments. Of a source that ends in `/`
 /// the page copies what the directory holds, where GNU's copies the
 /// directory.
+///
+/// Windows: lusid copies no tree there yet, and the case takes neither
+/// of the others.
 pub fn copy_tree_flags_on(os: OsKind) -> &'static [&'static str] {
     match os {
         OsKind::Linux => &["--recursive"],
         OsKind::Macos => &["-R", "-P"],
+        OsKind::Windows => panic!("lusid has no Windows case of a tree's copy yet"),
     }
 }
 
@@ -50,12 +54,16 @@ pub fn link_over_script() -> &'static str {
 /// perlfunc(1) sends to rename(2). A machine with no `perl` fails the
 /// operation by the shell's own word for it, and leaves the link at
 /// `$1`.
+///
+/// Windows: lusid makes no link there, and the case takes neither of the
+/// others.
 pub fn link_over_script_on(os: OsKind) -> &'static str {
     match os {
         OsKind::Linux => r#"ln -s -- "$0" "$1" && mv -Tf "$1" "$2""#,
         OsKind::Macos => {
             r#"ln -s -- "$0" "$1" && perl -e 'rename($ARGV[0], $ARGV[1]) or die "$ARGV[1]: $!\n"' -- "$1" "$2""#
         }
+        OsKind::Windows => panic!("lusid has no Windows case of a link made over a path"),
     }
 }
 

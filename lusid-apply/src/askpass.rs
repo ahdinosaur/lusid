@@ -125,6 +125,11 @@ pub enum NoHelperError {
         "the worker cannot learn the path it was started from, which it names to `sudo` as the helper `sudo` asks for a password: {0}"
     )]
     NoPath(#[source] std::io::Error),
+
+    /// The worker was built for Windows, where lusid starts no `sudo` and
+    /// so names no helper to one.
+    #[error("lusid has no Windows case of the helper a worker names to `sudo`")]
+    NotOnWindows,
 }
 
 /// Name this binary to every `sudo` the process starts from here on.
@@ -148,6 +153,7 @@ fn helper_on(os: OsKind) -> Result<PathBuf, NoHelperError> {
     let path = match os {
         OsKind::Linux => linked(std::process::id()),
         OsKind::Macos => started_from().map_err(NoHelperError::NoPath)?,
+        OsKind::Windows => return Err(NoHelperError::NotOnWindows),
     };
     reach(&path)?;
     Ok(path)
@@ -301,12 +307,23 @@ fn ask_the_run(os: OsKind, place: &str) -> std::io::Result<StdUnixStream> {
 
 /// The address of the socket a run of a worker built for `os` answers at,
 /// from the `place` its mark names: a name with no file on Linux, and the
-/// socket's path on macOS.
+/// socket's path on macOS. A worker built for Windows answers at none,
+/// and is refused by name.
 fn address_on(os: OsKind, place: &str) -> std::io::Result<SocketAddr> {
     match os {
         OsKind::Linux => nameless(place),
         OsKind::Macos => SocketAddr::from_pathname(place),
+        OsKind::Windows => Err(no_place_on_windows()),
     }
+}
+
+/// The refusal of a place a helper asks its run at, for a worker built
+/// for Windows: lusid starts no `sudo` there.
+fn no_place_on_windows() -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "lusid has no Windows case of the place a helper of `sudo` asks its run at",
+    )
 }
 
 /// The address of the socket named `place` that has no file, which Linux
@@ -509,6 +526,7 @@ impl Listening {
                 (listener, Place { name, dir: None })
             }
             OsKind::Macos => in_a_directory_of_its_own(temp, random)?,
+            OsKind::Windows => return Err(no_place_on_windows()),
         };
         listener.set_nonblocking(true)?;
         Ok(Self {
@@ -684,10 +702,14 @@ struct Process {
 /// The process `pid`, as a worker built for `os` asks the system:
 /// `/proc/<pid>/stat` on Linux, and `ps` on macOS, which has no `/proc`.
 /// `None` where the system shows no such process.
+///
+/// A worker built for Windows listens at no place ([`Listening::on`]),
+/// so no helper reaches this for one.
 async fn process_on(os: OsKind, pid: i32) -> Option<Process> {
     match os {
         OsKind::Linux => read_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?),
         OsKind::Macos => by_ps(pid).await,
+        OsKind::Windows => panic!("lusid has no Windows case of the process a helper of `sudo` is"),
     }
 }
 

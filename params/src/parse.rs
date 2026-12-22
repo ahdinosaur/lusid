@@ -706,8 +706,8 @@ fn parse_source_name(
 /// Parse a target-path field into an absolute path string on the managed host.
 ///
 /// Accepts a [`Value::TargetPath`], or a [`Value::String`]. Either way the
-/// path must be absolute and spelled the one way [`lusid_system::is_one_spelling`] allows,
-/// so that one location is written one way in every plan.
+/// path must be absolute and spelled the one way [`lusid_system::is_one_spelling`] allows
+/// a path of Linux or macOS, so that one location is written one way in every plan.
 pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
     let (value, span) = value.take();
     let path = match value {
@@ -729,7 +729,10 @@ pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseE
             span,
         ));
     }
-    if !lusid_system::is_one_spelling(&path) {
+    // Note(cc): a plan's target path is held to the case Linux and macOS
+    // share, whatever system its entry declares. Trigger: a resource type
+    // that is for Windows, whose paths are held to that system's case.
+    if !lusid_system::is_one_spelling(lusid_system::OsKind::Linux, &path) {
         return Err(Spanned::new(
             ParseError::TargetPathNotOneSpelling { value: path },
             span,

@@ -345,12 +345,11 @@ impl Display for OtherLogin {
             qemu,
         } = self;
         let user = |user: &User| {
-            format!(
-                "`{}` (home `{}`, primary group `{}`)",
-                user.name,
-                user.home.display(),
-                user.primary_group
-            )
+            let group = match &user.primary_group {
+                Some(group) => format!("primary group `{group}`"),
+                None => "no primary group".to_owned(),
+            };
+            format!("`{}` (home `{}`, {group})", user.name, user.home.display())
         };
         write!(
             f,
@@ -451,7 +450,7 @@ fn images_login(name: &str) -> User {
     User {
         name: name.to_owned(),
         home: Path::new("/home").join(name),
-        primary_group: name.to_owned(),
+        primary_group: Some(name.to_owned()),
     }
 }
 
@@ -695,7 +694,7 @@ impl Vm {
         User {
             name: image.name,
             home: self.home.clone().unwrap_or(image.home),
-            primary_group: self.primary_group.clone().unwrap_or(image.primary_group),
+            primary_group: self.primary_group.clone().or(image.primary_group),
         }
     }
 
@@ -1034,7 +1033,7 @@ mod tests {
         User {
             name: name.to_owned(),
             home: PathBuf::from(home),
-            primary_group: primary_group.to_owned(),
+            primary_group: Some(primary_group.to_owned()),
         }
     }
 
@@ -1043,7 +1042,7 @@ mod tests {
         Vm {
             user: login.name.clone(),
             home: Some(login.home.clone()),
-            primary_group: Some(login.primary_group.clone()),
+            primary_group: login.primary_group.clone(),
             ..vm_in(Path::new("/data/vm/instances/desk"))
         }
     }

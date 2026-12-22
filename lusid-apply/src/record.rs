@@ -470,6 +470,9 @@ impl Record {
         match os {
             lusid_system::OsKind::Linux => libc::EINVAL,
             lusid_system::OsKind::Macos => libc::EBADF,
+            lusid_system::OsKind::Windows => {
+                panic!("lusid has no Windows case of the error a pipe refuses a sync with")
+            }
         }
     }
 }

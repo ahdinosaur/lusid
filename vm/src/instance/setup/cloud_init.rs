@@ -99,7 +99,9 @@ const SUDO_ASKS_THE_PASSWORD: &str = "ALL=(ALL) ALL";
 ///
 /// A login the caller gave is cloud-init's default user in the place of the
 /// image's ([`CloudInitUser`]), with its home and its primary group as
-/// given. The group is listed under `groups` too, which cloud-init makes
+/// given. A login that names no primary group, as no entry of a Linux
+/// machine declares, is made with the one cloud-init gives it. The group
+/// is listed under `groups` too, which cloud-init makes
 /// before any user: it makes a user's primary group itself only where the
 /// user has other groups to be made.
 ///
@@ -115,7 +117,7 @@ fn user_data(
     let user = (login.is_some() || password.is_some()).then(|| CloudInitUser {
         name: login.map(|login| login.name.clone()),
         homedir: login.map(|login| login.home.clone()),
-        primary_group: login.map(|login| login.primary_group.clone()),
+        primary_group: login.and_then(|login| login.primary_group.clone()),
         sudo: match password {
             Some(_) => SUDO_ASKS_THE_PASSWORD,
             None => SUDO_ASKS_NOTHING,
@@ -129,8 +131,9 @@ fn user_data(
         ssh_authorized_keys: vec![ssh_public_key.to_owned()],
         user,
         groups: login
-            .map(|login| vec![login.primary_group.clone()])
-            .unwrap_or_default(),
+            .and_then(|login| login.primary_group.clone())
+            .into_iter()
+            .collect(),
     };
     Ok(format!(
         "#cloud-config\n{}",
@@ -214,7 +217,7 @@ mod tests {
         User {
             name: "mikey".to_owned(),
             home: PathBuf::from("/srv/people/mikey"),
-            primary_group: "staff".to_owned(),
+            primary_group: Some("staff".to_owned()),
         }
     }
 
@@ -279,7 +282,7 @@ mod tests {
         let login = User {
             name: "mikey".to_owned(),
             home: PathBuf::from("/srv/people/mikey"),
-            primary_group: "staff".to_owned(),
+            primary_group: Some("staff".to_owned()),
         };
 
         let seed = user_data("desk", KEY, Some(&login), None).expect("the seed");

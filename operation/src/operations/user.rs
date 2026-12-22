@@ -162,6 +162,10 @@ pub fn processes_of(uid: u32) -> io::Result<Vec<Process>> {
     match OsKind::BUILT_FOR {
         OsKind::Linux => processes_in(Path::new("/proc"), uid),
         OsKind::Macos => macos::processes_listed(uid),
+        OsKind::Windows => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "lusid has no Windows case of an account's processes yet",
+        )),
     }
 }
 
@@ -337,6 +341,11 @@ pub enum UserApplyError {
         "the home `{home}` of the account `{name}` is not removed: its last part is not the account's name"
     )]
     HomeNotRemoved { name: String, home: String },
+
+    /// The worker was built for Windows, where lusid makes, changes and
+    /// removes no account yet.
+    #[error("lusid has no Windows case of an account's operations yet")]
+    NotOnWindows,
 }
 
 impl UserOperation {
@@ -517,6 +526,7 @@ impl UserOperation {
                 cmd.args(["-c", &macos::script_of(&steps)]);
                 Ok(cmd)
             }
+            OsKind::Windows => Err(UserApplyError::NotOnWindows),
         }
     }
 }
@@ -527,6 +537,9 @@ fn end_processes_script(os: OsKind) -> String {
     match os {
         OsKind::Linux => END_PROCESSES_SCRIPT.to_string(),
         OsKind::Macos => macos::end_processes_script(),
+        OsKind::Windows => {
+            panic!("lusid has no Windows case of the script that ends an account's processes")
+        }
     }
 }
 

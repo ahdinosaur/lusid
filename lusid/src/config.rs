@@ -27,9 +27,9 @@ use crate::reach::{DevWorker, dev_worker};
 pub const DEFAULT_LOG: &str = "error";
 
 /// A way in that is not the local one: what lusid has for a Linux
-/// machine and not for a Mac, what an entry that says a `side` is
-/// refused, and what a build for macOS does not hold
-/// ([`holds`](crate::holds)).
+/// machine and not for a Mac or a Windows machine, what an entry that
+/// says a `side` is refused, and what a build for macOS or for Windows
+/// does not hold ([`holds`](crate::holds)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OtherWay {
     /// The machine's dev VM.
@@ -48,6 +48,17 @@ fn reaches_no_mac(way: OtherWay) -> &'static str {
         OtherWay::DevVm => "lusid has no dev VM for a Mac",
         OtherWay::Root => "lusid builds no root of a Mac",
         OtherWay::Remote => "its entry has a `remote`, where lusid reaches no Mac over SSH",
+    }
+}
+
+/// Why `way` reaches no Windows machine, for the refusal to say.
+fn reaches_no_windows(way: OtherWay) -> &'static str {
+    match way {
+        OtherWay::DevVm => "lusid has no dev VM for a Windows machine",
+        OtherWay::Root => "lusid builds no root of a Windows machine",
+        OtherWay::Remote => {
+            "its entry has a `remote`, where lusid reaches no Windows machine over SSH"
+        }
     }
 }
 
@@ -108,6 +119,36 @@ pub enum ConfigError {
         reaches_no_mac(*way)
     )]
     NoWayToAMac { machine_id: String, way: OtherWay },
+
+    /// A way in that reaches no Windows machine was asked for an entry
+    /// that declares Windows. The text serves the command line and the
+    /// MCP tools alike, so it names the way and no flag.
+    #[error(
+        "machine {machine_id:?} declares Windows, and {}: lusid applies a Windows machine's \
+         description only on that machine. Run lusid there, under an entry with no `remote`",
+        reaches_no_windows(*way)
+    )]
+    NoWayToWindows { machine_id: String, way: OtherWay },
+
+    /// An entry that declares Windows names a `lock`, as `lusid.toml`
+    /// loads: a lock holds apt's packages and apt's sources, and a
+    /// locked run reads both off the machine. The operator takes the key
+    /// out.
+    #[error(
+        "machine {machine_id:?} declares Windows and names a `lock`: a lock holds apt's \
+         packages and sources, which no Windows machine has. Take `lock` out of its entry"
+    )]
+    LockOnWindows { machine_id: String },
+
+    /// An entry that declares Windows holds a `vm`, as `lusid.toml`
+    /// loads: the table shapes the entry's dev VM, and lusid has none
+    /// for a Windows machine. The operator takes the key out.
+    #[error(
+        "machine {machine_id:?} declares Windows and holds a `vm`: the table shapes the \
+         entry's dev VM, and lusid has no dev VM for a Windows machine. Take `vm` out of its \
+         entry"
+    )]
+    VmOnWindows { machine_id: String },
 
     /// A way in that this build of lusid does not hold was asked for
     /// ([`holds`](crate::holds)). Raised where the way is picked, so
@@ -574,6 +615,20 @@ impl Config {
                         }),
                     })
                     .transpose()?;
+                // What only a Linux machine can meet is refused of a
+                // Windows entry here, as the file loads, by the key.
+                if machine.os.kind() == OsKind::Windows {
+                    if lock.is_some() {
+                        return Err(ConfigError::LockOnWindows {
+                            machine_id: name.clone(),
+                        });
+                    }
+                    if machine.vm.is_some() {
+                        return Err(ConfigError::VmOnWindows {
+                            machine_id: name.clone(),
+                        });
+                    }
+                }
                 let login_password = machine
                     .vm
                     .as_ref()
@@ -900,6 +955,135 @@ set = "web"
             );
             assert!(error.to_string().contains(outside), "{error}");
         }
+    }
+
+    /// A user outside its rules is refused by the key and at its entry,
+    /// as the reference shows it, for a Linux entry and a Windows one:
+    /// the rule reads the entry's `os`, so the entry is its place.
+    #[tokio::test]
+    async fn a_declared_user_outside_its_rules_does_not_load_and_the_error_is_placed_at_its_entry()
+    {
+        let dir = tempfile::tempdir().expect("make a scratch directory");
+        for (os, user, said) in [
+            (
+                r#"{ type = "linux", linux = "debian", debian = 13 }"#,
+                r#"{ name = "deploy", home = "srv/deploy", primary_group = "deploy" }"#,
+                r#"a user's `home` "srv/deploy" must be absolute"#,
+            ),
+            (
+                r#"{ type = "linux", linux = "debian", debian = 13 }"#,
+                r#"{ name = "deploy", home = "/srv/deploy" }"#,
+                "missing field `primary_group`",
+            ),
+            (
+                r#"{ type = "windows", windows = 11 }"#,
+                r#"{ name = "ada", home = "/home/ada" }"#,
+                "must start at a drive's root",
+            ),
+        ] {
+            let toml = format!(
+                r#"[machines.first]
+hostname = "first"
+arch = "x86-64"
+os = {{ type = "linux", linux = "debian", debian = 13 }}
+plan = "./plan.lusid"
+set = "first"
+
+[machines.second]
+hostname = "second"
+arch = "x86-64"
+os = {os}
+plan = "./plan.lusid"
+set = "second"
+user = {user}
+"#
+            );
+            let path = dir.path().join("lusid.toml");
+            std::fs::write(&path, &toml).expect("write lusid.toml");
+            let cli =
+                Cli::try_parse_from(["lusid", "machines", "list"]).expect("the command reads");
+
+            let error = Config::load(&path, &cli)
+                .await
+                .expect_err("the user is refused");
+
+            let ConfigError::Parse { source, .. } = &error else {
+                panic!("{user}: refused as the file is parsed, not: {error}");
+            };
+            assert!(source.message().contains(said), "{user}: {source}");
+            let entry = toml.find("[machines.second]").expect("the entry's header");
+            assert_eq!(
+                source.span().map(|span| span.start),
+                Some(entry),
+                "{user}: {source}"
+            );
+        }
+    }
+
+    /// A lock is apt's, and a `vm` shapes a dev VM, which a Linux
+    /// machine alone has: a Windows entry with either does not load, and
+    /// the error names the entry and the key. A `remote` loads, and is
+    /// refused where its way is picked, as a Mac's is.
+    #[tokio::test]
+    async fn a_windows_entry_with_a_lock_or_a_vm_does_not_load_and_the_error_names_the_entry_and_the_key()
+     {
+        let dir = tempfile::tempdir().expect("make a scratch directory");
+        let load = async |os: &str, lines: &str| {
+            let toml = format!(
+                r#"
+[machines.desk]
+hostname = "desk"
+arch = "x86-64"
+os = {os}
+plan = "./plan.lusid"
+set = "desk"
+{lines}
+"#
+            );
+            let path = dir.path().join("lusid.toml");
+            std::fs::write(&path, toml).expect("write lusid.toml");
+            let cli =
+                Cli::try_parse_from(["lusid", "machines", "list"]).expect("the command reads");
+            Config::load(&path, &cli).await
+        };
+        let windows = r#"{ type = "windows", windows = 11 }"#;
+        let lock = r#"lock = "./locks/desk.lock""#;
+        let vm = "vm = { graphics = false }";
+
+        let error = load(windows, lock).await.expect_err("a lock is apt's");
+        assert!(
+            matches!(&error, ConfigError::LockOnWindows { machine_id } if machine_id == "desk"),
+            "{error}"
+        );
+        assert_eq!(
+            error.to_string(),
+            "machine \"desk\" declares Windows and names a `lock`: a lock holds apt's packages \
+             and sources, which no Windows machine has. Take `lock` out of its entry"
+        );
+
+        let error = load(windows, vm).await.expect_err("a dev VM is Linux's");
+        assert!(
+            matches!(&error, ConfigError::VmOnWindows { machine_id } if machine_id == "desk"),
+            "{error}"
+        );
+        assert!(
+            error
+                .to_string()
+                .starts_with("machine \"desk\" declares Windows and holds a `vm`: "),
+            "{error}"
+        );
+
+        // The entry loads with neither, and with a `remote`.
+        let remote = r#"remote = { host = "desk.lan" }"#;
+        for lines in ["", remote] {
+            let config = load(windows, lines).await.expect("the entry loads");
+            assert_eq!(config.machines["desk"].machine.os.to_string(), "windows-11");
+        }
+        // A Linux entry holds both.
+        let debian = r#"{ type = "linux", linux = "debian", debian = 13 }"#;
+        load(debian, &format!("{lock}\n{vm}"))
+            .await
+            .expect("a Linux entry holds a lock and a vm");
     }
 
     /// An entry may say the machine is listed, and may give the kinds

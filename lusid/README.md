@@ -252,10 +252,11 @@ The `lusid-apply` worker is baked into the binary at build time (see [`build.rs`
 
 ## What a build holds
 
-A build for macOS holds the local mode alone, and [`src/holds.rs`](./src/holds.rs) says what each system's build holds.
+A build for macOS holds the local mode alone, and [`src/holds.rs`](./src/holds.rs) says what each system's build holds. A build for Windows holds what a Mac's does. None exists yet: the worker does not build there, and each piece that differs by system refuses its Windows case by name.
 
-- **The condition is the build's target**, never a cargo feature: `just test` builds with `--all-features`. `lusid-ssh` and `lusid-vm` are dependencies under `cfg(not(target_os = "macos"))` in `Cargo.toml`, so a Mac's build links neither.
+- **The condition is the build's target**, never a cargo feature: `just test` builds with `--all-features`. `lusid-ssh` and `lusid-vm` are dependencies under `cfg(target_os = "linux")` in `Cargo.toml`, so a build for macOS or for Windows links neither.
 - **What the target leaves out** is each item that names one of the two crates, and the way into a root, which rests on Linux. Each is under the same condition.
-- **The rest is compiled on every system.** The dev and the remote way are this crate's own code over a `Session`, and a Mac's build has no session to hand them. So the gate on Linux holds every line a Mac's build compiles, but the few arms under `cfg(target_os = "macos")`, each of which gives the refusal or picks the Mac's case. The Mac's build turns off the lints that would call the unreached code unused.
+- **The rest is compiled on every system.** The dev and the remote way are this crate's own code over a `Session`, and a Mac's build has no session to hand them. So the gate on Linux holds every line a Mac's build compiles, but the few arms under `cfg(not(target_os = "linux"))`, each of which gives the refusal. The Mac's build turns off the lints that would call the unreached code unused.
 - **Every command and flag is listed on every system**, and one a build does not hold is refused by name where its way is picked (`holds::refuses`), before anything is reached. The MCP server lists the same tools, and its dev VMs on a Mac are `NoVms`, which refuses each boot.
-- **Each choice is a function of the system** with a test of each system's case, so a Mac's case runs in the gate on Linux. No gate here compiles for a Mac.
+- **Each choice is a function of the system** with a test of each system's case, so a Mac's case and the Windows one run in the gate on Linux. No gate here compiles for a Mac or for Windows.
+- **A build is for the system its target names**, one of the three (`OsKind::BUILT_FOR` in `lusid-system`, `built_for` in `build/wanted.rs`). A target that is none of them fails the build by name, and takes no other system's case.

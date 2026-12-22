@@ -131,7 +131,7 @@ pub async fn setup_instance(
         linux,
         user: login.map_or(user, |login| login.name.clone()),
         home: login.map(|login| login.home.clone()),
-        primary_group: login.map(|login| login.primary_group.clone()),
+        primary_group: login.and_then(|login| login.primary_group.clone()),
         login_password,
         ssh_port,
         memory_size,

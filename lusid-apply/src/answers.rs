@@ -945,10 +945,17 @@ const ROAD_MODE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
 /// `os` does. Either way the FIFO is made with [`ROAD_MODE`] in the one
 /// call, so at no moment can another user write it, and a name that is
 /// taken is refused: nothing that was there is taken for a road.
+///
+/// A worker built for Windows makes none yet, and is refused by name: it
+/// takes neither of the other cases.
 fn make_fifo(os: OsKind, dir: &Held, name: &str) -> io::Result<()> {
     match os {
         OsKind::Linux => fifo_through(dir, name),
         OsKind::Macos => fifo_by_path(dir, name),
+        OsKind::Windows => Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "lusid has no Windows case of a run's road yet",
+        )),
     }
 }
 

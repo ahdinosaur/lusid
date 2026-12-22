@@ -7,7 +7,9 @@
 //!   starts one on this machine, and puts one on a machine it reaches over
 //!   SSH, in a dev VM or in a root, each a Linux machine of either arch.
 //! - A build for macOS embeds the macOS worker of its own arch and no
-//!   other: it holds the local mode alone.
+//!   other: it holds the local mode alone. So does a build for Windows,
+//!   of the Windows worker.
+//! - A target that is none of the three fails the build by name.
 //!
 //! Looks for `lusid-apply-<os>-<arch_display>` files, as
 //! `lusid-apply-linux-x86-64`, in this directory order:
@@ -73,7 +75,13 @@ fn main() {
     // local dev fall-back to `<repo-root>/embed/` stays lenient even if a
     // contributor happens to have created that dir.
     let strict = env::var_os("LUSID_APPLY_BINARIES_DIR").is_some();
-    let os = built_for(&env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set"));
+    let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");
+    let Some(os) = built_for(&target_os) else {
+        fail(&format!(
+            "lusid is built for {}, and this build's target is {target_os}",
+            SYSTEMS.join(", ")
+        ));
+    };
     let native_arch = env::var("CARGO_CFG_TARGET_ARCH").expect("CARGO_CFG_TARGET_ARCH not set");
 
     if let Some(native_binary) = env::var_os("LUSID_APPLY_NATIVE_BINARY") {

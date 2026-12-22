@@ -190,3 +190,40 @@ set = "lusid-test"
     assert!(!project.has_records_dir(), "no worker ran: {run}");
     assert!(!project.target().exists(), "{run}");
 }
+
+/// A Windows entry is refused where a Mac's is: where the dev VM would
+/// be, by name, before any VM and any worker.
+// Rests on a build for Linux, which alone holds the dev VM, and so refuses
+// it for a Windows entry by that entry's words.
+#[cfg(target_os = "linux")]
+#[test]
+fn the_rehearsal_tool_refuses_a_windows_entry_by_name_before_any_vm() {
+    let project = ScratchProject::with_config(&format!(
+        r#"[machines.desk]
+hostname = "lusid-test-another-machine"
+arch = "x86-64"
+os = {{ type = "windows", windows = 11 }}
+plan = "./{PLAN_NAME}"
+set = "lusid-test"
+"#
+    ));
+    project.write_plan(&directory_plan(&project.target()));
+
+    let (called, run) = project.mcp(&["mcp"], async |client| {
+        call_with(client, "plan_rehearse", json!({ "machine": "desk" })).await
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(called.is_error, Some(true), "{called:?}");
+    let refusal = text(&called);
+    assert!(
+        refusal.starts_with(
+            "the project gives no dev VM to rehearse in: machine \"desk\" declares Windows, \
+             and lusid has no dev VM for a Windows machine: lusid applies a Windows machine's \
+             description only on that machine"
+        ) && refusal.ends_with(NO_RUN),
+        "{refusal:?}"
+    );
+    assert!(!project.has_records_dir(), "no worker ran: {run}");
+    assert!(!project.target().exists(), "{run}");
+}

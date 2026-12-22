@@ -5,7 +5,7 @@ use std::process::ExitStatus;
 
 use thiserror::Error;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use lusid_ssh::ChannelExit;
 
 /// A worker that ended any way but cleanly: what a path that starts a worker
@@ -56,7 +56,7 @@ pub enum WorkerEnd {
     ChannelSignal(String),
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl From<Option<ChannelExit>> for WorkerEnd {
     fn from(exit: Option<ChannelExit>) -> Self {
         match exit {
@@ -184,7 +184,7 @@ mod tests {
     }
 
     // Rests on `lusid-ssh`, which a build for macOS leaves out.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_channel_s_exit_is_the_worker_s_end_by_a_status_by_a_signal_or_by_neither() {
         let ends = [

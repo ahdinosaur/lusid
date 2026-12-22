@@ -4925,7 +4925,7 @@ mod tests {
                 user: Some(User {
                     name: "scratch".into(),
                     home: "/home/scratch".into(),
-                    primary_group: "scratch".into(),
+                    primary_group: Some("scratch".into()),
                 }),
             };
             let error = plan(

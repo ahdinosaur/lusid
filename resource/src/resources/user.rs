@@ -208,9 +208,14 @@ impl UserParams {
     ///
     /// `remove_home`, `create_home`, `group`, `append_groups`, `comment`,
     /// `home` and `shell` each have their meaning on macOS.
+    ///
+    /// The type is not for Windows, so a plan for it is refused whole
+    /// before its params are read, and none reaches this.
     pub fn refused_on(&self, os: OsKind) -> Option<UserRefusal> {
-        if os != OsKind::Macos {
-            return None;
+        match os {
+            OsKind::Linux => return None,
+            OsKind::Macos => {}
+            OsKind::Windows => panic!("lusid has no Windows case of what a `user` item may write"),
         }
         let (UserParams::Present { name, .. } | UserParams::Absent { name, .. }) = self;
         if !is_record_name(name) {

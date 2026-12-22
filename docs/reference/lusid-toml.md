@@ -73,7 +73,7 @@ An entry says how `lusid preview <id>`, `lusid apply <id>`, `lusid ssh <id>` and
 | Has a `remote` | Over SSH, to `remote.host`, from any machine. The entry's `hostname` is not held against any machine's, so the machine is reached the same way when the command is run on the machine itself. With [`strict = true`](#remote), by sessions of the box's own worker alone. |
 | Has no `remote` | It is the machine lusid runs on, and the worker runs there with no SSH. The entry's `hostname` must be that machine's: an entry of another hostname is refused, and nothing is reached. The refusal says to give the entry a `remote`, to use the machine's dev VM, or to set the entry's `hostname` to this machine's. |
 
-- `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind whose `os` is a Linux. A [macOS entry](#os) has the second row's way alone. `vm` shapes that VM. The dev VM of an entry with no `remote` mounts the project: see [`--dev`](./cli.md#--dev).
+- `--dev` on either command rehearses in the machine's dev VM in place of the machine, for an entry of either kind whose `os` is a Linux. A [macOS or a Windows entry](#os) has the second row's way alone. `vm` shapes that VM. The dev VM of an entry with no `remote` mounts the project: see [`--dev`](./cli.md#--dev).
 - A machine that is applied on itself and from another machine is two entries with one `hostname` and one `plan`: one with a `remote`, and one with none. The two run as different users: the worker of the entry with a `remote` as root, and the other as whoever runs lusid. A plan reads the [`system`](./system.md) each entry declares, so two entries that declare the same facts give one tree.
 - The [CLI reference](./cli.md#preview-machine-and-apply-machine) has the commands and their refusals.
 
@@ -144,6 +144,7 @@ The machine's [lock file](./lock.md). An entry that names one is a locked machin
 - **Two entries may name one lock.** The lock an image was built from then serves every entry of a box made from that image, as one `set` does.
 - **A lock that is not there refuses the run**, by the file's name, before any worker is started: a preview and an apply, by every way in. So does a file that is no lock. `lusid runs` and `lusid check` read no lock.
 - Every way in hands the file to the worker, as [`lusid-apply --lock`](../../lusid-apply/README.md#cli). A way that stages the plan stages the lock at its own place in the project.
+- **A Windows entry names no lock.** A lock holds apt's packages and sources, so a [Windows entry](#os) with a `lock` is refused as `lusid.toml` loads, by the entry and the key.
 
 ### `listed` and `kinds`
 
@@ -175,15 +176,17 @@ os = { type = "linux", linux = "debian", debian = 13 }
 os = { type = "linux", linux = "arch" }
 os = { type = "linux", linux = "ubuntu", ubuntu = "24.04" }
 os = { type = "macos", macos = 15 }
+os = { type = "windows", windows = 11 }
 ```
 
 | Key | Values | Notes |
 | --- | --- | --- |
-| `type` | `"linux"`, `"macos"` | Windows is not supported as a target. |
+| `type` | `"linux"`, `"macos"`, `"windows"` | A Windows entry is declared and checked, and is not applied yet: see below. |
 | `linux` | `"debian"`, `"ubuntu"`, `"arch"` | The distro. Required when `type = "linux"`. |
 | `debian` | integer | Major version (e.g. 12, 13). Required when `linux = "debian"`. |
 | `ubuntu` | string `"YY.MM"` | e.g. `"22.04"`, `"24.04"`. Required when `linux = "ubuntu"`. |
 | `macos` | integer | Major version, 11 or later (e.g. 15 for macOS 15.5). Required when `type = "macos"`. |
+| `windows` | integer | The release, 10 or later (e.g. 11 for Windows 11). Required when `type = "windows"`. |
 
 Arch is rolling, so no version field.
 
@@ -194,10 +197,21 @@ A macOS entry is one with no `remote`, run on the Mac it declares:
 - Its plan names only the resource types that are [for macOS](./resources.md#systems). An item of any other type is a mistake.
 - lusid is built on the Mac itself, with [`just build-here`](../installation.md): no release holds a build for a Mac yet.
 
+A Windows entry is one with no `remote`, as a macOS entry is. Today it is declared and checked, and no more:
+
+- `lusid check` reads its plan as it reads any entry's, on any machine.
+- No resource type is [for Windows](./resources.md#systems) yet. A plan that holds an item of any type is a mistake at that item, and a plan that holds none is sound.
+- With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Windows machine over SSH, has no dev VM for one and builds no root of one.
+- A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
+- Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
+- No build of lusid runs on Windows yet, so nothing applies the entry.
+- The form is provisional. `windows` is the release alone, and a release of Windows Server has no number of this kind. The form is held to what a Windows machine says of itself when lusid first reads one, and may change then.
+
 ### `user`
 
 ```toml
 user = { name = "me", home = "/home/me", primary_group = "me" }
+user = { name = "me", home = 'C:\Users\me' }    # a Windows entry
 ```
 
 The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cli.md#check), a preview and an apply alike, by every way in.
@@ -206,11 +220,17 @@ The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cl
 | --- | --- | --- |
 | `name` | string | The user's name, as `system.user.name`. |
 | `home` | string (path) | The user's home, as `system.user.home`. |
-| `primary_group` | string | The user's primary group, as `system.user.primary_group`. |
+| `primary_group` | string | The user's primary group, as `system.user.primary_group`. Not for a Windows entry. |
 
-- All three are required, and nothing is filled in: no machine is read to find a home or a group from a name. A key that is none of the three is refused.
+- All three are required of a Linux or a macOS entry, and nothing is filled in: no machine is read to find a home or a group from a name. A key that is none of the three is refused.
 - `name` and `primary_group` are not empty.
 - `home` is held to what a target path in a plan is held to: absolute, with no `.` or `..` part, no empty part, so no `//`, and no `/` at its end. A plan builds the paths it writes from the home, and a home outside that rule would give it none it may write. `/` is taken, and a path a plan builds as `system.user.home + "/x"` is then `//x`, which the plan's read refuses.
+- **A Windows entry** writes its `home` the Windows way, and the rule is the Windows one whatever machine reads the file:
+  - It starts at a drive's root: a letter, `:` and `\`, as `C:\`. A UNC path, as `\\server\share`, and a device path, as `\\?\C:\x`, are refused.
+  - Its parts are joined by one `\`. A `/`, a `.` or `..` part, an empty part, and a `\` at its end are refused. A drive's root alone, `C:\`, is taken.
+  - Two homes that pass may differ by case alone, as `C:\Users\me` and `c:\users\me`. The rule reads the text, and the text does not say whether they are one directory.
+  - It names no `primary_group`: a file on Windows takes no group, so a plan has none to read, and an entry that writes the key is refused. A plan that reads `system.user.primary_group` for such an entry has a mistake at the read.
+  - In TOML a literal string, in single quotes, holds each `\` as written.
 - A `user` outside these rules is refused as `lusid.toml` loads, before any plan is read, by the key and at its entry, as a missing key is. So it is refused for every verb, and for every machine of the file:
 
   ```text
@@ -263,6 +283,8 @@ vm = { graphics = false, login_password = "rehearsal" }
 | `login_password` | string | none | A password for the login of the machine's dev VM, whose `sudo` then asks for it. With none, the login's `sudo` asks nothing. See below. |
 
 A key that is none of these is refused as `lusid.toml` loads. So a misspelled key stops the load, and no VM is made as if the key were not written.
+
+A [Windows entry](#os) holds no `vm`: lusid has no dev VM for a Windows machine, so the table is refused as the file loads, by the entry and the key.
 
 #### `login_password`
 

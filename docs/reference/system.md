@@ -19,23 +19,24 @@ system
 ├── hostname        string         e.g. "my-laptop"
 ├── arch            string         "x86-64" or "aarch64"
 ├── os
-│   ├── type        string         "linux" or "macos"
+│   ├── type        string         "linux", "macos" or "windows"
 │   ├── linux       string         only when type = "linux"; "debian" / "ubuntu" / "arch"
 │   ├── debian      number         only when linux = "debian"; major version (12, 13, …)
 │   ├── ubuntu      string         only when linux = "ubuntu"; "YY.MM" (e.g. "22.04")
 │   ├── (none)                     when linux = "arch" - Arch is rolling
-│   └── macos       number         only when type = "macos"; major version (14, 15, …)
+│   ├── macos       number         only when type = "macos"; major version (14, 15, …)
+│   └── windows     number         only when type = "windows"; the release (10, 11)
 └── user                           the entry's `user`, or no `user` at all
     ├── name        string         the user's name
     ├── home        string         the user's home
-    └── primary_group string       the user's primary Unix group
+    └── primary_group string       the user's primary Unix group; no such key for a Windows entry
 ```
 
 The shape is `non_exhaustive` - new fields may be added without breaking existing plans.
 
 ## Branching on OS
 
-`system.os.type` is `"linux"` or `"macos"`. On a Linux, `system.os.linux` is a string you can match on to pick distro-specific resources. A macOS entry's `system.os` holds no `linux` key, so a plan written for both reads `system.os.type` first. The exact conditional syntax is Rimu's - see [rimu.dev](https://rimu.dev). The simplest portable pattern is to read fields directly:
+`system.os.type` is `"linux"`, `"macos"` or `"windows"`. On a Linux, `system.os.linux` is a string you can match on to pick distro-specific resources. A macOS or a Windows entry's `system.os` holds no `linux` key, so a plan written for more than one system reads `system.os.type` first. The exact conditional syntax is Rimu's - see [rimu.dev](https://rimu.dev). The simplest portable pattern is to read fields directly:
 
 ```yaml
 setup: (params, system) =>
@@ -54,7 +55,7 @@ setup: (params, system) =>
 | `hostname` | The entry's `hostname`. |
 | `arch` | The entry's `arch`. |
 | `os` | The entry's `os`. |
-| `user` | The entry's [`user`](./lusid-toml.md#user), with the three fields as written. `lusid.toml` is refused as it loads where a name or a group is empty or the home is not spelled as a target path is, so a plan reads no such user. An entry that declares none gives the plan no `system.user`. |
+| `user` | The entry's [`user`](./lusid-toml.md#user), with its fields as written: three for a Linux or a macOS entry, and for a Windows entry the name and the home, with no `primary_group`. `lusid.toml` is refused as it loads where a name or a group is empty or the home is not spelled as a path of the entry's `os` is, so a plan reads no such user. An entry that declares none gives the plan no `system.user`. |
 
 - Nothing is read off a machine in their place: not the hostname, the architecture or the OS of the machine lusid or its worker runs on, and not the user who runs either.
 - The entry's `remote.user` is the SSH login, and stands in for nothing.
@@ -66,7 +67,7 @@ setup: (params, system) =>
 
 ## What is held against the machine
 
-- **The OS.** A preview or an apply compares the entry's `os` with the OS of the machine its worker runs on, read from `/etc/os-release` on Linux and from Apple's `sw_vers -productVersion` on a Mac, whose major version is the one compared. Where they differ the run ends before any probe, as failed with the kind `Environment` and exit code 2, by a message that names both. A distro lusid does not know, or a reading of `sw_vers` it cannot take a major version of 11 or later from, ends the run the same way. A check reaches no machine, and compares nothing.
+- **The OS.** A preview or an apply compares the entry's `os` with the OS of the machine its worker runs on, read from `/etc/os-release` on Linux and from Apple's `sw_vers -productVersion` on a Mac, whose major version is the one compared. Where they differ the run ends before any probe, as failed with the kind `Environment` and exit code 2, by a message that names both. A distro lusid does not know, or a reading of `sw_vers` it cannot take a major version of 11 or later from, ends the run the same way. lusid has no reading of a Windows machine's OS yet, and no build for one. A check reaches no machine, and compares nothing.
 - **The hostname of an entry with no `remote`.** lusid refuses such an entry where its `hostname` is not this machine's, before any worker starts: see [How a machine is reached](./lusid-toml.md#how-a-machine-is-reached). The worker itself holds the hostname against nothing, so one entry can stand for many machines made from one image.
 - **Nothing else.** The architecture picks which worker is sent to a machine reached over SSH. The user is only read.
 

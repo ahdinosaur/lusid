@@ -161,7 +161,7 @@ just test
 
 `just build-here` builds `lusid` in release with the one worker of this machine embedded, and needs no cross compiler. `just test` is the same recipe as on Linux.
 
-A test that rests on what Linux alone has, such as a user namespace or `/proc`, is not built on a Mac: it carries `#[cfg(target_os = "linux")]`, under a comment that says what it rests on. A test of code a Mac's build leaves out carries that code's condition, `#[cfg(not(target_os = "macos"))]`. `git grep -n -B2 -e 'cfg(target_os = "linux")' -e 'cfg(not(target_os = "macos"))'` lists both. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
+A test that rests on what Linux alone has, such as a user namespace or `/proc`, is not built on a Mac: it carries `#[cfg(target_os = "linux")]`, under a comment that says what it rests on. A test of code a Mac's build leaves out carries that code's condition, which is `#[cfg(target_os = "linux")]` too. `git grep -n -B2 -e 'cfg(target_os = "linux")'` lists both. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
 
 No push runs anything on a Mac: CI on a push is Linux alone. A change is proven on a Mac by those two recipes run on one, reached over SSH from the machine the work is done on:
 

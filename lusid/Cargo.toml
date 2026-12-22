@@ -50,11 +50,12 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 tui-term.workspace = true
 vt100.workspace = true
 
-# The remote mode and the dev VM, which a build for macOS does not hold:
-# it links neither crate. The condition is the build's target and no cargo
-# feature, since `just test` builds with `--all-features`. The code that
-# names either crate is under the same condition (`src/holds.rs`).
-[target.'cfg(not(target_os = "macos"))'.dependencies]
+# The remote mode and the dev VM, which a build for Linux alone holds: a
+# build for macOS or for Windows links neither crate. The condition is the
+# build's target and no cargo feature, since `just test` builds with
+# `--all-features`. The code that names either crate is under the same
+# condition (`src/holds.rs`).
+[target.'cfg(target_os = "linux")'.dependencies]
 lusid-ssh = { path = "../ssh", version = "0.2" }
 lusid-vm = { path = "../vm", version = "0.2" }
 

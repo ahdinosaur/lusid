@@ -45,13 +45,13 @@ use tokio_util::sync::CancellationToken;
 
 use lusid_apply_stdio::RunStart;
 use lusid_plan::SelectionName;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use lusid_ssh::Ssh;
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, not(target_os = "linux")))]
 use lusid_system::OsKind;
 
 use super::{NoSelectionName, NotStarted, Server, said_its_name, selection_named, worker_end};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use crate::boot_dev;
 use crate::config::{Config, ConfigError, OtherWay};
 use crate::reach::{self, Approval, Mode, Session};
@@ -82,14 +82,14 @@ pub(super) trait DevVms: Send + Sync + 'static {
 }
 
 /// The dev VMs lusid keeps on this machine, each a QEMU VM (`lusid_vm`).
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(super) struct Qemu {
     /// The identity the server reads to open the project's secrets. A VM
     /// that mounts the project is not booted where it lies there.
     pub identity_path: Option<PathBuf>,
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl DevVms for Qemu {
     type Session = Ssh;
 
@@ -107,13 +107,13 @@ impl DevVms for Qemu {
 /// refused before it asks for a boot, where its way is picked, so this
 /// stands behind those refusals: a new road that makes none still boots
 /// no VM. Built for a test on every system, and for the server of a
-/// Mac's build.
-#[cfg(any(test, target_os = "macos"))]
+/// build that is not for Linux.
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) struct NoVms {
     pub os: OsKind,
 }
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, not(target_os = "linux")))]
 impl DevVms for NoVms {
     type Session = NoSession;
 
@@ -133,10 +133,10 @@ impl DevVms for NoVms {
 
 /// The session into a dev VM of [`NoVms`]. There is none, so it has no
 /// value, and no step is taken over it.
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, not(target_os = "linux")))]
 pub(super) enum NoSession {}
 
-#[cfg(any(test, target_os = "macos"))]
+#[cfg(any(test, not(target_os = "linux")))]
 impl Session for NoSession {
     async fn run(&mut self, _command: &str) -> Result<reach::Ran, AppError> {
         match *self {}
@@ -167,7 +167,7 @@ impl Session for NoSession {
 /// The boot is handed `identity_path`, the server's identity, whatever
 /// the call is: a VM that mounts the project is refused where the
 /// identity lies there, for a read of the records too.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn booted_and_ready(
     config: Config,
     machine_id: String,
@@ -600,7 +600,7 @@ impl<V: DevVms> Server<V> {
         // refuses it here, and so is a Mac: before the plan is read and
         // before the call waits on any boot.
         crate::holds::refuses(lusid_system::OsKind::BUILT_FOR, machine, OtherWay::DevVm)?;
-        reach::refuses_a_mac(machine, &entry.machine, OtherWay::DevVm)?;
+        reach::refuses_for_its_os(machine, &entry.machine, OtherWay::DevVm)?;
         reach::refuses_a_side(machine, entry.side, OtherWay::DevVm)?;
         // Every mode that stages a plan reads it alike, so the read is made
         // as a parse's, and no mode that applies is made outside
@@ -2012,7 +2012,7 @@ mod no_vm_tests {
     /// waits on it. The refusal is its first step: nothing of a VM is
     /// made, started or reached on this machine, where the test has none.
     // Rests on `booted_and_ready`, which a build for macOS leaves out.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn the_server_s_boot_of_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {

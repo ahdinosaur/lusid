@@ -98,6 +98,11 @@ pub enum ProbeError {
     /// for removal; the operator removes or renames it by hand.
     #[error("entry {name:?} of '{path}' has a name that is not UTF-8")]
     NonUtf8EntryName { path: PathBuf, name: String },
+
+    /// The worker was built for Windows, where lusid reads no mode and
+    /// no owner of a path yet.
+    #[error("lusid has no Windows case of the mode and the owner of '{path}' yet")]
+    NoStatOnWindows { path: PathBuf },
 }
 
 impl ProbeError {
@@ -226,6 +231,12 @@ enum StatField {
 /// is for, with any link followed.
 async fn stat_under_sudo(field: StatField, path: &Path) -> Result<u32, ProbeError> {
     let os = OsKind::BUILT_FOR;
+    // Refused before the command is built, whose Windows case panics.
+    if os == OsKind::Windows {
+        return Err(ProbeError::NoStatOnWindows {
+            path: path.to_owned(),
+        });
+    }
     let out = stat_command(os, field, path).sudo().run().await?;
     parse_stat(os, field, path, &out)
 }
@@ -254,6 +265,7 @@ fn stat_command(os: OsKind, field: StatField, path: &Path) -> Command {
             StatField::Gid => "%g",
         }),
         OsKind::Macos => cmd.arg("-f").arg(MACOS_STAT_FORMAT),
+        OsKind::Windows => panic!("lusid has no Windows case of the `stat` it runs as root"),
     };
     cmd.arg("--").arg(path);
     cmd
@@ -275,6 +287,9 @@ fn parse_stat(os: OsKind, field: StatField, path: &Path, out: &[u8]) -> Result<u
                 StatField::Gid => reading.gid,
             })
         }
+        OsKind::Windows => Err(ProbeError::NoStatOnWindows {
+            path: path.to_owned(),
+        }),
     }
 }
 
@@ -787,6 +802,7 @@ mod tests {
             let as_this_system_does = match OsKind::BUILT_FOR {
                 OsKind::Linux => matches!(refused, ProbeError::Command(_)),
                 OsKind::Macos => matches!(refused, ProbeError::LeadsNowhere { .. }),
+                OsKind::Windows => panic!("lusid runs no `stat` on Windows: {refused:?}"),
             };
             assert!(as_this_system_does, "{refused:?}");
         }

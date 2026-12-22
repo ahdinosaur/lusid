@@ -38,17 +38,18 @@
 //! its machine keeps of its runs ([`cmd_runs`]). The listing is printed on
 //! stdout, and one run's record is shown as its live run was.
 //!
-//! A build for macOS holds the local mode alone ([`holds`]). What its
-//! target leaves out is each item that names `lusid-ssh` or `lusid-vm`,
-//! and the way into a root (`root`), which rests on Linux. The rest of
-//! the other ways is this crate's own code over a [`reach::Session`], and
-//! is compiled on every system, so that the gate on Linux holds every
-//! line a Mac's build compiles. A Mac's build has no session to hand it,
-//! so it is not reached there, and the lints that would name it as unused
-//! are off for that build alone: the build for Linux still reports them.
+//! A build for macOS or for Windows holds the local mode alone
+//! ([`holds`]). What its target leaves out is each item that names
+//! `lusid-ssh` or `lusid-vm`, and the way into a root (`root`), which
+//! rests on Linux. The rest of the other ways is this crate's own code
+//! over a [`reach::Session`], and is compiled on every system, so that
+//! the gate on Linux holds every line such a build compiles. Such a build
+//! has no session to hand it, so it is not reached there, and the lints
+//! that would name it as unused are off for that build alone: the build
+//! for Linux still reports them.
 
 #![cfg_attr(
-    target_os = "macos",
+    not(target_os = "linux"),
     allow(dead_code, unused_imports, unused_variables)
 )]
 
@@ -62,7 +63,7 @@ mod lock;
 pub mod log;
 mod mcp;
 mod reach;
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 mod root;
 mod stage;
 mod strict;
@@ -95,13 +96,13 @@ use lusid_secrets::{
     RecipientsError, ReencryptForTargetError, ReencryptedSecret, reencrypt_for_declared_machine,
     reencrypt_for_target,
 };
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use lusid_ssh::{
     HostKeyVerification, Ssh, SshConnectOptions, SshConnectRetry, SshError, SshKeypair,
     SshKeypairError, load_private_key,
 };
 use lusid_system::{Hostname, OsKind};
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 use lusid_vm::{FormerId, Vm, VmError, VmOptions};
 use nix::{
     sys::signal::{Signal, kill},
@@ -332,7 +333,7 @@ impl Reached {
             Some(root) => {
                 holds::refuses(os, &machine.machine_id, OtherWay::Root)?;
                 let entry = config.get_machine(&machine.machine_id)?;
-                reach::refuses_a_mac(&machine.machine_id, &entry.machine, OtherWay::Root)?;
+                reach::refuses_for_its_os(&machine.machine_id, &entry.machine, OtherWay::Root)?;
                 let id = &machine.machine_id;
                 reach::refuses_a_side(id, entry.side, OtherWay::Root)?;
                 Ok(Reached::InRoot(root))
@@ -384,12 +385,12 @@ impl Reached {
             }
             // A root holds no key of the machine's to decrypt for, so the
             // identity is not read.
-            #[cfg(not(target_os = "macos"))]
+            #[cfg(target_os = "linux")]
             Reached::InRoot(root) => {
                 root::run_root(root, config, machine_id, secrets_dir, mode, renderer).await
             }
-            // No build for macOS reads a root: `Reached::read` refused it.
-            #[cfg(target_os = "macos")]
+            // Only a build for Linux reads a root: `Reached::read` refused it.
+            #[cfg(not(target_os = "linux"))]
             Reached::InRoot(_) => Err(not_in_this_build(machine_id, OtherWay::Root)),
         }
     }
@@ -686,11 +687,11 @@ pub enum AppError {
     #[error("the command was refused before its machine was read: {0}")]
     CommandNotHeld(#[from] holds::CommandNotHeld),
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[error(transparent)]
     Vm(#[from] VmError),
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[error(transparent)]
     Ssh(#[from] SshError),
 
@@ -711,7 +712,7 @@ pub enum AppError {
     #[error("failed to re-encrypt secrets for target: {0}")]
     ReencryptSecrets(#[from] ReencryptForTargetError),
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[error("failed to serialize VM SSH keypair: {0}")]
     SshKeypair(#[from] SshKeypairError),
 
@@ -719,7 +720,7 @@ pub enum AppError {
     Embedded(#[from] EmbeddedError),
 
     /// A run into a root was refused, or went wrong inside the root.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[error(transparent)]
     Root(#[from] root::RootError),
 
@@ -799,7 +800,7 @@ pub enum AppError {
     )]
     InvalidSshUser { user: String },
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[error(
         "failed to load operator SSH private key from {}: {source}",
         path.display()
@@ -2008,7 +2009,7 @@ where
             )
             .await
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         WayIn::Dev => {
             run_dev(
                 config,
@@ -2022,7 +2023,7 @@ where
         }
         // The remote way and the way to a strict box are told apart
         // where the entry's `remote` is read.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         WayIn::Remote | WayIn::Strict => {
             run_remote(
                 config,
@@ -2034,19 +2035,19 @@ where
             )
             .await
         }
-        // No build for macOS takes another way: `way_in_to` refused it.
-        #[cfg(target_os = "macos")]
+        // Only a build for Linux takes another way: `way_in_to` refused it.
+        #[cfg(not(target_os = "linux"))]
         WayIn::Dev => Err(not_in_this_build(machine_id, OtherWay::DevVm)),
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         WayIn::Remote | WayIn::Strict => Err(not_in_this_build(machine_id, OtherWay::Remote)),
     }
 }
 
 /// The refusal of `way` for the machine `machine_id` names, where a
-/// build for macOS is asked past [`holds::refuses`] for a way it leaves
-/// out. Each road refuses the way where it picks it, so this stands
+/// build that holds the local mode alone is asked past [`holds::refuses`]
+/// for a way it leaves out. Each road refuses the way where it picks it, so this stands
 /// behind them all: a new road that refuses nothing still starts nothing.
-#[cfg(target_os = "macos")]
+#[cfg(not(target_os = "linux"))]
 fn not_in_this_build(machine_id: String, way: OtherWay) -> AppError {
     let os = OsKind::BUILT_FOR;
     AppError::Config(ConfigError::NotInThisBuild {
@@ -2871,7 +2872,7 @@ fn secrets_to_forward(
 /// says the box is strict, by the [`StrictWay`](strict::StrictWay). The
 /// secrets are re-encrypted for the target's existing
 /// `/etc/ssh/ssh_host_ed25519_key`, when `--identity` is supplied.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn run_remote<Out>(
     config: Config,
     machine_id: String,
@@ -3191,21 +3192,21 @@ async fn cmd_ssh(
 ) -> Result<(), AppError> {
     match way {
         WayIn::Local => Err(AppError::SshToThisMachine { machine_id }),
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         WayIn::Dev => ssh_dev(config, machine_id, identity_path).await,
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         WayIn::Remote => ssh_remote(config, machine_id).await,
         WayIn::Strict => Err(AppError::SshToAStrictBox { machine_id }),
-        // No build for macOS opens a shell: `run` refused the command.
-        #[cfg(target_os = "macos")]
+        // Only a build for Linux opens a shell: `run` refused the command.
+        #[cfg(not(target_os = "linux"))]
         WayIn::Dev => Err(not_in_this_build(machine_id, OtherWay::DevVm)),
-        #[cfg(target_os = "macos")]
+        #[cfg(not(target_os = "linux"))]
         WayIn::Remote => Err(not_in_this_build(machine_id, OtherWay::Remote)),
     }
 }
 
 /// Open an interactive shell on the target over SSH.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn ssh_remote(config: Config, machine_id: String) -> Result<(), AppError> {
     let MachineConfig { machine, .. } = config.get_machine(&machine_id)?;
     let remote = machine
@@ -3228,7 +3229,7 @@ async fn ssh_remote(config: Config, machine_id: String) -> Result<(), AppError> 
 // -- helpers of the way over SSH --------------------------------------------
 
 /// Connect to the remote SSH endpoint using the operator's private key.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn connect_remote(remote: &Remote) -> Result<Ssh, AppError> {
     let key_path = resolve_ssh_key_path(remote)?;
     // Classify a passphrase-protected key separately from generic load
@@ -3662,7 +3663,7 @@ impl VmKeys {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 impl VmKeys {
     /// Both halves of `keypair`, as OpenSSH writes them.
     pub fn of(keypair: &SshKeypair) -> Result<Self, SshKeypairError> {
@@ -3742,14 +3743,14 @@ pub(crate) fn share_of_the_dev_vm<'a>(
 ///   that makes none still asks for no VM of a Mac. So is an entry that
 ///   says a `side`, whose worker no dev VM tells one: an MCP
 ///   tool's run in the dev VM is refused here.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn dev_vm(
     config: &Config,
     machine_id: &str,
     machine: &Machine,
     share: Option<&Path>,
 ) -> Result<Vm, AppError> {
-    reach::refuses_a_mac(machine_id, machine, OtherWay::DevVm)?;
+    reach::refuses_for_its_os(machine_id, machine, OtherWay::DevVm)?;
     let side = config.get_machine(machine_id)?.side;
     reach::refuses_a_side(machine_id, side, OtherWay::DevVm)?;
     let project = config.root();
@@ -3762,7 +3763,7 @@ async fn dev_vm(
 /// What [`dev_vm`] asks of `lusid-vm` for the dev VM of the machine
 /// `machine_id` names in the project at `project`, a pure function:
 /// `instance_id` is [`dev_vm_id`] of the two.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 fn asked_of_lusid_vm<'a>(
     instance_id: &'a str,
     project: &'a Path,
@@ -3794,7 +3795,7 @@ fn asked_of_lusid_vm<'a>(
 ///
 /// The VM mounts what [`share_of_the_dev_vm`] gives, which refuses
 /// `identity`, the key `lusid` would read, where it lies in the share.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 pub(crate) async fn boot_dev(
     config: &Config,
     machine_id: &str,
@@ -3840,7 +3841,7 @@ pub(crate) async fn boot_dev(
 /// ([`stage::refused_before_the_reach`]). `run_in_dev_vm` reads them
 /// again, as they stand once the VM is up, for where the worker reads the
 /// project and what the way stages.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn run_dev<Out>(
     config: Config,
     machine_id: String,
@@ -4206,7 +4207,7 @@ impl<S: Session> DevWay<'_, S> {
 /// that user ([`DevWorker::login`]), and else the image's own. The VM
 /// mounts what a run's does ([`share_of_the_dev_vm`]), so the shell is
 /// refused as a run is where `identity_path` lies in the share.
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
 async fn ssh_dev(
     config: Config,
     machine_id: String,
@@ -5326,7 +5327,7 @@ mod tests {
     /// The refusal is the run's first step: nothing of a VM is made,
     /// started or reached on this machine, where the test has no VM.
     // Rests on `run_dev`, which a build for macOS leaves out.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {
@@ -5353,7 +5354,7 @@ mod tests {
     }
 
     // Rests on `ssh_dev`, which a build for macOS leaves out.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn a_shell_in_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
      {
@@ -5378,7 +5379,7 @@ mod tests {
         entry.machine.user = user.map(|name| lusid_system::User {
             name: name.to_owned(),
             home: PathBuf::from("/srv").join(name),
-            primary_group: name.to_owned(),
+            primary_group: Some(name.to_owned()),
         });
         entry
     }
@@ -6000,7 +6001,7 @@ setup: (params, system) =>
     /// under and its own directory, by which a VM kept there is its own.
     /// That holds for an entry with a `remote`, which mounts nothing.
     // Rests on `lusid-vm`, which a build for macOS leaves out.
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn two_projects_with_one_machine_id_each_ask_lusid_vm_for_a_vm_of_their_own_and_name_the_machine_s_id_as_its_former_id()
      {
@@ -6150,7 +6151,7 @@ setup: (params, system) =>
         // The entry's host is in a domain that names no machine, and the
         // refusal comes before the connection, so none is tried. Rests on
         // `run_remote`, which a build for macOS leaves out.
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(target_os = "linux")]
         {
             let remote = run_remote(
                 config_of(project, entry),
@@ -6172,7 +6173,7 @@ setup: (params, system) =>
     }
 
     #[test]
-    fn a_root_is_refused_by_name_in_a_build_for_macos_before_its_entry_is_read() {
+    fn a_root_is_refused_by_name_in_a_build_for_macos_or_for_windows_before_its_entry_is_read() {
         let project = tempfile::TempDir::new().unwrap();
         let config = config_of(project.path(), web_entry(None));
         let named = |id: &str| MachineArgs {
@@ -6185,8 +6186,13 @@ setup: (params, system) =>
 
         // Before the entry is looked up: a machine no entry names is
         // refused as the root's way too.
-        for id in ["web", "no-such-machine"] {
-            match Reached::read(OsKind::Macos, &config, &named(id), root()) {
+        for (built_for, id) in [
+            (OsKind::Macos, "web"),
+            (OsKind::Macos, "no-such-machine"),
+            (OsKind::Windows, "web"),
+            (OsKind::Windows, "no-such-machine"),
+        ] {
+            match Reached::read(built_for, &config, &named(id), root()) {
                 Err(ConfigError::NotInThisBuild {
                     machine_id,
                     way,
@@ -6194,7 +6200,7 @@ setup: (params, system) =>
                 }) => {
                     assert_eq!(
                         (machine_id.as_str(), way, os),
-                        (id, OtherWay::Root, OsKind::Macos)
+                        (id, OtherWay::Root, built_for)
                     );
                 }
                 other => panic!("the root was not refused: {other:?}"),
@@ -6779,7 +6785,7 @@ setup: (params, system) =>
         entry.machine.user = Some(lusid_system::User {
             name: "deploy".to_owned(),
             home: PathBuf::from("/srv/deploy"),
-            primary_group: "www-data".to_owned(),
+            primary_group: Some("www-data".to_owned()),
         });
         let secrets_dir = project.join("secrets");
         let job = || Job {

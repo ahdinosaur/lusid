@@ -117,10 +117,14 @@ pub const SETS_DIR: &str = machines_sets_dir(OsKind::BUILT_FOR);
 /// `lusid-ctx`), which is the machine's own and no user's. A user's own
 /// sets lie in `sets` under that user's state directory on every system
 /// ([`Sets::of_a_user`]).
+///
+/// Windows has no case yet, and takes neither of the others: a worker
+/// built for it does not compile past [`SETS_DIR`].
 pub const fn machines_sets_dir(os: OsKind) -> &'static str {
     match os {
         OsKind::Linux => "/var/lib/lusid/sets",
         OsKind::Macos => "/Library/Application Support/lusid/sets",
+        OsKind::Windows => panic!("lusid has no Windows case of where a machine's sets lie yet"),
     }
 }
 

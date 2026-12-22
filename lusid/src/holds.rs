@@ -3,13 +3,14 @@
 //! Every build holds the local mode: a run on the machine `lusid` runs on.
 //! A build for Linux holds each other way in too ([`OtherWay`]): a machine
 //! reached over SSH, a dev VM, and a root that is not booted. A build for
-//! macOS holds none of them, and links neither `lusid-ssh` nor `lusid-vm`.
+//! macOS or for Windows holds none of them, and links neither `lusid-ssh`
+//! nor `lusid-vm`.
 //!
 //! Each choice here is a plain function of the system, built on every
 //! system and tested for each, and [`OsKind::BUILT_FOR`] is the one a
 //! build takes. What the build's target does beside it is leave code out:
 //! the items that name `lusid-ssh`, `lusid-vm` or what Linux alone has are
-//! under `cfg(not(target_os = "macos"))`, the condition `lusid/Cargo.toml`
+//! under `cfg(target_os = "linux")`, the condition `lusid/Cargo.toml`
 //! puts the two crates under. An item under it is reached only past
 //! [`refuses`], so a build that leaves it out has refused by then.
 //!
@@ -31,7 +32,7 @@ use crate::config::{ConfigError, OtherWay};
 pub(crate) const fn other_ways(os: OsKind) -> &'static [OtherWay] {
     match os {
         OsKind::Linux => &[OtherWay::Remote, OtherWay::DevVm, OtherWay::Root],
-        OsKind::Macos => &[],
+        OsKind::Macos | OsKind::Windows => &[],
     }
 }
 
@@ -76,6 +77,7 @@ fn named(os: OsKind) -> &'static str {
     match os {
         OsKind::Linux => "Linux",
         OsKind::Macos => "macOS",
+        OsKind::Windows => "Windows",
     }
 }
 
@@ -271,6 +273,62 @@ mod tests {
             }
         }
         each_closes_with(&command_line(OsKind::Macos), &last);
+    }
+
+    /// A build for Windows holds what a Mac's does, the local mode
+    /// alone, and says so in its own name.
+    #[test]
+    fn a_build_for_windows_holds_no_other_way_in_and_refuses_by_name_each_it_does_not_hold() {
+        let windows = OsKind::Windows;
+        assert_eq!(other_ways(windows), []);
+        assert_eq!(not_held(windows), ["ssh", "--dev", "--root"]);
+        assert_eq!(held(windows), held(OsKind::Macos));
+        for (way, by) in [
+            (OtherWay::Remote, "over SSH, as an entry with a `remote` is"),
+            (OtherWay::DevVm, "in its dev VM"),
+            (OtherWay::Root, "as a root that is not booted"),
+        ] {
+            assert!(!holds(windows, way), "{way:?}");
+            let refused = refuses(windows, "desk", way).unwrap_err();
+            assert!(
+                matches!(&refused, ConfigError::NotInThisBuild { machine_id, way: named, os }
+                    if machine_id == "desk" && *named == way && *os == windows),
+                "{refused:?}"
+            );
+            let said = refused.to_string();
+            let start = format!(
+                "machine \"desk\" would be reached {by}, which this build of lusid does not \
+                 hold: it was built for Windows, and a build for Windows holds the local mode \
+                 alone"
+            );
+            assert!(said.starts_with(&start), "{said}");
+        }
+        let refused = refuses_command(windows, "ssh").unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .starts_with("`lusid ssh` is not in this build of lusid: it was built for Windows"),
+            "{refused}"
+        );
+        assert_eq!(refuses_command(windows, "apply"), Ok(()));
+
+        // Its command line reads the words every build reads, and its
+        // help says what it refuses.
+        let (mut on_linux, mut on_windows) = (Vec::new(), Vec::new());
+        listed(&command_line(OsKind::Linux), &mut on_linux);
+        listed(&command_line(windows), &mut on_windows);
+        assert_eq!(on_linux, on_windows);
+        let last = command_line(windows)
+            .get_after_help()
+            .expect("its help says what it does not hold")
+            .to_string();
+        assert!(
+            last.starts_with(
+                "This build of lusid does not hold `ssh`, `--dev`, `--root`, nor a machine \
+                 whose entry has a `remote`, and refuses each by name: it was built for Windows"
+            ),
+            "{last}"
+        );
     }
 
     #[test]

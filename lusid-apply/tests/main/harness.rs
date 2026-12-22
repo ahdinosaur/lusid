@@ -237,6 +237,7 @@ fn paths_in(dir: &Path) -> Paths {
     let paths = match OsKind::BUILT_FOR {
         OsKind::Macos => Paths::macos(var, uid),
         OsKind::Linux => Paths::linux(var, uid),
+        OsKind::Windows => panic!("`Paths` has no function of the environment for Windows yet"),
     };
     paths.expect("the scratch directories are absolute paths")
 }

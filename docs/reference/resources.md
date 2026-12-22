@@ -39,8 +39,9 @@ A preview and an apply end with the same error, before any probe.
 | `systemd` | linux |
 | `user` | linux, macos |
 
-- A system is the `type` of an entry's `os`: `linux` or `macos`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
+- A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
+- No type is for `windows` yet. A plan for a Windows entry that holds an item of any type has a mistake at that item, which names the type and `windows`. A plan that holds no item is sound.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
 - The MCP tool [`resource_types`](./cli.md#tools) lists each type's `systems`. A test holds this table to that list.
 

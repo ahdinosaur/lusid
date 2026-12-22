@@ -588,7 +588,7 @@ setup: (params, system) =>
             user: Some(User {
                 name: "scratch".into(),
                 home: "/home/scratch".into(),
-                primary_group: "scratch".into(),
+                primary_group: Some("scratch".into()),
             }),
         }
     }
@@ -866,6 +866,47 @@ setup: (params, system) =>
             assert!(!not_for(module, macos()).await, "{module}");
             assert!(not_for(module, debian()).await, "{module}");
             assert!(not_for(module, arch()).await, "{module}");
+        }
+    }
+
+    /// No type says it is for Windows yet, so a plan for a Windows entry
+    /// that holds an item of any type is refused at that item, by the
+    /// type's name and `windows`, before its params are read. The types
+    /// are the catalog's, so a new one is held here too until it says it
+    /// is for Windows.
+    #[tokio::test]
+    async fn a_windows_entry_s_plan_with_an_item_of_each_resource_type_is_refused_as_not_for_windows_by_the_type_s_name()
+     {
+        let system = System {
+            os: Os::Windows { version: 11 },
+            ..scratch_system()
+        };
+        let catalog = lusid_resource::catalog();
+        assert!(!catalog.is_empty());
+        for entry in catalog {
+            let id = entry.resource_type;
+            let plan = names(&format!("@resource/{id}"));
+            let error = planned_on(&[("plan.lusid", &plan)], None, &system)
+                .await
+                .expect_err("no type is for Windows");
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{id}: {error}");
+            };
+            let systems = Systems(entry.systems);
+            assert_eq!(
+                error.to_string(),
+                format!("`@resource/{id}` is not for windows: it is for {systems}"),
+            );
+            let PlanItemToResourceError::NotForSystem { os, span, .. } = error else {
+                panic!("{id}: {error}");
+            };
+            assert_eq!(os, OsKind::Windows, "{id}");
+            // Placed at the item's `module` value.
+            assert_eq!(
+                &plan[span.start()..span.end()],
+                format!("\"@resource/{id}\""),
+                "{id}"
+            );
         }
     }
 

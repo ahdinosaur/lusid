@@ -876,3 +876,218 @@ fn a_macos_entry_with_a_remote_and_one_under_dev_or_root_is_refused_by_name_befo
         }
     }
 }
+
+/// The entry of a Windows machine that is not the test's own machine,
+/// with the lines of `keys` as its further keys.
+fn windows_entry(keys: &str) -> String {
+    format!(
+        r#"[machines.desk]
+hostname = "{ANOTHER_HOSTNAME}"
+arch = "x86-64"
+os = {{ type = "windows", windows = 11 }}
+plan = "./{PLAN_NAME}"
+set = "lusid-test"
+{keys}
+"#
+    )
+}
+
+/// A Windows entry's user, with its home written the Windows way in a
+/// literal string of TOML, and no primary group.
+const WINDOWS_USER: &str = r"user = { name = 'ada', home = 'C:\Users\ada' }";
+
+/// A check reads a Windows entry on the machine the test runs on. Its
+/// plan holds no resource: it calls the plan file named for what it
+/// reads of `system.os`, which holds none.
+#[test]
+fn a_windows_entry_loads_and_a_check_of_its_plan_that_holds_no_resource_exits_0_read_for_the_declared_os_and_user()
+ {
+    let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "./" + system.os.type + ".lusid"
+    id: system.user.name
+"#,
+    );
+    project.write_nested_plan(
+        "windows.lusid",
+        "name: \"none\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n",
+    );
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!("[sound] desk: {PLAN_NAME}: 0 atom(s) in 0 epoch(s)\n"),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+
+    let run = project.lusid(&["check", "--json"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        report(&run)["machines"][0]["system"],
+        json!({
+            "hostname": ANOTHER_HOSTNAME,
+            "arch": "x86-64",
+            "os": { "type": "windows", "windows": 11 },
+            "user": { "name": "ada", "home": r"C:\Users\ada" },
+        }),
+        "{run}"
+    );
+
+    // The file named `windows.lusid` is what makes the plan sound.
+    fs::remove_file(project.project_dir().join("windows.lusid")).expect("remove the plan");
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        run.stdout
+            .starts_with("[mistake] desk (plan): windows.lusid: "),
+        "{run}"
+    );
+
+    let listed = project.lusid(&["machines", "list"]);
+    assert_eq!(listed.code, Some(0), "{listed}");
+    assert!(listed.stdout.contains("windows-11"), "{listed}");
+}
+
+/// No resource type is for Windows yet, and a check holds a plan to the
+/// system its entry declares: `@resource/file` on line 5, from column 13.
+#[test]
+fn check_of_a_windows_entry_whose_plan_names_a_resource_exits_1_with_a_mistake_at_the_item_that_names_the_resource_and_windows()
+ {
+    let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
+    project.write_plan(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "motd"
+    params:
+      state: "absent"
+      path: system.user.home + "\\.motd"
+"#,
+    );
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "[mistake] desk (plan): {PLAN_NAME}:5:13: Failed to convert plan item to resource: \
+             `@resource/file` is not for windows: it is for linux, macos\n"
+        ),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}
+
+/// A Windows entry's user holds no primary group, so a plan that reads
+/// it has a mistake at the read: `system.user.primary_group` on line 9,
+/// at column 77.
+#[test]
+fn a_plan_that_reads_the_primary_group_of_a_windows_entry_s_user_is_a_mistake_at_the_read() {
+    let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
+    project.write_plan(READS_THE_USER);
+
+    let run = project.lusid(&["check"]);
+
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        run.stdout
+            .starts_with(&format!("[mistake] desk (plan): {PLAN_NAME}:9:77: ")),
+        "{run}"
+    );
+    assert!(
+        run.stdout.contains("key error, key: primary_group"),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}
+
+/// What only a Linux machine can meet is refused of a Windows entry as
+/// `lusid.toml` loads, so for every verb: a `lock`, which is apt's, and
+/// a `vm`, which shapes a dev VM.
+#[test]
+fn a_windows_entry_with_a_lock_or_a_vm_is_refused_by_name_as_lusid_toml_loads() {
+    for (keys, refusal) in [
+        (
+            r#"lock = "./locks/desk.lock""#,
+            "machine \"desk\" declares Windows and names a `lock`: ",
+        ),
+        (
+            "vm = { graphics = false }",
+            "machine \"desk\" declares Windows and holds a `vm`: ",
+        ),
+    ] {
+        let project = ScratchProject::with_config(&windows_entry(keys));
+        project
+            .write_plan("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n");
+
+        for verb in [
+            &["check"][..],
+            &["machines", "list"][..],
+            &["preview", "desk"][..],
+        ] {
+            let run = project.lusid(verb);
+
+            assert_eq!(run.code, Some(1), "{verb:?}: {run}");
+            assert!(run.stderr.contains(refusal), "{verb:?}: {run}");
+            assert!(!run.stdout.contains("[sound]"), "{verb:?}: {run}");
+            assert_no_worker_was_started(&project, &run);
+        }
+    }
+}
+
+/// A Windows machine's description is applied on that machine alone, so
+/// each other way to one is refused by a message that names the way, with
+/// nothing started.
+// Rests on a build for Linux, which alone holds the dev VM, a root and the
+// way over SSH, and so refuses each for a Windows entry by that entry's
+// words.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_windows_entry_with_a_remote_and_one_under_dev_or_root_is_refused_by_name_before_any_worker_starts()
+ {
+    let remote = format!(r#"remote = {{ host = "{NO_SUCH_HOST}", user = "{LOGIN}" }}"#);
+    let root = tempfile::TempDir::new().expect("create a directory to name as a root");
+    let root = root.path().to_str().expect("the path is UTF-8");
+    let over_ssh = "its entry has a `remote`, where lusid reaches no Windows machine over SSH";
+    let no_dev_vm = "lusid has no dev VM for a Windows machine";
+    let no_root = "lusid builds no root of a Windows machine";
+    for (keys, flags, way) in [
+        (remote.as_str(), &[][..], over_ssh),
+        ("", &["--dev"][..], no_dev_vm),
+        (remote.as_str(), &["--dev"][..], no_dev_vm),
+        ("", &["--root", root][..], no_root),
+        (remote.as_str(), &["--root", root][..], no_root),
+    ] {
+        let project = ScratchProject::with_config(&windows_entry(keys));
+        project
+            .write_plan("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n");
+
+        for verb in [&["preview", "desk"][..], &["apply", "desk", "--yes"][..]] {
+            let run = project.lusid(&[verb, flags].concat());
+
+            assert_eq!(run.code, Some(1), "{verb:?} {flags:?}: {run}");
+            let refusal = format!(
+                "machine \"desk\" declares Windows, and {way}: lusid applies a Windows \
+                 machine's description only on that machine. Run lusid there, under an entry \
+                 with no `remote`"
+            );
+            assert!(run.stderr.contains(&refusal), "{verb:?} {flags:?}: {run}");
+            assert_no_worker_was_started(&project, &run);
+        }
+
+        // A check reaches no machine, and reads the entry's plan with a
+        // `remote` as with none.
+        let run = project.lusid(&["check"]);
+        assert_eq!(run.code, Some(0), "{keys}: {run}");
+    }
+}

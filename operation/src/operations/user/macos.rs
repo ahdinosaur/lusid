@@ -259,7 +259,9 @@ pub(super) fn home_to_remove(
     else {
         return Ok(None);
     };
-    let removable = home.to_str().is_some_and(lusid_system::is_one_spelling)
+    let removable = home
+        .to_str()
+        .is_some_and(|home| lusid_system::is_one_spelling(lusid_system::OsKind::Macos, home))
         && home.file_name().is_some_and(|last| last == name);
     if !removable {
         return Err(UserApplyError::HomeNotRemoved {
