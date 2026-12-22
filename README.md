@@ -22,7 +22,7 @@ Check out the [examples](./examples/):
 
 ### Install
 
-Download `lusid` from [latest releases](https://github.com/ahdinosaur/lusid/releases).
+Download `lusid` from [latest releases](https://github.com/ahdinosaur/lusid/releases). There is none for macOS yet: [build it on the Mac](./docs/installing-on-a-mac.md).
 
 The `lusid-apply` worker, which will execute the plan (on your local, virtual, or remote machine) is **embedded** into the `lusid` program at build-time.
 

@@ -10,6 +10,7 @@ This is the documentation for [lusid](https://github.com/ahdinosaur/lusid) - a d
 
 - **[Introduction](./introduction.md)** - what lusid is, who it's for, how it compares.
 - **[Installation](./installation.md)** - download a release or build from source.
+- **[Installing on a Mac](./installing-on-a-mac.md)** - what to install by hand first, then the build.
 - **[Quickstart](./quickstart.md)** - your first plan in five minutes.
 
 ## Concepts

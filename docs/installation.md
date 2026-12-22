@@ -2,6 +2,8 @@
 
 Two paths: download a pre-built release, or build from source.
 
+On a Mac, build from source: [How to install lusid on a Mac](./installing-on-a-mac.md) has each step.
+
 ## Download a release
 
 Releases ship `lusid` for Linux on x86-64 and aarch64. The `lusid-apply` worker is embedded for both architectures, so one binary drives same-arch and cross-arch targets - there's no second binary to download or path to configure.
@@ -30,7 +32,7 @@ Skip ahead to [Verify](#verify), or read on to build from source.
 
 ## Build from source
 
-Use this path on an arch we don't ship, or to track `main`.
+Use this path on a Mac, on an arch we don't ship, or to track `main`.
 
 ### Prerequisites
 
@@ -83,7 +85,7 @@ just build-here   # builds the worker for this machine, then the CLI with it emb
 
 You get `./target/release/lusid` with one worker embedded, the one built for this machine's system and architecture. It needs no cross-compile toolchain.
 
-This is how lusid is built on a Mac. A build for macOS holds the local mode alone: a run on the Mac it runs on. See [A build for macOS](./reference/cli.md#a-build-for-macos) for what it refuses. On Linux the recipe gives a `lusid` that runs a plan on this machine, and has no worker for a machine of the other architecture.
+This is how lusid is built on a Mac: [How to install lusid on a Mac](./installing-on-a-mac.md) says what to install first. A build for macOS holds the local mode alone: a run on the Mac it runs on. See [A build for macOS](./reference/cli.md#a-build-for-macos) for what it refuses. On Linux the recipe gives a `lusid` that runs a plan on this machine, and has no worker for a machine of the other architecture.
 
 ## For dev VMs (local QEMU)
 
