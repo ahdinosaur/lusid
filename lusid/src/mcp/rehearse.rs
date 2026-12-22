@@ -710,11 +710,10 @@ impl<V: DevVms> Server<V> {
     }
 }
 
-/// The tests of what reaches a dev VM: a tool over a stand-in for the
-/// VMs, and the server's own boot. A test that reaches none is in
-/// [`no_vm_tests`], which every build runs.
+/// The tests of a tool that reaches a dev VM, each over a stand-in for
+/// the VMs. A test that reaches none is in [`no_vm_tests`].
 // Rests on a build for Linux, which alone holds the dev VM: a build for
-// macOS refuses a tool before it asks for a boot, and leaves the boot out.
+// macOS refuses each tool here before it asks the stand-in for a boot.
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
@@ -1945,52 +1944,10 @@ setup: (params, system) =>
         let taken = rehearsed.steps.taken();
         assert_eq!(taken, [""; 0], "the session took no step");
     }
-
-    /// The server's boot is handed its identity, whatever the call that
-    /// waits on it. The refusal is its first step: nothing of a VM is
-    /// made, started or reached on this machine, where the test has none.
-    #[tokio::test]
-    async fn the_server_s_boot_of_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
-     {
-        let project = tempfile::tempdir().expect("a scratch project");
-        let identity = project.path().join("id_ed25519");
-        std::fs::write(&identity, "a private key\n").expect("the key");
-        let machine = toml::from_str(
-            r#"
-hostname = "desk"
-arch = "x86-64"
-os = { type = "linux", linux = "debian", debian = 13 }
-"#,
-        )
-        .expect("the test's entry is one");
-        let entry = crate::config::MachineConfig {
-            machine,
-            plan: lusid_plan::PlanId::Path(PathBuf::from("plans/desk.lusid")),
-            set: "desk".parse().expect("the test's set is a name"),
-            side: None,
-            lock: None,
-            list: lusid_apply::EntryList::default(),
-            params: None,
-        };
-        let config = Config {
-            path: project.path().join("lusid.toml"),
-            machines: BTreeMap::from([("desk".to_owned(), entry)]),
-            log: "info".to_owned(),
-        };
-
-        let refused = match booted_and_ready(config, "desk".to_owned(), Some(identity)).await {
-            Ok(_) => panic!("a VM was booted"),
-            Err(refused) => refused,
-        };
-
-        assert!(
-            matches!(refused, AppError::IdentityInTheShare { .. }),
-            "{refused:?}"
-        );
-    }
 }
 
-/// The tests that reach no dev VM, which a build for every system runs.
+/// The tests that reach no dev VM. A build for every system runs each
+/// that names nothing a build leaves out.
 #[cfg(test)]
 mod no_vm_tests {
     use super::*;
@@ -2048,6 +2005,51 @@ mod no_vm_tests {
                  does not hold: it was built for macOS"
             ),
             "{said}"
+        );
+    }
+
+    /// The server's boot is handed its identity, whatever the call that
+    /// waits on it. The refusal is its first step: nothing of a VM is
+    /// made, started or reached on this machine, where the test has none.
+    // Rests on `booted_and_ready`, which a build for macOS leaves out.
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn the_server_s_boot_of_the_dev_vm_of_an_entry_with_no_remote_whose_identity_lies_in_the_project_is_refused_before_a_vm_is_booted()
+     {
+        let project = tempfile::tempdir().expect("a scratch project");
+        let identity = project.path().join("id_ed25519");
+        std::fs::write(&identity, "a private key\n").expect("the key");
+        let machine = toml::from_str(
+            r#"
+hostname = "desk"
+arch = "x86-64"
+os = { type = "linux", linux = "debian", debian = 13 }
+"#,
+        )
+        .expect("the test's entry is one");
+        let entry = crate::config::MachineConfig {
+            machine,
+            plan: lusid_plan::PlanId::Path(PathBuf::from("plans/desk.lusid")),
+            set: "desk".parse().expect("the test's set is a name"),
+            side: None,
+            lock: None,
+            list: lusid_apply::EntryList::default(),
+            params: None,
+        };
+        let config = Config {
+            path: project.path().join("lusid.toml"),
+            machines: BTreeMap::from([("desk".to_owned(), entry)]),
+            log: "info".to_owned(),
+        };
+
+        let refused = match booted_and_ready(config, "desk".to_owned(), Some(identity)).await {
+            Ok(_) => panic!("a VM was booted"),
+            Err(refused) => refused,
+        };
+
+        assert!(
+            matches!(refused, AppError::IdentityInTheShare { .. }),
+            "{refused:?}"
         );
     }
 }
