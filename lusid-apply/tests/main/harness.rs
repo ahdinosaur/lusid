@@ -1173,7 +1173,10 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
         .stdout(stdout)
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    for name in ["PATH", "USER"] {
+    // `SystemRoot` is Windows's own directory, which a program a worker
+    // starts there may not start without: read on Windows 11, a `winget`
+    // with none ended with its 0x8A150001 and printed nothing.
+    for name in ["PATH", "USER", "SystemRoot"] {
         if let Some(value) = std::env::var_os(name) {
             command.env(name, value);
         }
@@ -1182,8 +1185,11 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
 
 /// The variables [`in_scratch`] hands a worker in `dir`, each a scratch
 /// directory inside `dir`, which a worker built for this system reads
-/// its own directories from. So no test writes under the directories
-/// of the user who runs the suite.
+/// its own directories from, and on Windows the one a program it starts
+/// writes its temporary files in. So no worker of a test writes under
+/// the directories of the user who runs the suite. A program of the
+/// machine's own that a worker starts may still write there, as winget
+/// writes its log.
 fn scratch_variables(dir: &Path) -> Vec<(&'static str, PathBuf)> {
     match OsKind::BUILT_FOR {
         OsKind::Linux | OsKind::Macos => vec![
@@ -1193,7 +1199,14 @@ fn scratch_variables(dir: &Path) -> Vec<(&'static str, PathBuf)> {
             ("XDG_RUNTIME_DIR", dir.join("runtime")),
             ("XDG_STATE_HOME", dir.join("state")),
         ],
-        OsKind::Windows => vec![("LOCALAPPDATA", dir.join("local-app-data"))],
+        // `TEMP` is where a program a worker starts writes its
+        // temporary files: read on Windows 11, a `winget` with no such
+        // directory ended with the system's 0x80070005. The worker
+        // itself reads `LOCALAPPDATA` alone.
+        OsKind::Windows => vec![
+            ("LOCALAPPDATA", dir.join("local-app-data")),
+            ("TEMP", dir.join("temp")),
+        ],
     }
 }
 

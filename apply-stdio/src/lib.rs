@@ -263,7 +263,11 @@ pub use unapproved::{Difference, Unapproved};
 /// From 72 on an atom, a state, a change and an operation may each be a
 /// `Registry`: one value of the Windows registry, the user's or the
 /// machine's.
-pub const STREAM_VERSION: u32 = 72;
+///
+/// From 73 on an atom, a state, a change and an operation may each be a
+/// `Winget`: one package of the Windows Package Manager's, the user's or
+/// the machine's.
+pub const STREAM_VERSION: u32 = 73;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

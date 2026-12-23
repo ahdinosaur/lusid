@@ -17,3 +17,4 @@ pub mod registry;
 pub mod secret;
 pub mod systemd;
 pub mod user;
+pub mod winget;

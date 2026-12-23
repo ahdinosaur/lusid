@@ -494,6 +494,58 @@ setup: (params, system) =>
         }
     }
 
+    /// A `winget` package of an item with no mark is the user's side's,
+    /// and one of an item marked `sudo: true` the machine's. A standard
+    /// user's preview asks this machine's winget for the first, in the
+    /// user's scope, is told that no package of an id no source holds
+    /// is installed, and shows it as one to install, and leaves the
+    /// second. An administrator's preview does the reverse, in the
+    /// machine's scope. Neither installs: no test of the suite does.
+    ///
+    /// Rests on winget, which comes with Windows 11, and on its source's
+    /// index, which winget keeps a copy of and fetches where it holds
+    /// none: a machine that has never reached the source fails here.
+    #[test]
+    fn a_standard_user_s_preview_reads_a_winget_package_of_the_user_s_as_one_to_install_and_an_administrator_s_the_machine_s_and_neither_installs()
+     {
+        let scratch = Scratch::new();
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/winget"
+    id: "own"
+    params:
+      id: "lusid.NoSuchPackage"
+  - module: "@resource/winget"
+    id: "machine"
+    params:
+      id: "lusid.NoSuchPackage"
+      sudo: true
+"#;
+        let own = "winget@user:lusid.NoSuchPackage";
+        let machine = "winget:lusid.NoSuchPackage";
+
+        for (rights, side, reads, scope, leaves) in [
+            ("standard", "user", own, "User", machine),
+            ("administrator", "machine", machine, "Machine", own),
+        ] {
+            let preview = scratch.run(plan, &["--rights", rights, "--preview"]);
+            assert_eq!(preview.code, Some(0), "{preview}");
+            let left = the_event(&preview, "RunLeaves");
+            assert_eq!(left["side"], side, "{preview}");
+            assert_eq!(left["atoms"], json!([leaves]), "{preview}");
+            let change = the_event(&preview, "ResourceChangesNode");
+            assert_eq!(change["atom"], reads, "{preview}");
+            assert_eq!(
+                change["change"]["Winget"]["Install"]["package"],
+                json!({ "id": "lusid.NoSuchPackage", "scope": scope }),
+                "{preview}"
+            );
+            assert!(preview.events_named("OperationApplyStart").is_empty());
+        }
+    }
+
     /// The test's door, `--rights`, hands a worker the rights it is to
     /// read itself as holding, so each side's decisions run in whatever
     /// session the suite runs in. An entry's `side` is held to them.

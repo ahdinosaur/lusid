@@ -891,14 +891,14 @@ setup: (params, system) =>
         }
     }
 
-    /// A `file`, a `directory`, a `registry` value and a `user` are for
-    /// Windows, and no other type is yet. So a plan for a Windows entry
-    /// that holds an item of any other type is refused at that item, by
-    /// the type's name and `windows`, before its params are read. The
-    /// types are the catalog's, so a new one is held here too until it
-    /// says it is for Windows.
+    /// A `file`, a `directory`, a `registry` value, a `user` and a
+    /// `winget` package are for Windows, and no other type is yet. So a
+    /// plan for a Windows entry that holds an item of any other type is
+    /// refused at that item, by the type's name and `windows`, before its
+    /// params are read. The types are the catalog's, so a new one is held
+    /// here too until it says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_and_a_user_are_for_it()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_user_and_a_winget_package_are_for_it()
      {
         let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
@@ -934,7 +934,10 @@ setup: (params, system) =>
             );
         }
         for_windows.sort();
-        assert_eq!(for_windows, ["directory", "file", "registry", "user"]);
+        assert_eq!(
+            for_windows,
+            ["directory", "file", "registry", "user", "winget"]
+        );
     }
 
     fn a_windows_machine() -> System {
@@ -1589,6 +1592,110 @@ setup: (params, system) =>
                 error => error.to_string(),
             };
             assert!(said.contains(&says), "{params:?}: {said}");
+        }
+    }
+
+    fn winget_plan(params: &[&str]) -> String {
+        one_item_plan("@resource/winget", params)
+    }
+
+    /// A plan that names `@resource/winget` for a Linux entry or a Mac's
+    /// is refused by name, at the item's `module`, though its params are
+    /// a winget item's. For a Windows entry the same plan reads, a
+    /// package of the user's, and so do one of the machine's, marked,
+    /// and one that is to be gone.
+    #[tokio::test]
+    async fn a_plan_that_names_winget_for_a_linux_entry_is_refused_by_the_resource_and_its_system_and_a_windows_entry_s_plan_reads_a_package_of_each_scope()
+     {
+        let own = winget_plan(&[r#"id: "jqlang.jq""#]);
+        let files = [("plan.lusid", own.as_str())];
+        for (system, os) in [(scratch_system(), "linux"), (a_mac(), "macos")] {
+            let error = planned_on(&files, None, &system)
+                .await
+                .expect_err("a winget item is for Windows alone");
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("`@resource/winget` is not for {os}: it is for windows")
+            );
+            let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(&own[span.start()..span.end()], "\"@resource/winget\"");
+        }
+
+        for (params, reads) in [
+            (
+                &[r#"id: "jqlang.jq""#][..],
+                "Winget(id = jqlang.jq, scope = user)",
+            ),
+            (
+                &[r#"id: "jqlang.jq""#, "sudo: true"],
+                "Winget(id = jqlang.jq, scope = machine)",
+            ),
+            (
+                &[r#"id: "jqlang.jq""#, r#"state: "absent""#],
+                "Winget(id = jqlang.jq, scope = user, state = absent)",
+            ),
+        ] {
+            let plan = winget_plan(params);
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .unwrap_or_else(|error| panic!("{params:?}: {error}"));
+            let PlanTree::Branch { children, .. } = read else {
+                panic!("a plan is a branch");
+            };
+            let [PlanTree::Leaf { node, .. }] = &children[..] else {
+                panic!("one item: {children:?}");
+            };
+            assert_eq!(node.to_string(), reads, "{params:?}");
+        }
+    }
+
+    /// A winget item whose `id` is a name or a search word, or the id
+    /// winget gives a package no source knows, is refused as the plan is
+    /// read, at the id. So is one that writes a `scope`: the item's mark
+    /// says whose its package is.
+    #[tokio::test]
+    async fn a_winget_item_whose_id_is_no_full_id_or_that_writes_a_scope_is_refused_as_the_plan_is_read()
+     {
+        let full_id = "a winget package is named by its full id, as `Publisher.Package`";
+        for (params, at, says) in [
+            (&[r#"id: "jq""#][..], r#""jq""#, full_id),
+            (&[r#"id: "jq json""#], r#""jq json""#, full_id),
+            (
+                &[r#"id: "ARP\\Machine\\X64\\jq""#],
+                r#""ARP\\Machine\\X64\\jq""#,
+                full_id,
+            ),
+            (
+                &[r#"id: "--force.x""#],
+                r#""--force.x""#,
+                "an id that starts with `-` is one winget would read as an option",
+            ),
+            (
+                &[r#"id: "jqlang.jq""#, r#"scope: "machine""#],
+                r#""machine""#,
+                "Unknown field \"scope\"",
+            ),
+        ] {
+            let plan = winget_plan(params);
+            let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .expect_err(at);
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{params:?}: {error}");
+            };
+            let (error, span) = error.take();
+            assert_eq!(&plan[span.start()..span.end()], at, "{params:?}");
+            // The words of a refusal at a param are the error's inside.
+            let said = match error {
+                lusid_params::ParseError::Field { error, .. } => error.into_inner().to_string(),
+                error => error.to_string(),
+            };
+            assert!(said.contains(says), "{params:?}: {said}");
         }
     }
 

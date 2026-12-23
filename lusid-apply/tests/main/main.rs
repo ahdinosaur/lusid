@@ -2,13 +2,13 @@
 //! file here is a module of it.
 //!
 //! A worker built for Windows applies a `file` and a `directory`, at
-//! paths written the Windows way, a `registry` value and a `user`, and no
-//! other resource type. Most modules here were written for a Unix
-//! machine: their plans name a type that is not for Windows, or take a
-//! scratch path into the plan's text as Unix spells one. Such a module is
-//! left out of a build for Windows, and so is one that calls its helpers. `read` and `system` mark each
-//! such test. Every system builds
-//! `files`, `parse` and `users_run`. `files` holds a file and a
+//! paths written the Windows way, a `registry` value, a `user` and a
+//! `winget` package, and no other resource type. Most modules here were
+//! written for a Unix machine: their plans name a type that is not for
+//! Windows, or take a scratch path into the plan's text as Unix spells
+//! one. Such a module is left out of a build for Windows, and so is one
+//! that calls its helpers. `read` and `system` mark each such test.
+//! Every system builds `files`, `parse` and `users_run`. `files` holds a file and a
 //! directory written, found as wanted and taken back, at scratch paths
 //! spelled the machine's way ([`harness::in_a_plan`]). `parse` and
 //! `users_run` hold what every system's worker does with a plan of no

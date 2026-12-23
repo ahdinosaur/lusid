@@ -42,6 +42,7 @@ use crate::operations::{
     registry::{Registry, RegistryOperation},
     systemd::{Systemd, SystemdOperation},
     user::{User, UserOperation},
+    winget::{Winget, WingetOperation},
 };
 
 /// One family of operations (apt, pacman, file, …). Implementors are zero-sized
@@ -96,6 +97,7 @@ pub enum Operation {
     Brew(BrewOperation),
     Defaults(DefaultsOperation),
     Registry(RegistryOperation),
+    Winget(WingetOperation),
     Launchd(LaunchdOperation),
     Flatpak(FlatpakOperation),
     File(FileOperation),
@@ -120,6 +122,7 @@ impl Operation {
             Operation::Brew(operation) => Brew::offline(operation),
             Operation::Defaults(operation) => Defaults::offline(operation),
             Operation::Registry(operation) => Registry::offline(operation),
+            Operation::Winget(operation) => Winget::offline(operation),
             Operation::Launchd(operation) => Launchd::offline(operation),
             Operation::Flatpak(operation) => Flatpak::offline(operation),
             Operation::File(operation) => File::offline(operation),
@@ -149,6 +152,7 @@ impl Operation {
             Operation::Command(operation) => operation.sudo,
             Operation::Defaults(operation) => operation.under_sudo(),
             Operation::Registry(operation) => operation.under_sudo(),
+            Operation::Winget(operation) => operation.under_sudo(),
             Operation::Launchd(operation) => operation.under_sudo(),
             Operation::Podman(operation) => operation.under_sudo(),
             Operation::Flatpak(operation) => operation.under_sudo(),
@@ -173,6 +177,7 @@ impl Operation {
             brew,
             defaults,
             registry,
+            winget,
             launchd,
             flatpak,
             file,
@@ -201,6 +206,7 @@ impl Operation {
                     .into_iter()
                     .map(Operation::Registry),
             )
+            .chain(Winget::merge(winget).into_iter().map(Operation::Winget))
             .chain(Launchd::merge(launchd).into_iter().map(Operation::Launchd))
             .chain(Flatpak::merge(flatpak).into_iter().map(Operation::Flatpak))
             .chain(File::merge(file).into_iter().map(Operation::File))
@@ -245,6 +251,9 @@ pub enum OperationApplyError {
     #[error("registry operation failed: {0}")]
     Registry(<Registry as OperationType>::ApplyError),
 
+    #[error("winget operation failed: {0}")]
+    Winget(<Winget as OperationType>::ApplyError),
+
     #[error("launchd operation failed: {0}")]
     Launchd(<Launchd as OperationType>::ApplyError),
 
@@ -285,6 +294,7 @@ pub enum OperationApplyOutput {
     Brew(#[pin] <Brew as OperationType>::ApplyOutput),
     Defaults(#[pin] <Defaults as OperationType>::ApplyOutput),
     Registry(#[pin] <Registry as OperationType>::ApplyOutput),
+    Winget(#[pin] <Winget as OperationType>::ApplyOutput),
     Launchd(#[pin] <Launchd as OperationType>::ApplyOutput),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyOutput),
     File(#[pin] <File as OperationType>::ApplyOutput),
@@ -310,6 +320,7 @@ impl Future for OperationApplyOutput {
             Brew(fut) => fut.poll(cx).map_err(OperationApplyError::Brew),
             Defaults(fut) => fut.poll(cx).map_err(OperationApplyError::Defaults),
             Registry(fut) => fut.poll(cx).map_err(OperationApplyError::Registry),
+            Winget(fut) => fut.poll(cx).map_err(OperationApplyError::Winget),
             Launchd(fut) => fut.poll(cx).map_err(OperationApplyError::Launchd),
             Flatpak(fut) => fut.poll(cx).map_err(OperationApplyError::Flatpak),
             File(fut) => fut.poll(cx).map_err(OperationApplyError::File),
@@ -335,6 +346,7 @@ pub enum OperationApplyStdout {
     Brew(#[pin] <Brew as OperationType>::ApplyStdout),
     Defaults(#[pin] <Defaults as OperationType>::ApplyStdout),
     Registry(#[pin] <Registry as OperationType>::ApplyStdout),
+    Winget(#[pin] <Winget as OperationType>::ApplyStdout),
     Launchd(#[pin] <Launchd as OperationType>::ApplyStdout),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStdout),
     File(#[pin] <File as OperationType>::ApplyStdout),
@@ -362,6 +374,7 @@ impl AsyncRead for OperationApplyStdout {
             Brew(stream) => stream.poll_read(cx, buf),
             Defaults(stream) => stream.poll_read(cx, buf),
             Registry(stream) => stream.poll_read(cx, buf),
+            Winget(stream) => stream.poll_read(cx, buf),
             Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
@@ -387,6 +400,7 @@ pub enum OperationApplyStderr {
     Brew(#[pin] <Brew as OperationType>::ApplyStderr),
     Defaults(#[pin] <Defaults as OperationType>::ApplyStderr),
     Registry(#[pin] <Registry as OperationType>::ApplyStderr),
+    Winget(#[pin] <Winget as OperationType>::ApplyStderr),
     Launchd(#[pin] <Launchd as OperationType>::ApplyStderr),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStderr),
     File(#[pin] <File as OperationType>::ApplyStderr),
@@ -414,6 +428,7 @@ impl AsyncRead for OperationApplyStderr {
             Brew(stream) => stream.poll_read(cx, buf),
             Defaults(stream) => stream.poll_read(cx, buf),
             Registry(stream) => stream.poll_read(cx, buf),
+            Winget(stream) => stream.poll_read(cx, buf),
             Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
@@ -523,6 +538,16 @@ impl Operation {
                     OperationApplyStderr::Registry(stderr),
                 ))
             }
+            Operation::Winget(op) => {
+                let (output, stdout, stderr) = Winget::apply(ctx, op)
+                    .await
+                    .map_err(OperationApplyError::Winget)?;
+                Ok((
+                    OperationApplyOutput::Winget(output),
+                    OperationApplyStdout::Winget(stdout),
+                    OperationApplyStderr::Winget(stderr),
+                ))
+            }
             Operation::Launchd(op) => {
                 let (output, stdout, stderr) = Launchd::apply(ctx, op)
                     .await
@@ -629,6 +654,7 @@ impl Display for Operation {
             Brew(op) => Display::fmt(op, f),
             Defaults(op) => Display::fmt(op, f),
             Registry(op) => Display::fmt(op, f),
+            Winget(op) => Display::fmt(op, f),
             Launchd(op) => Display::fmt(op, f),
             Flatpak(op) => Display::fmt(op, f),
             File(op) => Display::fmt(op, f),
@@ -653,6 +679,7 @@ pub struct OperationsByType {
     brew: Vec<BrewOperation>,
     defaults: Vec<DefaultsOperation>,
     registry: Vec<RegistryOperation>,
+    winget: Vec<WingetOperation>,
     launchd: Vec<LaunchdOperation>,
     flatpak: Vec<FlatpakOperation>,
     file: Vec<FileOperation>,
@@ -674,6 +701,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
     let mut brew: Vec<BrewOperation> = Vec::new();
     let mut defaults: Vec<DefaultsOperation> = Vec::new();
     let mut registry: Vec<RegistryOperation> = Vec::new();
+    let mut winget: Vec<WingetOperation> = Vec::new();
     let mut launchd: Vec<LaunchdOperation> = Vec::new();
     let mut flatpak: Vec<FlatpakOperation> = Vec::new();
     let mut file: Vec<FileOperation> = Vec::new();
@@ -693,6 +721,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
             Operation::Brew(op) => brew.push(op),
             Operation::Defaults(op) => defaults.push(op),
             Operation::Registry(op) => registry.push(op),
+            Operation::Winget(op) => winget.push(op),
             Operation::Launchd(op) => launchd.push(op),
             Operation::Flatpak(op) => flatpak.push(op),
             Operation::File(op) => file.push(op),
@@ -713,6 +742,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         brew,
         defaults,
         registry,
+        winget,
         launchd,
         flatpak,
         file,
@@ -756,6 +786,7 @@ mod tests {
             json!({ "Systemd": { "Restart": { "name": "nginx.service", "user": false } } }),
             json!({ "Defaults": { "Delete": { "setting": { "domain": "com.apple.loginwindow", "key": "DisableFDEAutoLogin", "sudo": true } } } }),
             json!({ "Registry": { "Delete": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
+            json!({ "Winget": { "Uninstall": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
             json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.backup", "user": false } } } }),
         ];
         for written in under_sudo {
@@ -772,6 +803,7 @@ mod tests {
             json!({ "Systemd": { "Restart": { "name": "syncthing.service", "user": true } } }),
             json!({ "Defaults": { "Write": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
             json!({ "Registry": { "Write": { "place": { "hive": "User", "key": "Software\\Example", "name": "level" }, "data": { "Dword": 2 } } } }),
+            json!({ "Winget": { "Install": { "package": { "id": "jqlang.jq", "scope": "User" } } } }),
             json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.sync", "user": true } } } }),
         ];
         for written in as_the_worker {

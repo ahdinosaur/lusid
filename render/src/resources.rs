@@ -28,6 +28,7 @@ use lusid_resource::{
     secret::SecretParams,
     systemd::{SystemdChange, SystemdParams, SystemdResource, SystemdState},
     user::{UserChange, UserParams, UserResource, UserState},
+    winget::{WingetChange, WingetParams, WingetResource, WingetState},
 };
 
 display_render!(AptParams);
@@ -71,12 +72,16 @@ display_render!(FlatpakChange);
 
 display_render!(DefaultsParams);
 display_render!(RegistryParams);
+display_render!(WingetParams);
 display_render!(DefaultsResource);
 display_render!(RegistryResource);
+display_render!(WingetResource);
 display_render!(DefaultsState);
 display_render!(RegistryState);
+display_render!(WingetState);
 display_render!(DefaultsChange);
 display_render!(RegistryChange);
+display_render!(WingetChange);
 
 display_render!(LaunchdParams);
 display_render!(LaunchdResource);

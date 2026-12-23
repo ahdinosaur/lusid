@@ -8,6 +8,7 @@ use lusid_resource::{
     command::Command, defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
     flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
     podman::Podman, registry::Registry, secret::Secret, systemd::Systemd, user::User,
+    winget::Winget,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -64,6 +65,8 @@ pub fn resource_module(
             .map(ResourceParams::Podman),
         Registry::ID => resource_module_for_resource::<Registry>(params, &span, ctx, os)
             .map(ResourceParams::Registry),
+        Winget::ID => resource_module_for_resource::<Winget>(params, &span, ctx, os)
+            .map(ResourceParams::Winget),
         Command::ID => resource_module_for_resource::<Command>(params, &span, ctx, os)
             .map(ResourceParams::Command),
         Git::ID => {

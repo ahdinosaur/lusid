@@ -39,10 +39,11 @@ A preview and an apply end with the same error, before any probe.
 | `secret` | linux, macos |
 | `systemd` | linux |
 | `user` | linux, macos, windows |
+| `winget` | windows |
 
 - A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
-- `file`, `directory`, `registry` and `user` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
+- `file`, `directory`, `registry`, `user` and `winget` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
 - A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`, and [seven params less](#a-user-on-windows) for `windows`.
 - No [operation](./operations.md) is for `windows` yet, so an `on_change` in a Windows entry's plan is a mistake at the hook, which names the operation.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
@@ -92,7 +93,7 @@ command:web/migrate
 ```
 
 - The head starts with the resource type, as a plan names it after `@resource/`.
-- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain. With no `@user`, the thing is the machine's own, but for a `registry` value: its name opens with its hive, which says whose it is.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain, a winget package installed for that user. With no `@user`, the thing is the machine's own, but for a `registry` value: its name opens with its hive, which says whose it is.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`. A Windows path holds a `:` of its own, after its drive, which is part of the name.
 
@@ -121,6 +122,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
 | `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. The name is the unit's whole name, as `nginx.service`, so one unit has one key. |
 | `user` | `user:<name>`. |
+| `winget` | `winget@user:<id>` for a package of the run's user, and `winget:<id>` with `sudo: true`, for the machine's. The id is the package's full id, as the item writes it. One id in the two scopes is two packages, and so two keys. |
 
 What a key leaves out:
 
@@ -140,6 +142,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 - Two Windows paths that differ only in the case of a letter, which Windows reads as one.
 - Two names of a [user on Windows](#a-user-on-windows) that differ only in the case of a letter, which Windows reads as one account.
 - Two keys or two value names of the [registry](#resourceregistry) that differ only in the case of a letter, which Windows reads as one value.
+- Two ids of a [winget](#resourcewinget) package that differ only in the case of a letter. winget finds a package by one spelling of its id alone, so the other names nothing it can install.
 
 ### Two items, one key
 
@@ -178,6 +181,7 @@ What the atoms of each type compare:
 | `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
 | `systemd` | `enabled` and `active`. |
 | `user` | `state`, then every field of a present account, or `remove_home` where absent. |
+| `winget` | `state`. |
 
 Two items that agree are one atom: it is probed once, and applied once where it differs from the machine.
 
@@ -222,6 +226,7 @@ What each type's probe does where what it rests on is not there:
 | `registry` | Asks Windows for the value, by the registry's own calls, and starts no program: the key is opened, never made, and the value's type, size and bytes are read. A key that is not there is an answer, and so is a value that is not set. Any other refusal of either call fails the probe, as a key the run may not read. | Never. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. On Windows it asks the system for the account and for its local groups, starts no program and reads no process: an account that is not there is an answer, and a read that failed is not. | `id` is not on the machine, on Linux and on macOS. |
+| `winget` | Runs `winget list` for the package's id, exactly, in winget's own source and in the package's scope, and reads how it exits and nothing it prints: 0 is a package installed there, and winget's code for no package found, 0x8A150014, is one not installed. Any other exit fails the probe, by its code. An installed package winget cannot match to its id reads as not installed: see [`@resource/winget`](#resourcewinget). | `winget` is not on the machine. |
 
 ---
 
@@ -235,7 +240,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry` | A plan error. |
+| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -256,7 +261,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
-| `aur`, `brew`, `pacman` | Not pinned: a lock holds no package of any of them yet. |
+| `aur`, `brew`, `pacman`, `winget` | Not pinned: a lock holds no package of any of them yet. |
 | `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
 
 - **An atom that wants its thing gone fetches nothing**, whatever its type. So an item with `state: "absent"` is never refused.
@@ -279,7 +284,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
-| `apt`, `aur`, `brew`, `pacman` | The package is not installed. | The package is installed, and the item has `state: "absent"`. |
+| `apt`, `aur`, `brew`, `pacman`, `winget` | The package is not installed, for a `winget` package in its scope. | The package is installed, and the item has `state: "absent"`. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `defaults` | The key is not set, in a domain that is there or in one that is not. | The key holds another value, or a value of another type. The item has `state: "absent"`, and the key is set. |
@@ -329,6 +334,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `flatpak-remote` | The remote is deleted from its installation, once nothing installed comes from it. One that an application or a runtime still comes from stays, on the machine and in the set, until an apply finds nothing does. A system remote a package ships is left. |
 | `podman` | The container is removed, among root's containers or the user's as its item had them. Its volumes stay. |
 | `registry` | The value is deleted, whatever it holds by then. Its key stays, and so does each key lusid made above it: lusid removes no key. A value that held data before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the data of before. |
+| `winget` | The package is uninstalled with `winget uninstall`, in the scope its item had, and nothing with it: what its install brought stays, since winget names a package's dependencies in text alone and the set does not hold them. A package lusid found installed is left and forgotten. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
@@ -389,7 +395,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a winget package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -1365,3 +1371,54 @@ An account lusid makes has a password that nobody holds. Windows has no mark for
 A user lusid made that the description stops naming is left, as on every system.
 
 Read on two machines of Windows 11, over SSH: both reads answer in a standard user's session and in an administrator's. In the administrator's, one apply made an account with a full name and in `Users`, a second found nothing to change, and a last removed it. Another apply made an account alone, and the next, of a plan that named it and added it to a group, changed it so. No directory was made under `C:\Users`.
+
+---
+
+## `@resource/winget`
+
+Install one package of the Windows Package Manager's with `winget`, for the run's user or for the machine, or uninstall it. winget comes with Windows 11: lusid does not install it, and a machine without `winget` fails the item's probe.
+
+```yaml
+- module: "@resource/winget"
+  id: "yq"
+  params:
+    id: "MikeFarah.yq"
+# a package of the machine's
+- module: "@resource/winget"
+  id: "yq-for-everyone"
+  params:
+    id: "MikeFarah.yq"
+    sudo: true
+# or, to have a package gone
+- module: "@resource/winget"
+  id: "no-yq"
+  params:
+    id: "MikeFarah.yq"
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `id` | string | yes | The package's full id, as `winget show` gives it, in the case winget writes it. |
+| `state` | `"present"` or `"absent"` | optional | Default `"present"`: the package is installed. With `"absent"` it is uninstalled. |
+| `sudo` | boolean | optional | `true` for a package of the machine's. Left out, or `false`, for one of the run's user's own. |
+
+- **Whose package it is.** winget installs a package in one of two scopes, and the item's mark says which. With no `sudo`, the package is the run's user's own, of the user's [side](./lusid-toml.md#side): a standard user's run applies it, with `--scope user`. With `sudo: true` it is the machine's, installed for every user: a run started as an administrator applies it, with `--scope machine`, and a standard user's run leaves it and says so. Nothing starts `sudo` on Windows: the mark says the side.
+- **No item writes a scope.** The mark says it, so no scope and mark can disagree. An item with a `scope` is refused as the plan is read, as any param the type does not take.
+- **One id in the two scopes is two packages**, with two [keys](#keys): `winget@user:<id>` and `winget:<id>`. Each `winget` lusid starts names one scope, and reads and changes that scope's packages alone. Read on Windows 11: while the user's scope held a package, the machine's listing held none, and the reverse. Not read on a machine: one id installed in both scopes at once.
+- **A package is named by its full id**, and never by a name or a search word: every `winget` is started with `--id <id> --exact --source winget`. An id is two to eight parts joined by `.`, each of 1 to 32 characters, with no space and none of `\ / : * ? " < > |`, and 128 characters at most, which is what winget's own manifests hold one to. Anything else is refused as the plan is read, and so is an id that starts with `-`, which winget would read as an option.
+- **An id winget does not know reads as a package that is not installed.** Lusid reads no source to check an id: one that is well formed and names no package of the source, or names one in another case, is not installed. Such an item fails at its install, since winget finds nothing to install, and with `state: "absent"` it finds nothing to do and says no change. winget matches an id in one case alone: read on Windows 11, `winget show --id mikefarah.yq --exact` finds no package, and `MikeFarah.yq` finds it. Two items that differ only there have two [keys](#keys).
+- **One source.** A package is one of winget's community source, which is named `winget` and comes with it. A package of the Microsoft Store's source, or of a source of one's own, is not held. Every `winget` names the source, so none stops at another source's agreement: read on Windows 11, a `winget list` that names no source ended with 0x8A150046 where the user had not accepted the Microsoft Store's, and lusid's own, which names `--source winget`, was asked nothing and accepted nothing of the Store's.
+- **A package no source knows is none of this type's.** winget lists a program that was installed some other way under an id of its own making, as `ARP\Machine\X64\<key>` or `MSIX\<name>`: such an id is refused as the plan is read. A program installed some other way that winget matches to a package of its source reads as that package, installed: lusid installs nothing, and `state: "absent"` has winget uninstall it.
+- **A package is installed or it is not.** No version is read or held. An install takes the version the source serves that day: no lock holds a winget package, and a Windows entry takes no [lock](./lusid-toml.md#lock). Lusid asks for no upgrade: an install is started with `--no-upgrade`, so where winget finds the package there already it leaves it and the install fails, with winget's code 0x8A150061.
+- **The probe reads how `winget list` exits, and nothing it prints.** No verb of winget v1.30.320 gives the installed packages as data with each one's scope: `winget list` prints a table in the machine's language, `winget export` writes no scope, and `winget dscv3 package` holds none. So the probe runs `winget list --id <id> --exact --source winget --scope <scope>` and reads its exit code: 0 for a package installed in that scope, and 0x8A150014, winget's "No packages found", for one that is not. Any other exit fails the probe, by its code: a source winget could not open, an agreement it was not given, a `winget` that did not start as it should. The listing installs and removes nothing. winget writes a log of each run under its own directory, and may fetch its source's index first.
+- **An installed package winget cannot match reads as not installed.** winget finds an installed program by an id only where it matches that program to a package of its source. Where it makes no match, the listing exits as for no package found, though the program is there. Among the ways that comes about: the source has dropped or renamed the package, winget matched the program by its name alone to more than one package or to another and passed it over, or the source failed in the search, which winget takes as a warning alone. An item with `state: "absent"` then finds nothing to do, and the removal of a package lusid made forgets it and leaves it installed. An item that wants it installed starts an install, which fails where the source no longer holds the package or fails again, and goes ahead where the source holds it and winget's install matches the program no better. The worker's log holds what each listing printed, at `debug`. Read in winget's source at v1.30.320, and seen on no machine.
+- **winget needs its session's environment.** Read on Windows 11: started with no `SystemRoot` it ends with 0x8A150001 and prints nothing, and with no directory for temporary files, `TEMP`, `TMP` or `USERPROFILE`, with 0x80070005. A run started in a person's session has each, and each fails the probe by its code.
+- **Every `winget` asks nothing.** Each is started with `--accept-source-agreements` and `--disable-interactivity`, and an install with `--silent` and `--accept-package-agreements` too. So a package's license is accepted by the plan that names it. `--silent` asks the package's own installer to show nothing, and what an installer does with it is the installer's: one that waits for an answer holds the run until it is [canceled](./cli.md#canceling-a-run).
+- **What an install brings stays.** winget installs a package's dependencies first, and says which in text alone. The [managed set](./lusid-toml.md#set) holds the package and nothing it brought, and an uninstall takes the package alone: `winget uninstall` with `--silent`, never with `--force` or `--purge`.
+- **An installer may not take the scope.** Where a package has no installer for the item's scope, winget refuses the install, with its code 0x8A150010, and the run fails there. Microsoft's own page says of a package whose installer is an `exe` that its "behavior around scope is not necessarily deterministic": such an installer may put its program elsewhere than winget asked, and the item's next probe then finds no package in its scope.
+- **An administrator's run applies no package of the user's.** Its user's scope is the administrator's own, and winget run as an administrator refuses to uninstall some kinds of package of a user's scope. A package for each person who uses a machine is an item of that person's own run.
+- **Never as the system account.** winget's maintainers do not support a `winget` run as the system account. An administrator's run is one an administrator started, in a session of their own.
+- **What winget leaves behind is winget's.** Read on Windows 11, with a portable package: its install adds the directory of winget's links to the `PATH` of its scope, the user's or the machine's, which a program that is already running does not read. After the uninstall that `PATH` no longer held the directory and kept a `;` at its end, and winget's two directories for portable packages stayed, empty: `Links` and `Packages` under `%LOCALAPPDATA%\Microsoft\WinGet` for the user, and under `C:\Program Files\WinGet` for the machine. winget's own list of installed packages read the same as before the install.
+- **Read on two machines of Windows 11, over SSH,** with winget v1.30.320 and one portable package with no dependencies. In a standard user's session, one apply installed it for the user, a second found nothing to change, a third with `state: "absent"` uninstalled it and a fourth found nothing to change. In an administrator's session, one apply installed it for the machine and a second found nothing to change. Once the description stopped naming it, an apply uninstalled it as a package lusid made, and the next found nothing to change. Not read: a package whose installer is an `exe`, an `msi` or an MSIX, one with dependencies, and a machine where Administrator protection is on.
+- Not held: a version, an upgrade, a pin, another source, an installer's own switches, its architecture and where it installs.
