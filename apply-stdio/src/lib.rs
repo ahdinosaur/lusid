@@ -259,7 +259,11 @@ pub use unapproved::{Difference, Unapproved};
 /// `KeyFileNotAsWritten`: its key file is not as lusid last wrote it. The
 /// state of such a removal's probe may be `KeyNotAsWritten` or
 /// `KeyNothingRecorded`.
-pub const STREAM_VERSION: u32 = 71;
+///
+/// From 72 on an atom, a state, a change and an operation may each be a
+/// `Registry`: one value of the Windows registry, the user's or the
+/// machine's.
+pub const STREAM_VERSION: u32 = 72;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

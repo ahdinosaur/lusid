@@ -18,8 +18,8 @@ use crate::ResourceType;
 use crate::resources::{
     apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew, command::Command, defaults::Defaults,
     directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
-    group::Group, launchd::Launchd, pacman::Pacman, podman::Podman, secret::Secret,
-    systemd::Systemd, user::User,
+    group::Group, launchd::Launchd, pacman::Pacman, podman::Podman, registry::Registry,
+    secret::Secret, systemd::Systemd, user::User,
 };
 
 /// One resource type of the catalog.
@@ -63,6 +63,7 @@ fn each_type(each: &mut impl EachType) {
     each.of::<Launchd>();
     each.of::<Pacman>();
     each.of::<Podman>();
+    each.of::<Registry>();
     each.of::<Secret>();
     each.of::<Systemd>();
     each.of::<User>();
@@ -137,6 +138,10 @@ mod tests {
                 Value::Boolean(shape.required.iter().any(|param| param.name == "plist"))
             }
             ("launchd", "name") => Value::String("com.example.x".into()),
+            // A value of the user's own hive, which takes no mark.
+            ("registry", "key") => Value::String("HKCU\\Software\\x".into()),
+            ("registry", "state") => Value::String("present".into()),
+            ("registry", "sudo") => Value::Boolean(false),
             _ => match param.kind {
                 Kind::String => Value::String("x".into()),
                 Kind::Number => Value::Number(Number::from(1u32)),
@@ -346,7 +351,7 @@ mod tests {
             .map(|entry| (entry.resource_type, entry.systems))
             .collect();
 
-        let wanted: [(&str, &[OsKind]); 18] = [
+        let wanted: [(&str, &[OsKind]); 19] = [
             ("apt", &[Linux]),
             ("apt-repo", &[Linux]),
             ("aur", &[Linux]),
@@ -362,6 +367,7 @@ mod tests {
             ("launchd", &[Macos]),
             ("pacman", &[Linux]),
             ("podman", &[Linux]),
+            ("registry", &[Windows]),
             ("secret", &[Linux, Macos]),
             ("systemd", &[Linux]),
             ("user", &[Linux, Macos, Windows]),

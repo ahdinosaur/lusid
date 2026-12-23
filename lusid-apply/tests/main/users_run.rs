@@ -426,6 +426,74 @@ mod on_windows {
         assert!(preview.events_named("OperationApplyStart").is_empty());
     }
 
+    /// A `registry` value under `HKCU` is the user's side's, and one
+    /// under `HKLM`, marked, the machine's. A standard user's preview
+    /// reads this machine's registry for the first, finds no key of a
+    /// name lusid never makes and shows the value as one to write in a
+    /// new key, and leaves the second. An administrator's preview does
+    /// the reverse. Neither makes a key: no test of the suite writes the
+    /// registry.
+    #[test]
+    fn a_standard_user_s_preview_reads_a_registry_value_of_the_user_s_hive_as_one_to_write_and_an_administrator_s_the_machine_s_and_neither_makes_a_key()
+     {
+        let scratch = Scratch::new();
+        // As a plan's source writes them: `\\` is one `\` there.
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/registry"
+    id: "own"
+    params:
+      key: "HKCU\\Software\\lusid-no-such-key"
+      name: "level"
+      type: "REG_DWORD"
+      data: 2
+  - module: "@resource/registry"
+    id: "machine"
+    params:
+      key: "HKLM\\SOFTWARE\\lusid-no-such-key"
+      name: "level"
+      type: "REG_SZ"
+      data: "two"
+      sudo: true
+"#;
+        let own = r"registry:HKCU\Software\lusid-no-such-key\\level";
+        let machine = r"registry:HKLM\SOFTWARE\lusid-no-such-key\\level";
+
+        for (rights, side, reads, data, leaves) in [
+            ("standard", "user", own, json!({ "Dword": 2 }), machine),
+            (
+                "administrator",
+                "machine",
+                machine,
+                json!({ "Sz": "two" }),
+                own,
+            ),
+        ] {
+            let preview = scratch.run(plan, &["--rights", rights, "--preview"]);
+            assert_eq!(preview.code, Some(0), "{preview}");
+            let left = the_event(&preview, "RunLeaves");
+            assert_eq!(left["side"], side, "{preview}");
+            assert_eq!(left["atoms"], json!([leaves]), "{preview}");
+            let change = the_event(&preview, "ResourceChangesNode");
+            assert_eq!(change["atom"], reads, "{preview}");
+            let write = &change["change"]["Registry"]["Write"];
+            assert_eq!(write["data"], data, "{preview}");
+            // A change says nothing of the key: the value is not set.
+            assert_eq!(write["over"], "NotSet", "{preview}");
+            assert!(preview.events_named("OperationApplyStart").is_empty());
+        }
+
+        for key in [
+            r"HKCU\Software\lusid-no-such-key",
+            r"HKLM\SOFTWARE\lusid-no-such-key",
+        ] {
+            let query = Command::new("reg").args(["query", key]).output().unwrap();
+            assert!(!query.status.success(), "{key} is there: {query:?}");
+        }
+    }
+
     /// The test's door, `--rights`, hands a worker the rights it is to
     /// read itself as holding, so each side's decisions run in whatever
     /// session the suite runs in. An entry's `side` is held to them.

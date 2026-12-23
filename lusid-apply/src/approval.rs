@@ -392,12 +392,16 @@ fn read_handlers<'tree>(
 
 #[cfg(test)]
 mod tests {
-    use lusid_operation::operations::file::{FileMode, FileOwner, FilePath, FileSource, FileUser};
+    use lusid_operation::operations::{
+        file::{FileMode, FileOwner, FilePath, FileSource, FileUser},
+        registry::{Hive, Place, RegistryData},
+    };
     use lusid_resource::{
-        ResourceChangeTrait,
+        ResourceChangeTrait, ResourceType,
         apt::AptChange,
         directory::DirectoryChange,
         file::{Content, FileChange},
+        registry::{Registry, RegistryResource, RegistryState},
     };
 
     use super::*;
@@ -541,6 +545,38 @@ mod tests {
         let found = write(Some("old"), "theirs", "root");
         assert_eq!(
             held.difference(&key(), Some(&found), false),
+            Some(Difference::OtherChange { predicted: true })
+        );
+    }
+
+    /// Two values of one key that is not there, the second after the
+    /// first: the preview read the second ahead of the first's write,
+    /// with no key, and the apply reads it once that write has made the
+    /// key. A registry write says nothing of the key, so the write the
+    /// apply finds is the one approved, and one of other data is not.
+    #[test]
+    fn a_predicted_write_of_a_registry_value_whose_key_an_earlier_write_of_the_run_made_is_as_approved()
+     {
+        let place = Place {
+            hive: Hive::User,
+            key: "Software\\Example".into(),
+            name: "second".into(),
+        };
+        let wanted = |data| RegistryResource::Present {
+            place: place.clone(),
+            data: RegistryData::Dword(data),
+        };
+        let change = |data, found| {
+            let change = Registry::change(&wanted(data), &found).expect("a write");
+            ResourceChange::Registry(change)
+        };
+        let held = approved(change(2, RegistryState::NoKey), true);
+
+        let found = change(2, RegistryState::NotSet);
+        assert_eq!(held.difference(&key(), Some(&found), true), None);
+        let other = change(3, RegistryState::NotSet);
+        assert_eq!(
+            held.difference(&key(), Some(&other), true),
             Some(Difference::OtherChange { predicted: true })
         );
     }

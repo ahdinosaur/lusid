@@ -35,13 +35,14 @@ A preview and an apply end with the same error, before any probe.
 | `launchd` | macos |
 | `pacman` | linux |
 | `podman` | linux |
+| `registry` | windows |
 | `secret` | linux, macos |
 | `systemd` | linux |
 | `user` | linux, macos, windows |
 
 - A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
-- `file`, `directory` and `user` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
+- `file`, `directory`, `registry` and `user` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
 - A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`, and [seven params less](#a-user-on-windows) for `windows`.
 - No [operation](./operations.md) is for `windows` yet, so an `on_change` in a Windows entry's plan is a mistake at the hook, which names the operation.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
@@ -91,7 +92,7 @@ command:web/migrate
 ```
 
 - The head starts with the resource type, as a plan names it after `@resource/`.
-- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain. With no `@user`, the thing is the machine's own.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain. With no `@user`, the thing is the machine's own, but for a `registry` value: its name opens with its hive, which says whose it is.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`. A Windows path holds a `:` of its own, after its drive, which is part of the name.
 
@@ -116,6 +117,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `launchd` | `launchd@user:<name>` for a job of the run's user, with `user: true`, and `launchd:<name>` for the machine's. The name is the job's label. One label in the two domains is two jobs, and so two keys. |
 | `pacman` | `pacman:<package>`, one for each package. |
 | `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
+| `registry` | `registry:<key>\\<name>`: the key as the plan writes it, from its hive, then two `\` and the value's name, as `registry:HKCU\Software\Example\\greeting`. A key holds no two `\` together, so the name reads one way, whatever the value's name holds. One value name under two keys is two keys, and so is one key in the two hives. |
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
 | `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. The name is the unit's whole name, as `nginx.service`, so one unit has one key. |
 | `user` | `user:<name>`. |
@@ -137,6 +139,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 - Two locations that reach one file through a symlink.
 - Two Windows paths that differ only in the case of a letter, which Windows reads as one.
 - Two names of a [user on Windows](#a-user-on-windows) that differ only in the case of a letter, which Windows reads as one account.
+- Two keys or two value names of the [registry](#resourceregistry) that differ only in the case of a letter, which Windows reads as one value.
 
 ### Two items, one key
 
@@ -171,6 +174,7 @@ What the atoms of each type compare:
 | `group` | `state`, then `gid`, `system` and `append_users` where present. |
 | `launchd` | `loaded`, and `plist` where the job is to be loaded. |
 | `podman` | `state`, then every field of a present container. |
+| `registry` | `state`, then `type` and `data`. One number as a `REG_DWORD` and as a `REG_QWORD` does not agree, nor one string as a `REG_SZ` and as a `REG_EXPAND_SZ`. |
 | `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
 | `systemd` | `enabled` and `active`. |
 | `user` | `state`, then every field of a present account, or `remove_home` where absent. |
@@ -215,6 +219,7 @@ What each type's probe does where what it rests on is not there:
 | `group` | Asks the C library for the group, and starts no program. A group that is not there is an answer. A lookup that failed is not, and fails the probe. The C library reports a failure only of the last service `nsswitch.conf` lists for the database: where an earlier one fails and the last says no such group, the answer is still absent. | Never. |
 | `launchd` | Runs `launchctl print` for the job in its domain, as the run's user, with no `sudo`: `gui/<uid>/<name>` for a user's job, and `system/<name>` for the machine's. A job that is not loaded is an answer. Where that print fails for a user's job, a second one asks for the domain `gui/<uid>` itself. A domain that is not there is an answer for a job wanted not loaded, and fails the probe by name for a job wanted loaded. Any other failure of `launchctl` fails the probe. | `launchctl` is not on the machine. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
+| `registry` | Asks Windows for the value, by the registry's own calls, and starts no program: the key is opened, never made, and the value's type, size and bytes are read. A key that is not there is an answer, and so is a value that is not set. Any other refusal of either call fails the probe, as a key the run may not read. | Never. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. On Windows it asks the system for the account and for its local groups, starts no program and reads no process: an account that is not there is an answer, and a read that failed is not. | `id` is not on the machine, on Linux and on macOS. |
 
@@ -230,7 +235,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman` | A plan error. |
+| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -247,7 +252,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 
 | Resource | What it fetches |
 | --- | --- |
-| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
+| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `registry`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
@@ -286,6 +291,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `group` | No group has the name. | The group has another gid, or lacks a member. |
 | `launchd` | The job is not loaded, or the user's login domain is not there. | The item has `loaded: false`, and the job is loaded. |
 | `podman` | No container has the name. | The container has another configuration, or is not running as wanted. |
+| `registry` | The value is not set, in a key that is there or in one that is not. | The value holds other data, another type, or what lusid does not read as data. The item has `state: "absent"`, and the value is set. |
 | `systemd` | For its enabling, the unit is disabled. For its starting, the unit is stopped. | The unit is wanted disabled and was enabled, or wanted stopped and ran. |
 | `user` | No user has the name. | The user differs in a field the item names. |
 
@@ -322,6 +328,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
 | `flatpak-remote` | The remote is deleted from its installation, once nothing installed comes from it. One that an application or a runtime still comes from stays, on the machine and in the set, until an apply finds nothing does. A system remote a package ships is left. |
 | `podman` | The container is removed, among root's containers or the user's as its item had them. Its volumes stay. |
+| `registry` | The value is deleted, whatever it holds by then. Its key stays, and so does each key lusid made above it: lusid removes no key. A value that held data before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the data of before. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
@@ -382,7 +389,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -1073,6 +1080,62 @@ Manage a podman container.
 | --- | --- |
 | `"present"` | `name` (required), `image` (required), `command` (list, optional), `env` (list, optional), `ports` (list, optional), `volumes` (list, optional), `restart_policy` (string, optional), `network` (string, optional), `running` (bool, optional), `sudo` (bool, optional). |
 | `"absent"` | `name` (required), `sudo` (bool, optional). |
+
+---
+
+## `@resource/registry`
+
+Keep one value of the Windows registry: one named value of one key, at one type and data. Lusid reads and changes it by the registry's own calls, and starts no program.
+
+```yaml
+- module: "@resource/registry"
+  params:
+    key: "HKCU\\Software\\Example"
+    name: "greeting"
+    type: "REG_SZ"
+    data: "kia ora"
+# a value of the machine's
+- module: "@resource/registry"
+  params:
+    key: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU"
+    name: "AUOptions"
+    type: "REG_DWORD"
+    data: 2
+    sudo: true
+# or, to have a value not set
+- module: "@resource/registry"
+  params:
+    key: "HKCU\\Software\\Example"
+    name: "greeting"
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `key` | string | yes | The key, from its hive: `HKCU\...` or `HKLM\...`. In a plan's string a `\` is written `\\`. |
+| `name` | string | yes | The value's name within the key, of one or more characters. |
+| `type` | `"REG_SZ"`, `"REG_EXPAND_SZ"`, `"REG_DWORD"` or `"REG_QWORD"` | with `data` | The value's type, by Windows's own name for it. |
+| `data` | string or number, as `type` says | with a `type` | The data the value is to hold. |
+| `state` | `"present"` or `"absent"` | optional | Default `"present"`: the value holds the data. With `"absent"` the value is not set, and the item holds no `type` and no `data`. |
+| `sudo` | boolean | under `HKLM` | `true` for a value under `HKLM`. Left out, or `false`, for one under `HKCU`. |
+
+- **Whose value it is.** A value under `HKCU` is the run's user's own, of the user's [side](./lusid-toml.md#side): a standard user's run applies it. A value under `HKLM` is the machine's, and its item says `sudo: true`: a run started as an administrator applies it, and a standard user's run leaves it and says so. Nothing starts `sudo` on Windows: the mark says the side.
+- **A hive and a mark that disagree are a mistake**, as the plan is read: a value under `HKLM` with no `sudo: true`, at its `key`, and one under `HKCU` with it, at its `sudo`. An administrator's run applies no item of the user's side, and its `HKCU` is the administrator's own.
+- **Two hives, each spelled one way**: `HKCU` and `HKLM`, in capitals, then one or more key names, each after one `\`. The long names, as `HKEY_CURRENT_USER`, PowerShell's `HKCU:\` and any other hive, as `HKCR`, `HKU` or `HKCC`, are each refused at the `key`. A key name holds any character but a `\`, a `/` among them, and a value's name may hold a `\` too.
+- **Windows reads a key and a value's name in any case.** Two that differ only there are one value on the machine and two [keys](#keys) to lusid, which compares their text: write a name one way.
+- **The type is written, never guessed.** `data: 2` is a number under `type: "REG_DWORD"`, and `"2"` under `type: "REG_SZ"` is a string. Data that is not of its type is refused as the plan is read: a string for a `REG_DWORD`, a number with a fraction, one below zero, or one past what the type holds.
+- **Four types are held.** `REG_SZ` is a string. `REG_EXPAND_SZ` is a string in which a program that reads it expands each `%NAME%`: lusid writes and compares it as written, and expands nothing. `REG_DWORD` is a whole number from 0 to 4294967295, and `REG_QWORD` one from 0 to 18446744073709551615. Another `type`, as `"REG_MULTI_SZ"`, `"REG_BINARY"` or `"REG_NONE"`, is refused by name as the plan is read. A value that holds such a type on the machine is written over by an item that wants one of the four, and deleted by `state: "absent"`.
+- **Data is compared as its type.** A string another program stored with no zero character at its end is the same string, so a second apply finds the value as wanted. The same text or number as another type is other data: a `REG_SZ` is not the `REG_EXPAND_SZ` of the same text, and is written again.
+- **The registry holds no value to its type.** Read on Windows 11: a `REG_DWORD` of three bytes and a `REG_SZ` of three were each kept as given. Lusid reads neither as data, so such a value is never as wanted, and is written over.
+- **A key that is not there is made**, with each key above it that is not there. Each takes the access its parent key gives. Windows makes no key directly under `HKLM`: read on Windows 11, an item whose key is `HKLM` and one name that is not there fails with Windows's error 87.
+- **No key is ever removed.** `state: "absent"` deletes the value alone, and so does the [undo](#a-types-undo) of a value lusid made. A key lusid made to hold a value stays once the value is gone, empty or not: nothing says to lusid that it made the key, and a key may hold what lusid did not write. `reg delete` removes one by hand.
+- **Nothing is restarted.** A program that is running may not read a new value until it starts again. Lusid writes the value, and what Windows or a program then does with it is theirs. The second example is the value Microsoft's pages name for the update policy "Notify of download and installation", and nothing here promises what Windows does under it.
+- **No secret is a value's data.** The data is in the plan as written, and a preview's lines, the run's record and its stream each show it, with the data a write replaces. The registry holds it in the clear. So a password, or anything else that must stay secret, is never a registry item's data. Lusid owns no resource that stores a password or that signs a machine in by itself: a description that wants that uses a [`command`](#resourcecommand).
+- **A long value is shown by its size.** The probe reads a value's bytes where they are 2048 or fewer, or no more than the wanted data's. A longer one is shown as its type and its size, is never as wanted, and is written over by an item that wants other data.
+- **A standard user is refused under `HKCU\Software\Policies`**, read on Windows 11, with Windows's error 5. An administrator's run applies no `HKCU` item, so this version holds no value there. A policy of the machine's, under `HKLM`, is an administrator's item as any other.
+- **The 64-bit view.** Lusid is a 64-bit program, and reads and writes the registry's 64-bit view. It asks for no other.
+- **A run over SSH writes the user's own hive.** Read on Windows 11: `HKCU` in a standard user's session over OpenSSH's server is that user's hive, with the profile loaded. Not read: what `HKCU` is to a run that goes on after its session has ended.
+- Not held: a key's unnamed value, its "(Default)"; a key's access list; and a whole key removed with what it holds.
 
 ---
 

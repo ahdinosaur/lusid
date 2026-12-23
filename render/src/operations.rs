@@ -11,7 +11,7 @@ use lusid_operation::{
         command::CommandOperation, defaults::DefaultsOperation, directory::DirectoryOperation,
         file::FileOperation, flatpak::FlatpakOperation, git::GitOperation, group::GroupOperation,
         launchd::LaunchdOperation, pacman::PacmanOperation, podman::PodmanOperation,
-        systemd::SystemdOperation, user::UserOperation,
+        registry::RegistryOperation, systemd::SystemdOperation, user::UserOperation,
     },
 };
 
@@ -23,6 +23,7 @@ display_render!(DirectoryOperation);
 display_render!(FileOperation);
 display_render!(BrewOperation);
 display_render!(DefaultsOperation);
+display_render!(RegistryOperation);
 display_render!(LaunchdOperation);
 display_render!(FlatpakOperation);
 display_render!(GitOperation);

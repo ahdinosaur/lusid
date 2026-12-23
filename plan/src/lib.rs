@@ -891,13 +891,14 @@ setup: (params, system) =>
         }
     }
 
-    /// A `file`, a `directory` and a `user` are for Windows, and no other
-    /// type is yet. So a plan for a Windows entry that holds an item of
-    /// any other type is refused at that item, by the type's name and
-    /// `windows`, before its params are read. The types are the catalog's,
-    /// so a new one is held here too until it says it is for Windows.
+    /// A `file`, a `directory`, a `registry` value and a `user` are for
+    /// Windows, and no other type is yet. So a plan for a Windows entry
+    /// that holds an item of any other type is refused at that item, by
+    /// the type's name and `windows`, before its params are read. The
+    /// types are the catalog's, so a new one is held here too until it
+    /// says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_and_a_user_are_for_it()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_and_a_user_are_for_it()
      {
         let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
@@ -933,7 +934,7 @@ setup: (params, system) =>
             );
         }
         for_windows.sort();
-        assert_eq!(for_windows, ["directory", "file", "user"]);
+        assert_eq!(for_windows, ["directory", "file", "registry", "user"]);
     }
 
     fn a_windows_machine() -> System {
@@ -1421,6 +1422,173 @@ setup: (params, system) =>
             let (error, span) = error.take();
             assert!(error.to_string().contains(says), "{type_line}: {error}");
             assert_eq!(&plan[span.start()..span.end()], at, "{type_line}");
+        }
+    }
+
+    fn registry_plan(params: &[&str]) -> String {
+        one_item_plan("@resource/registry", params)
+    }
+
+    /// A plan that names `@resource/registry` for a Linux entry or a
+    /// Mac's is refused by name, at the item's `module`, though its
+    /// params are a registry item's. For a Windows entry the same plan
+    /// reads, and so do a value of the machine's hive, marked, and a
+    /// value that is to be not set.
+    #[tokio::test]
+    async fn a_plan_that_names_registry_for_a_linux_entry_is_refused_by_the_resource_and_its_system_and_a_windows_entry_s_plan_reads_a_value_of_each_hive()
+     {
+        // As a plan's source writes them: `\\` is one `\` there.
+        let own = registry_plan(&[
+            r#"key: "HKCU\\Software\\Example""#,
+            r#"name: "level""#,
+            r#"type: "REG_DWORD""#,
+            "data: 2",
+        ]);
+        let files = [("plan.lusid", own.as_str())];
+        for (system, os) in [(scratch_system(), "linux"), (a_mac(), "macos")] {
+            let error = planned_on(&files, None, &system)
+                .await
+                .expect_err("a registry item is for Windows alone");
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("`@resource/registry` is not for {os}: it is for windows")
+            );
+            let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(&own[span.start()..span.end()], "\"@resource/registry\"");
+        }
+
+        let read = planned_on(&files, None, &a_windows_machine()).await;
+        let PlanTree::Branch { children, .. } = read.expect("the plan is read") else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        assert_eq!(
+            node.to_string(),
+            "Registry(key = HKCU\\Software\\Example, name = level, data = REG_DWORD 2)"
+        );
+
+        for params in [
+            &[
+                r#"key: "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\WindowsUpdate\\AU""#,
+                r#"name: "AUOptions""#,
+                r#"type: "REG_DWORD""#,
+                "data: 2",
+                "sudo: true",
+            ][..],
+            &[
+                r#"key: "HKCU\\Environment""#,
+                r#"name: "LUSID_EXAMPLE""#,
+                r#"type: "REG_EXPAND_SZ""#,
+                r#"data: "%USERPROFILE%\\bin""#,
+            ],
+            &[
+                r#"key: "HKCU\\Software\\Example""#,
+                r#"name: "level""#,
+                r#"state: "absent""#,
+            ],
+        ] {
+            let plan = registry_plan(params);
+            planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .unwrap_or_else(|error| panic!("{params:?}: {error}"));
+        }
+    }
+
+    /// A key under a hive lusid does not take, a value type the
+    /// `registry` type does not hold, and a hive and a mark that
+    /// disagree are each refused as the plan is read, at the param that
+    /// says it. So is data that is not of the type the item writes: no
+    /// type is guessed from data.
+    #[tokio::test]
+    async fn a_registry_item_of_a_hive_lusid_does_not_take_of_a_value_type_it_does_not_hold_or_whose_hive_and_mark_disagree_is_refused_as_the_plan_is_read()
+     {
+        let own = r#"key: "HKCU\\Software\\Example""#;
+        let machine = r#"key: "HKLM\\SOFTWARE\\Example""#;
+        let dword = r#"type: "REG_DWORD""#;
+        let no_other_hive = "lusid takes a value of no other hive";
+        let unmarked = "a value under `HKLM` is the machine's, which an administrator's run applies: mark the item `sudo: true`";
+        let expected = r#"expected one of: ["REG_SZ", "REG_EXPAND_SZ", "REG_DWORD", "REG_QWORD"]"#;
+        for (params, at, says) in [
+            (
+                &[r#"key: "HKCR\\.txt""#, dword, "data: 2"][..],
+                r#""HKCR\\.txt""#,
+                no_other_hive.to_string(),
+            ),
+            (
+                &[r#"key: "HKU\\.DEFAULT\\Software\\Example""#, dword, "data: 2"],
+                r#""HKU\\.DEFAULT\\Software\\Example""#,
+                no_other_hive.to_string(),
+            ),
+            (
+                &[
+                    r#"key: "HKEY_LOCAL_MACHINE\\SOFTWARE\\Example""#,
+                    dword,
+                    "data: 2",
+                    "sudo: true",
+                ],
+                r#""HKEY_LOCAL_MACHINE\\SOFTWARE\\Example""#,
+                no_other_hive.to_string(),
+            ),
+            (
+                &[own, r#"type: "REG_MULTI_SZ""#, r#"data: "x""#],
+                "\"REG_MULTI_SZ\"",
+                format!(
+                    r#"Discriminator field "type" had unexpected value "REG_MULTI_SZ"; {expected}"#
+                ),
+            ),
+            (
+                &[own, r#"type: "REG_BINARY""#, r#"data: "x""#],
+                "\"REG_BINARY\"",
+                format!(
+                    r#"Discriminator field "type" had unexpected value "REG_BINARY"; {expected}"#
+                ),
+            ),
+            (
+                &[own, dword, r#"data: "2""#],
+                "\"2\"",
+                "Expected number, got value \"2\"".to_string(),
+            ),
+            (
+                &[own, r#"type: "REG_SZ""#, "data: 2"],
+                "2",
+                "Expected string, got value 2".to_string(),
+            ),
+            (&[machine, dword, "data: 2"], r#""HKLM\\SOFTWARE\\Example""#, unmarked.to_string()),
+            (
+                &[machine, dword, "data: 2", "sudo: false"],
+                r#""HKLM\\SOFTWARE\\Example""#,
+                unmarked.to_string(),
+            ),
+            (
+                &[own, dword, "data: 2", "sudo: true"],
+                "true",
+                "a value under `HKCU` is the run's user's own, which an administrator's run does not apply: take `sudo: true` off the item".to_string(),
+            ),
+        ] {
+            let mut lines = vec![r#"name: "level""#];
+            lines.extend(params);
+            let plan = registry_plan(&lines);
+            let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .expect_err(at);
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{params:?}: {error}");
+            };
+            let (error, span) = error.take();
+            assert_eq!(&plan[span.start()..span.end()], at, "{params:?}");
+            // The words of a refusal at a param are the error's inside.
+            let said = match error {
+                lusid_params::ParseError::Field { error, .. } => error.into_inner().to_string(),
+                error => error.to_string(),
+            };
+            assert!(said.contains(&says), "{params:?}: {said}");
         }
     }
 

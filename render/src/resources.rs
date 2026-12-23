@@ -24,6 +24,7 @@ use lusid_resource::{
     launchd::{LaunchdChange, LaunchdParams, LaunchdResource, LaunchdState},
     pacman::{PacmanChange, PacmanParams, PacmanResource, PacmanState},
     podman::{PodmanChange, PodmanParams, PodmanResource, PodmanState},
+    registry::{RegistryChange, RegistryParams, RegistryResource, RegistryState},
     secret::SecretParams,
     systemd::{SystemdChange, SystemdParams, SystemdResource, SystemdState},
     user::{UserChange, UserParams, UserResource, UserState},
@@ -69,9 +70,13 @@ display_render!(BrewChange);
 display_render!(FlatpakChange);
 
 display_render!(DefaultsParams);
+display_render!(RegistryParams);
 display_render!(DefaultsResource);
+display_render!(RegistryResource);
 display_render!(DefaultsState);
+display_render!(RegistryState);
 display_render!(DefaultsChange);
+display_render!(RegistryChange);
 
 display_render!(LaunchdParams);
 display_render!(LaunchdResource);

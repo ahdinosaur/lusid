@@ -397,13 +397,7 @@ mod calls {
     };
 
     use super::{DONE, DRAWN, Info, NOT_VALID, Reading, Step, StepError, password_for};
-
-    /// `text` as the calls take one: UTF-16 with a zero at its end. `None`
-    /// for a text that holds a zero, which a call would read as a shorter
-    /// text.
-    fn wide(text: &str) -> Option<Vec<u16>> {
-        (!text.contains('\0')).then(|| text.encode_utf16().chain([0]).collect())
-    }
+    use crate::operations::wide;
 
     /// The text at `at`, up to its zero, and no text for a null.
     ///
