@@ -1,26 +1,69 @@
 //! An apply held to a change set does what the change set holds and reads
 //! no answer, or stops. An apply with none asks before each epoch, and
 //! `--yes` answers for it.
+//!
+//! What an apply held to a change set does is held on every system, over
+//! plans of a `file` and a `directory` at paths the machine spells
+//! ([`in_a_plan`]). An unknown that turns out to be a change stays for
+//! Unix, since only a `command` leaves one here. So does what a write does
+//! with a file's mode, and an apply of a plan that gained a handler.
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
 use serde_json::{Value, json};
 
-use crate::harness::{
-    Run, Say, Scratch, guessed_yes, run_refused, run_worker_with_programs, start_worker, wait_for,
-};
+use crate::harness::{Run, Say, Scratch, in_a_plan, key_of, run_refused};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{guessed_yes, run_worker_with_programs, start_worker, wait_for};
 use crate::preview::{answer, change_set};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::sudo::GRANTS;
 
+/// The handler of [`chain_plan`]'s `second`, as the item's lines in the
+/// plan: a change to the item makes the file `fired` under `target`.
+#[cfg(unix)]
+fn on_change(target: &Path) -> String {
+    format!(
+        r#"    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {}/fired"
+"#,
+        target.display()
+    )
+}
+
+/// None: a plan for Windows takes no `on_change`. No test it builds here
+/// is about the handler.
+#[cfg(windows)]
+fn on_change(_target: &Path) -> String {
+    String::new()
+}
+
+/// How many handlers the change set of [`chain_plan`] holds.
+const CHAIN_HANDLERS: usize = if cfg!(unix) { 1 } else { 0 };
+
+/// What the target holds once [`chain_plan`] is applied: what each item
+/// makes, and on Unix what the handler makes.
+#[cfg(unix)]
+const CHAIN_APPLIED: &[&str] = &["fired", "first", "second"];
+#[cfg(windows)]
+const CHAIN_APPLIED: &[&str] = &["first", "second"];
+
 /// A plan of two epochs under `target`: the directory `first`, and the
-/// file `second`, which requires it and stands beside it. A change to the
-/// file fires a handler, which makes the file `fired`.
+/// file `second`, which requires it and stands beside it. On Unix a
+/// change to the file fires a handler ([`on_change`]).
 fn chain_plan(target: &Path) -> String {
-    let target = target.display();
+    let [first, second] = ["first", "second"].map(|name| in_a_plan(&target.join(name)));
+    let on_change = on_change(target);
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -30,23 +73,21 @@ setup: (params, system) =>
     id: "first"
     params:
       state: "present"
-      path: "{target}/first"
+      path: {first}
   - module: "@resource/file"
     id: "second"
     params:
       state: "present"
-      path: "{target}/second"
+      path: {second}
     requires: ["first"]
-    on_change:
-      - module: "@operation/command"
-        params:
-          command: "touch {target}/fired"
-"#
+{on_change}"#
     )
 }
 
 /// A line that says yes to the epoch `resource_epoch` and holds no token:
 /// an epoch names no ask, so it is no answer.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn yes_that_names_an_epoch(resource_epoch: usize) -> String {
     format!("{{\"resource_epoch\":{resource_epoch},\"action\":\"apply\"}}\n")
 }
@@ -107,29 +148,23 @@ fn an_apply_of_its_approved_change_set_applies_exactly_it_and_reads_no_answer() 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(run.events_named("EpochReady").len(), 0, "{run}");
     // The operations are those of the approved changes, as the preview
-    // sent them, and then those of the approved handler.
+    // sent them, and then those of the approved handler, where the plan
+    // hangs one.
     let nodes = preview.events_named("OperationsNode");
     let mut approved_operations: Vec<Value> = nodes
         .iter()
         .flat_map(|node| leaves(&node["operations"]))
         .collect();
     let handlers = approved["handlers"].as_array().expect("a list of handlers");
-    assert_eq!(handlers.len(), 1, "{preview}");
-    approved_operations.extend(
-        handlers[0]["operations"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .cloned(),
-    );
-    assert_eq!(approved_operations.len(), 3, "{preview}");
+    assert_eq!(handlers.len(), CHAIN_HANDLERS, "{preview}");
+    for handler in handlers {
+        let operations = handler["operations"].as_array();
+        approved_operations.extend(operations.expect("a handler's operations").iter().cloned());
+    }
+    assert_eq!(approved_operations.len(), 2 + CHAIN_HANDLERS, "{preview}");
     assert_eq!(applied(&run), approved_operations, "{run}");
 
-    assert_eq!(
-        scratch.target_holds(),
-        ["fired", "first", "second"],
-        "{run}"
-    );
+    assert_eq!(scratch.target_holds(), CHAIN_APPLIED, "{run}");
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
 }
@@ -153,7 +188,7 @@ fn an_apply_stops_as_not_as_approved_and_holds_each_difference_where_the_target_
     let error = failure(&run);
     assert_eq!(error["kind"], "NotAsApproved", "{run}");
     assert_eq!(error["resource_epoch"], 0, "{run}");
-    let first = format!("directory:{}/first", target.display());
+    let first = key_of("directory", &target.join("first"));
     assert_eq!(
         error["differences"],
         json!([{ "atom": first, "difference": { "NoChange": {} } }]),
@@ -182,6 +217,8 @@ fn an_apply_stops_as_not_as_approved_and_holds_each_difference_where_the_target_
 
 /// A plan of one new thing under `target`: the item `module`, with
 /// `params`, its `path` among them, and its `mode` given as `mode`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn one_new_thing_plan(module: &str, params: &str, mode: &str) -> String {
     format!(
         r#"name: "scratch"
@@ -202,6 +239,8 @@ setup: (params, system) =>
 /// the write that makes the thing, and the write leaves the mode the plan
 /// wants, so the apply finds that change not needed. Returns the apply,
 /// once it is held to have succeeded and to have run nothing for the mode.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn applied_with_a_predicted_mode_not_needed(
     scratch: &Scratch,
     plan: &str,
@@ -242,6 +281,8 @@ fn applied_with_a_predicted_mode_not_needed(
 /// The worker writes a sourced file with its source's mode, `0644` here,
 /// which is the mode the plan wants. The preview predicted a change of
 /// mode, since no file was there, and the apply does not stop at it.
+// Rests on a mode and a umask, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn an_apply_of_a_new_file_whose_write_leaves_the_mode_the_plan_wants_succeeds_in_one_run() {
     let scratch = Scratch::new();
@@ -266,6 +307,8 @@ fn an_apply_of_a_new_file_whose_write_leaves_the_mode_the_plan_wants_succeeds_in
 
 /// The worker makes a directory with the mode the umask leaves, `0755`
 /// under `022`, which is the mode the plan wants.
+// Rests on a mode and a umask, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn an_apply_of_a_new_directory_whose_write_leaves_the_mode_the_plan_wants_succeeds_in_one_run() {
     let scratch = Scratch::new();
@@ -286,6 +329,8 @@ fn an_apply_of_a_new_directory_whose_write_leaves_the_mode_the_plan_wants_succee
 /// A scratch whose project holds the source `conf`, at the mode `0644`,
 /// and the plan of one file sourced from it at `path`, with the mode
 /// `0600` and `rest` after its params, as `sudo: true`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn file_declared_at_another_mode_than_its_source(rest: &str) -> (Scratch, PathBuf, String) {
     let scratch = Scratch::where_a_program_runs();
     write_source(&scratch, "first\n");
@@ -300,6 +345,8 @@ fn file_declared_at_another_mode_than_its_source(rest: &str) -> (Scratch, PathBu
 
 /// Write `bytes` to the source `conf` of `scratch`'s project, at the mode
 /// `0644`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn write_source(scratch: &Scratch, bytes: &str) {
     let project = scratch.dir.path().join("project");
     fs::create_dir_all(&project).expect("create the project");
@@ -309,6 +356,8 @@ fn write_source(scratch: &Scratch, bytes: &str) {
 }
 
 /// The bytes and the mode of the file at `path`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn bytes_and_mode(path: &Path) -> (String, u32) {
     let mode = fs::metadata(path).expect("the file is there").permissions();
     let bytes = fs::read_to_string(path).expect("read the file");
@@ -317,6 +366,8 @@ fn bytes_and_mode(path: &Path) -> (String, u32) {
 
 /// The run covers the file's own atom and not its mode atom, so the write
 /// is all that ran: the mode the file is at is the one the write left.
+// Rests on a mode and a umask, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_write_leaves_a_file_at_its_declared_mode_new_or_edited_before_any_mode_atom() {
     let (scratch, path, plan) = file_declared_at_another_mode_than_its_source("");
@@ -346,6 +397,8 @@ fn a_write_leaves_a_file_at_its_declared_mode_new_or_edited_before_any_mode_atom
 
 /// The preview probes the mode before the write, finds it as declared and
 /// predicts no change. The write leaves it so, and the apply does not stop.
+// Rests on a mode and a umask, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_succeeds_in_one_run()
 {
@@ -369,6 +422,9 @@ fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_s
 
 /// Under `sudo: true` the write is an `install`, which a `sudo` that
 /// grants runs here as the test's own user.
+// Rests on a file's mode, which Unix alone has, and on `sudo`, with a
+// stand-in that is a shell script.
+#[cfg(unix)]
 #[test]
 fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_under_sudo_succeeds_in_one_run()
  {
@@ -392,6 +448,8 @@ fn an_apply_of_the_approved_change_set_of_an_edit_to_a_file_of_a_declared_mode_u
 /// An `install` that writes each argument it is given on a line of its own
 /// to `record`, then a blank line, and runs the `install` that the rest of
 /// `PATH` holds, past the stubs' directory, which is its first entry.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn install_that_records_its_arguments_to(record: &Path) -> String {
     format!(
         "#!/bin/sh\n{{ for arg in \"$@\"; do printf '%s\\n' \"$arg\"; done; echo; }} >> '{}'\nPATH=${{PATH#*:}}\nexec install \"$@\"\n",
@@ -401,6 +459,8 @@ fn install_that_records_its_arguments_to(record: &Path) -> String {
 
 /// The name of the test's own user and of its own group, which a process
 /// that is not root may give a file it owns.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn own_user_and_group() -> (String, String) {
     let id = |flag: &str| {
         let out = std::process::Command::new("id")
@@ -418,6 +478,8 @@ fn own_user_and_group() -> (String, String) {
 
 /// The arguments of each `install` that [`install_that_records_its_arguments_to`]
 /// recorded to `record`, one list per run of it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn installs_recorded(record: &Path) -> Vec<Vec<String>> {
     let recorded = fs::read_to_string(record).unwrap_or_default();
     recorded
@@ -430,6 +492,9 @@ fn installs_recorded(record: &Path) -> Vec<Vec<String>> {
 /// grants runs here as the test's own user. The item names the test's own
 /// user and group, which `install` may give the file with no root, and
 /// `install` is handed both, so the file is never the writer's first.
+// Rests on a file's mode, which Unix alone has, and on `sudo`, with a
+// stand-in that is a shell script.
+#[cfg(unix)]
 #[test]
 fn a_write_under_sudo_of_a_file_whose_item_names_a_user_and_a_group_hands_both_to_install() {
     let (user, group) = own_user_and_group();
@@ -472,6 +537,9 @@ fn a_write_under_sudo_of_a_file_whose_item_names_a_user_and_a_group_hands_both_t
 /// A user that names nobody on the machine is not handed to `install`,
 /// which would refuse it and write nothing. The write lands the bytes, and
 /// the atom of the file's user fails after it and says why.
+// Rests on a file's mode, which Unix alone has, and on `sudo`, with a
+// stand-in that is a shell script.
+#[cfg(unix)]
 #[test]
 fn a_write_under_sudo_whose_user_names_nobody_lands_its_bytes_and_leaves_the_user_atom_to_fail() {
     let (_, group) = own_user_and_group();
@@ -502,6 +570,8 @@ fn a_write_under_sudo_whose_user_names_nobody_lands_its_bytes_and_leaves_the_use
 /// The plan gained an `on_change` after its preview, on an item whose atom
 /// changes as approved. The change set holds no handler for it, and the
 /// message says the plan was edited.
+// Rests on an `on_change`, which a plan for Windows takes none of.
+#[cfg(unix)]
 #[test]
 fn an_apply_of_a_plan_that_gained_an_on_change_says_the_plan_was_edited() {
     let scratch = Scratch::new();
@@ -515,7 +585,7 @@ fn an_apply_of_a_plan_that_gained_an_on_change_says_the_plan_was_edited() {
     assert_eq!(run.code, Some(3), "{run}");
     let error = failure(&run);
     assert_eq!(error["kind"], "NotAsApproved", "{run}");
-    let second = format!("file:{}/second", target.display());
+    let second = key_of("file", &target.join("second"));
     assert_eq!(
         error["differences"],
         json!([{ "atom": second, "difference": { "Handlers": { "item": "second" } } }]),
@@ -535,6 +605,8 @@ fn an_apply_of_a_plan_that_gained_an_on_change_says_the_plan_was_edited() {
 /// command `package` writes `conf` under `target`, and the file `conf`,
 /// which requires it, is to hold the bytes of the project's `conf`, at the
 /// mode `mode`. A preview finds no file, and predicts that it is added.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn package_then_config_plan(target: &Path, mode: &str) -> String {
     let target = target.display();
     format!(
@@ -567,7 +639,7 @@ fn project_with_a_conf() -> (Scratch, PathBuf, String) {
     let project = scratch.dir.path().join("project");
     fs::create_dir(&project).expect("create the project");
     fs::write(project.join("conf"), "mine\n").expect("write the plan's source");
-    let conf = format!("file:{}/conf", scratch.target().display());
+    let conf = key_of("file", &scratch.target().join("conf"));
     (scratch, project, conf)
 }
 
@@ -576,6 +648,9 @@ fn project_with_a_conf() -> (Scratch, PathBuf, String) {
 /// predicted it added. The write leaves the file as approved, with the
 /// bytes, the mode and the owner the preview showed, so the run writes it
 /// and goes on.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// file's mode, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn an_apply_writes_a_file_predicted_as_added_that_an_earlier_epoch_made_and_goes_on() {
     let (scratch, _project, conf) = project_with_a_conf();
@@ -603,6 +678,9 @@ fn an_apply_writes_a_file_predicted_as_added_that_an_earlier_epoch_made_and_goes
 /// after the preview, so the write would leave other bytes than were
 /// approved. The run stops there. The final event holds that difference
 /// and its mark, and the message claims no machine that moved.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// file's mode, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn an_apply_stops_at_a_predicted_file_that_would_end_with_other_bytes_than_approved() {
     let (scratch, project, conf) = project_with_a_conf();
@@ -640,6 +718,9 @@ fn an_apply_stops_at_a_predicted_file_that_would_end_with_other_bytes_than_appro
 /// The run's own command wrote the file, and the plan's `mode` for it
 /// changed after the preview, so the write would leave the approved bytes
 /// at another mode than was approved. The run stops there.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// file's mode, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn an_apply_stops_at_a_predicted_file_that_would_end_at_another_mode_than_approved() {
     let (scratch, _project, conf) = project_with_a_conf();
@@ -666,7 +747,7 @@ fn an_apply_stops_at_a_predicted_file_that_would_end_at_another_mode_than_approv
 /// project's `conf`. Its epoch is the run's first, so a preview's answer
 /// for it is no prediction.
 fn one_sourced_file_plan(target: &Path) -> String {
-    let target = target.display();
+    let conf = in_a_plan(&target.join("conf"));
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -677,7 +758,7 @@ setup: (params, system) =>
     params:
       state: "sourced"
       source: "./conf"
-      path: "{target}/conf"
+      path: {conf}
 "#
     )
 }
@@ -723,14 +804,14 @@ fn an_apply_stops_at_a_file_that_was_no_prediction_where_it_would_replace_other_
 /// and each later plan names it: a plan that names nothing lusid made is
 /// refused.
 fn and_kept(plan: &str, target: &Path) -> String {
-    let target = target.display();
+    let path = in_a_plan(&target.join("kept"));
     format!(
         r#"{plan}  - module: "@resource/file"
     id: "kept"
     params:
       state: "sourced"
       source: "./conf"
-      path: "{target}/kept"
+      path: {path}
 "#
     )
 }
@@ -742,7 +823,8 @@ fn and_kept(plan: &str, target: &Path) -> String {
 /// the file, and the directory while it is empty.
 fn to_be_dropped_plan(target: &Path, and_a_directory: bool) -> String {
     let kept = |plan: &str| and_kept(plan, target);
-    let target = target.display();
+    let [dropped, dropped_dir] =
+        ["dropped", "dropped-dir"].map(|name| in_a_plan(&target.join(name)));
     let file = format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -753,7 +835,7 @@ setup: (params, system) =>
     params:
       state: "sourced"
       source: "./conf"
-      path: "{target}/dropped"
+      path: {dropped}
 "#
     );
     if !and_a_directory {
@@ -764,7 +846,7 @@ setup: (params, system) =>
     id: "dropped-dir"
     params:
       state: "present"
-      path: "{target}/dropped-dir"
+      path: {dropped_dir}
 "#
     ))
 }
@@ -826,6 +908,9 @@ fn an_apply_whose_only_removals_are_of_a_file_and_an_empty_directory_stops_at_a_
 /// file its second epoch is to write. That write follows a change of an
 /// earlier epoch, so it is held to what it leaves, as it is with no
 /// removal: the run writes it and goes on.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// file's mode, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_write_after_a_change_of_an_earlier_epoch_is_still_held_to_what_it_leaves_beside_removals_of_files_alone()
  {
@@ -888,6 +973,8 @@ fn a_predicted_change_found_not_needed_still_stops_nothing_in_a_run_whose_only_r
 /// program in place under `target` and then probes a `command` through it,
 /// so the command cannot be probed until the program is applied, and once
 /// it is, the probe says that the command is not installed.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn program_then_command_plan(target: &Path) -> String {
     let target = target.display();
     format!(
@@ -921,6 +1008,8 @@ setup: (params, system) =>
 
 /// The program of [`program_then_command_plan`]: it exits 0 once the file
 /// `installed` stands beside it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
 
 /// A scratch project that holds [`TOOL`], and [`program_then_command_plan`]
@@ -928,6 +1017,8 @@ const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
 /// given: the rest of the plan's text. The preview has run, and its change
 /// set is kept in a file. In it the command is unknown, and no handler is
 /// held.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) struct ProgramThenCommand {
     pub(crate) scratch: Scratch,
     pub(crate) target: PathBuf,
@@ -935,6 +1026,8 @@ pub(crate) struct ProgramThenCommand {
     pub(crate) approved: String,
 }
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 impl ProgramThenCommand {
     /// The epoch of the command, the plan's fourth and last, which is the
     /// one an apply held to the change set asks about.
@@ -981,6 +1074,8 @@ impl ProgramThenCommand {
 }
 
 /// A handler on the command's item, which makes the file `fired`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) const FIRES: &str = r#"    on_change:
       - module: "@operation/command"
         params:
@@ -990,6 +1085,8 @@ pub(crate) const FIRES: &str = r#"    on_change:
 /// The epochs of the operations a run sent to be applied. In
 /// [`program_then_command_plan`] the program's write leaves it at its mode,
 /// so the mode's epoch, 2, sends none.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn applied_epochs(run: &Run) -> Vec<u64> {
     let epochs = run.events_named("OperationsApplyEpochAdded");
     let epochs = epochs.iter().map(|epoch| epoch["resource_epoch"].as_u64());
@@ -1001,6 +1098,9 @@ fn applied_epochs(run: &Run) -> Vec<u64> {
 /// the worker was not told that whoever started it answers, and no front
 /// end has attached. The run ends as one that needs approval, which is no
 /// failure and no abort, with a code of its own.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_with_none_attached_as_needing_approval_and_exits_4()
  {
@@ -1040,6 +1140,9 @@ fn an_unknown_that_turns_out_to_be_a_change_ends_a_run_with_none_attached_as_nee
 /// applies the change and the handler it fires, says in its stream that
 /// it did so with no approval, and succeeds. The same run with no
 /// `--offline`, and nobody attached, needs approval as before.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn an_offline_worker_applies_an_unknown_that_turns_out_to_be_a_change_with_its_handler_and_says_so_where_a_live_one_needs_approval()
  {
@@ -1101,6 +1204,9 @@ fn an_offline_worker_applies_an_unknown_that_turns_out_to_be_a_change_with_its_h
 /// The plan's directory is made behind the run's back, so its approved
 /// change is not needed, on an answer that was no prediction: the run
 /// stops there as not as approved, and applies nothing.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn an_offline_worker_held_to_a_change_set_still_stops_as_not_as_approved_where_a_change_that_is_no_unknown_differs()
  {
@@ -1124,6 +1230,9 @@ fn an_offline_worker_held_to_a_change_set_still_stops_as_not_as_approved_where_a
 /// could not know that the command would change, so it could not know
 /// that the handler would fire either: the change set does not hold it.
 /// The run needs approval of both.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_run_that_needs_approval_names_the_handler_the_unknown_s_change_fires() {
     let fixture = ProgramThenCommand::previewed(FIRES);
@@ -1149,6 +1258,9 @@ fn a_run_that_needs_approval_names_the_handler_the_unknown_s_change_fires() {
 /// nothing else of the epoch. A yes on its stdin that holds the token of
 /// that ask approves both: the change is applied, the handler fires, and
 /// the run succeeds.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn an_apply_whose_starter_answers_yes_applies_the_change_the_preview_could_not_know_and_succeeds() {
     let fixture = ProgramThenCommand::previewed(FIRES);
@@ -1181,6 +1293,9 @@ fn an_apply_whose_starter_answers_yes_applies_the_change_the_preview_could_not_k
 /// nothing of the epoch applied. So does a line that is no answer, and the
 /// ending says which of the two it was: nobody said no to the second. A
 /// yes that names the ask's epoch and holds no token is such a line.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_no_to_the_ask_ends_the_run_as_aborted_with_exit_130_before_the_epoch_s_first_operation() {
     for (answers, by) in [
@@ -1211,6 +1326,9 @@ fn a_no_to_the_ask_ends_the_run_as_aborted_with_exit_130_before_the_epoch_s_firs
 /// run asks: its stdin has closed with no answer on it. That is nobody
 /// there, and no "no": the run ends as one that needs approval, with
 /// nothing of the epoch applied.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_starter_that_left_with_no_answer_to_the_ask_ends_the_run_as_needing_approval_and_exits_4() {
     let fixture = ProgramThenCommand::previewed(FIRES);
@@ -1220,6 +1338,8 @@ fn a_starter_that_left_with_no_answer_to_the_ask_ends_the_run_as_needing_approva
     fixture.needed_approval_with_nothing_of_the_epoch_applied(&run);
 }
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 impl ProgramThenCommand {
     /// Assert that `run`, an apply held to the change set, ended at its
     /// ask as one that needs approval, with exit 4, and that every epoch
@@ -1244,6 +1364,9 @@ impl ProgramThenCommand {
 /// nothing held that one before the ask was written, so the line is
 /// dropped, and the run finds nobody there: it ends as one that needs
 /// approval, with nothing of the epoch applied.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_yes_that_holds_a_token_it_guessed_fed_before_the_ask_or_once_it_stands_and_then_a_closed_stdin_ends_the_run_as_needing_approval_and_exits_4()
  {
@@ -1415,9 +1538,9 @@ fn a_change_set_of_another_plan_is_refused_before_any_probe() {
     id: "third"
     params:
       state: "present"
-      path: "{}/third"
+      path: {}
 "#,
-        target.display()
+        in_a_plan(&target.join("third"))
     );
 
     let run = scratch.apply_held_to(&grown, &approved);
@@ -1426,7 +1549,7 @@ fn a_change_set_of_another_plan_is_refused_before_any_probe() {
     let error = failure(&run);
     assert_eq!(error["kind"], "ChangeSet", "{run}");
     let message = error["message"].as_str().expect("a message");
-    let third = format!("directory:{}/third", target.display());
+    let third = key_of("directory", &target.join("third"));
     assert!(message.contains("it is of another plan"), "{run}");
     assert!(message.contains(&third), "{run}");
     assert_eq!(
@@ -1476,11 +1599,7 @@ fn an_apply_with_no_change_set_applies_the_epochs_answered_yes_and_stops_at_the_
     // applied.
     let run = scratch.run_answering(&plan, &["--answers"], &[Say::Yes]);
     assert_eq!(run.code, Some(0), "{run}");
-    assert_eq!(
-        scratch.target_holds(),
-        ["fired", "first", "second"],
-        "{run}"
-    );
+    assert_eq!(scratch.target_holds(), CHAIN_APPLIED, "{run}");
 }
 
 /// An apply with no change set asks before its first epoch. With nobody
@@ -1539,11 +1658,7 @@ fn an_apply_under_yes_asks_before_each_epoch_and_reads_no_answer() {
             "epoch {resource_epoch} is asked about before its operations: {run}"
         );
     }
-    assert_eq!(
-        scratch.target_holds(),
-        ["fired", "first", "second"],
-        "{run}"
-    );
+    assert_eq!(scratch.target_holds(), CHAIN_APPLIED, "{run}");
     let succeeded = json!({ "RunEnded": { "Succeeded": { "had_changes": true } } });
     assert_eq!(run.events.last(), Some(&succeeded), "{run}");
 }

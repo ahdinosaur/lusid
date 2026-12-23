@@ -2515,6 +2515,8 @@ pub(crate) fn read_as_far_as(
 /// certificates, and its stdin closed, to its end. The TLS stack reads its
 /// certificates from the file `SSL_CERT_FILE` names where it is set, and
 /// that is an empty file here. Panics as [`run_worker`] does.
+// Used by a test that rests on Linux alone.
+#[cfg(target_os = "linux")]
 pub(crate) fn run_worker_with_no_ca_certificates(dir: &Path, plan: &str, args: &[&str]) -> Run {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");

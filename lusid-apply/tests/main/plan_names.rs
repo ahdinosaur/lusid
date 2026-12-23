@@ -1,12 +1,22 @@
 //! The worker names a plan file by its location within its `--root`,
-//! whatever that directory is on its machine.
+//! whatever that directory is on its machine. A name holds `/` between its
+//! parts on every system, so a test of one is every system's. A test of a
+//! link stays for Unix, and so does one of a file sourced from the
+//! project's secrets directory.
+//!
+//! A plan with a mistake holds that one alone, on every system: the path
+//! it manages is in the user's home, which `system` gives as the system
+//! spells it.
 
 use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{Run, declared, run_refused_at, run_worker_at, within_budget};
+use crate::harness::{declared, in_a_plan, run_refused_at, run_worker_at};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{Run, within_budget};
 
 /// A plan whose one item has a mistake: no directory has the state
 /// "presnt", on line 8 from column 14.
@@ -18,7 +28,7 @@ setup: (params, system) =>
     id: "directory"
     params:
       state: "presnt"
-      path: "/tmp/never-made"
+      path: target_path(system.user.home) + "never-made"
 "#;
 
 /// The dev and the remote way stage the plan's directory at its place in a
@@ -68,7 +78,7 @@ setup: (params, system) =>
     params:
       state: "sourced"
       source: {source}
-      path: "/tmp/never-made"
+      path: target_path(system.user.home) + "never-made"
 "#
     )
 }
@@ -115,8 +125,12 @@ fn plan_error_at(
     assert_eq!(error["file"], "plans/web.lusid", "{project}: {run}");
     let message = error["message"].as_str().expect("a message").to_owned();
     if names_no_location {
+        // The message may write a path as it is, or quote it with each `\`
+        // of a Windows path escaped.
         let temp = dir.path().to_str().expect("the temp dir is UTF-8");
-        assert!(!message.contains(temp), "{project}: {message}");
+        for temp in [temp, &temp.replace('\\', r"\\")] {
+            assert!(!message.contains(temp), "{project}: {message}");
+        }
         assert!(!message.contains("\"/"), "{project}: {message}");
     }
     (error["span"]["start"].clone(), message)
@@ -162,7 +176,7 @@ fn a_worker_started_as_the_dev_and_the_remote_way_start_it_refuses_a_host_path_o
     for project in PROJECTS {
         let absolute = |root: &Path| {
             let inside = root.join("files/motd");
-            sourcing(&format!(r#"host_path("{}")"#, inside.display()))
+            sourcing(&format!("host_path({})", in_a_plan(&inside)))
         };
         let (start, message) = plan_error_at(project, &absolute, &[], false);
         assert_eq!(start, json!({ "line": 9, "column": 25 }), "{project}");
@@ -188,7 +202,7 @@ setup: (params, system) =>
     params:
       state: "sourced"
       source: params.source
-      path: "/tmp/never-made"
+      path: target_path(system.user.home) + "never-made"
 "#;
 
 /// A relative `host-path` among a machine's `params` is resolved against
@@ -327,6 +341,8 @@ fn a_module_that_leaves_the_project_and_comes_back_is_refused_by_a_check_a_local
 /// A `..` that climbs out of a project reached through a symlink follows
 /// that symlink. It leads outside the project all the same, and is
 /// refused as that, as it is in a project reached by its real location.
+// Rests on a link, which the worker's tests make on Unix alone.
+#[cfg(unix)]
 #[test]
 fn a_host_path_that_leaves_a_project_reached_through_a_symlink_is_refused_as_outside_the_project() {
     let dir = TempDir::new().expect("create the temp dir");
@@ -383,6 +399,10 @@ fn a_root_and_a_plan_spelled_with_a_dot_and_a_dot_dot_give_the_same_name() {
 /// A file's secret mark compares its source with the secrets directory by
 /// their text, so the two are spelled by one rule: a project reached
 /// through a symlink still has its secrets marked.
+// Rests on a link, which the worker's tests make on Unix alone, and on a
+// file sourced from the project's secrets directory, which is refused for
+// Windows as the plan is read.
+#[cfg(unix)]
 #[test]
 fn a_file_sourced_from_the_secrets_of_a_project_reached_through_a_symlink_is_marked_secret() {
     let dir = TempDir::new().expect("create the temp dir");
@@ -431,10 +451,14 @@ setup: (params, system) =>
 }
 
 /// What the file under the staged project's secrets directory holds.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const STAGED_PLAINTEXT: &str = "plaintext-of-the-staged-file";
 
 /// [`STAGED_PLAINTEXT`] in base64, which is how the stream holds the
 /// content of a file that is not marked.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const STAGED_PLAINTEXT_BASE64: &str = "cGxhaW50ZXh0LW9mLXRoZS1zdGFnZWQtZmlsZQ==";
 
 /// Preview a plan whose one file is sourced from `secrets/token.txt` of a
@@ -442,6 +466,8 @@ const STAGED_PLAINTEXT_BASE64: &str = "cGxhaW50ZXh0LW9mLXRoZS1zdGFnZWQtZmlsZQ=="
 /// and the remote way start one with staged secrets: the secrets it reads
 /// are in a directory beside the staged project, and it is told where the
 /// project's own secrets directory is.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn preview_of_a_file_sourced_from_the_staged_project_s_secrets(dir: &Path, stage: &str) -> Run {
     let staged = dir.join(stage);
     let root = staged.join("project");
@@ -501,6 +527,8 @@ setup: (params, system) =>
 }
 
 /// The directories the remote and the dev way stage a run in.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const STAGES: [&str; 2] = [
     "var/lib/lusid/stage/deploy/runs/t",
     "home/debian/stage/debian/runs/t",
@@ -509,6 +537,9 @@ const STAGES: [&str; 2] = [
 /// The secrets a worker in a dev VM or over SSH decrypts are staged beside
 /// the staged project, so its `--secrets-dir` is no directory of the
 /// project. The mark is compared with `--project-secrets-dir`.
+// Rests on a file sourced from the project's secrets directory, which is
+// refused for Windows as the plan is read.
+#[cfg(unix)]
 #[test]
 fn a_worker_started_as_the_dev_and_the_remote_way_start_one_with_staged_secrets_marks_a_file_sourced_from_the_staged_project_s_secrets_directory()
  {
@@ -529,6 +560,9 @@ fn a_worker_started_as_the_dev_and_the_remote_way_start_one_with_staged_secrets_
     }
 }
 
+// Rests on a file sourced from the project's secrets directory, which is
+// refused for Windows as the plan is read.
+#[cfg(unix)]
 #[test]
 fn no_event_of_a_staged_run_holds_the_content_of_a_file_sourced_from_the_staged_project_s_secrets_directory()
  {
@@ -562,6 +596,8 @@ fn no_event_of_a_staged_run_holds_the_content_of_a_file_sourced_from_the_staged_
 }
 
 /// Every value of the field `name` in `value`, with those nested in it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn fields_named<'a>(value: &'a Value, name: &str) -> Vec<&'a Value> {
     match value {
         Value::Object(fields) => fields

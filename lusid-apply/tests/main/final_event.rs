@@ -7,7 +7,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-use crate::harness::{Say, run_worker};
+use crate::harness::{Say, in_a_plan, key_of, run_worker};
 
 /// A plan that holds the directory at `target` present, with `on_change`
 /// appended to the item as it is.
@@ -21,9 +21,9 @@ setup: (params, system) =>
     id: "directory"
     params:
       state: "present"
-      path: "{}"
+      path: {}
 {on_change}"#,
-        target.display()
+        in_a_plan(target)
     )
 }
 
@@ -53,6 +53,9 @@ fn an_abort_at_a_confirm_ends_stdout_with_the_final_event_once() {
 /// An operation that cannot be started fails as one that starts and then
 /// fails: the operation and its atom are reported failed before the final
 /// event, which names the same atom.
+// Rests on an `on_change`, which a plan for Windows takes none of, and
+// on `command`, an operation for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
     let dir = TempDir::new().expect("create the temp dir");
@@ -87,7 +90,7 @@ fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
         .map(|failed| &failed["atom"])
         .collect();
     // The atom is named by its key, as the tree holds it.
-    let key = format!("directory:{}", target.display());
+    let key = key_of("directory", &target);
     assert_eq!(failed_atoms, [&json!(key)], "{run}");
 
     let ending = json!({ "RunEnded": { "Failed": { "error": {
@@ -103,6 +106,8 @@ fn an_operation_that_cannot_start_fails_its_atom_and_the_run() {
 /// each to its end before it exits, so no probe's command outlives it. The
 /// final event names the probe that failed, and the stream holds no answer
 /// for the other.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn a_failed_probe_waits_for_the_other_probes_of_its_epoch() {
     let dir = TempDir::new().expect("create the temp dir");
@@ -155,25 +160,15 @@ setup: (params, system) =>
 
 /// Two files of one epoch are two operations of one family, which the
 /// merge runs each, and the write of the second fails after that of the
-/// first succeeded: its directory takes no new file. The failure names the
-/// second file alone, so a reader does not take the file that was written
-/// as failed.
+/// first succeeded: it is wanted in a directory that is not there, which
+/// every system refuses. The failure names the second file alone, so a
+/// reader does not take the file that was written as failed.
 #[test]
 fn an_atom_whose_operation_succeeded_is_not_named_as_failed_by_another_atom_s_failed_operation_of_its_epoch()
  {
-    use std::os::unix::fs::PermissionsExt;
-
     let dir = TempDir::new().expect("create the temp dir");
     let written = dir.path().join("written");
-    let locked = dir.path().join("locked");
-    std::fs::create_dir(&locked).expect("make the locked directory");
-    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555))
-        .expect("take away the write bits");
-    assert!(
-        std::fs::write(locked.join("probe"), "").is_err(),
-        "a directory of mode 555 takes a file here: this test needs a user other than root"
-    );
-    let refused = locked.join("refused");
+    let refused = dir.path().join("not-there").join("refused");
     let plan = format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -183,15 +178,15 @@ setup: (params, system) =>
     id: "written"
     params:
       state: "present"
-      path: "{}"
+      path: {}
   - module: "@resource/file"
     id: "refused"
     params:
       state: "present"
-      path: "{}"
+      path: {}
 "#,
-        written.display(),
-        refused.display()
+        in_a_plan(&written),
+        in_a_plan(&refused)
     );
 
     let run = run_worker(dir.path(), &plan, &["--yes"], &[]);
@@ -199,7 +194,7 @@ setup: (params, system) =>
     assert!(written.exists(), "the first write ran and succeeded: {run}");
     assert!(!refused.exists(), "{run}");
     assert_eq!(run.code, Some(1), "{run}");
-    let refused_key = json!(format!("file:{}", refused.display()));
+    let refused_key = json!(key_of("file", &refused));
     let failed: Vec<&Value> = run
         .events_named("ResourceApplyFailed")
         .iter()

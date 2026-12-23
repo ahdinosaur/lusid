@@ -8,11 +8,13 @@
 //! their plans name a type that is not for Windows, or take a scratch
 //! path into the plan's text as Unix spells one. Such a module is left
 //! out of a build for Windows, and so is one that calls its helpers.
-//! `read` and `system` mark each such test.
+//! `read` and `system` mark each such test. A module whose every test
+//! rests on one thing says so on its `mod` line, as `command`, `git`,
+//! `output`, `pinned` and `certificates` do.
 //!
-//! Every system builds `entries`, `files`, `parse`, `preview`, `record`,
-//! `road`, `set`, `staged`, `unnamed` and `users_run`, with the harness
-//! and its own two tests.
+//! Every system builds `approved`, `entries`, `files`, `final_event`,
+//! `parse`, `plan_names`, `preview`, `record`, `road`, `set`, `staged`,
+//! `unnamed` and `users_run`, with the harness and its own two tests.
 //! Their plans are of a `file` and a `directory`, at scratch paths
 //! spelled the machine's way ([`harness::in_a_plan`]), or hold no item.
 //! A module's `on_windows` holds what only a worker built for Windows
@@ -27,6 +29,14 @@
 //!   over a probe that fails. `record` holds the record a run keeps.
 //!   Each marks its tests that rest on Unix: a handler, a `command`,
 //!   a file's mode.
+//! - `approved` holds an apply to a change set, and the asks of an apply
+//!   with none. It marks its tests of a `command`, of a file's mode, of
+//!   `sudo` and of a handler. A plan of two epochs there hangs a handler
+//!   on Unix alone.
+//! - `final_event` holds how a run's stdout ends. It marks its tests of a
+//!   `command` and of a handler.
+//! - `plan_names` holds the name of a plan file and of a source, their
+//!   place in the project. It marks its tests of a link and of a secret.
 //! - `road` holds an answer and a cancel by a run's road.
 //! - `set` holds the file a run keeps its managed set in and what a run
 //!   says of one it cannot take, `entries` what an apply records in it,
@@ -46,26 +56,17 @@
 //! [`harness::RunsAs`] has the rule, and [`harness::sets_of_a_run`] says
 //! where such a run keeps its set.
 
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod approved;
 // Rests on apt, a resource type for Linux alone, and on this machine's own
 // `apt-get` and `dpkg`.
 #[cfg(target_os = "linux")]
 mod apt;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
+// Rests on a TLS stack that reads its CA certificates from files, as
+// reqwest's does on Linux alone: a Mac's reads the keychain, and Windows's
+// the system's own store.
+#[cfg(target_os = "linux")]
 mod certificates;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 mod command;
 mod entries;
@@ -76,19 +77,11 @@ mod entries;
 #[cfg(unix)]
 mod every_made;
 mod files;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod final_event;
 // Rests on `flatpak_remote`, a resource type for Linux alone.
 #[cfg(target_os = "linux")]
 mod flatpak;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
+// Rests on `git`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 mod git;
 mod harness;
@@ -113,27 +106,18 @@ mod offline;
 // module that holds such plans.
 #[cfg(unix)]
 mod others;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
+// Rests on what a `command` prints, a resource type for Linux and macOS
+// alone.
 #[cfg(unix)]
 mod output;
 // Rests on pacman and aur, resource types for Linux alone.
 #[cfg(target_os = "linux")]
 mod pacman;
 mod parse;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
+// Rests on a scratch machine's sources and packages of apt's, which the
+// worker reads through stand-ins that are shell scripts.
 #[cfg(unix)]
 mod pinned;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod plan_names;
 // Rests on podman, a resource type for Linux alone.
 #[cfg(target_os = "linux")]
