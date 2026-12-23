@@ -6,11 +6,17 @@
 //! and an apply held to that change set makes it with nothing asked, or
 //! stops where its removals are not those the change set holds.
 //!
-//! Every file here is under a test's scratch target.
+//! Every file here is under a test's scratch target. A plan that every
+//! system runs is of a `file` and a `directory`, at paths the machine
+//! spells ([`in_a_plan`]). A test of a link, of a secret's file or of a
+//! removal under `sudo` is Unix's, and one of a worker that is not root
+//! is Linux's.
 
+use std::fs;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use std::{
-    fs,
-    os::unix::fs::{MetadataExt as _, PermissionsExt, symlink},
+    os::unix::fs::{MetadataExt as _, symlink},
     path::{Path, PathBuf},
 };
 
@@ -18,13 +24,16 @@ use serde_json::{Value, json};
 
 use crate::entries::{file, readings, three_files};
 use crate::harness::{
-    Gate, Run, SET, Say, Scratch, run_keeping_sets_in, run_worker_with_programs, sets_dir,
+    Gate, Run, SET, Say, Scratch, in_a_plan, key_of, run_keeping_sets_in, sets_dir, sets_of_a_run,
     start_worker, wait_for,
 };
+use crate::others::another_set;
 use crate::preview::change_set;
 use crate::set::{A_PROBE_STARTS, ANOTHER_PLAN, files_in, set_file};
-use crate::sudo::GRANTS;
 use crate::unnamed::{UNNAMED, and_stays, less, listed, unnamed};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::{harness::run_worker_with_programs, sudo::GRANTS};
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
 use {
@@ -85,7 +94,7 @@ fn place_of(run: &Run, name: &str) -> usize {
 
 /// Assert that the set of `scratch` holds `made` still, as made.
 fn assert_made_is_held(scratch: &Scratch, run: &Run) {
-    let held = readings(&sets_dir(scratch.dir.path()));
+    let held = readings(&sets_of_a_run(scratch.dir.path()));
     assert!(held.contains(&file(scratch, "made", "made")), "{run}");
 }
 
@@ -93,7 +102,7 @@ fn assert_made_is_held(scratch: &Scratch, run: &Run) {
 fn after_an_item_of_a_file_lusid_made_is_dropped_an_apply_under_yes_deletes_the_file_and_drops_the_entry()
  {
     let (scratch, less) = made_and_dropped();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
 
     let run = scratch.run(&less, &["--yes"]);
 
@@ -224,7 +233,7 @@ fn a_removal_that_finds_nothing_at_its_path_says_so_and_drops_the_entry() {
     );
     assert!(run.events_named("EpochReady").is_empty(), "{run}");
     assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
-    let held = readings(&sets_dir(scratch.dir.path()));
+    let held = readings(&sets_of_a_run(scratch.dir.path()));
     assert!(!held.contains(&file(&scratch, "made", "made")), "{run}");
     assert_eq!(
         run.events.last(),
@@ -239,7 +248,7 @@ fn a_removal_that_finds_nothing_at_its_path_says_so_and_drops_the_entry() {
 #[test]
 fn a_run_of_a_part_removes_no_key_recorded_outside_the_selection() {
     let (scratch, less) = made_and_dropped();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let before = fs::read(set_file(&sets)).expect("read the set");
 
     let part = scratch.run(&less, &["--yes", "--select", "stays"]);
@@ -272,7 +281,7 @@ fn written_change_set(scratch: &Scratch, preview: &Run) -> String {
 fn after_an_item_of_a_file_lusid_made_is_dropped_the_preview_s_change_set_holds_a_removed_change_for_its_key_and_the_apply_held_to_it_deletes_the_file_and_drops_the_entry()
  {
     let (scratch, less) = made_and_dropped();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let before = files_in(&sets);
     let key = file(&scratch, "made", "").0;
 
@@ -380,6 +389,8 @@ fn an_apply_held_to_a_change_set_stops_before_any_operation_where_the_set_gives_
 
 /// A plan of two files under `target`, `kept` and `dropped`, the second
 /// reached under `sudo`, or of `kept` alone, which starts no `sudo`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn kept_and_dropped_under_sudo(target: &Path, dropped: bool) -> String {
     let kept = format!(
         r#"  - module: "@resource/file"
@@ -408,6 +419,8 @@ fn kept_and_dropped_under_sudo(target: &Path, dropped: bool) -> String {
 
 /// A `sudo` that grants as [`GRANTS`] does, and first appends the command
 /// it was handed to `calls`, a line for each start.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn grants_and_writes_each_call_to(calls: &Path) -> String {
     let said = format!("shift\necho \"$*\" >> '{}'\n", calls.display());
     GRANTS.replacen("shift\n", &said, 1)
@@ -420,13 +433,16 @@ fn grants_and_writes_each_call_to(calls: &Path) -> String {
 /// before that step, as it does for any privileged step. Where `sudo`
 /// grants nothing the run ends before anything is probed or removed,
 /// and its refusal names the removal.
+// Rests on `sudo`, with a stand-in that is a shell script, which Unix
+// alone has.
+#[cfg(unix)]
 #[test]
 fn a_dropped_file_under_sudo_is_removed_under_sudo_and_a_run_whose_one_step_under_sudo_is_that_removal_authenticates_before_it()
  {
     let scratch = Scratch::where_a_program_runs();
     let dir = scratch.dir.path();
     let target = scratch.target();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let calls = dir.join("sudo-calls");
     let sudo = grants_and_writes_each_call_to(&calls);
     let first = kept_and_dropped_under_sudo(&target, true);
@@ -482,20 +498,6 @@ fn a_dropped_file_under_sudo_is_removed_under_sudo_and_a_run_whose_one_step_unde
     assert_eq!(removal["came"], json!({ "Removed": {} }), "{run}");
 }
 
-/// The text of a set named `name` that holds the file `held` under the
-/// target of `scratch` as a thing lusid made for another description.
-fn another_set_holding(scratch: &Scratch, name: &str, held: &str) -> String {
-    let entry = json!({
-        "key": file(scratch, held, "").0,
-        "paths": ["theirs"],
-        "requires": [],
-        "sudo": false,
-        "first": { "thing": "made" },
-    });
-    let set = json!({ "version": 2, "name": name, "plan": "theirs.lusid", "entries": [entry] });
-    format!("{set}\n")
-}
-
 /// The run reads the machine's sets before it is their writer, and no
 /// other set holds the dropped file then. Another description's set
 /// comes to hold it before the run takes the lock: the run is held
@@ -507,21 +509,19 @@ fn a_key_another_set_came_to_hold_after_the_run_s_first_read_of_the_sets_and_bef
  {
     let scratch = Scratch::new();
     let dir = scratch.dir.path();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let plan = and_stays(&scratch, &three_files(&scratch));
     // The set is last written by another plan file than the held run's,
     // so that run says so, once it has read the sets and before it takes
     // their lock.
-    let first = run_keeping_sets_in(dir, &sets, "first.lusid", &plan, &["--yes"]);
+    let first = run_keeping_sets_in(dir, &sets_dir(dir), "first.lusid", &plan, &["--yes"]);
     assert_eq!(first.code, Some(0), "{first}");
     let less = less(&plan, &["changed", "found", "stays"]);
     let gate = Gate::new(dir);
 
     let worker = start_worker(dir, &less, &["--yes"], &[gate.hold_at(ANOTHER_PLAN)]);
     let held = gate.held(&worker);
-    let theirs = sets.join("another.json");
-    fs::write(&theirs, another_set_holding(&scratch, "another", "made")).expect("write the set");
-    fs::set_permissions(&theirs, fs::Permissions::from_mode(0o644)).expect("set its mode");
+    let theirs = another_set(&scratch, &sets, "another", &["made"]);
     drop(held);
     let (code, stdout, stderr) = wait_for(worker);
     let run = Run::of(code, stdout, stderr);
@@ -546,8 +546,8 @@ fn a_key_another_set_came_to_hold_after_the_run_s_first_read_of_the_sets_and_bef
     let held = readings(&sets);
     assert!(!held.contains(&file(&scratch, "made", "made")), "{run}");
     assert_eq!(
-        fs::read_to_string(&theirs).expect("read the other set"),
-        another_set_holding(&scratch, "another", "made"),
+        fs::read_to_string(sets.join("another.json")).expect("read the other set"),
+        theirs,
         "the other set is as it was"
     );
     assert_ne!(SET, "another", "the other set is none of the run's own");
@@ -575,7 +575,7 @@ fn assert_left_and_dropped(scratch: &Scratch, apply: &Run, name: &str, why: &str
         assert!(apply.events_named(event).is_empty(), "{event}: {apply}");
     }
     let key = file(scratch, name, "").0;
-    let held = readings(&sets_dir(scratch.dir.path()));
+    let held = readings(&sets_of_a_run(scratch.dir.path()));
     assert!(held.iter().all(|(held, _)| *held != key), "{apply}");
     assert!(held.contains(&file(scratch, "stays", "made")), "{apply}");
     assert_eq!(
@@ -624,7 +624,7 @@ fn a_dropped_file_lusid_made_whose_bytes_changed_since_is_left_as_it_is_dropped_
 fn a_preview_s_change_set_holds_no_removed_change_for_a_file_whose_bytes_changed_and_the_preview_names_the_file()
  {
     let (scratch, less) = made_and_dropped();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let before = files_in(&sets);
     fs::write(scratch.target().join("made"), "edited\n").expect("edit the file");
 
@@ -653,22 +653,22 @@ fn a_file_put_by_hand_at_a_path_whose_entry_was_written_by_a_run_that_stopped_be
  {
     let scratch = Scratch::new();
     let plan = and_stays(&scratch, &three_files(&scratch));
-    let never = scratch.target().join("missing/never");
+    let never = scratch.target().join("missing").join("never");
     let with_never = format!(
         r#"{plan}  - module: "@resource/file"
     id: "never"
     params:
       state: "sourced"
       source: "./files/motd"
-      path: "{}"
+      path: {}
 "#,
-        never.display()
+        in_a_plan(&never)
     );
     let failed = scratch.run(&with_never, &["--yes"]);
     assert_eq!(failed.code, Some(1), "{failed}");
     assert!(!never.exists(), "{failed}");
-    let key = format!("file:{}", never.display());
-    let held = readings(&sets_dir(scratch.dir.path()));
+    let key = key_of("file", &never);
+    let held = readings(&sets_of_a_run(scratch.dir.path()));
     assert!(held.contains(&(key.clone(), json!({ "thing": "made" }))));
     fs::create_dir(never.parent().expect("a parent")).expect("make the directory");
     fs::write(&never, "a person's own\n").expect("put a file there by hand");
@@ -684,24 +684,32 @@ fn a_file_put_by_hand_at_a_path_whose_entry_was_written_by_a_run_that_stopped_be
     assert_eq!(apply.events_named(REMOVAL), [&said], "{apply}");
     let holds = fs::read_to_string(&never).expect("read the file");
     assert_eq!(holds, "a person's own\n", "{apply}");
-    let held = readings(&sets_dir(scratch.dir.path()));
+    let held = readings(&sets_of_a_run(scratch.dir.path()));
     assert!(held.iter().all(|(held, _)| *held != key), "{apply}");
 }
 
 /// The SHA-256 of the source every file of [`three_files`] has.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const AS_WANTED: &str = "58b771b2dd9fe4ef80c935a37f5956b8e8e2db0506a76e3196b7d0d6bebc4eee";
 
 /// A secret short enough to guess: every text of its length is hashed in
 /// no time.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const TOKEN: &str = "pin4827";
 
 /// The SHA-256 of [`TOKEN`]'s bytes, as `printf pin4827 | sha256sum`
 /// gives it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const TOKEN_DIGEST: &str = "3bac1ad3b0b7554c3d2b03081ad58102f03690ee604772eaf63665d073d74949";
 
 /// Put [`TOKEN`] under the secrets directory of the project at `root`,
 /// and return the item `token`: a file under `target` with that source,
 /// so a file of a secret's content.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn token_item(root: &Path, target: &Path) -> String {
     let secrets = root.join("secrets");
     fs::create_dir_all(&secrets).expect("make the secrets directory");
@@ -720,6 +728,8 @@ fn token_item(root: &Path, target: &Path) -> String {
 
 /// The plan of [`three_files`], `stays` and `token`, a file of a
 /// secret's content, and that plan with the item of `token` dropped.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn with_and_without_token(scratch: &Scratch) -> (String, String) {
     let less = and_stays(scratch, &three_files(scratch));
     let token = token_item(&scratch.dir.path().join("project"), &scratch.target());
@@ -728,11 +738,15 @@ fn with_and_without_token(scratch: &Scratch) -> (String, String) {
 
 /// The file beside the set every run here is handed, in `sets`, that
 /// holds what lusid wrote of each secret's file.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn secrets_file(sets: &Path) -> PathBuf {
     sets.join(format!("{SET}.secrets"))
 }
 
 /// Every file under `dir` whose bytes hold `text`, by its path.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn files_holding(dir: &Path, text: &str) -> Vec<PathBuf> {
     let mut holding = Vec::new();
     for entry in fs::read_dir(dir).expect("read the directory") {
@@ -754,11 +768,14 @@ fn files_holding(dir: &Path, text: &str) -> Vec<PathBuf> {
 /// still what lusid wrote, as any other file lusid made is: an apply
 /// under `--yes` and one held to a preview's change set alike remove it,
 /// drop its entry and leave nothing of it beside the set.
+// Rests on a file sourced from the project's secrets directory, which is
+// refused for Windows as the plan is read.
+#[cfg(unix)]
 #[test]
 fn a_dropped_secret_s_file_whose_bytes_are_as_lusid_wrote_them_is_deleted_and_its_entry_dropped() {
     for held_to_a_change_set in [false, true] {
         let scratch = Scratch::new();
-        let sets = sets_dir(scratch.dir.path());
+        let sets = sets_of_a_run(scratch.dir.path());
         let (with_token, less) = with_and_without_token(&scratch);
         scratch.apply(&with_token);
         let token = scratch.target().join("token");
@@ -800,12 +817,15 @@ fn a_dropped_secret_s_file_whose_bytes_are_as_lusid_wrote_them_is_deleted_and_it
 /// since is left as the person left it, with no ask and no operation,
 /// its entry dropped, and the run says so by the key. What lusid wrote
 /// of it goes with the entry.
+// Rests on a file sourced from the project's secrets directory, which is
+// refused for Windows as the plan is read.
+#[cfg(unix)]
 #[test]
 fn a_dropped_secret_s_file_whose_bytes_changed_since_is_left_dropped_from_the_set_and_reported() {
     // Of the secret's own length, so the length says nothing.
     const EDITED: &str = "pin9310";
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let (with_token, less) = with_and_without_token(&scratch);
     scratch.apply(&with_token);
     let token = scratch.target().join("token");
@@ -832,11 +852,15 @@ fn a_dropped_secret_s_file_whose_bytes_changed_since_is_left_dropped_from_the_se
 /// neither the stream, a change set, a run's record nor anything else a
 /// run leaves holds the digest: one file does, beside the set, which is
 /// its owner's alone to read, whatever the umask.
+// Rests on a file sourced from the project's secrets directory, which is
+// refused for Windows as the plan is read, and on a mode, an owner and a
+// umask, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn the_set_the_stream_a_change_set_and_a_run_s_record_hold_no_digest_of_a_secret_and_the_one_file_that_holds_it_is_its_owner_s_alone_to_read()
  {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let (with_token, less) = with_and_without_token(&scratch);
 
     let made = scratch.run_under_umask(&with_token, &["--yes"], "000");
@@ -904,12 +928,15 @@ fn the_set_the_stream_a_change_set_and_a_run_s_record_hold_no_digest_of_a_secret
 /// reads as one that holds none, and its file is left, as it is, though
 /// its bytes are those lusid wrote. So is one the set names as a
 /// secret's whose digest somebody took from beside the set.
+// Rests on a file sourced from the project's secrets directory, which is
+// refused for Windows as the plan is read.
+#[cfg(unix)]
 #[test]
 fn an_entry_of_a_secret_s_file_written_before_a_set_held_what_lusid_wrote_of_one_reads_as_holding_nothing_so_a_removal_leaves_its_file()
  {
     for version_before in [true, false] {
         let scratch = Scratch::new();
-        let sets = sets_dir(scratch.dir.path());
+        let sets = sets_of_a_run(scratch.dir.path());
         let (with_token, less) = with_and_without_token(&scratch);
         scratch.apply(&with_token);
         fs::remove_file(secrets_file(&sets)).expect("remove the file beside the set");
@@ -950,7 +977,7 @@ fn an_entry_of_a_secret_s_file_written_before_a_set_held_what_lusid_wrote_of_one
 fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_a_removal_leaves_its_file()
  {
     let (scratch, less) = made_and_dropped();
-    let path = set_file(&sets_dir(scratch.dir.path()));
+    let path = set_file(&sets_of_a_run(scratch.dir.path()));
     let mut set: Value =
         serde_json::from_str(&fs::read_to_string(&path).expect("read the set")).expect("JSON");
     assert_eq!(set["version"], 7);
@@ -971,6 +998,8 @@ fn an_entry_of_a_set_of_the_version_before_holds_nothing_of_what_lusid_wrote_so_
 
 /// A plan of [`and_stays`] and one more item, `link`: a link lusid makes
 /// at `link` under the target, to the project's `files/motd`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn and_link(scratch: &Scratch, plan: &str) -> String {
     format!(
         r#"{plan}  - module: "@resource/file"
@@ -989,6 +1018,8 @@ fn and_link(scratch: &Scratch, plan: &str) -> String {
 /// is something there, and is removed, and where the target is there it
 /// stays. Anything at the path that is no link is not what lusid wrote,
 /// and is left.
+// Rests on a link, which the worker's tests make on Unix alone.
+#[cfg(unix)]
 #[test]
 fn a_removal_of_a_link_lusid_made_removes_the_link_and_never_what_it_leads_to_and_leaves_a_file_put_in_its_place()
  {
@@ -1028,6 +1059,8 @@ fn a_removal_of_a_link_lusid_made_removes_the_link_and_never_what_it_leads_to_an
 
 /// A link put by hand at the path of a file lusid wrote is not what
 /// lusid wrote: it is left, with what it leads to.
+// Rests on a link, which the worker's tests make on Unix alone.
+#[cfg(unix)]
 #[test]
 fn a_link_put_at_the_path_of_a_file_lusid_wrote_is_left() {
     let (scratch, less) = made_and_dropped();
@@ -1184,15 +1217,15 @@ fn and_directory(scratch: &Scratch, plan: &str, name: &str) -> String {
     id: "{name}"
     params:
       state: "present"
-      path: "{}/{name}"
+      path: {}
 "#,
-        scratch.target().display()
+        in_a_plan(&scratch.target().join(name))
     )
 }
 
 /// The key of the directory `name` under the target of `scratch`.
 fn directory_key(scratch: &Scratch, name: &str) -> String {
-    format!("directory:{}/{name}", scratch.target().display())
+    key_of("directory", &scratch.target().join(name))
 }
 
 /// What `run` says came of the removal of the thing the item `name`
@@ -1206,55 +1239,58 @@ fn came_of<'run>(run: &'run Run, name: &str) -> &'run Value {
 /// What a person put in the directory `held`.
 const THEIRS: &str = "a person's own\n";
 
-/// A machine after the apply of a plan that makes three directories,
-/// and the plan with their three items dropped. `empty` is as lusid made
-/// it. `held` has gained a file a person put there. `swapped` was taken
-/// away, and a link stands at its path, to an empty directory outside
-/// the target, which is returned.
-fn three_directories_dropped() -> (Scratch, String, PathBuf) {
+/// A machine after the apply of a plan that makes a directory of each of
+/// `names`, and the plan with their items dropped.
+fn directories_dropped(names: &[&str]) -> (Scratch, String) {
     let scratch = Scratch::new();
     let kept = and_stays(&scratch, &three_files(&scratch));
-    let names = ["held", "empty", "swapped"];
     let plan = names.iter().fold(kept.clone(), |plan, name| {
         and_directory(&scratch, &plan, name)
     });
     scratch.apply(&plan);
-    let target = scratch.target();
     for name in names {
-        assert!(target.join(name).is_dir(), "lusid made {name}");
+        assert!(scratch.target().join(name).is_dir(), "lusid made {name}");
     }
-    fs::write(target.join("held/theirs"), THEIRS).expect("put a file in the directory");
-    let led_to = scratch.dir.path().join("led-to");
-    fs::create_dir(&led_to).expect("make the directory the link leads to");
-    fs::remove_dir(target.join("swapped")).expect("take the directory away");
-    symlink(&led_to, target.join("swapped")).expect("put a link at its path");
-    (scratch, kept, led_to)
+    (scratch, kept)
 }
 
-/// Assert that the machine of [`three_directories_dropped`] holds what a
-/// removal never takes: the directory that holds a file, with its file,
-/// and the link, with the directory it leads to.
-fn assert_what_is_not_empty_stays(scratch: &Scratch, led_to: &Path, run: &Run) {
-    let target = scratch.target();
-    let theirs = fs::read_to_string(target.join("held/theirs")).expect("read the file");
+/// A machine as [`directories_dropped`] leaves it, of two directories.
+/// `empty` is as lusid made it, and `held` has gained a file a person put
+/// there.
+fn held_and_empty_dropped() -> (Scratch, String) {
+    let (scratch, kept) = directories_dropped(&["held", "empty"]);
+    let theirs = scratch.target().join("held").join("theirs");
+    fs::write(theirs, THEIRS).expect("put a file in the directory");
+    (scratch, kept)
+}
+
+/// Assert that the machine of [`held_and_empty_dropped`] holds what a
+/// removal never takes: the directory that holds a file, with its file.
+fn assert_held_stays(scratch: &Scratch, run: &Run) {
+    let theirs = scratch.target().join("held").join("theirs");
+    let theirs = fs::read_to_string(theirs).expect("read the file");
     assert_eq!(theirs, THEIRS, "{run}");
-    let link = fs::symlink_metadata(target.join("swapped")).expect("the link is there");
-    assert!(link.is_symlink(), "{run}");
-    assert!(led_to.is_dir(), "what the link leads to stays: {run}");
+}
+
+/// Assert that the set of `scratch` holds no directory, and still holds
+/// the file the plan names.
+fn assert_no_directory_is_held(scratch: &Scratch, run: &Run) {
+    let held = readings(&sets_of_a_run(scratch.dir.path()));
+    let of_a_directory = |(key, _): &(String, Value)| key.starts_with("directory:");
+    assert!(!held.iter().any(of_a_directory), "{run}");
+    assert!(held.contains(&file(scratch, "stays", "made")), "{run}");
 }
 
 /// A directory lusid made is removed only where it is empty. A dropped
 /// one that holds a file is left with its file: no operation, its entry
-/// dropped, and the run says so by the key. So is a link at a dropped
-/// directory's path, which the removal's probe does not follow: what it
-/// leads to is empty, and stays. An empty one lusid made is removed and
-/// its entry dropped, behind the removals' ask or as a change set holds
-/// it. The next run has nothing more to say of any.
+/// dropped, and the run says so by the key. An empty one lusid made is
+/// removed and its entry dropped, behind the removals' ask or as a change
+/// set holds it. The next run has nothing more to say of either.
 #[test]
 fn a_dropped_directory_lusid_made_that_holds_a_file_is_left_with_its_file_reported_and_dropped_from_the_set_and_an_empty_one_is_removed_and_its_entry_dropped()
  {
     for held_to_a_change_set in [false, true] {
-        let (scratch, kept, led_to) = three_directories_dropped();
+        let (scratch, kept) = held_and_empty_dropped();
 
         let apply = match held_to_a_change_set {
             false => scratch.run(&kept, &["--yes"]),
@@ -1266,14 +1302,9 @@ fn a_dropped_directory_lusid_made_that_holds_a_file_is_left_with_its_file_report
 
         assert_eq!(apply.code, Some(0), "{apply}");
         assert_eq!(*came_of(&apply, "empty"), json!({ "Removed": {} }));
-        let left = |why: &str| json!({ "Left": { "why": why, "dropped": true } });
-        assert_eq!(*came_of(&apply, "held"), left("NotEmpty"), "{apply}");
-        assert_eq!(
-            *came_of(&apply, "swapped"),
-            left("NotADirectory"),
-            "{apply}"
-        );
-        assert_eq!(apply.events_named(REMOVAL).len(), 3, "{apply}");
+        let left = json!({ "Left": { "why": "NotEmpty", "dropped": true } });
+        assert_eq!(*came_of(&apply, "held"), left, "{apply}");
+        assert_eq!(apply.events_named(REMOVAL).len(), 2, "{apply}");
         // One operation, of the empty directory, and it removes that
         // directory alone.
         let operations = apply.events_named("OperationsApplyEpochAdded");
@@ -1287,32 +1318,29 @@ fn a_dropped_directory_lusid_made_that_holds_a_file_is_left_with_its_file_report
         );
         assert_eq!(
             scratch.target_holds(),
-            ["changed", "found", "held", "made", "stays", "swapped"],
+            ["changed", "found", "held", "made", "stays"],
             "{apply}"
         );
-        assert_what_is_not_empty_stays(&scratch, &led_to, &apply);
-        let held = readings(&sets_dir(scratch.dir.path()));
-        let of_a_directory = |(key, _): &&(String, Value)| key.starts_with("directory:");
-        assert_eq!(held.iter().filter(of_a_directory).count(), 0, "{apply}");
-        assert!(held.contains(&file(&scratch, "stays", "made")), "{apply}");
+        assert_held_stays(&scratch, &apply);
+        assert_no_directory_is_held(&scratch, &apply);
 
         let again = scratch.run(&kept, &["--yes"]);
         assert_eq!(again.code, Some(0), "{again}");
         assert!(again.events_named(UNNAMED).is_empty(), "{again}");
-        assert_what_is_not_empty_stays(&scratch, &led_to, &again);
+        assert_held_stays(&scratch, &again);
     }
 }
 
 /// A preview probes a dropped directory's undo and removes nothing. Its
 /// change set holds a `removed` change for an empty directory lusid
-/// made, and none for one that holds a file, nor for a link at a
-/// directory's path: the preview names each as one an apply would
-/// leave, and says why. It writes nothing: the set is as it was.
+/// made, and none for one that holds a file: the preview names that one
+/// as one an apply would leave, and says why. It writes nothing: the set
+/// is as it was.
 #[test]
 fn a_preview_s_change_set_holds_a_removed_change_for_an_empty_directory_lusid_made_and_none_for_one_that_holds_a_file_which_the_preview_names()
  {
-    let (scratch, kept, led_to) = three_directories_dropped();
-    let sets = sets_dir(scratch.dir.path());
+    let (scratch, kept) = held_and_empty_dropped();
+    let sets = sets_of_a_run(scratch.dir.path());
     let before = files_in(&sets);
 
     let preview = scratch.preview(&kept);
@@ -1329,13 +1357,84 @@ fn a_preview_s_change_set_holds_a_removed_change_for_an_empty_directory_lusid_ma
         }]),
         "{preview}"
     );
-    let would_leave = |why: &str| json!({ "Left": { "why": why, "dropped": false } });
-    assert_eq!(*came_of(&preview, "held"), would_leave("NotEmpty"));
-    assert_eq!(*came_of(&preview, "swapped"), would_leave("NotADirectory"));
-    assert_eq!(preview.events_named(REMOVAL).len(), 2, "{preview}");
+    let would_leave = json!({ "Left": { "why": "NotEmpty", "dropped": false } });
+    assert_eq!(*came_of(&preview, "held"), would_leave);
+    assert_eq!(preview.events_named(REMOVAL).len(), 1, "{preview}");
     assert!(path.is_dir(), "a preview removes nothing: {preview}");
-    assert_what_is_not_empty_stays(&scratch, &led_to, &preview);
+    assert_held_stays(&scratch, &preview);
     assert_eq!(files_in(&sets), before, "a preview writes nothing");
+}
+
+/// A link at a dropped directory's path is left, with what it leads to:
+/// the removal's probe does not follow it, and the directory it leads to
+/// is empty here, so one that did would take the link for an empty
+/// directory of lusid's. A preview names it as one an apply would leave,
+/// holds no change for it and writes nothing. An apply under `--yes` and
+/// one held to that change set alike run no operation for it and drop its
+/// entry, beside an empty directory lusid made, which each removes. The
+/// next run has nothing more to say of it.
+// Rests on a link, which the worker's tests make on Unix alone.
+#[cfg(unix)]
+#[test]
+fn a_link_at_a_dropped_directory_s_path_is_left_with_what_it_leads_to_named_by_a_preview_and_dropped_from_the_set_by_an_apply()
+ {
+    for held_to_a_change_set in [false, true] {
+        let (scratch, kept) = directories_dropped(&["swapped", "empty"]);
+        let sets = sets_of_a_run(scratch.dir.path());
+        let link = scratch.target().join("swapped");
+        let led_to = scratch.dir.path().join("led-to");
+        fs::create_dir(&led_to).expect("make the directory the link leads to");
+        fs::remove_dir(&link).expect("take the directory away");
+        symlink(&led_to, &link).expect("put a link at its path");
+        let assert_link_stays = |run: &Run| {
+            let found = fs::symlink_metadata(&link).expect("the link is there");
+            assert!(found.is_symlink(), "{run}");
+            assert!(led_to.is_dir(), "what the link leads to stays: {run}");
+        };
+        let left =
+            |dropped: bool| json!({ "Left": { "why": "NotADirectory", "dropped": dropped } });
+        let before = files_in(&sets);
+
+        let preview = scratch.preview(&kept);
+
+        let removals = change_set(&preview)["removals"].as_array();
+        let removals = removals.expect("removals");
+        assert_eq!(removals.len(), 1, "{preview}");
+        let empty_key = directory_key(&scratch, "empty");
+        assert_eq!(removals[0]["key"], empty_key.as_str(), "{preview}");
+        assert_eq!(*came_of(&preview, "swapped"), left(false), "{preview}");
+        assert_eq!(preview.events_named(REMOVAL).len(), 1, "{preview}");
+        assert_link_stays(&preview);
+        assert_eq!(files_in(&sets), before, "a preview writes nothing");
+
+        let apply = match held_to_a_change_set {
+            false => scratch.run(&kept, &["--yes"]),
+            true => {
+                let approved = written_change_set(&scratch, &preview);
+                scratch.run(&kept, &["--change-set", &approved])
+            }
+        };
+
+        assert_eq!(apply.code, Some(0), "{apply}");
+        assert_eq!(*came_of(&apply, "swapped"), left(true), "{apply}");
+        assert_eq!(*came_of(&apply, "empty"), json!({ "Removed": {} }));
+        assert_eq!(apply.events_named(REMOVAL).len(), 2, "{apply}");
+        let operations = apply.events_named("OperationsApplyEpochAdded");
+        assert_eq!(operations.len(), 1, "{apply}");
+        let empty = scratch.target().join("empty");
+        assert_eq!(
+            operations[0]["operations"],
+            json!([{ "Directory": { "RemoveEmpty": { "path": empty } } }]),
+            "{apply}"
+        );
+        assert_link_stays(&apply);
+        assert_no_directory_is_held(&scratch, &apply);
+
+        let again = scratch.run(&kept, &["--yes"]);
+        assert_eq!(again.code, Some(0), "{again}");
+        assert!(again.events_named(UNNAMED).is_empty(), "{again}");
+        assert_link_stays(&again);
+    }
 }
 
 /// A directory dropped together with a file lusid made in it is removed
@@ -1353,24 +1452,24 @@ fn a_directory_dropped_together_with_a_file_lusid_made_in_it_is_removed_with_the
  {
     for held_to_a_change_set in [false, true] {
         let scratch = Scratch::new();
-        let sets = sets_dir(scratch.dir.path());
+        let sets = sets_of_a_run(scratch.dir.path());
         let kept = and_stays(&scratch, &three_files(&scratch));
         let with_dir = and_directory(&scratch, &kept, "dir");
         scratch.apply(&with_dir);
+        let inner = scratch.target().join("dir").join("inner");
         let with_both = format!(
             r#"{with_dir}  - module: "@resource/file"
     id: "inner"
     params:
       state: "sourced"
       source: "./files/motd"
-      path: "{}/dir/inner"
+      path: {}
 "#,
-            scratch.target().display()
+            in_a_plan(&inner)
         );
         scratch.apply(&with_both);
-        let inner = scratch.target().join("dir/inner");
         assert!(inner.is_file(), "lusid made the file in the directory");
-        let inner_key = format!("file:{}", inner.display());
+        let inner_key = key_of("file", &inner);
         let dir_key = directory_key(&scratch, "dir");
         let set: Value = serde_json::from_str(&fs::read_to_string(set_file(&sets)).expect("read"))
             .expect("the set is JSON");
@@ -1418,6 +1517,9 @@ fn a_directory_dropped_together_with_a_file_lusid_made_in_it_is_removed_with_the
 /// holds, and the `rmdir`, which removes the directory itself and
 /// nothing under it. One that holds a file is left under `sudo` too,
 /// with no `rmdir` started.
+// Rests on `sudo`, with a stand-in that is a shell script, which Unix
+// alone has.
+#[cfg(unix)]
 #[test]
 fn a_dropped_directory_under_sudo_is_probed_and_removed_under_sudo_and_left_where_it_holds_a_file()
 {

@@ -54,9 +54,9 @@ fn said_beside_its_entries(mut set: Value) -> Value {
 }
 
 /// The files of `dir`, each by its name with its bytes, in the names'
-/// order.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
+/// order. Over a sets' directory on Windows that is with the file a
+/// writer holds its lock on, which the first apply makes: two readings
+/// compare only where both are after it.
 pub(crate) fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let read = |name: String| {
         let holds = fs::read(dir.join(&name)).expect("read the file");
@@ -65,9 +65,8 @@ pub(crate) fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
     names_in(dir).into_iter().map(read).collect()
 }
 
-/// The names of what `dir` holds, in order.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
+/// The names of what `dir` holds, in order. [`sets_in`] is the one for a
+/// sets' directory, which leaves out a writer's lock file on Windows.
 pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("read the directory")

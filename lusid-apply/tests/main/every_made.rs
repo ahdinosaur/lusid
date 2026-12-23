@@ -3,6 +3,10 @@
 //! any probe, a preview and an apply alike, with the set byte for byte
 //! as it was. The run ends as failed, and its message names the keys
 //! and the roads out.
+//!
+//! The plan is of files at paths the machine spells ([`three_files`]), so
+//! every system the worker is built for runs it. The test of a worker
+//! that is not root is Linux's.
 
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
@@ -11,13 +15,15 @@ use std::fs;
 use serde_json::Value;
 
 use crate::entries::three_files;
-use crate::harness::{Run, Scratch, run_keeping_sets_in, sets_dir};
+use crate::harness::{
+    Run, SET, Scratch, key_of, run_keeping_sets_in, sets_dir, sets_in, sets_of_a_run,
+};
 use crate::set::{A_PROBE_STARTS, ANOTHER_PLAN, files_in};
 use crate::unnamed::{UNNAMED, less};
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
 use crate::{
-    harness::{SET, ScratchVarLib, Who, grants_root},
+    harness::{ScratchVarLib, Who, grants_root},
     unnamed::kept_and_dropped,
 };
 
@@ -60,13 +66,14 @@ fn a_run_that_would_remove_every_key_lusid_made_ends_as_failed_by_a_message_that
  {
     let scratch = Scratch::new();
     let dir = scratch.dir.path();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let plan = three_files(&scratch);
     scratch.apply(&plan);
     let before = files_in(&sets);
-    assert_eq!(before.len(), 1, "the set, and nothing beside it");
+    let the_set = [format!("{SET}.json")];
+    assert_eq!(sets_in(&sets), the_set, "the set, and nothing beside it");
     let less = less(&plan, &["changed"]);
-    let made = format!("file:{}/made (made)", scratch.target().display());
+    let made = format!("{} (made)", key_of("file", &scratch.target().join("made")));
 
     for args in [&["--preview"][..], &["--yes"][..], &[][..]] {
         let run = scratch.run(&less, args);
@@ -77,7 +84,7 @@ fn a_run_that_would_remove_every_key_lusid_made_ends_as_failed_by_a_message_that
 
         // The set's last writer was `plan.lusid`, and this run is of
         // another plan file: it says so, and is refused all the same.
-        let other = run_keeping_sets_in(dir, &sets, "other.lusid", &less, args);
+        let other = run_keeping_sets_in(dir, &sets_dir(dir), "other.lusid", &less, args);
 
         assert_refused_for(&other, &made);
         assert_eq!(other.events_named(ANOTHER_PLAN).len(), 1, "{other}");

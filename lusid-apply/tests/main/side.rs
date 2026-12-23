@@ -8,10 +8,6 @@
 //! `/var/lib` is a scratch directory, its state directory is the test's,
 //! and its `sudo` is a script.
 
-// Rests on a `ScratchVarLib`, each test here: a user namespace and a
-// mount namespace of Linux's, with a scratch directory at `/var/lib`.
-#![cfg(target_os = "linux")]
-
 use std::{
     fs,
     os::unix::fs::{MetadataExt as _, PermissionsExt as _, symlink},
