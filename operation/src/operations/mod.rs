@@ -15,6 +15,7 @@ pub mod podman;
 pub mod registry;
 pub mod systemd;
 pub mod user;
+pub mod windows_service;
 pub mod winget;
 
 /// `text` as a call of Windows takes one: UTF-16 with a zero at its end.

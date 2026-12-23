@@ -12,7 +12,7 @@ use lusid_operation::{
         file::FileOperation, flatpak::FlatpakOperation, git::GitOperation, group::GroupOperation,
         launchd::LaunchdOperation, pacman::PacmanOperation, podman::PodmanOperation,
         registry::RegistryOperation, systemd::SystemdOperation, user::UserOperation,
-        winget::WingetOperation,
+        windows_service::WindowsServiceOperation, winget::WingetOperation,
     },
 };
 
@@ -26,6 +26,7 @@ display_render!(BrewOperation);
 display_render!(DefaultsOperation);
 display_render!(RegistryOperation);
 display_render!(WingetOperation);
+display_render!(WindowsServiceOperation);
 display_render!(LaunchdOperation);
 display_render!(FlatpakOperation);
 display_render!(GitOperation);

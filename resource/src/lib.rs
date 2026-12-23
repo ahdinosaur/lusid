@@ -71,6 +71,10 @@ use crate::resources::systemd::{
     Systemd, SystemdChange, SystemdParams, SystemdResource, SystemdState,
 };
 use crate::resources::user::{User, UserChange, UserParams, UserResource, UserState};
+use crate::resources::windows_service::{
+    WindowsService, WindowsServiceChange, WindowsServiceParams, WindowsServiceResource,
+    WindowsServiceState,
+};
 use crate::resources::winget::{Winget, WingetChange, WingetParams, WingetResource, WingetState};
 
 /// Coarse classification of a [`ResourceChange`], used by the apply pipeline
@@ -279,6 +283,7 @@ pub enum ResourceParams {
     Defaults(DefaultsParams),
     Registry(RegistryParams),
     Winget(WingetParams),
+    WindowsService(WindowsServiceParams),
     Launchd(LaunchdParams),
     Flatpak(FlatpakParams),
     FlatpakRemote(FlatpakRemoteParams),
@@ -305,6 +310,7 @@ impl Display for ResourceParams {
             Defaults(params) => params.fmt(f),
             Registry(params) => params.fmt(f),
             Winget(params) => params.fmt(f),
+            WindowsService(params) => params.fmt(f),
             Launchd(params) => params.fmt(f),
             Flatpak(params) => params.fmt(f),
             FlatpakRemote(params) => params.fmt(f),
@@ -342,6 +348,7 @@ pub enum Resource {
     Defaults(DefaultsResource),
     Registry(RegistryResource),
     Winget(WingetResource),
+    WindowsService(WindowsServiceResource),
     Launchd(LaunchdResource),
     Flatpak(FlatpakResource),
     FlatpakRemote(FlatpakRemoteResource),
@@ -367,6 +374,7 @@ impl Display for Resource {
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
+            WindowsService(windows_service) => windows_service.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
@@ -406,6 +414,7 @@ pub enum ResourceState {
     Defaults(DefaultsState),
     Registry(RegistryState),
     Winget(WingetState),
+    WindowsService(WindowsServiceState),
     Launchd(LaunchdState),
     Flatpak(FlatpakState),
     FlatpakRemote(FlatpakRemoteState),
@@ -431,6 +440,7 @@ impl Display for ResourceState {
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
+            WindowsService(windows_service) => windows_service.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
@@ -475,6 +485,9 @@ pub enum ResourceStateError {
 
     #[error("winget state error: {0}")]
     Winget(#[from] <Winget as ResourceType>::StateError),
+
+    #[error("windows-service state error: {0}")]
+    WindowsService(#[from] <WindowsService as ResourceType>::StateError),
 
     #[error("launchd state error: {0}")]
     Launchd(#[from] <Launchd as ResourceType>::StateError),
@@ -522,6 +535,7 @@ impl ResourceStateError {
             ResourceStateError::Defaults(error) => Defaults::cannot_probe_yet(error),
             ResourceStateError::Registry(error) => Registry::cannot_probe_yet(error),
             ResourceStateError::Winget(error) => Winget::cannot_probe_yet(error),
+            ResourceStateError::WindowsService(error) => WindowsService::cannot_probe_yet(error),
             ResourceStateError::Launchd(error) => Launchd::cannot_probe_yet(error),
             ResourceStateError::Flatpak(error) => Flatpak::cannot_probe_yet(error),
             ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
@@ -547,6 +561,7 @@ pub enum ResourceChange {
     Defaults(DefaultsChange),
     Registry(RegistryChange),
     Winget(WingetChange),
+    WindowsService(WindowsServiceChange),
     Launchd(LaunchdChange),
     Flatpak(FlatpakChange),
     FlatpakRemote(FlatpakRemoteChange),
@@ -572,6 +587,7 @@ impl Display for ResourceChange {
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
+            WindowsService(windows_service) => windows_service.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
@@ -599,6 +615,7 @@ impl ResourceChangeTrait for ResourceChange {
             Defaults(c) => c.kind(),
             Registry(c) => c.kind(),
             Winget(c) => c.kind(),
+            WindowsService(c) => c.kind(),
             Launchd(c) => c.kind(),
             Flatpak(c) => c.kind(),
             FlatpakRemote(c) => c.kind(),
@@ -646,6 +663,9 @@ impl ResourceParams {
             ResourceParams::Defaults(params) => typed::<Defaults>(params, Resource::Defaults),
             ResourceParams::Registry(params) => typed::<Registry>(params, Resource::Registry),
             ResourceParams::Winget(params) => typed::<Winget>(params, Resource::Winget),
+            ResourceParams::WindowsService(params) => {
+                typed::<WindowsService>(params, Resource::WindowsService)
+            }
             ResourceParams::Launchd(params) => typed::<Launchd>(params, Resource::Launchd),
             ResourceParams::Flatpak(params) => typed::<Flatpak>(params, Resource::Flatpak),
             ResourceParams::FlatpakRemote(params) => {
@@ -790,6 +810,15 @@ impl Resource {
                 )
                 .await
             }
+            Resource::WindowsService(resource) => {
+                typed::<WindowsService>(
+                    ctx,
+                    resource,
+                    ResourceState::WindowsService,
+                    ResourceStateError::WindowsService,
+                )
+                .await
+            }
             Resource::Launchd(resource) => {
                 typed::<Launchd>(
                     ctx,
@@ -912,6 +941,9 @@ impl Resource {
             (Resource::Winget(resource), ResourceState::Winget(state)) => {
                 typed::<Winget>(resource, state, ResourceChange::Winget)
             }
+            (Resource::WindowsService(resource), ResourceState::WindowsService(state)) => {
+                typed::<WindowsService>(resource, state, ResourceChange::WindowsService)
+            }
             (Resource::Launchd(resource), ResourceState::Launchd(state)) => {
                 typed::<Launchd>(resource, state, ResourceChange::Launchd)
             }
@@ -959,6 +991,7 @@ impl Resource {
             Resource::Defaults(resource) => Defaults::offline(resource),
             Resource::Registry(resource) => Registry::offline(resource),
             Resource::Winget(resource) => Winget::offline(resource),
+            Resource::WindowsService(resource) => WindowsService::offline(resource),
             Resource::Launchd(resource) => Launchd::offline(resource),
             Resource::Flatpak(resource) => Flatpak::offline(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
@@ -986,6 +1019,7 @@ impl Resource {
             Resource::Defaults(resource) => Defaults::fetch(resource),
             Resource::Registry(resource) => Registry::fetch(resource),
             Resource::Winget(resource) => Winget::fetch(resource),
+            Resource::WindowsService(resource) => WindowsService::fetch(resource),
             Resource::Launchd(resource) => Launchd::fetch(resource),
             Resource::Flatpak(resource) => Flatpak::fetch(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::fetch(resource),
@@ -1025,6 +1059,9 @@ impl Resource {
             }
             (Resource::Winget(resource), ResourceState::Winget(state)) => {
                 Winget::first(resource, state)
+            }
+            (Resource::WindowsService(resource), ResourceState::WindowsService(state)) => {
+                WindowsService::first(resource, state)
             }
             (Resource::Launchd(resource), ResourceState::Launchd(state)) => {
                 Launchd::first(resource, state)
@@ -1070,6 +1107,7 @@ impl Resource {
             Defaults::ID => Defaults::undo(made).map(Resource::Defaults),
             Registry::ID => Registry::undo(made).map(Resource::Registry),
             Winget::ID => Winget::undo(made).map(Resource::Winget),
+            WindowsService::ID => WindowsService::undo(made).map(Resource::WindowsService),
             Launchd::ID => Launchd::undo(made).map(Resource::Launchd),
             Flatpak::ID => Flatpak::undo(made).map(Resource::Flatpak),
             FlatpakRemote::ID => FlatpakRemote::undo(made).map(Resource::FlatpakRemote),
@@ -1104,6 +1142,9 @@ impl Resource {
             (R::Defaults(resource), S::Defaults(state)) => Defaults::wrote(resource, state),
             (R::Registry(resource), S::Registry(state)) => Registry::wrote(resource, state),
             (R::Winget(resource), S::Winget(state)) => Winget::wrote(resource, state),
+            (R::WindowsService(resource), S::WindowsService(state)) => {
+                WindowsService::wrote(resource, state)
+            }
             (R::Launchd(resource), S::Launchd(state)) => Launchd::wrote(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::wrote(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
@@ -1239,6 +1280,9 @@ impl Resource {
             (R::Defaults(resource), S::Defaults(state)) => Defaults::left(resource, state),
             (R::Registry(resource), S::Registry(state)) => Registry::left(resource, state),
             (R::Winget(resource), S::Winget(state)) => Winget::left(resource, state),
+            (R::WindowsService(resource), S::WindowsService(state)) => {
+                WindowsService::left(resource, state)
+            }
             (R::Launchd(resource), S::Launchd(state)) => Launchd::left(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::left(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
@@ -1330,7 +1374,7 @@ impl Resource {
     /// under `HKLM` is the machine's side's, for its probe and its
     /// change, though an administrator's worker on Windows starts no
     /// `sudo` for either, and so is a `winget` package of the machine's
-    /// scope.
+    /// scope. A `windows-service` is the machine's side's, always.
     pub fn under_sudo(&self) -> UnderSudo {
         let both = |sudo: bool| UnderSudo {
             probe: sudo,
@@ -1363,6 +1407,7 @@ impl Resource {
             Resource::Defaults(resource) => both(resource.sudo()),
             Resource::Registry(resource) => both(resource.sudo()),
             Resource::Winget(resource) => both(resource.sudo()),
+            Resource::WindowsService(resource) => both(resource.sudo()),
             Resource::Launchd(resource) => change(!resource.job().user),
             Resource::Podman(resource) => both(resource.sudo()),
             Resource::Command(resource) => both(resource.sudo),
@@ -1392,6 +1437,7 @@ impl Resource {
             Resource::Defaults(resource) => Defaults::key(resource, path),
             Resource::Registry(resource) => Registry::key(resource, path),
             Resource::Winget(resource) => Winget::key(resource, path),
+            Resource::WindowsService(resource) => WindowsService::key(resource, path),
             Resource::Launchd(resource) => Launchd::key(resource, path),
             Resource::Flatpak(resource) => Flatpak::key(resource, path),
             Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
@@ -1831,6 +1877,7 @@ pub fn is_key_type(found: &str) -> bool {
         Defaults::ID,
         Registry::ID,
         Winget::ID,
+        WindowsService::ID,
         Launchd::ID,
         Flatpak::ID,
         FlatpakRemote::ID,
@@ -1886,6 +1933,7 @@ impl ResourceChange {
             Change::Defaults(_) => Defaults::undo_reach(),
             Change::Registry(_) => Registry::undo_reach(),
             Change::Winget(_) => Winget::undo_reach(),
+            Change::WindowsService(_) => WindowsService::undo_reach(),
             Change::Launchd(_) => Launchd::undo_reach(),
             Change::Flatpak(_) => Flatpak::undo_reach(),
             Change::FlatpakRemote(_) => FlatpakRemote::undo_reach(),
@@ -1909,8 +1957,10 @@ impl ResourceChange {
         match self {
             File(change) => File(change.less_what_it_replaces()),
             Apt(_) | AptRepo(_) | Aur(_) | Brew(_) | Defaults(_) | Registry(_) | Winget(_)
-            | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_)
-            | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => self.clone(),
+            | WindowsService(_) | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_)
+            | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => {
+                self.clone()
+            }
         }
     }
 
@@ -1927,6 +1977,7 @@ impl ResourceChange {
             ResourceChange::Defaults(change) => Defaults::operations(change),
             ResourceChange::Registry(change) => Registry::operations(change),
             ResourceChange::Winget(change) => Winget::operations(change),
+            ResourceChange::WindowsService(change) => WindowsService::operations(change),
             ResourceChange::Launchd(change) => Launchd::operations(change),
             ResourceChange::Flatpak(change) => Flatpak::operations(change),
             ResourceChange::FlatpakRemote(change) => FlatpakRemote::operations(change),
@@ -2499,6 +2550,8 @@ mod tests {
                 made,
             ),
             (AtomKey::new("winget", "jqlang.jq"), made),
+            (AtomKey::new("windows-service", "lusid-test"), made),
+            (AtomKey::new("windows-service", "lusid-test"), unit),
         ] {
             let Undo::Remove(undo) = undo_of(&key, false, first) else {
                 panic!("{key} has an undo");
@@ -2586,6 +2639,7 @@ mod dispatch_tests {
             json!({ "Defaults": { "Absent": { "setting": { "domain": "com.apple.loginwindow", "key": "DisableFDEAutoLogin", "sudo": true } } } }),
             json!({ "Registry": { "Absent": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
             json!({ "Winget": { "Absent": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
+            json!({ "WindowsService": { "Absent": { "name": "lusid-test" } } }),
         ] {
             assert_eq!(under_sudo(written.clone()), (true, true), "{written}");
         }

@@ -350,8 +350,8 @@ fn a_second_apply_is_refused_while_an_apply_is_held_and_a_second_writer_is_refus
 }
 
 /// What only a worker built for Windows does: read the rights it was
-/// started with, leave a `user` item to the side that holds an
-/// administrator's, hold a sets' directory by its access list, and leave
+/// started with, leave a `user` item and a `windows-service` item to
+/// the side that holds an administrator's, hold a sets' directory by its access list, and leave
 /// its console and wait on no reader where it was told to carry on.
 // Rests on a worker built for Windows, which reads the rights it was
 // started with: a worker for Linux or for a Mac is told its side.
@@ -544,6 +544,65 @@ setup: (params, system) =>
             );
             assert!(preview.events_named("OperationApplyStart").is_empty());
         }
+    }
+
+    /// A `windows-service` item is the machine's, with no mark on it. A
+    /// standard user's run leaves it to the machine's side and says so.
+    /// An administrator's preview asks this machine's service manager
+    /// for it, finds no service of a name lusid never makes, and shows
+    /// the service as one to make from the item's program and to start.
+    /// Neither makes a service: no test of the suite does.
+    #[test]
+    fn a_standard_user_s_run_leaves_a_windows_service_item_to_the_machine_s_side_and_an_administrator_s_preview_reads_the_service_as_one_to_make_and_neither_makes_one()
+     {
+        let scratch = Scratch::new();
+        // As a plan's source writes a path: `\\` is one `\` there.
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/windows-service"
+    id: "service"
+    params:
+      name: "lusid-no-such-service"
+      program: "C:\\lusid-no-such-directory\\service.exe"
+      account: "LocalService"
+"#;
+        let service = "windows-service:lusid-no-such-service";
+
+        let users = scratch.run(plan, &["--rights", "standard", "--yes"]);
+        assert_eq!(users.code, Some(0), "{users}");
+        let leaves = the_event(&users, "RunLeaves");
+        assert_eq!(leaves["side"], "user", "{users}");
+        assert_eq!(leaves["atoms"], json!([service]), "{users}");
+        assert_eq!(users.events.last(), Some(&succeeded()), "{users}");
+
+        let preview = scratch.run(plan, &["--rights", "administrator", "--preview"]);
+        assert_eq!(preview.code, Some(0), "{preview}");
+        let change = the_event(&preview, "ResourceChangesNode");
+        assert_eq!(change["atom"], service, "{preview}");
+        assert_eq!(
+            change["change"]["WindowsService"]["Make"],
+            json!({
+                "name": "lusid-no-such-service",
+                "made_from": {
+                    "program": "C:\\lusid-no-such-directory\\service.exe",
+                    "account": "LocalService",
+                },
+                "start": "Auto",
+                "run": true,
+            }),
+            "{preview}"
+        );
+        assert!(preview.events_named("OperationApplyStart").is_empty());
+
+        // `sc.exe` exits with the service manager's own error, 1060, for
+        // a name no service has.
+        let query = Command::new("sc.exe")
+            .args(["query", "lusid-no-such-service"])
+            .output()
+            .unwrap();
+        assert_eq!(query.status.code(), Some(1060), "{query:?}");
     }
 
     /// The test's door, `--rights`, hands a worker the rights it is to

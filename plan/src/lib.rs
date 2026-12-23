@@ -891,14 +891,15 @@ setup: (params, system) =>
         }
     }
 
-    /// A `file`, a `directory`, a `registry` value, a `user` and a
-    /// `winget` package are for Windows, and no other type is yet. So a
+    /// A `file`, a `directory`, a `registry` value, a `user`, a
+    /// `windows-service` and a `winget` package are for Windows, and no
+    /// other type is yet. So a
     /// plan for a Windows entry that holds an item of any other type is
     /// refused at that item, by the type's name and `windows`, before its
     /// params are read. The types are the catalog's, so a new one is held
     /// here too until it says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_user_and_a_winget_package_are_for_it()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_user_a_windows_service_and_a_winget_package_are_for_it()
      {
         let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
@@ -936,7 +937,14 @@ setup: (params, system) =>
         for_windows.sort();
         assert_eq!(
             for_windows,
-            ["directory", "file", "registry", "user", "winget"]
+            [
+                "directory",
+                "file",
+                "registry",
+                "user",
+                "windows-service",
+                "winget"
+            ]
         );
     }
 
@@ -1682,6 +1690,141 @@ setup: (params, system) =>
             ),
         ] {
             let plan = winget_plan(params);
+            let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .expect_err(at);
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{params:?}: {error}");
+            };
+            let (error, span) = error.take();
+            assert_eq!(&plan[span.start()..span.end()], at, "{params:?}");
+            // The words of a refusal at a param are the error's inside.
+            let said = match error {
+                lusid_params::ParseError::Field { error, .. } => error.into_inner().to_string(),
+                error => error.to_string(),
+            };
+            assert!(said.contains(says), "{params:?}: {said}");
+        }
+    }
+
+    fn windows_service_plan(params: &[&str]) -> String {
+        one_item_plan("@resource/windows-service", params)
+    }
+
+    /// A plan that names `@resource/windows-service` for a Linux entry or
+    /// a Mac's is refused by name, at the item's `module`, though its
+    /// params are a service's. For a Windows entry the same plan reads, a
+    /// service that is kept, and so do one made from a program and one
+    /// that is to be gone.
+    #[tokio::test]
+    async fn a_plan_that_names_windows_service_for_a_linux_entry_is_refused_by_the_resource_and_its_system_and_a_windows_entry_s_plan_reads_a_service_kept_made_and_gone()
+     {
+        let kept = windows_service_plan(&[r#"name: "lusid-test""#]);
+        let files = [("plan.lusid", kept.as_str())];
+        for (system, os) in [(scratch_system(), "linux"), (a_mac(), "macos")] {
+            let error = planned_on(&files, None, &system)
+                .await
+                .expect_err("a windows-service item is for Windows alone");
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("`@resource/windows-service` is not for {os}: it is for windows")
+            );
+            let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                &kept[span.start()..span.end()],
+                "\"@resource/windows-service\""
+            );
+        }
+
+        // As a plan's source writes a path: `\\` is one `\` there.
+        let program = r#"program: "C:\\Program Files\\lusid test\\service.exe""#;
+        for (params, reads) in [
+            (
+                &[r#"name: "lusid-test""#][..],
+                "WindowsService(lusid-test, start = auto, running = true)",
+            ),
+            (
+                &[
+                    r#"name: "lusid-test""#,
+                    program,
+                    r#"account: "LocalService""#,
+                    r#"start: "demand""#,
+                    "running: false",
+                ],
+                "WindowsService(lusid-test, program = C:\\Program Files\\lusid test\\service.exe, account = LocalService, start = demand, running = false)",
+            ),
+            (
+                &[r#"name: "lusid-test""#, r#"state: "absent""#],
+                "WindowsService(lusid-test, state = absent)",
+            ),
+        ] {
+            let plan = windows_service_plan(params);
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .unwrap_or_else(|error| panic!("{params:?}: {error}"));
+            let PlanTree::Branch { children, .. } = read else {
+                panic!("a plan is a branch");
+            };
+            let [PlanTree::Leaf { node, .. }] = &children[..] else {
+                panic!("one item: {children:?}");
+            };
+            assert_eq!(node.to_string(), reads, "{params:?}");
+        }
+    }
+
+    /// A service lusid makes runs as an account of Windows's own that has
+    /// no password. An item that names any other account, as one that
+    /// signs in with a password, is refused as the plan is read, at the
+    /// account, and so is one that writes a `password` or marks itself
+    /// `sudo`.
+    #[tokio::test]
+    async fn a_windows_service_item_that_names_an_account_with_a_password_is_refused_as_the_plan_is_read_at_the_account()
+     {
+        let program = r#"program: "C:\\lusid\\service.exe""#;
+        let no_password =
+            "lusid holds no other account: most sign in with a password, and lusid stores none";
+        for (params, at, says) in [
+            (
+                &[r#"name: "lusid-test""#, program, r#"account: ".\\deploy""#][..],
+                r#"".\\deploy""#,
+                no_password,
+            ),
+            (
+                &[
+                    r#"name: "lusid-test""#,
+                    program,
+                    r#"account: "NT SERVICE\\lusid-test""#,
+                ],
+                r#""NT SERVICE\\lusid-test""#,
+                no_password,
+            ),
+            (
+                &[
+                    r#"name: "lusid-test""#,
+                    program,
+                    r#"account: "LocalService""#,
+                    r#"password: "hunter2""#,
+                ],
+                r#""hunter2""#,
+                "Unknown field \"password\"",
+            ),
+            (
+                &[r#"name: "lusid-test""#, "sudo: true"],
+                "true",
+                "Unknown field \"sudo\"",
+            ),
+            (
+                &[r#"name: "lusid/test""#],
+                r#""lusid/test""#,
+                "a service's name holds no `/` and no `\\`",
+            ),
+        ] {
+            let plan = windows_service_plan(params);
             let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
                 .await
                 .expect_err(at);

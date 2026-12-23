@@ -42,6 +42,7 @@ use crate::operations::{
     registry::{Registry, RegistryOperation},
     systemd::{Systemd, SystemdOperation},
     user::{User, UserOperation},
+    windows_service::{WindowsService, WindowsServiceOperation},
     winget::{Winget, WingetOperation},
 };
 
@@ -98,6 +99,7 @@ pub enum Operation {
     Defaults(DefaultsOperation),
     Registry(RegistryOperation),
     Winget(WingetOperation),
+    WindowsService(WindowsServiceOperation),
     Launchd(LaunchdOperation),
     Flatpak(FlatpakOperation),
     File(FileOperation),
@@ -123,6 +125,7 @@ impl Operation {
             Operation::Defaults(operation) => Defaults::offline(operation),
             Operation::Registry(operation) => Registry::offline(operation),
             Operation::Winget(operation) => Winget::offline(operation),
+            Operation::WindowsService(operation) => WindowsService::offline(operation),
             Operation::Launchd(operation) => Launchd::offline(operation),
             Operation::Flatpak(operation) => Flatpak::offline(operation),
             Operation::File(operation) => File::offline(operation),
@@ -153,6 +156,7 @@ impl Operation {
             Operation::Defaults(operation) => operation.under_sudo(),
             Operation::Registry(operation) => operation.under_sudo(),
             Operation::Winget(operation) => operation.under_sudo(),
+            Operation::WindowsService(operation) => operation.under_sudo(),
             Operation::Launchd(operation) => operation.under_sudo(),
             Operation::Podman(operation) => operation.under_sudo(),
             Operation::Flatpak(operation) => operation.under_sudo(),
@@ -178,6 +182,7 @@ impl Operation {
             defaults,
             registry,
             winget,
+            windows_service,
             launchd,
             flatpak,
             file,
@@ -207,6 +212,11 @@ impl Operation {
                     .map(Operation::Registry),
             )
             .chain(Winget::merge(winget).into_iter().map(Operation::Winget))
+            .chain(
+                WindowsService::merge(windows_service)
+                    .into_iter()
+                    .map(Operation::WindowsService),
+            )
             .chain(Launchd::merge(launchd).into_iter().map(Operation::Launchd))
             .chain(Flatpak::merge(flatpak).into_iter().map(Operation::Flatpak))
             .chain(File::merge(file).into_iter().map(Operation::File))
@@ -254,6 +264,9 @@ pub enum OperationApplyError {
     #[error("winget operation failed: {0}")]
     Winget(<Winget as OperationType>::ApplyError),
 
+    #[error("windows-service operation failed: {0}")]
+    WindowsService(<WindowsService as OperationType>::ApplyError),
+
     #[error("launchd operation failed: {0}")]
     Launchd(<Launchd as OperationType>::ApplyError),
 
@@ -295,6 +308,7 @@ pub enum OperationApplyOutput {
     Defaults(#[pin] <Defaults as OperationType>::ApplyOutput),
     Registry(#[pin] <Registry as OperationType>::ApplyOutput),
     Winget(#[pin] <Winget as OperationType>::ApplyOutput),
+    WindowsService(#[pin] <WindowsService as OperationType>::ApplyOutput),
     Launchd(#[pin] <Launchd as OperationType>::ApplyOutput),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyOutput),
     File(#[pin] <File as OperationType>::ApplyOutput),
@@ -321,6 +335,7 @@ impl Future for OperationApplyOutput {
             Defaults(fut) => fut.poll(cx).map_err(OperationApplyError::Defaults),
             Registry(fut) => fut.poll(cx).map_err(OperationApplyError::Registry),
             Winget(fut) => fut.poll(cx).map_err(OperationApplyError::Winget),
+            WindowsService(fut) => fut.poll(cx).map_err(OperationApplyError::WindowsService),
             Launchd(fut) => fut.poll(cx).map_err(OperationApplyError::Launchd),
             Flatpak(fut) => fut.poll(cx).map_err(OperationApplyError::Flatpak),
             File(fut) => fut.poll(cx).map_err(OperationApplyError::File),
@@ -347,6 +362,7 @@ pub enum OperationApplyStdout {
     Defaults(#[pin] <Defaults as OperationType>::ApplyStdout),
     Registry(#[pin] <Registry as OperationType>::ApplyStdout),
     Winget(#[pin] <Winget as OperationType>::ApplyStdout),
+    WindowsService(#[pin] <WindowsService as OperationType>::ApplyStdout),
     Launchd(#[pin] <Launchd as OperationType>::ApplyStdout),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStdout),
     File(#[pin] <File as OperationType>::ApplyStdout),
@@ -375,6 +391,7 @@ impl AsyncRead for OperationApplyStdout {
             Defaults(stream) => stream.poll_read(cx, buf),
             Registry(stream) => stream.poll_read(cx, buf),
             Winget(stream) => stream.poll_read(cx, buf),
+            WindowsService(stream) => stream.poll_read(cx, buf),
             Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
@@ -401,6 +418,7 @@ pub enum OperationApplyStderr {
     Defaults(#[pin] <Defaults as OperationType>::ApplyStderr),
     Registry(#[pin] <Registry as OperationType>::ApplyStderr),
     Winget(#[pin] <Winget as OperationType>::ApplyStderr),
+    WindowsService(#[pin] <WindowsService as OperationType>::ApplyStderr),
     Launchd(#[pin] <Launchd as OperationType>::ApplyStderr),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStderr),
     File(#[pin] <File as OperationType>::ApplyStderr),
@@ -429,6 +447,7 @@ impl AsyncRead for OperationApplyStderr {
             Defaults(stream) => stream.poll_read(cx, buf),
             Registry(stream) => stream.poll_read(cx, buf),
             Winget(stream) => stream.poll_read(cx, buf),
+            WindowsService(stream) => stream.poll_read(cx, buf),
             Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
@@ -548,6 +567,16 @@ impl Operation {
                     OperationApplyStderr::Winget(stderr),
                 ))
             }
+            Operation::WindowsService(op) => {
+                let (output, stdout, stderr) = WindowsService::apply(ctx, op)
+                    .await
+                    .map_err(OperationApplyError::WindowsService)?;
+                Ok((
+                    OperationApplyOutput::WindowsService(output),
+                    OperationApplyStdout::WindowsService(stdout),
+                    OperationApplyStderr::WindowsService(stderr),
+                ))
+            }
             Operation::Launchd(op) => {
                 let (output, stdout, stderr) = Launchd::apply(ctx, op)
                     .await
@@ -655,6 +684,7 @@ impl Display for Operation {
             Defaults(op) => Display::fmt(op, f),
             Registry(op) => Display::fmt(op, f),
             Winget(op) => Display::fmt(op, f),
+            WindowsService(op) => Display::fmt(op, f),
             Launchd(op) => Display::fmt(op, f),
             Flatpak(op) => Display::fmt(op, f),
             File(op) => Display::fmt(op, f),
@@ -680,6 +710,7 @@ pub struct OperationsByType {
     defaults: Vec<DefaultsOperation>,
     registry: Vec<RegistryOperation>,
     winget: Vec<WingetOperation>,
+    windows_service: Vec<WindowsServiceOperation>,
     launchd: Vec<LaunchdOperation>,
     flatpak: Vec<FlatpakOperation>,
     file: Vec<FileOperation>,
@@ -702,6 +733,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
     let mut defaults: Vec<DefaultsOperation> = Vec::new();
     let mut registry: Vec<RegistryOperation> = Vec::new();
     let mut winget: Vec<WingetOperation> = Vec::new();
+    let mut windows_service: Vec<WindowsServiceOperation> = Vec::new();
     let mut launchd: Vec<LaunchdOperation> = Vec::new();
     let mut flatpak: Vec<FlatpakOperation> = Vec::new();
     let mut file: Vec<FileOperation> = Vec::new();
@@ -722,6 +754,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
             Operation::Defaults(op) => defaults.push(op),
             Operation::Registry(op) => registry.push(op),
             Operation::Winget(op) => winget.push(op),
+            Operation::WindowsService(op) => windows_service.push(op),
             Operation::Launchd(op) => launchd.push(op),
             Operation::Flatpak(op) => flatpak.push(op),
             Operation::File(op) => file.push(op),
@@ -743,6 +776,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         defaults,
         registry,
         winget,
+        windows_service,
         launchd,
         flatpak,
         file,
@@ -787,6 +821,7 @@ mod tests {
             json!({ "Defaults": { "Delete": { "setting": { "domain": "com.apple.loginwindow", "key": "DisableFDEAutoLogin", "sudo": true } } } }),
             json!({ "Registry": { "Delete": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
             json!({ "Winget": { "Uninstall": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
+            json!({ "WindowsService": { "Stop": { "name": "lusid-test" } } }),
             json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.backup", "user": false } } } }),
         ];
         for written in under_sudo {

@@ -48,6 +48,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/secret` | Materialise an [age-encrypted secret](../guides/secrets.md) as a file. |
 | `@resource/systemd` | Enable / start / stop systemd units. |
 | `@resource/user` | Manage user accounts, on Linux, on macOS and on Windows. |
+| `@resource/windows-service` | Keep one service of a Windows machine: there or not, how it starts and whether it runs. |
 | `@resource/winget` | Install or uninstall one package of the Windows Package Manager's, for the user or for the machine. |
 
 The full param schema for each lives in the [resource reference](../reference/resources.md).

@@ -234,6 +234,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | `secret` | [resource](./resource/src/resources/secret.rs) | [operation](./operation/src/operations/secret.rs) |
 | `systemd` | [resource](./resource/src/resources/systemd.rs) | [operation](./operation/src/operations/systemd.rs) |
 | `user` | [resource](./resource/src/resources/user.rs) | [operation](./operation/src/operations/user.rs) |
+| `windows-service` | [resource](./resource/src/resources/windows_service.rs) | [operation](./operation/src/operations/windows_service.rs) |
 | `winget` | [resource](./resource/src/resources/winget.rs) | [operation](./operation/src/operations/winget.rs) |
 
 ## Glossary

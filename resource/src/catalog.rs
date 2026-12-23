@@ -19,7 +19,7 @@ use crate::resources::{
     apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew, command::Command, defaults::Defaults,
     directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
     group::Group, launchd::Launchd, pacman::Pacman, podman::Podman, registry::Registry,
-    secret::Secret, systemd::Systemd, user::User, winget::Winget,
+    secret::Secret, systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
 };
 
 /// One resource type of the catalog.
@@ -67,6 +67,7 @@ fn each_type(each: &mut impl EachType) {
     each.of::<Secret>();
     each.of::<Systemd>();
     each.of::<User>();
+    each.of::<WindowsService>();
     each.of::<Winget>();
 }
 
@@ -143,6 +144,9 @@ mod tests {
             ("registry", "key") => Value::String("HKCU\\Software\\x".into()),
             ("registry", "state") => Value::String("present".into()),
             ("registry", "sudo") => Value::Boolean(false),
+            ("windows-service", "state") => Value::String("present".into()),
+            ("windows-service", "start") => Value::String("auto".into()),
+            ("windows-service", "account") => Value::String("LocalService".into()),
             ("winget", "id") => Value::String("Publisher.Package".into()),
             ("winget", "state") => Value::String("absent".into()),
             _ => match param.kind {
@@ -354,7 +358,7 @@ mod tests {
             .map(|entry| (entry.resource_type, entry.systems))
             .collect();
 
-        let wanted: [(&str, &[OsKind]); 20] = [
+        let wanted: [(&str, &[OsKind]); 21] = [
             ("apt", &[Linux]),
             ("apt-repo", &[Linux]),
             ("aur", &[Linux]),
@@ -374,6 +378,7 @@ mod tests {
             ("secret", &[Linux, Macos]),
             ("systemd", &[Linux]),
             ("user", &[Linux, Macos, Windows]),
+            ("windows-service", &[Windows]),
             ("winget", &[Windows]),
         ];
         assert_eq!(said, wanted);

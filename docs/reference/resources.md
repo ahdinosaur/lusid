@@ -39,11 +39,12 @@ A preview and an apply end with the same error, before any probe.
 | `secret` | linux, macos |
 | `systemd` | linux |
 | `user` | linux, macos, windows |
+| `windows-service` | windows |
 | `winget` | windows |
 
 - A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
-- `file`, `directory`, `registry`, `user` and `winget` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
+- `file`, `directory`, `registry`, `user`, `windows-service` and `winget` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
 - A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`, and [seven params less](#a-user-on-windows) for `windows`.
 - No [operation](./operations.md) is for `windows` yet, so an `on_change` in a Windows entry's plan is a mistake at the hook, which names the operation.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
@@ -122,6 +123,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
 | `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. The name is the unit's whole name, as `nginx.service`, so one unit has one key. |
 | `user` | `user:<name>`. |
+| `windows-service` | `windows-service:<name>`. The name is the service's own, as the item writes it. |
 | `winget` | `winget@user:<id>` for a package of the run's user, and `winget:<id>` with `sudo: true`, for the machine's. The id is the package's full id, as the item writes it. One id in the two scopes is two packages, and so two keys. |
 
 What a key leaves out:
@@ -142,6 +144,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 - Two Windows paths that differ only in the case of a letter, which Windows reads as one.
 - Two names of a [user on Windows](#a-user-on-windows) that differ only in the case of a letter, which Windows reads as one account.
 - Two keys or two value names of the [registry](#resourceregistry) that differ only in the case of a letter, which Windows reads as one value.
+- Two names of a [Windows service](#resourcewindows-service) that differ only in the case of a letter. Windows reads a service's name in any case, so both are one service.
 - Two ids of a [winget](#resourcewinget) package that differ only in the case of a letter. winget finds a package by one spelling of its id alone, so the other names nothing it can install.
 
 ### Two items, one key
@@ -181,6 +184,7 @@ What the atoms of each type compare:
 | `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
 | `systemd` | `enabled` and `active`. |
 | `user` | `state`, then every field of a present account, or `remove_home` where absent. |
+| `windows-service` | `state`, then `start` and `running`, and `program` and `account` where the item has them. |
 | `winget` | `state`. |
 
 Two items that agree are one atom: it is probed once, and applied once where it differs from the machine.
@@ -226,6 +230,7 @@ What each type's probe does where what it rests on is not there:
 | `registry` | Asks Windows for the value, by the registry's own calls, and starts no program: the key is opened, never made, and the value's type, size and bytes are read. A key that is not there is an answer, and so is a value that is not set. Any other refusal of either call fails the probe, as a key the run may not read. | Never. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. On Windows it asks the system for the account and for its local groups, starts no program and reads no process: an account that is not there is an answer, and a read that failed is not. | `id` is not on the machine, on Linux and on macOS. |
+| `windows-service` | Asks the service manager for the service, by its own calls, and starts no program: the service is opened, never made, and its configuration and its status are read. A name no service has is an answer for an item that makes the service from a `program`, and for one that wants it gone. Any other refusal fails the probe, as a service the run may not read, and so does a driver, and a service that is there from another program or as another account than the item's. | The item names no `program`, and no service of the name is there: something the item requires may install it. |
 | `winget` | Runs `winget list` for the package's id, exactly, in winget's own source and in the package's scope, and reads how it exits and nothing it prints: 0 is a package installed there, and winget's code for no package found, 0x8A150014, is one not installed. Any other exit fails the probe, by its code. An installed package winget cannot match to its id reads as not installed: see [`@resource/winget`](#resourcewinget). | `winget` is not on the machine. |
 
 ---
@@ -240,7 +245,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `winget` | A plan error. |
+| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `windows-service`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -257,7 +262,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 
 | Resource | What it fetches |
 | --- | --- |
-| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `registry`, `secret`, `systemd`, `user` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
+| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `registry`, `secret`, `systemd`, `user`, `windows-service` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
@@ -299,6 +304,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `registry` | The value is not set, in a key that is there or in one that is not. | The value holds other data, another type, or what lusid does not read as data. The item has `state: "absent"`, and the value is set. |
 | `systemd` | For its enabling, the unit is disabled. For its starting, the unit is stopped. | The unit is wanted disabled and was enabled, or wanted stopped and ran. |
 | `user` | No user has the name. | The user differs in a field the item names. |
+| `windows-service` | No service has the name, for an item that makes one from a `program`. For a service that is there, as for a unit: for its enabling, the service is disabled, and for its starting, it is stopped. | The service starts another way than wanted and was not disabled, as one set from `demand` to `auto`. It ran, or was starting, stopping or paused, and is wanted otherwise. The item has `state: "absent"`, and the service is there. |
 
 - **A unit has two readings**, one for its enabling and one for its starting, since one atom holds both, under one [key](#keys). A unit that was disabled and stopped reads as made twice. Where the probe did not read whether the unit runs, as on a machine that is [offline](#a-unit-offline), there is no reading of its starting.
 - **An atom that wants a thing gone never reads as made.** With `state: "absent"`, with a `command`'s `status: "uninstall"`, and for a unit with `enabled: false` or `active: false`, it reads as found where the thing was already gone and as changed where lusid took it out.
@@ -334,6 +340,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `flatpak-remote` | The remote is deleted from its installation, once nothing installed comes from it. One that an application or a runtime still comes from stays, on the machine and in the set, until an apply finds nothing does. A system remote a package ships is left. |
 | `podman` | The container is removed, among root's containers or the user's as its item had them. Its volumes stay. |
 | `registry` | The value is deleted, whatever it holds by then. Its key stays, and so does each key lusid made above it: lusid removes no key. A value that held data before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the data of before. |
+| `windows-service` | A service lusid made is stopped and removed. One lusid found is never removed: it is disabled again where lusid found it disabled, and stopped again where lusid found it stopped and started it. An aspect lusid found or changed is left as it is. |
 | `winget` | The package is uninstalled with `winget uninstall`, in the scope its item had, and nothing with it: what its install brought stays, since winget names a package's dependencies in text alone and the set does not hold them. A package lusid found installed is left and forgotten. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
@@ -395,7 +402,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a winget package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a Windows service, a winget package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -1371,6 +1378,71 @@ An account lusid makes has a password that nobody holds. Windows has no mark for
 A user lusid made that the description stops naming is left, as on every system.
 
 Read on two machines of Windows 11, over SSH: both reads answer in a standard user's session and in an administrator's. In the administrator's, one apply made an account with a full name and in `Users`, a second found nothing to change, and a last removed it. Another apply made an account alone, and the next, of a plan that named it and added it to a group, changed it so. No directory was made under `C:\Users`.
+
+---
+
+## `@resource/windows-service`
+
+Keep one service of a Windows machine: there or not, how it starts and whether it runs. An item keeps a service that something else installs, or makes one from a program.
+
+```yaml
+# keep a service that is there enabled and running
+- module: "@resource/windows-service"
+  id: "ssh-server"
+  params:
+    name: "sshd"
+# make a service from a program, where none of the name is there
+- module: "@resource/windows-service"
+  id: "agent"
+  params:
+    name: "example-agent"
+    program: "C:\\Program Files\\Example\\agent.exe"
+    account: "LocalService"
+# keep a service off
+- module: "@resource/windows-service"
+  id: "no-remote-registry"
+  params:
+    name: "RemoteRegistry"
+    start: "disabled"
+# or, to have a service stopped and removed
+- module: "@resource/windows-service"
+  id: "no-agent"
+  params:
+    name: "example-agent"
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `name` | string | yes | The service's name, as `sc.exe query` gives it under `SERVICE_NAME`. Never its display name. |
+| `state` | `"present"` or `"absent"` | optional | Default `"present"`. With `"absent"` the service is stopped and removed, and the item holds its `name` alone. |
+| `start` | `"auto"`, `"demand"` or `"disabled"` | optional | How the service starts. Default `"auto"`: with the machine. `"demand"`: when something asks for it. `"disabled"`: never. |
+| `running` | boolean | optional | Whether the service runs now. Default `true`, and `false` for a service that is `"disabled"`. |
+| `program` | target-path | with `account` | The program lusid makes the service from, where no service of the name is there. |
+| `account` | `"LocalSystem"`, `"LocalService"` or `"NetworkService"` | with `program` | The account a service lusid makes runs as. |
+
+- **Every service is the machine's.** Only an administrator makes, changes, starts, stops or removes one, so the item is of the machine's [side](./lusid-toml.md#side) with no mark on it: a run started as an administrator applies it, and a standard user's run leaves it and says so. An item takes no `sudo`.
+- **An item with no `program` keeps a service that something else puts there**, as a [`systemd`](#resourcesystemd) item keeps a unit: a part of Windows, or what an installer made. Where no service has the name, the item's probe fails and says so. In a preview, where an item it `requires` is still to be applied, it is [unknown](#probes-a-preview-cannot-make-yet) instead.
+- **An item with a `program` and an `account` makes the service where none of the name is there.** The service is the one program, in a process of its own, started with no argument, with its name as its display name. The program has to be one that speaks to the service manager: lusid does not put the file there, and does not read it. A [`file`](#resourcefile) item or a [`winget`](#resourcewinget) package that the service `requires` can.
+- **No password is stored.** A service lusid makes runs as one of three accounts of Windows's own that have none: `LocalSystem`, which holds every right on the machine, and `LocalService` and `NetworkService`, which hold a user's. Any other account is refused as the plan is read, at the `account`: most sign in with a password, and no item takes a `password`. A virtual account, `NT SERVICE\<name>`, has no password either, and is not held yet.
+- **The account has to be able to read the program.** Read on Windows 11: a service made as `LocalService` from a program in a user's own folder did not start, with Windows's error 5, "access is denied", since that account reads no file there. It started once the account was allowed to read and run the file. lusid sets no access on a program.
+- **A service that is there is held to how it starts and whether it runs, and to nothing else.** lusid changes no service's program and no service's account. Where an item names a `program` and the service that is there has another command line than that program's path in quotes, or runs as another account, the probe fails and says so: take `program` and `account` off the item to keep the service as it is, or have it gone first. Letters are compared in any case.
+- **`start` is what Windows calls the start type.** A delayed start and a start by a trigger are not read and not changed: a service set to either stays so. A driver is not a service of this type, and its name is refused by the probe.
+- **A start is waited on.** lusid starts the service and reads its state until it runs, as often as the service's own wait hint says. A service that stops again fails the item. So does one whose progress stands still for 30 seconds, or for the longer time the service asked for. A stop is waited on the same way, and a service that is gone by then has stopped.
+- **A program that is no service does not start as one.** Windows starts the program, waits for it to speak to the service manager, and gives up with its error 1053. The item fails there, with the service there and not running. Nothing is taken back: the next apply finds the service there, stopped, and tries the start again, and fails again until the program is one that answers. Dropping the item removes a service lusid made, as any other. Read on Windows 11: with a program that keeps running and never speaks, the start failed after 30 seconds, and Windows had ended the program by then. With one that exits at once it failed at once. Each time the service was left stopped.
+- **A service that is disabled cannot run.** An item that says `start: "disabled"` and `running: true` is refused as the plan is read. Where a service is to be enabled and started, it is configured first.
+- **A service on its way.** One that is starting, stopping or paused neither runs nor is stopped.
+  - An item that wants a starting service to run waits for it.
+  - lusid continues no paused service: an item that wants one to run fails, and says that it is paused, at each apply until somebody continues it.
+  - lusid starts no service that is stopping: an item that wants one to run fails, with Windows's own refusal of the start or, where Windows takes the start as one of a service that runs, once the service has stopped, or after 30 seconds of a stop that makes no progress. The next apply that finds it stopped starts it.
+  - An item that wants it stopped stops it, which Windows may refuse while the service starts or stops.
+  - None of these was read on a machine.
+- **`state: "absent"` stops the service and removes it**, whoever made it. Windows takes a service out once every program that holds it open lets go: where one does, as an open Services window may, the service stays until then, marked to go, and lusid's next apply finds it there still.
+- **The undo.** A service lusid made is stopped and removed once the description stops naming it. One lusid found there is never removed: lusid takes back what it made of it, so the service is disabled again where lusid found it disabled, and stopped again where lusid found it stopped and started it. What lusid changed stays, as a service set from `demand` to `auto`: what it was is not kept.
+- **A name is read in any case by Windows**, and its [key](#keys) is the name as the item writes it. A name is one to 256 characters, with no `/` and no `\`.
+- **The probe asks the service manager, and starts no program**: the service is opened, never made, and its stored configuration and its status are read. The configuration is the one the service starts with next.
+- **Read on two machines of Windows 11, over SSH.** In an administrator's session, one apply made a service from a small service program, and started it once its account could read the program. A second found nothing to change. An apply set it to start on demand and stopped it, one disabled it, and one enabled and started it again. An apply of a description that no longer named it stopped and removed it, and the next found nothing to change. In a standard user's session the item was left, and that session's read was refused for 9 of the 16 services it asked for, with Windows's error 5: the administrator's session was asked for 7 of the 9 and read each. Not read on a machine: the undo of a service lusid found, a machine where Administrator protection is on, a service with dependents, one that is paused, and one that another program holds open as it is removed.
+- Not held: a service's arguments, its display name and description, its dependencies, its recovery actions, a delayed start, a trigger, an account with a password, and a driver.
 
 ---
 

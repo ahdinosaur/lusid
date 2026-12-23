@@ -45,8 +45,9 @@ impl Did {
 pub enum First {
     /// The atom manages one thing.
     Thing(Did),
-    /// The atom is a systemd unit: one atom that manages two things, and
-    /// one key, with no aspect.
+    /// The atom is a systemd unit, or a Windows service that was there
+    /// before lusid: one atom that manages two things, and one key, with
+    /// no aspect.
     Unit {
         /// Whether the unit is enabled.
         enabling: Did,

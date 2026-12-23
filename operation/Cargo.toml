@@ -28,10 +28,10 @@ url.workspace = true
 
 # The calls that read and change a local account on Windows, with the
 # bytes of a new account's password, and those that read and change a
-# value of the registry.
+# value of the registry and a service.
 [target.'cfg(windows)'.dependencies]
 getrandom = "0.4.2"
-windows-sys = { workspace = true, features = ["Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_System_Registry", "Win32_System_WindowsProgramming"] }
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_System_Registry", "Win32_System_Services", "Win32_System_WindowsProgramming"] }
 
 [dev-dependencies]
 indexmap.workspace = true
