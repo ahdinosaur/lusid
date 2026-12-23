@@ -1,8 +1,16 @@
 //! The worker keeps a record of every run: the lines of its stream, in a
 //! file in the state directory of the user it runs as, which a test hands
 //! it inside the temp dir.
+//!
+//! Every plan here is of a `file` and a `directory`, at paths under the
+//! test's scratch target written into the plan as the machine spells
+//! them ([`in_a_plan`]), so every system the worker is built for runs
+//! it.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+// Rests on a file's mode, which Unix alone has.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{fs, path::Path};
 
 use jiff::Timestamp;
 use serde_json::{Value, json};
@@ -12,14 +20,15 @@ use lusid_apply::RECORDS_KEPT;
 use lusid_apply_stdio::{AppView, RunEnding, RunKind, RunName, StreamReader};
 
 use crate::harness::{
-    Run, Scratch, records, records_dir, run_with_stdout_unread, run_worker, state_dir,
+    Run, Scratch, in_a_plan, records, records_dir, run_with_stdout_unread, run_worker, state_dir,
 };
 use crate::preview::change_set;
 
 /// A plan that holds the directory `dir` under `target` present, and the
 /// file `file` in it, which requires it.
 fn two_item_plan(target: &Path) -> String {
-    let target = target.display();
+    let dir = target.join("dir");
+    let (file, dir) = (in_a_plan(&dir.join("file")), in_a_plan(&dir));
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -29,12 +38,12 @@ setup: (params, system) =>
     id: "dir"
     params:
       state: "present"
-      path: "{target}/dir"
+      path: {dir}
   - module: "@resource/file"
     id: "file"
     params:
       state: "present"
-      path: "{target}/dir/file"
+      path: {file}
     requires: ["dir"]
 "#
     )
@@ -212,6 +221,8 @@ fn a_record_directory_the_worker_cannot_write_fails_the_run_before_any_probe_and
     );
 }
 
+// Rests on a file's mode, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_record_can_be_read_by_its_owner_alone() {
     let scratch = Scratch::new();
@@ -370,6 +381,10 @@ fn a_run_that_cannot_be_named_after_the_newest_record_exits_2_and_names_that_rec
     let scratch = Scratch::new();
     let dir = records_dir(scratch.dir.path());
     fs::create_dir_all(&dir).expect("create the records' directory");
+    // Whatever the umask: a records' directory another user can read is
+    // refused. On Windows a directory made here takes its list from the
+    // scratch directory, which is the user's own.
+    #[cfg(unix)]
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("make it private");
     // A record named at the last millisecond a timestamp takes.
     let last = dir.join("99991230-220000-999-apply.jsonl");

@@ -15,10 +15,10 @@
 
 use serde_json::{Value, json};
 
-use crate::files::{key_of, plan_of, present};
+use crate::files::{plan_of, present};
 use crate::harness::{
-    AT_THE_ASK, Gate, Scratch, answer, answer_line, attached_at_the_ask, events_of, only_run,
-    read_with, records, start_worker, the_rest, wait_for,
+    AT_THE_ASK, Gate, Scratch, answer, answer_line, attached_at_the_ask, events_of, key_of,
+    only_run, read_with, records, start_worker, the_rest, wait_for,
 };
 use crate::users_run::as_the_user;
 

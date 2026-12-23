@@ -17,8 +17,8 @@ use serde_json::{Value, json};
 use lusid_apply::{SetError, Sets};
 
 use crate::harness::{
-    Gate, Run, SET, Scratch, events_of, listed, records, sets_dir, start_worker, state_dir,
-    wait_for, within_budget,
+    Gate, Run, SET, Scratch, events_of, listed, records, sets_dir, sets_in, start_worker,
+    state_dir, users_sets, wait_for, within_budget,
 };
 use crate::parse::EMPTY_PLAN;
 
@@ -26,7 +26,8 @@ use crate::parse::EMPTY_PLAN;
 /// user's own: `--side user` on Linux and on a Mac. On Windows the
 /// rights the worker holds say so, and the test hands it a standard
 /// user's by its door, so these tests run the same in a session that
-/// holds an administrator's.
+/// holds an administrator's. The harness hands a run there the same
+/// rights where its test hands none, and adds none to these.
 #[cfg(unix)]
 const AS_THE_USER: [&str; 2] = ["--side", "user"];
 #[cfg(windows)]
@@ -35,25 +36,6 @@ const AS_THE_USER: [&str; 2] = ["--rights", "standard"];
 /// `args` after what makes the run the user's own.
 pub(crate) fn as_the_user<'args>(args: &[&'args str]) -> Vec<&'args str> {
     [&AS_THE_USER[..], args].concat()
-}
-
-/// The directory a user's run in `dir` keeps its set in: `sets` under
-/// the worker's state directory there.
-fn users_sets(dir: &Path) -> std::path::PathBuf {
-    state_dir(dir).join("sets")
-}
-
-/// The name of everything in `dir`, in order, but the file a writer on
-/// Windows holds its lock on, which it makes and leaves.
-fn names_in(dir: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(dir)
-        .expect("read the directory")
-        .map(|entry| entry.expect("read an entry").file_name())
-        .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| name != "write.lock")
-        .collect();
-    names.sort();
-    names
 }
 
 /// How long a writer that found the sets locked waits before it tries
@@ -147,7 +129,7 @@ fn a_user_s_apply_of_a_plan_with_no_item_ends_as_succeeded_keeps_its_record_and_
 
     // The set is the user's own, whole, with nothing left beside it,
     // and the machine's sets were read and not made.
-    assert_eq!(names_in(&users_sets(dir)), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&users_sets(dir)), [format!("{SET}.json")]);
     assert_eq!(keys_of(&users_sets(dir), SET), [] as [&str; 0]);
     assert!(!sets_dir(dir).exists(), "the machine's sets were made");
 
@@ -157,7 +139,7 @@ fn a_user_s_apply_of_a_plan_with_no_item_ends_as_succeeded_keeps_its_record_and_
     // The set is there now, and holds nothing the plan stopped naming.
     assert_eq!(the_event(&run, "SetHoldsUnnamed")["no_set"], true);
     assert!(again.events_named("SetHoldsUnnamed").is_empty(), "{again}");
-    assert_eq!(names_in(&users_sets(dir)), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&users_sets(dir)), [format!("{SET}.json")]);
 }
 
 #[test]
@@ -254,8 +236,8 @@ fn a_user_s_run_reads_the_machine_s_sets_from_a_handed_directory_and_names_each_
     assert_eq!(apply.code, Some(0), "{apply}");
     assert_eq!(held_by_others(&apply), named, "{apply}");
     assert_eq!(keys_of(&users_sets(dir), SET), [] as [&str; 0]);
-    assert_eq!(names_in(&users_sets(dir)), [format!("{SET}.json")]);
-    assert_eq!(names_in(&sets_dir(dir)), machines);
+    assert_eq!(sets_in(&users_sets(dir)), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&sets_dir(dir)), machines);
     assert_eq!(keys_of(&sets_dir(dir), SET), [both]);
     assert_eq!(keys_of(&sets_dir(dir), "infra"), [both]);
 }
@@ -364,7 +346,7 @@ mod on_windows {
     };
 
     use super::*;
-    use crate::harness::{start_worker_writing_to, this_os};
+    use crate::harness::{run_with_the_session_s_rights, start_worker_writing_to, this_os};
 
     /// Run `program`, a tool of Windows's own, with `args`, and return
     /// what it printed. Panics unless it succeeds.
@@ -713,7 +695,7 @@ setup: (params, system) =>
             assert_eq!(run.code, Some(0), "{args:?}: {run}");
             assert_eq!(the_event(&run, "RunLeaves")["side"], "user", "{run}");
         }
-        assert_eq!(names_in(&users_sets(dir)), [format!("{SET}.json")]);
+        assert_eq!(sets_in(&users_sets(dir)), [format!("{SET}.json")]);
         fs::remove_dir_all(users_sets(dir)).expect("take the set away");
         assert!(!sets_dir(dir).exists(), "the machine's sets were made");
 
@@ -728,7 +710,7 @@ setup: (params, system) =>
             assert_eq!(run.code, Some(0), "{args:?}: {run}");
             assert_eq!(the_event(&run, "RunLeaves")["side"], "machine", "{run}");
         }
-        assert_eq!(names_in(&sets_dir(dir)), [format!("{SET}.json")]);
+        assert_eq!(sets_in(&sets_dir(dir)), [format!("{SET}.json")]);
         assert!(!users_sets(dir).exists(), "a user's set was kept");
         fs::remove_dir_all(sets_dir(dir)).expect("take the set away");
 
@@ -770,7 +752,7 @@ setup: (params, system) =>
         let scratch = Scratch::new();
         let dir = scratch.dir.path();
 
-        let run = scratch.run(EMPTY_PLAN, &["--yes"]);
+        let run = run_with_the_session_s_rights(dir, EMPTY_PLAN, &["--yes"]);
 
         assert_eq!(run.code, Some(0), "{run}");
         let (side, kept, not_kept) = match this_session_holds_an_administrator_s_rights() {
@@ -778,7 +760,7 @@ setup: (params, system) =>
             false => ("user", users_sets(dir), sets_dir(dir)),
         };
         assert_eq!(the_event(&run, "RunLeaves")["side"], side, "{run}");
-        assert_eq!(names_in(&kept), [format!("{SET}.json")]);
+        assert_eq!(sets_in(&kept), [format!("{SET}.json")]);
         assert!(!not_kept.exists(), "the other side's set was kept");
     }
 

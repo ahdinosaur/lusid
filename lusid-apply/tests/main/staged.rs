@@ -3,12 +3,22 @@
 //! nothing that is not a run's directory in the stage beside it. A start
 //! holds the directory from its making, and one nobody holds is removed:
 //! by what held it for the start, or by the next run to begin.
+//!
+//! A worker built for Windows refuses a staged directory by name, so a
+//! test whose worker takes one, or holds one for a start, is Unix's, and
+//! so is a test that makes a link. What every system builds is a command
+//! line the worker refuses before it looks for any directory. Such a
+//! test may still stage one, which is plain files a test writes.
 
 use std::{fs, path::Path};
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use serde_json::json;
 
-use crate::harness::{Machine, Scratch, records_dir};
+use crate::harness::{Machine, Scratch, in_a_plan, records_dir};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::preview::change_set;
 
 /// A plan that holds the directory `made` under `target` present.
@@ -22,9 +32,9 @@ setup: (params, system) =>
     id: "dir"
     params:
       state: "present"
-      path: "{}/made"
+      path: {}
 "#,
-        target.display()
+        in_a_plan(&target.join("made"))
     )
 }
 
@@ -39,6 +49,9 @@ pub(crate) fn holds(dir: &Path) -> Vec<String> {
     names
 }
 
+// Rests on a run's staged directory, which a worker built for Windows
+// refuses by name.
+#[cfg(unix)]
 #[test]
 fn a_worker_told_what_was_staged_for_its_run_removes_it_at_the_run_s_end_however_the_run_ended() {
     let scratch = Scratch::where_a_program_runs();
@@ -87,6 +100,8 @@ fn a_worker_told_what_was_staged_for_its_run_removes_it_at_the_run_s_end_however
 
 /// Every file under `dir`, by its place there, with its bytes, or for a
 /// symlink the link's text.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
     fn walk(dir: &Path, top: &Path, found: &mut Vec<(String, Vec<u8>)>) {
         for entry in fs::read_dir(dir).expect("read the directory") {
@@ -115,6 +130,8 @@ fn files_under(dir: &Path) -> Vec<(String, Vec<u8>)> {
 /// `"directory"`: its link is `target/<module>`, and its source the file
 /// or the directory of the project that [`write_project`] writes. The
 /// first item's `source` is on line 9.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn linked_plan(modules: &[&str], target: &Path) -> String {
     let mut plan =
         String::from("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n");
@@ -139,6 +156,8 @@ fn linked_plan(modules: &[&str], target: &Path) -> String {
 
 /// Write a project at `project`: `plan` as its plan file, and the file
 /// and the directory a [`linked_plan`] reads.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn write_project(project: &Path, plan: &str) {
     fs::create_dir_all(project.join("files/nvim")).expect("make the project");
     fs::write(project.join("files/motd"), "hello\n").expect("write a source");
@@ -152,6 +171,9 @@ fn write_project(project: &Path, plan: &str) {
 /// project. It removes that directory at its end, and no file under
 /// `--root`. A `linked` item's link leads into `--root`, so it reads its
 /// source once the run has ended, and a second run finds it as wanted.
+// Rests on a run's staged directory, which a worker built for Windows
+// refuses by name, and on a link.
+#[cfg(unix)]
 #[test]
 fn a_worker_told_a_root_outside_its_run_s_directory_removes_that_directory_at_the_run_s_end_and_leaves_every_file_under_the_root()
  {
@@ -192,6 +214,9 @@ fn a_worker_told_a_root_outside_its_run_s_directory_removes_that_directory_at_th
 /// end, so a link into it would lead to nothing. Such a run ends at a
 /// `linked` item as a mistake in the plan, before it probes or changes
 /// anything, and its directory is given back as after any run.
+// Rests on a run's staged directory, which a worker built for Windows
+// refuses by name, and on a link.
+#[cfg(unix)]
 #[test]
 fn a_staged_apply_of_a_plan_with_a_linked_file_ends_as_failed_with_an_error_that_names_the_item_s_path_and_sourced_and_makes_no_link()
  {
@@ -223,6 +248,9 @@ fn a_staged_apply_of_a_plan_with_a_linked_file_ends_as_failed_with_an_error_that
     assert!(!staged.exists(), "{run}");
 }
 
+// Rests on a run's staged directory, which a worker built for Windows
+// refuses by name, and on a link.
+#[cfg(unix)]
 #[test]
 fn a_staged_run_of_a_plan_with_a_linked_item_ends_as_failed_for_a_directory_as_for_a_file_and_in_a_preview_and_a_parse_as_in_an_apply()
  {
@@ -264,6 +292,8 @@ fn a_staged_run_of_a_plan_with_a_linked_item_ends_as_failed_for_a_directory_as_f
 
 /// The same plan on the machine `lusid` runs on: the worker is told of
 /// nothing staged, the project stays, and each link is made.
+// Rests on a link, which a worker built for Windows makes none of.
+#[cfg(unix)]
 #[test]
 fn a_run_of_a_plan_with_a_linked_file_and_a_linked_directory_that_is_told_of_nothing_staged_makes_each_link()
  {
@@ -285,6 +315,9 @@ fn a_run_of_a_plan_with_a_linked_file_and_a_linked_directory_that_is_told_of_not
     assert_eq!(link("directory"), project.join("files/nvim"), "{run}");
 }
 
+// Rests on a run's staged directory, which a worker built for Windows
+// refuses by name, and on a link.
+#[cfg(unix)]
 #[test]
 fn a_worker_told_a_name_that_is_not_one_part_of_a_path_refuses_with_no_stream_and_removes_nothing()
 {
@@ -353,6 +386,9 @@ fn a_worker_told_a_name_that_is_not_one_part_of_a_path_refuses_with_no_stream_an
 /// directory sees each as the end of its stdin, and removes the directory.
 /// Where the holder was killed too, nobody holds the directory, and the
 /// next run to begin removes it.
+// Rests on a run's staged directory and on what holds one for a start,
+// each of which a worker built for Windows refuses by name.
+#[cfg(unix)]
 #[test]
 fn a_directory_whose_start_was_ended_before_any_worker_began_is_removed_by_what_held_it_as_its_stdin_ends_and_by_the_next_run_to_begin_where_that_was_killed()
  {
@@ -393,6 +429,9 @@ fn a_directory_whose_start_was_ended_before_any_worker_began_is_removed_by_what_
 
 /// A start that is ended in the instant before its worker has taken the
 /// directory: what held it removes it, and the worker comes second.
+// Rests on a run's staged directory and on what holds one for a start,
+// each of which a worker built for Windows refuses by name.
+#[cfg(unix)]
 #[test]
 fn a_worker_started_on_a_directory_that_what_held_it_for_the_start_has_removed_is_refused_with_exit_2_and_no_stream()
  {
@@ -414,6 +453,9 @@ fn a_worker_started_on_a_directory_that_what_held_it_for_the_start_has_removed_i
     assert_eq!(holds(&machine.runs()), Vec::<String>::new());
 }
 
+// Rests on a run's staged directory and on what holds one for a start,
+// each of which a worker built for Windows refuses by name.
+#[cfg(unix)]
 #[test]
 fn what_holds_a_directory_for_a_start_refuses_a_name_that_is_taken_or_is_not_one_with_exit_2_and_nothing_on_stdout()
  {

@@ -228,6 +228,13 @@ pub(crate) fn in_a_plan(path: &Path) -> String {
     format!("\"{}\"", path.replace('\\', r"\\").replace('"', "\\\""))
 }
 
+/// The key of the `kind`, `file` or `directory`, at `path`: the path as
+/// the machine spells it, which is how the plan's string reads once its
+/// escapes are taken.
+pub(crate) fn key_of(kind: &str, path: &Path) -> String {
+    format!("{kind}:{}", path.display())
+}
+
 /// The directory the records of the runs in `dir` are kept in: under the
 /// state directory of a run there, which is inside `dir`.
 pub(crate) fn records_dir(dir: &Path) -> PathBuf {
@@ -353,13 +360,63 @@ pub(crate) fn run_with_stdout_unread(
     )
 }
 
+/// Whose rights the harness starts a run with. Only a worker built for
+/// Windows reads its rights, which say the side its run applies, so only
+/// there does this change a command line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunsAs {
+    /// A standard user, by the worker's door, unless the test's own
+    /// arguments hand the worker its rights: what every run here is
+    /// started as. So a test runs the same in a session that holds an
+    /// administrator's rights as in a standard user's.
+    AStandardUser,
+
+    /// Whoever the suite's session is: the harness hands the worker no
+    /// rights, and the worker reads its own.
+    TheSession,
+}
+
+/// What the harness puts on the command line of a run for `os` ahead of
+/// `args`, its test's own: `--rights standard` for a worker for Windows
+/// that runs as a standard user and whose test hands it no rights, and
+/// nothing for any other. A worker takes `--rights` once, and one for
+/// Linux or for a Mac is refused it.
+///
+/// The four places that build the command line of a run every system
+/// starts call this: [`worker_command_as`], [`worker_over`],
+/// [`worker_keeping_sets_in`] and [`worker_handed`]. A read of the
+/// records is refused the flag and gets none ([`worker_in`]), and
+/// neither does [`Machine::worker_at`]. What builds a command line for
+/// Unix alone has no call for it.
+fn rights_handed(os: OsKind, runs_as: RunsAs, args: &[&str]) -> &'static [&'static str] {
+    match (os, runs_as) {
+        (OsKind::Windows, RunsAs::AStandardUser) if !args.contains(&"--rights") => {
+            &["--rights", "standard"]
+        }
+        (OsKind::Windows | OsKind::Linux | OsKind::Macos, _) => &[],
+    }
+}
+
 /// The built worker with `root` as its `--root` and `plan_path` as its
 /// `--plan`, then `args`, with `stdout` as its stdout, and everything it
-/// writes kept inside `dir`.
+/// writes kept inside `dir`. A run, so it is handed its rights
+/// ([`RunsAs::AStandardUser`]).
 fn worker_command(
     dir: &Path,
     root: &Path,
     plan_path: &Path,
+    args: &[&str],
+    stdout: Stdio,
+) -> Command {
+    worker_command_as(dir, root, plan_path, RunsAs::AStandardUser, args, stdout)
+}
+
+/// [`worker_command`], for a run that is started as `runs_as`.
+fn worker_command_as(
+    dir: &Path,
+    root: &Path,
+    plan_path: &Path,
+    runs_as: RunsAs,
     args: &[&str],
     stdout: Stdio,
 ) -> Command {
@@ -372,15 +429,67 @@ fn worker_command(
         .args(["--system", &declared(), "--set", SET])
         .arg("--sets")
         .arg(sets_dir(dir))
+        .args(rights_handed(OsKind::BUILT_FOR, runs_as, args))
         .args(args);
     command
 }
 
+/// Run the built worker over `plan` in `dir` as [`run_worker`] does, with
+/// its stdin closed, handed no rights: the worker reads the ones of the
+/// session the suite runs in.
+// Used by a test that rests on Windows alone.
+#[cfg(windows)]
+pub(crate) fn run_with_the_session_s_rights(dir: &Path, plan: &str, args: &[&str]) -> Run {
+    let root = dir.join("project");
+    fs::create_dir_all(&root).expect("create the scratch project");
+    let plan_path = root.join("plan.lusid");
+    fs::write(&plan_path, plan).expect("write the plan file");
+    let runs_as = RunsAs::TheSession;
+    let command = worker_command_as(dir, &root, &plan_path, runs_as, args, Stdio::piped());
+    read_run(wait_on(command, &[]))
+}
+
 /// The directory every run in `dir` is handed for its sets, as `--sets`,
 /// unless its test hands it another: inside `dir`, so no run here reads
-/// or writes the machine's own `/var/lib/lusid/sets`. The worker makes it.
+/// or writes the machine's own `/var/lib/lusid/sets`. The worker makes
+/// it. It is the machine's sets on every system: a user's own directory
+/// handed here would be read as the machine's, and every key in it as
+/// another set's. [`sets_of_a_run`] says where a run keeps its own set.
 pub(crate) fn sets_dir(dir: &Path) -> PathBuf {
     dir.join("sets")
+}
+
+/// The directory a user's run in `dir` keeps its set in, on every
+/// system: `sets` under the worker's state directory there.
+pub(crate) fn users_sets(dir: &Path) -> PathBuf {
+    state_dir(dir).join("sets")
+}
+
+/// The directory a run in `dir` keeps its set in, where its test handed
+/// it no side and no rights. On Linux and on a Mac such a run is of both
+/// sides, and keeps its set among the machine's, which are
+/// [`sets_dir`]. On Windows the harness starts it as a standard user
+/// ([`RunsAs::AStandardUser`]), so it is the user's own run and keeps
+/// its set in [`users_sets`].
+pub(crate) fn sets_of_a_run(dir: &Path) -> PathBuf {
+    match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => sets_dir(dir),
+        OsKind::Windows => users_sets(dir),
+    }
+}
+
+/// The name of everything in the sets' directory `sets`, in order, but
+/// the file a writer on Windows holds its lock on, which it makes
+/// beside the sets and leaves.
+pub(crate) fn sets_in(sets: &Path) -> Vec<String> {
+    let mut names: Vec<String> = fs::read_dir(sets)
+        .expect("read the sets' directory")
+        .map(|entry| entry.expect("read an entry").file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .filter(|name| name != "write.lock")
+        .collect();
+    names.sort();
+    names
 }
 
 /// Run the built worker over the plan file `name` of the project in
@@ -393,6 +502,20 @@ pub(crate) fn run_keeping_sets_in(
     plan: &str,
     args: &[&str],
 ) -> Run {
+    read_run(wait_on(
+        worker_keeping_sets_in(dir, sets, name, plan, args),
+        &[],
+    ))
+}
+
+/// The worker [`run_keeping_sets_in`] runs, not yet started.
+fn worker_keeping_sets_in(
+    dir: &Path,
+    sets: &Path,
+    name: &str,
+    plan: &str,
+    args: &[&str],
+) -> Command {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join(name);
@@ -406,8 +529,13 @@ pub(crate) fn run_keeping_sets_in(
         .args(["--system", &declared(), "--set", SET])
         .arg("--sets")
         .arg(sets)
+        .args(rights_handed(
+            OsKind::BUILT_FOR,
+            RunsAs::AStandardUser,
+            args,
+        ))
         .args(args);
-    read_run(wait_on(command, &[]))
+    command
 }
 
 /// What starts a program as root in a user namespace and a mount
@@ -1019,6 +1147,22 @@ pub(crate) fn run_handed(
     set: Option<&str>,
     args: &[&str],
 ) -> (Option<i32>, String, String) {
+    let output = wait_on(worker_handed(dir, plan, system, set, args), &[]);
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// The worker [`run_handed`] runs, not yet started.
+fn worker_handed(
+    dir: &Path,
+    plan: &str,
+    system: Option<&Value>,
+    set: Option<&str>,
+    args: &[&str],
+) -> Command {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
@@ -1038,13 +1182,14 @@ pub(crate) fn run_handed(
             .arg("--sets")
             .arg(sets_dir(dir));
     }
-    command.args(args);
-    let output = wait_on(command, &[]);
-    (
-        output.status.code(),
-        String::from_utf8_lossy(&output.stdout).into_owned(),
-        String::from_utf8_lossy(&output.stderr).into_owned(),
-    )
+    command
+        .args(rights_handed(
+            OsKind::BUILT_FOR,
+            RunsAs::AStandardUser,
+            args,
+        ))
+        .args(args);
+    command
 }
 
 /// The built worker with no argument yet and `stdout` as its stdout, with
@@ -1228,11 +1373,11 @@ impl Machine {
     /// The machine in `dir`, a directory a program can be run from
     /// ([`Scratch::where_a_program_runs`]).
     pub(crate) fn in_dir(dir: &Path) -> Self {
-        let built = Path::new(env!("CARGO_BIN_EXE_lusid-apply"));
-        let worker = dir.join("lusid-apply");
+        let built = built_worker();
+        let worker = Self::worker_file(dir);
         // A link where the two are on one file system, and else a copy.
-        if fs::hard_link(built, &worker).is_err() {
-            fs::copy(built, &worker).expect("copy the built worker");
+        if fs::hard_link(&built, &worker).is_err() {
+            fs::copy(&built, &worker).expect("copy the built worker");
         }
         let machine = Self {
             dir: dir.to_owned(),
@@ -1240,6 +1385,12 @@ impl Machine {
         };
         fs::create_dir_all(machine.runs()).expect("make the stage");
         machine
+    }
+
+    /// The worker's own file on the machine in `dir`, under the name a
+    /// program has on this system.
+    fn worker_file(dir: &Path) -> PathBuf {
+        dir.join(format!("lusid-apply{}", std::env::consts::EXE_SUFFIX))
     }
 
     /// This machine as `user` stages on it: the one worker, and that
@@ -1291,9 +1442,12 @@ impl Machine {
     }
 
     /// The worker of this machine over the project at `project`, whose
-    /// plan file is `plan.lusid`, told nothing of what was staged.
+    /// plan file is `plan.lusid`, told nothing of what was staged. It is
+    /// handed no rights ([`rights_handed`]): each caller tells it of a
+    /// staged directory, which a worker built for Windows refuses
+    /// whatever its rights.
     fn worker_at(&self, project: &Path) -> Command {
-        let mut command = Command::new(self.dir.join("lusid-apply"));
+        let mut command = Command::new(Self::worker_file(&self.dir));
         in_scratch(&mut command, &self.dir, Stdio::piped());
         command
             .arg("--root")
@@ -1386,7 +1540,7 @@ impl Machine {
     /// This machine's worker as what holds a run's directory for a start,
     /// told the name `start`.
     fn holder_of(&self, start: &str) -> Command {
-        let mut command = Command::new(self.dir.join("lusid-apply"));
+        let mut command = Command::new(Self::worker_file(&self.dir));
         in_scratch(&mut command, &self.dir, Stdio::piped());
         command
             .args(["--stage-of", &self.user])
@@ -2082,6 +2236,11 @@ fn worker_over(
         .args(["--system", &declared(), "--set", SET])
         .arg("--sets")
         .arg(sets_dir(dir))
+        .args(rights_handed(
+            OsKind::BUILT_FOR,
+            RunsAs::AStandardUser,
+            args,
+        ))
         .args(args);
     let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));
@@ -2713,4 +2872,104 @@ pub(crate) fn only_run(scratch: &Scratch) -> String {
     let kept = records(scratch.dir.path());
     assert_eq!(kept.len(), 1, "one record: {kept:?}");
     kept[0].0.clone()
+}
+
+/// A plan that holds no item, for the harness's own tests.
+const NO_ITEM: &str = "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
+
+/// Each `--rights` the command line of `command` holds, by its value.
+fn rights_on(command: &std::process::Command) -> Vec<String> {
+    let args: Vec<String> = command
+        .get_args()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    args.windows(2)
+        .filter(|pair| pair[0] == "--rights")
+        .map(|pair| pair[1].clone())
+        .collect()
+}
+
+/// The rule for each system, and then, on this one, the four places
+/// that build the command line of a run every system starts.
+#[test]
+fn a_run_s_command_line_holds_a_standard_user_s_rights_on_windows_where_its_test_hands_none_the_test_s_own_alone_where_it_hands_one_and_none_where_it_asks_for_the_session_s_and_on_linux_and_on_a_mac_the_harness_adds_none()
+ {
+    let none: [&str; 0] = [];
+    let hands_none = ["--yes"];
+    let hands_its_own = ["--rights", "administrator", "--preview"];
+
+    let handed = |os, runs_as, args: &[&str]| rights_handed(os, runs_as, args).to_vec();
+    let (windows, standard, sessions) =
+        (OsKind::Windows, RunsAs::AStandardUser, RunsAs::TheSession);
+    assert_eq!(
+        handed(windows, standard, &hands_none),
+        ["--rights", "standard"]
+    );
+    assert_eq!(handed(windows, standard, &hands_its_own), none);
+    assert_eq!(handed(windows, sessions, &hands_none), none);
+    assert_eq!(handed(windows, sessions, &hands_its_own), none);
+    for os in [OsKind::Linux, OsKind::Macos] {
+        for runs_as in [standard, sessions] {
+            assert_eq!(handed(os, runs_as, &hands_none), none, "{os:?} {runs_as:?}");
+            assert_eq!(
+                handed(os, runs_as, &hands_its_own),
+                none,
+                "{os:?} {runs_as:?}"
+            );
+        }
+    }
+
+    // The command lines themselves, as this system's build makes them.
+    let scratch = Scratch::new();
+    let dir = scratch.dir.path();
+    let (root, plan_path) = (dir.join("project"), dir.join("project").join("plan.lusid"));
+    let plan = NO_ITEM;
+    let run_of = |runs_as, args: &[&str]| -> Vec<std::process::Command> {
+        let piped = Stdio::piped;
+        let run = worker_command_as(dir, &root, &plan_path, runs_as, args, piped()).into_std();
+        if runs_as == RunsAs::TheSession {
+            return vec![run];
+        }
+        vec![
+            run,
+            worker_command(dir, &root, &plan_path, args, piped()).into_std(),
+            worker_over(dir, plan, args, &[], None),
+            worker_keeping_sets_in(dir, &sets_dir(dir), "plan.lusid", plan, args).into_std(),
+            worker_handed(dir, plan, None, Some(SET), args).into_std(),
+        ]
+    };
+    let added: &[&str] = match OsKind::BUILT_FOR {
+        OsKind::Windows => &["standard"],
+        OsKind::Linux | OsKind::Macos => &[],
+    };
+    for command in run_of(standard, &hands_none) {
+        assert_eq!(rights_on(&command), added, "{command:?}");
+    }
+    for command in run_of(standard, &hands_its_own) {
+        assert_eq!(rights_on(&command), ["administrator"], "{command:?}");
+    }
+    for command in run_of(sessions, &hands_none) {
+        assert_eq!(rights_on(&command), none, "{command:?}");
+    }
+}
+
+/// [`sets_of_a_run`] says where such a run keeps its set, and
+/// [`sets_in`] lists it: an apply of a plan with no item, started as
+/// every test here starts one, writes its set there, and makes neither
+/// of the two sets' directories but that one.
+#[test]
+fn an_apply_whose_test_hands_it_no_side_and_no_rights_keeps_its_set_where_the_harness_says_on_this_system_and_makes_no_other_sets_directory()
+ {
+    let scratch = Scratch::new();
+    let dir = scratch.dir.path();
+
+    scratch.apply(NO_ITEM);
+
+    let kept = sets_of_a_run(dir);
+    assert_eq!(sets_in(&kept), [format!("{SET}.json")]);
+    let made: Vec<PathBuf> = [sets_dir(dir), users_sets(dir)]
+        .into_iter()
+        .filter(|sets| sets.exists())
+        .collect();
+    assert_eq!(made, [kept]);
 }

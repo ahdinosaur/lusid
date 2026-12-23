@@ -1,5 +1,11 @@
 //! A preview probes every atom of a plan and changes nothing. Its stream
 //! holds the change set: what the whole plan would change, with a digest.
+//!
+//! Every plan here is of a `file` and a `directory`, at paths under the
+//! test's scratch directory written into the plan as the machine spells
+//! them ([`in_a_plan`]), so every system the worker is built for runs
+//! it. A test of a handler is Unix's: a plan for Windows takes no
+//! `on_change`.
 
 use std::{fs, path::Path};
 
@@ -7,13 +13,16 @@ use serde_json::{Value, json};
 
 use lusid_apply_stdio::ChangeSet;
 
-use crate::harness::{Run, Scratch, run_refused};
+use crate::harness::{Run, Scratch, in_a_plan, key_of, run_refused};
 
-/// A plan of two epochs: the directory `dir` under `target`, and a file in
-/// it, which requires the directory. `on_change` is appended to the
-/// directory's item as it is.
+/// A plan of two epochs: the directory `dir` under `target`, and the
+/// file `file` in it, which requires the directory. `on_change` is
+/// appended to the directory's item as it is, and is empty for a plan
+/// every system takes. The two atoms' keys are [`key_of`] the
+/// directory `target.join("dir")` and of the file `file` in it.
 pub(crate) fn two_epoch_plan(target: &Path, on_change: &str) -> String {
-    let target = target.display();
+    let dir = target.join("dir");
+    let (file, dir) = (in_a_plan(&dir.join("file")), in_a_plan(&dir));
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -23,13 +32,13 @@ setup: (params, system) =>
     id: "file"
     params:
       state: "present"
-      path: "{target}/dir/file"
+      path: {file}
     requires: ["dir"]
   - module: "@resource/directory"
     id: "dir"
     params:
       state: "present"
-      path: "{target}/dir"
+      path: {dir}
 {on_change}"#
     )
 }
@@ -63,6 +72,7 @@ pub(crate) fn answer<'run>(change_set: &'run Value, key: &str) -> &'run Value {
 fn a_preview_of_two_epochs_predicts_the_dependent_atom_s_change_and_leaves_the_target_as_it_was() {
     let scratch = Scratch::new();
     let target = scratch.target();
+    let dir = target.join("dir");
     let plan = two_epoch_plan(&target, "");
 
     let run = scratch.preview(&plan);
@@ -70,13 +80,13 @@ fn a_preview_of_two_epochs_predicts_the_dependent_atom_s_change_and_leaves_the_t
     let change_set = change_set(&run);
     // The directory is in the first epoch, so what was probed is what an
     // apply would find.
-    let directory = answer(change_set, &format!("directory:{}/dir", target.display()));
+    let directory = answer(change_set, &key_of("directory", &dir));
     assert_eq!(directory["answer"]["Change"]["kind"], "Added", "{run}");
     assert_eq!(directory["follows_a_change"], false, "{run}");
     // The file requires the directory, and was probed with no directory
     // there. Its change is predicted all the same, and marked as one that
     // follows a change.
-    let file = answer(change_set, &format!("file:{}/dir/file", target.display()));
+    let file = answer(change_set, &key_of("file", &dir.join("file")));
     assert_eq!(file["answer"]["Change"]["kind"], "Added", "{run}");
     assert_eq!(file["follows_a_change"], true, "{run}");
 
@@ -97,6 +107,7 @@ fn a_preview_of_two_epochs_predicts_the_dependent_atom_s_change_and_leaves_the_t
 fn every_change_of_a_change_set_names_its_atom_s_key_path_resource_type_and_kind() {
     let scratch = Scratch::new();
     let target = scratch.target();
+    let dir = target.join("dir");
 
     let run = scratch.preview(&two_epoch_plan(&target, ""));
 
@@ -120,13 +131,13 @@ fn every_change_of_a_change_set_names_its_atom_s_key_path_resource_type_and_kind
         names,
         [
             json!({
-                "atom": format!("directory:{}/dir", target.display()),
+                "atom": key_of("directory", &dir),
                 "paths": ["dir"],
                 "resource_type": "directory",
                 "kind": "Added",
             }),
             json!({
-                "atom": format!("file:{}/dir/file", target.display()),
+                "atom": key_of("file", &dir.join("file")),
                 "paths": ["file"],
                 "resource_type": "file",
                 "kind": "Added",
@@ -173,16 +184,28 @@ fn a_preview_of_a_plan_already_applied_says_nothing_would_change() {
     assert_eq!(change_set["handlers"], json!([]), "{run}");
 }
 
+/// A handler for the directory's item of a [`two_epoch_plan`], where a
+/// plan for this system takes one, and how many handlers the plan's
+/// change set then holds. A plan for Windows takes no `on_change`, so
+/// its change set is read back with none.
+#[cfg(unix)]
+const A_HANDLER: (&str, usize) = (
+    r#"    on_change:
+      - module: "@operation/command"
+        params:
+          command: "true"
+"#,
+    1,
+);
+#[cfg(windows)]
+const A_HANDLER: (&str, usize) = ("", 0);
+
 /// A reader takes the worker's change set as the type, which checks the
 /// digest it states against what it holds.
 #[test]
 fn a_worker_s_change_set_reads_back_as_the_change_set_it_states() {
     let scratch = Scratch::new();
-    let on_change = r#"    on_change:
-      - module: "@operation/command"
-        params:
-          command: "true"
-"#;
+    let (on_change, handlers) = A_HANDLER;
 
     let run = scratch.preview(&two_epoch_plan(&scratch.target(), on_change));
 
@@ -190,12 +213,15 @@ fn a_worker_s_change_set_reads_back_as_the_change_set_it_states() {
         .unwrap_or_else(|error| panic!("{error}: {run}"));
     assert_eq!(read.digest(), digest(&run), "{run}");
     assert_eq!(read.answers().len(), 2, "{run}");
-    assert_eq!(read.handlers().len(), 1, "{run}");
+    assert_eq!(read.handlers().len(), handlers, "{run}");
 }
 
 /// The change set covers a handler that would fire as an entry of its
 /// own, under `handlers`: the item whose `on_change` it is, the atoms
 /// whose change fires it, and its operations.
+// Rests on an `on_change`, which a plan for Windows takes none of, and
+// on `command`, an operation for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn a_preview_covers_the_handler_an_item_s_change_would_fire_and_runs_none() {
     let scratch = Scratch::new();
@@ -217,7 +243,7 @@ fn a_preview_covers_the_handler_an_item_s_change_would_fire_and_runs_none() {
         change_set(&run)["handlers"],
         json!([{
             "item": "dir",
-            "atoms": [format!("directory:{}/dir", target.display())],
+            "atoms": [key_of("directory", &target.join("dir"))],
             "operations": [{ "Command": {
                 "command": format!("touch {}", fired.display()),
                 "executor": "shell",
@@ -236,12 +262,89 @@ fn a_preview_covers_the_handler_an_item_s_change_would_fire_and_runs_none() {
     assert_eq!(change_set(&run)["handlers"], json!([]), "{run}");
 }
 
-/// A plan of three items. The probe of `not-found` names a program that
-/// is on no machine, and the item requires nothing, so its probe fails.
-/// `after` requires it, and `beside` stands apart.
-fn plan_with_a_probe_that_fails(target: &Path) -> String {
-    let target = target.display();
+/// A plan of three items, the first of which has a probe that fails,
+/// and what a test reads of that failure.
+struct ProbeFails {
+    /// The plan: the item whose probe fails requires nothing, `after`
+    /// requires it, and `beside` stands apart. `after` and `beside` are
+    /// files under the scratch target.
+    plan: String,
+
+    /// The key of the atom whose probe fails.
+    key: String,
+
+    /// What the probe's message names: the thing it could not read or
+    /// start.
+    names: String,
+}
+
+/// The lines of the items `after`, which requires the item `requires`,
+/// and `beside`, each a file under the target of `scratch`.
+fn after_and_beside(scratch: &Scratch, requires: &str) -> String {
+    let target = scratch.target();
+    let (after, beside) = (
+        in_a_plan(&target.join("after")),
+        in_a_plan(&target.join("beside")),
+    );
     format!(
+        r#"  - module: "@resource/file"
+    id: "after"
+    params:
+      state: "present"
+      path: {after}
+    requires: ["{requires}"]
+  - module: "@resource/file"
+    id: "beside"
+    params:
+      state: "present"
+      path: {beside}
+"#
+    )
+}
+
+/// A plan for `scratch` whose first item's probe fails on every system
+/// the worker is built for, with what makes it fail put in place.
+/// `in-the-way` is a file that is to hold what the project's `source`
+/// holds, at a path in the scratch directory, beside the target, where
+/// a directory stands. Its probe reads the bytes at that path, which no
+/// system gives of a directory. No program is started and nothing is
+/// left outside the scratch directory.
+fn a_file_s_probe_fails(scratch: &Scratch) -> ProbeFails {
+    let project = scratch.dir.path().join("project");
+    fs::create_dir_all(&project).expect("make the scratch project");
+    fs::write(project.join("source"), "wanted\n").expect("write the source");
+    let in_the_way = scratch.dir.path().join("in-the-way");
+    fs::create_dir_all(&in_the_way).expect("make the directory in the way");
+    let plan = format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "in-the-way"
+    params:
+      state: "sourced"
+      source: "./source"
+      path: {}
+{}"#,
+        in_a_plan(&in_the_way),
+        after_and_beside(scratch, "in-the-way")
+    );
+    ProbeFails {
+        plan,
+        key: key_of("file", &in_the_way),
+        names: in_the_way.display().to_string(),
+    }
+}
+
+/// A plan for `scratch` whose first item's probe names a program that
+/// is on no machine. Such a failure is one a probe may meet before what
+/// its atom requires is applied, and this item requires nothing, so its
+/// atom has failed, and is not one that cannot be probed yet.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+fn a_command_s_probe_fails(scratch: &Scratch) -> ProbeFails {
+    let plan = format!(
         r#"name: "scratch"
 version: "0.1.0"
 
@@ -252,19 +355,14 @@ setup: (params, system) =>
       status: "install"
       is_installed: "lusid-test-no-such-program"
       install: "true"
-  - module: "@resource/file"
-    id: "after"
-    params:
-      state: "present"
-      path: "{target}/after"
-    requires: ["not-found"]
-  - module: "@resource/file"
-    id: "beside"
-    params:
-      state: "present"
-      path: "{target}/beside"
-"#
-    )
+{}"#,
+        after_and_beside(scratch, "not-found")
+    );
+    ProbeFails {
+        plan,
+        key: "command:not-found".to_owned(),
+        names: "lusid-test-no-such-program".to_owned(),
+    }
 }
 
 /// A preview goes on past a probe that fails. Its change set marks that
@@ -273,24 +371,21 @@ setup: (params, system) =>
 /// probed, and answers for every other atom. The run then ends as
 /// failed, naming the atom, and the worker exits 1: the report is not
 /// whole.
-#[test]
-fn a_preview_goes_on_past_a_probe_that_fails_and_its_change_set_marks_that_atom_failed_what_requires_it_unknown_and_answers_for_the_rest()
- {
-    let scratch = Scratch::new();
-    let plan = plan_with_a_probe_that_fails(&scratch.target());
-    let after = format!("file:{}/after", scratch.target().display());
-    let beside = format!("file:{}/beside", scratch.target().display());
+fn a_preview_goes_on_past(scratch: &Scratch, fails: &ProbeFails) {
+    let unread = &fails.key;
+    let after = key_of("file", &scratch.target().join("after"));
+    let beside = key_of("file", &scratch.target().join("beside"));
 
-    let run = scratch.run(&plan, &["--preview"]);
+    let run = scratch.run(&fails.plan, &["--preview"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     let change_set = change_set(&run);
-    let failed = &answer(change_set, "command:not-found")["answer"]["Failed"];
+    let failed = &answer(change_set, unread)["answer"]["Failed"];
     let message = failed["error"].as_str().expect("the probe's message");
-    assert!(message.contains("lusid-test-no-such-program"), "{run}");
+    assert!(message.contains(&fails.names), "{run}");
     assert_eq!(
         answer(change_set, &after)["answer"],
-        json!({ "Unknown": { "waits_on": ["command:not-found"] } }),
+        json!({ "Unknown": { "waits_on": [unread] } }),
         "{run}"
     );
     assert_eq!(
@@ -309,12 +404,12 @@ fn a_preview_goes_on_past_a_probe_that_fails_and_its_change_set_marks_that_atom_
     let ended = run.events.last().expect("a final event");
     let error = &ended["RunEnded"]["Failed"]["error"];
     assert_eq!(error["kind"], "Probes", "{run}");
-    assert_eq!(error["atoms"], json!(["command:not-found"]), "{run}");
+    assert_eq!(error["atoms"], json!([unread]), "{run}");
     let said = error["message"].as_str().expect("a message");
     assert!(
-        said.starts_with(
-            "the probe of 1 atom(s) failed, and the preview went on past each: command:not-found: "
-        ) && said.ends_with(
+        said.starts_with(&format!(
+            "the probe of 1 atom(s) failed, and the preview went on past each: {unread}: "
+        )) && said.ends_with(
             ". The change set answers failed for each, unknown for each atom that requires \
              one, and for every other atom what its probe found. Nothing was changed, and no \
              apply is held to this change set. Mend what failed, and preview again."
@@ -327,22 +422,48 @@ fn a_preview_goes_on_past_a_probe_that_fails_and_its_change_set_marks_that_atom_
     assert_eq!((read.count_failed(), read.count_unknown()), (1, 1), "{run}");
 }
 
+#[test]
+fn a_preview_goes_on_past_a_probe_that_fails_and_its_change_set_marks_that_atom_failed_what_requires_it_unknown_and_answers_for_the_rest()
+ {
+    let scratch = Scratch::new();
+    a_preview_goes_on_past(&scratch, &a_file_s_probe_fails(&scratch));
+}
+
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn a_preview_goes_on_past_a_probe_whose_program_is_on_no_machine_and_marks_its_atom_failed_where_it_requires_nothing()
+ {
+    let scratch = Scratch::new();
+    a_preview_goes_on_past(&scratch, &a_command_s_probe_fails(&scratch));
+}
+
 /// An apply of the same plan is as it was: it ends at the probe that
 /// fails, as failed with that atom, and sends no change set.
-#[test]
-fn an_apply_ends_at_the_first_probe_that_fails_and_names_the_atom() {
-    let scratch = Scratch::new();
-    let plan = plan_with_a_probe_that_fails(&scratch.target());
-
-    let run = scratch.run(&plan, &["--yes"]);
+fn an_apply_ends_at(scratch: &Scratch, fails: &ProbeFails) {
+    let run = scratch.run(&fails.plan, &["--yes"]);
 
     assert_eq!(run.code, Some(1), "{run}");
     assert_eq!(run.events_named("ChangeSet").len(), 0, "{run}");
     let ended = run.events.last().expect("a final event");
     let error = &ended["RunEnded"]["Failed"]["error"];
     assert_eq!(error["kind"], "Probe", "{run}");
-    assert_eq!(error["atom"], "command:not-found", "{run}");
+    assert_eq!(error["atom"], json!(fails.key), "{run}");
     assert!(scratch.target_holds().is_empty(), "{run}");
+}
+
+#[test]
+fn an_apply_ends_at_the_first_probe_that_fails_and_names_the_atom() {
+    let scratch = Scratch::new();
+    an_apply_ends_at(&scratch, &a_file_s_probe_fails(&scratch));
+}
+
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn an_apply_ends_at_a_probe_whose_program_is_on_no_machine_and_names_the_atom() {
+    let scratch = Scratch::new();
+    an_apply_ends_at(&scratch, &a_command_s_probe_fails(&scratch));
 }
 
 /// A change set that holds a failed probe approves no run: nothing says
@@ -352,7 +473,7 @@ fn an_apply_ends_at_the_first_probe_that_fails_and_names_the_atom() {
 fn an_apply_handed_a_change_set_that_holds_a_failed_probe_is_refused_by_the_atom_s_key_before_any_probe()
  {
     let scratch = Scratch::new();
-    let plan = plan_with_a_probe_that_fails(&scratch.target());
+    let ProbeFails { plan, key, .. } = a_file_s_probe_fails(&scratch);
     let preview = scratch.run(&plan, &["--preview"]);
     let approved = scratch.dir.path().join("change-set.json");
     fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
@@ -371,7 +492,7 @@ fn an_apply_handed_a_change_set_that_holds_a_failed_probe_is_refused_by_the_atom
     assert_eq!(error["kind"], "ChangeSet", "{held}");
     let message = error["message"].as_str().expect("a message");
     assert!(
-        message.contains("command:not-found") && message.contains("whose probe failed"),
+        message.contains(&key) && message.contains("whose probe failed"),
         "{held}"
     );
     assert!(scratch.target_holds().is_empty(), "{held}");

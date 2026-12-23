@@ -13,7 +13,7 @@ use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 
-use crate::harness::{Run, SET, Say, Scratch, in_a_plan, state_dir};
+use crate::harness::{Run, SET, Say, Scratch, in_a_plan, key_of, users_sets};
 use crate::users_run::as_the_user;
 
 /// A plan whose `setup` gives `items`, each as its lines.
@@ -93,7 +93,7 @@ fn succeeded(run: &Run, had_changes: bool) {
 
 /// The keys of the user's set of `scratch`, in the set's order.
 fn keys_kept(scratch: &Scratch) -> Vec<String> {
-    keys_in(&state_dir(scratch.dir.path()).join("sets"))
+    keys_in(&users_sets(scratch.dir.path()))
 }
 
 /// The keys of the run's set in the sets' directory `sets`, in the
@@ -105,11 +105,6 @@ fn keys_in(sets: &Path) -> Vec<String> {
     let entries = set["entries"].as_array().expect("a set holds entries");
     let key = |entry: &Value| entry["key"].as_str().expect("a key").to_owned();
     entries.iter().map(key).collect()
-}
-
-/// The key of the `kind`, `file` or `directory`, at `path`.
-pub(crate) fn key_of(kind: &str, path: &Path) -> String {
-    format!("{kind}:{}", path.display())
 }
 
 #[test]
@@ -446,7 +441,7 @@ mod on_windows {
         // The machine's set holds them, and no set of the user's was
         // made.
         assert_eq!(keys_in(&sets_dir(dir)), machines, "{run}");
-        assert!(!state_dir(dir).join("sets").exists(), "{run}");
+        assert!(!users_sets(dir).exists(), "{run}");
         let again = as_an_administrator_with_no_tool(&scratch, &plan, &["--yes"]);
         succeeded(&again, false);
 
