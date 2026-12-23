@@ -21,9 +21,10 @@ use crate::harness::{
 use crate::preview::program_then_command;
 
 /// The handler of [`chain_plan`]'s `second`, as the item's lines in the
-/// plan: a change to the file makes the file `fired` under `target`.
+/// plan: a change to the item makes the file `fired` under `target`. The
+/// plan of two epochs in `mcp` hangs it too.
 #[cfg(unix)]
-fn on_change(target: &Path) -> String {
+pub(crate) fn on_change(target: &Path) -> String {
     format!(
         r#"    on_change:
       - module: "@operation/command"
@@ -37,7 +38,7 @@ fn on_change(target: &Path) -> String {
 /// None: a plan for Windows takes no `on_change`. No test here is about
 /// the handler.
 #[cfg(windows)]
-fn on_change(_target: &Path) -> String {
+pub(crate) fn on_change(_target: &Path) -> String {
     String::new()
 }
 

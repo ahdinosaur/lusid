@@ -19,10 +19,18 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use crate::harness::{MACHINE, McpClient, Person, ScratchProject, directory_plan, wait_until_over};
+use lusid_system::OsKind;
+
+use crate::harness::{
+    MACHINE, McpClient, Person, ScratchProject, directory_plan, key_of, wait_until_over,
+};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::held::directory_with_a_handler_plan;
 use crate::mcp::{CHANGES_NOTHING, call_with, directories_plan, plan_preview, text, value};
 use crate::mcp_runs::{run_events, runs_list};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::preview::program_then_command;
 
 /// A form accepted with its one field set: a yes.
@@ -248,6 +256,14 @@ fn the_server_s_ask_holds_the_machine_the_digest_the_counts_and_the_key_of_an_at
     let [ask] = asked.as_slice() else {
         panic!("the person was asked once: {asked:?}");
     };
+    // On Windows the harness starts each run as a standard user, so it is
+    // of the user's side alone.
+    let of_a_side = match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => "",
+        OsKind::Windows => {
+            "It is of the user's side alone: the apply leaves each atom of the machine's side.\n"
+        }
+    };
     assert_eq!(
         *ask,
         format!(
@@ -255,6 +271,7 @@ fn the_server_s_ask_holds_the_machine_the_digest_the_counts_and_the_key_of_an_at
              It is this machine.\n\
              Change set {digest}\n\
              1 of 1 atom(s) would change, 0 handler(s) would fire.\n\
+             {of_a_side}\
              The atoms that would change:\n\
              added {key}\n\
              A yes starts the apply, held to exactly this change set: \
@@ -366,6 +383,9 @@ fn an_apply_of_the_change_set_the_preview_returned_with_the_ask_answered_yes_ret
 /// returns the owed handler in its change set, with the run that left it,
 /// though no atom would change, and the ask of the apply tool names it.
 /// On a yes the apply fires it, and leaves nothing owed.
+// Rests on an `on_change`, which a plan for Windows takes none of: no
+// operation is for it yet.
+#[cfg(unix)]
 #[test]
 fn the_preview_tool_returns_a_handler_left_owed_and_the_apply_tool_shows_it_in_its_ask_and_fires_it()
  {
@@ -613,7 +633,7 @@ fn with_the_target_changed_after_the_preview_the_run_ends_as_not_as_approved_and
     assert_eq!(ended["how"], "failed", "{ended}: {run}");
     assert_eq!(ended["kind"], "not-as-approved", "{ended}: {run}");
     assert_eq!(ended["epoch"], 1, "{ended}: {run}");
-    let moved = format!("directory:{}", target.join("d-0000").display());
+    let moved = key_of("directory", &target.join("d-0000"));
     assert_eq!(
         ended["differences"],
         json!([{ "atom": moved, "difference": "Change", "predicted": false, "item": null }]),
@@ -626,6 +646,8 @@ fn with_the_target_changed_after_the_preview_the_run_ends_as_not_as_approved_and
 
 /// Nobody watches the tool's run, so nobody answers it: a change the
 /// preview could not know is not in the approval, as the ask said.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn an_unknown_that_turns_out_to_change_ends_the_tool_s_run_as_needing_approval_as_the_ask_said_it_would()
  {
@@ -658,29 +680,48 @@ fn an_unknown_that_turns_out_to_change_ends_the_tool_s_run_as_needing_approval_a
     assert!(project.target().join("tool").exists(), "{run}");
 }
 
+/// The state of a fresh ask about the change set `digest` names.
+async fn asked(client: &McpClient, digest: &str) -> String {
+    let CallToolResponse::InputRequired(ask) = apply_once(client, digest, None).await else {
+        panic!("a first call is asked");
+    };
+    ask.request_state.expect("the ask has its state")
+}
+
+/// A yes to the server's ask, as a client's second call carries it.
+fn said_yes() -> InputResponses {
+    InputResponses::from([("approve".to_owned(), yes())])
+}
+
+/// The refusal of `response`, a call that brought an answer.
+fn refused(response: &CallToolResponse) -> &str {
+    let CallToolResponse::Complete(result) = response else {
+        panic!("an answer is refused, and not asked again: {response:?}");
+    };
+    refusal(result)
+}
+
+/// The refusal of a yes whose ask was closed by an answer before it.
+fn closed() -> String {
+    format!(
+        "the call was refused: the call answers no ask that is open for machine {MACHINE:?}. \
+         No run was started."
+    )
+}
+
 /// A yes is to what its ask showed, once: an answer that names another
-/// machine, or comes when the machine's entry has changed or does not
-/// read, starts nothing, and has closed its ask all the same.
-// Rests on a build for Linux, which alone reaches a machine over SSH.
-#[cfg(target_os = "linux")]
+/// machine, or comes when `lusid.toml` does not read, starts nothing, and
+/// has closed its ask all the same.
 #[test]
-fn an_answer_that_names_another_machine_or_comes_once_lusid_toml_has_changed_is_refused_and_its_ask_is_closed()
+fn an_answer_that_names_another_machine_or_comes_when_lusid_toml_does_not_read_is_refused_and_its_ask_is_closed()
  {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
     let config = fs::read_to_string(project.config_file()).expect("read lusid.toml");
     let person = Person::who_answers(yes());
-    let said_yes = || InputResponses::from([("approve".to_owned(), yes())]);
-    // The state of a fresh ask about the change set `digest` names.
-    async fn asked(client: &McpClient, digest: &str) -> String {
-        let CallToolResponse::InputRequired(ask) = apply_once(client, digest, None).await else {
-            panic!("a first call is asked");
-        };
-        ask.request_state.expect("the ask has its state")
-    }
 
-    let ((moved, after_moved, unread, after_unread, misnamed, after_misnamed), run) = project
-        .mcp_asking(&person, &[], async |client| {
+    let ((unread, after_unread, misnamed, after_misnamed), run) =
+        project.mcp_asking(&person, &[], async |client| {
             let digest = previewed(client).await;
 
             // An answer whose call names another machine than its ask's.
@@ -693,15 +734,6 @@ fn an_answer_that_names_another_machine_or_comes_once_lusid_toml_has_changed_is_
             let misnamed = client.call_tool_once(other).await.expect("call the tool");
             let after_misnamed = apply_once(client, &digest, Some((said_yes(), &state))).await;
 
-            // Between the ask and its answer, the entry gains a `remote`:
-            // the machine is now reached over SSH, at another host.
-            let state = asked(client, &digest).await;
-            let elsewhere = format!("{config}remote = {{ host = \"elsewhere.lan\" }}\n");
-            fs::write(project.config_file(), elsewhere).expect("write lusid.toml");
-            let moved = apply_once(client, &digest, Some((said_yes(), &state))).await;
-            fs::write(project.config_file(), &config).expect("write lusid.toml");
-            let after_moved = apply_once(client, &digest, Some((said_yes(), &state))).await;
-
             // Between the ask and its answer, the file stops loading.
             let state = asked(client, &digest).await;
             fs::write(project.config_file(), "no table").expect("write lusid.toml");
@@ -709,23 +741,57 @@ fn an_answer_that_names_another_machine_or_comes_once_lusid_toml_has_changed_is_
             fs::write(project.config_file(), &config).expect("write lusid.toml");
             let after_unread = apply_once(client, &digest, Some((said_yes(), &state))).await;
 
-            (
-                moved,
-                after_moved,
-                unread,
-                after_unread,
-                misnamed,
-                after_misnamed,
-            )
+            (unread, after_unread, misnamed, after_misnamed)
         });
 
     assert_eq!(run.code, Some(0), "{run}");
-    let refused = |response: &CallToolResponse| {
-        let CallToolResponse::Complete(result) = response else {
-            panic!("an answer is refused, and not asked again: {response:?}");
-        };
-        refusal(result).to_owned()
-    };
+    let unread = refused(&unread);
+    assert!(
+        unread.starts_with("the project gives no way in to the machine: ")
+            && unread.ends_with(". No run was started."),
+        "{unread}: {run}"
+    );
+    // The answer closed its ask, so the same yes under the same state
+    // counts for nothing once the file is as it was.
+    assert_eq!(refused(&after_unread), closed(), "{run}");
+    // So did the answer that named another machine: the ask is found by
+    // its state, whatever the call names.
+    assert!(
+        refused(&misnamed).ends_with("machine id not found: nowhere. No run was started."),
+        "{run}"
+    );
+    assert_eq!(refused(&after_misnamed), closed(), "{run}");
+    assert_eq!(
+        applies(&project),
+        [""; 0],
+        "the machine holds no new record"
+    );
+    assert!(!project.target().exists(), "the target is as it was");
+}
+
+/// So does an answer that comes once the machine's entry has changed how
+/// it is reached: here it gains a `remote`, at another host.
+// Rests on a build for Linux, which alone reaches a machine over SSH.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_answer_that_comes_once_the_machine_is_reached_another_way_is_refused_and_its_ask_is_closed() {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    let config = fs::read_to_string(project.config_file()).expect("read lusid.toml");
+    let person = Person::who_answers(yes());
+
+    let ((moved, after_moved), run) = project.mcp_asking(&person, &[], async |client| {
+        let digest = previewed(client).await;
+        let state = asked(client, &digest).await;
+        let elsewhere = format!("{config}remote = {{ host = \"elsewhere.lan\" }}\n");
+        fs::write(project.config_file(), elsewhere).expect("write lusid.toml");
+        let moved = apply_once(client, &digest, Some((said_yes(), &state))).await;
+        fs::write(project.config_file(), &config).expect("write lusid.toml");
+        let after_moved = apply_once(client, &digest, Some((said_yes(), &state))).await;
+        (moved, after_moved)
+    });
+
+    assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
         refused(&moved),
         format!(
@@ -736,27 +802,7 @@ fn an_answer_that_names_another_machine_or_comes_once_lusid_toml_has_changed_is_
         ),
         "{run}"
     );
-    let unread = refused(&unread);
-    assert!(
-        unread.starts_with("the project gives no way in to the machine: ")
-            && unread.ends_with(". No run was started."),
-        "{unread}: {run}"
-    );
-    // Each answer closed its ask, so the same yes under the same state
-    // counts for nothing once the file is as it was.
-    let closed = format!(
-        "the call was refused: the call answers no ask that is open for machine {MACHINE:?}. \
-             No run was started."
-    );
-    assert_eq!(refused(&after_moved), closed, "{run}");
-    assert_eq!(refused(&after_unread), closed, "{run}");
-    // So did the answer that named another machine: the ask is found by
-    // its state, whatever the call names.
-    assert!(
-        refused(&misnamed).ends_with("machine id not found: nowhere. No run was started."),
-        "{run}"
-    );
-    assert_eq!(refused(&after_misnamed), closed, "{run}");
+    assert_eq!(refused(&after_moved), closed(), "{run}");
     assert_eq!(
         applies(&project),
         [""; 0],

@@ -10,15 +10,17 @@
 //! A few of its tests need no item, and are left out with it.
 //!
 //! `held` marks each of its tests for what that test rests on: a signal,
-//! `command`, an `on_change`, a cancel by name, the plain log's watch for
-//! a reader that has gone, or the helpers of a left-out module.
+//! `command`, an `on_change`, the plain log's watch for a reader that has
+//! gone, the gate's wait beside a client's call, or the helpers of a
+//! left-out module.
 //!
 //! `approved_apply`, `check`, `examples`, `final_event`, `json_stream`,
-//! `local_apply`, `machines_list`, `preview`, `record`, `requires_key`,
-//! `runs`, `runs_read`, `selection`, `skill` and `verbs` are built on
-//! every system. A plan of theirs that every system runs on this machine
-//! holds a file, a directory or no item, at scratch paths spelled the
-//! machine's way ([`harness::in_a_plan`]):
+//! `local_apply`, `machines_list`, `mcp`, `mcp_apply`, `mcp_runs`,
+//! `preview`, `record`, `requires_key`, `runs`, `runs_read`, `selection`,
+//! `skill` and `verbs` are built on every system. A plan of theirs that
+//! every system runs on this machine holds a file, a directory or no
+//! item, at scratch paths spelled the machine's way
+//! ([`harness::in_a_plan`]):
 //!
 //! - `local_apply` applies a file and a directory through `lusid`.
 //! - `preview` previews the two, and a probe that fails. It marks its
@@ -35,6 +37,12 @@
 //! - `final_event` and `json_stream` hold a run's last line in the plain
 //!   log and its stream under `--json`. Each marks its tests of a
 //!   `command`.
+//! - `mcp`, `mcp_apply` and `mcp_runs` start `lusid mcp` and call its
+//!   tools from a client. Each marks its tests of a `command`, `mcp` and
+//!   `mcp_runs` those of a secret, and `mcp_apply` its one of a handler.
+//!   `mcp` marks for Linux its test of the dev VM, and `mcp_apply` its one
+//!   of an answer that comes once a machine is reached over SSH. The plan
+//!   of two epochs in `mcp` hangs a handler on Unix alone.
 //! - `check` reads a plan for the system its entry declares, on any
 //!   machine, so a plan it holds names each type and each path as that
 //!   system has them. It marks for Linux its tests of a way to another
@@ -73,17 +81,7 @@ mod json_stream;
 mod key_conflict;
 mod local_apply;
 mod machines_list;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp_apply;
 // Rests on a plan written for a Unix machine, which is a mistake for a
 // Windows one: it names a type that is not for Windows, or takes a
@@ -103,11 +101,6 @@ mod mcp_reading;
 // module that holds such plans.
 #[cfg(unix)]
 mod mcp_rehearse;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp_runs;
 // Rests on a plan written for a Unix machine, which is a mistake for a
 // Windows one: it names a type that is not for Windows, or takes a

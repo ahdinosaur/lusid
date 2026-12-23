@@ -10,13 +10,27 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
+use lusid_system::OsKind;
+
+use crate::approved_apply::on_change;
 use crate::harness::{
-    FAILING_PROBE_PLAN, MACHINE, McpClient, NO_SUCH_PROGRAM, PLAN_NAME, Person, Run,
-    ScratchProject, directory_plan, discover, not_this_machine, wait_until_over,
+    MACHINE, McpClient, PLAN_NAME, Person, ProbeFails, Run, ScratchProject, a_file_s_probe_fails,
+    directory_plan, failing_probe_plan_beside_directory, in_a_plan, key_of, not_this_machine,
 };
-use crate::mcp_apply::{apply, previewed, read_to_its_end, yes};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{a_command_s_probe_fails, discover, wait_until_over};
+use crate::mcp_apply::{apply, yes};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::mcp_apply::{previewed, read_to_its_end};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp_runs::runs_list;
-use crate::preview::{change_set, is_a_digest, program_then_command};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::preview::program_then_command;
+use crate::preview::{change_set, is_a_digest};
 use crate::selection::{key, parts_project};
 
 /// What every reading tool of the server says in its description, and no
@@ -88,9 +102,9 @@ setup: (params, system) =>
     params:
       state: "sourced"
       source: "./hello.txt"
-      path: "{}"
+      path: {}
 "#,
-        project.target().display()
+        in_a_plan(&project.target())
     )
 }
 
@@ -116,9 +130,10 @@ fn new_file_text(project: &ScratchProject, contents: &str) -> String {
 }
 
 /// A plan of two epochs: the directory at the scratch target, then the
-/// directory `child` in it, which requires the first. A change to the
-/// child fires a handler, which makes the file `fired` in the first.
+/// directory `child` in it, which requires the first. On Unix a change to
+/// the child fires a handler ([`on_change`]).
 pub(crate) fn two_epochs_plan(project: &ScratchProject) -> String {
+    let target = project.target();
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -128,20 +143,64 @@ setup: (params, system) =>
     id: "parent"
     params:
       state: "present"
-      path: "{target}"
+      path: {parent}
   - module: "@resource/directory"
     id: "child"
     requires: ["parent"]
     params:
       state: "present"
-      path: "{target}/child"
-    on_change:
-      - module: "@operation/command"
-        params:
-          command: "touch {target}/fired"
-"#,
-        target = project.target().display()
+      path: {child}
+{on_change}"#,
+        parent = in_a_plan(&target),
+        child = in_a_plan(&target.join("child")),
+        on_change = on_change(&target),
     )
+}
+
+/// The entries the preview tool gives of the handlers of
+/// [`two_epochs_plan`], where the child would change: the one [`on_change`]
+/// hangs on Unix, and none on Windows.
+#[cfg(unix)]
+fn handler_entries(project: &ScratchProject) -> Vec<Value> {
+    let target = project.target();
+    vec![json!({
+        "entry": "handler",
+        "item": "child",
+        "left_offline": "",
+        "atoms": [key_of("directory", &target.join("child"))],
+        "operations": format!("Command(touch {}/fired)", target.display()),
+        "owed": null,
+        "shortened": [],
+    })]
+}
+
+#[cfg(windows)]
+fn handler_entries(_project: &ScratchProject) -> Vec<Value> {
+    Vec::new()
+}
+
+/// What `covers` says of a preview's side, after which atoms it answers
+/// for: nothing on Linux and on a Mac, whose run here is of both sides. On
+/// Windows the harness starts the run as a standard user, so it is of the
+/// user's side.
+fn covers_of_a_side() -> &'static str {
+    match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => "",
+        OsKind::Windows => {
+            "It is of the user's side alone: it holds no answer for an atom of the machine's side, \
+             which an apply of it leaves. "
+        }
+    }
+}
+
+/// How `covers` opens for a preview of a plan's `atoms` atoms with no
+/// selection, with what it says of the side ([`covers_of_a_side`]).
+fn covers_every_atom(atoms: usize) -> String {
+    let which = match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => "The whole plan: an answer for each of its",
+        OsKind::Windows => "The plan's atoms of the user's side: an answer for each of those",
+    };
+    format!("{which} {atoms} atom(s). {}", covers_of_a_side())
 }
 
 /// The line of the server's log, at `--log info`, that says how a tool's
@@ -165,8 +224,8 @@ pub(crate) fn directories_plan(project: &ScratchProject, count: usize) -> String
         "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
     for index in 0..count {
         plan.push_str(&format!(
-            "  - module: \"@resource/directory\"\n    id: \"d-{index:04}\"\n    params:\n      state: \"present\"\n      path: \"{}/d-{index:04}\"\n",
-            project.target().display()
+            "  - module: \"@resource/directory\"\n    id: \"d-{index:04}\"\n    params:\n      state: \"present\"\n      path: {}\n",
+            in_a_plan(&project.target().join(format!("d-{index:04}")))
         ));
     }
     plan
@@ -601,7 +660,7 @@ fn the_plan_tree_tool_returns_the_tree_of_a_scratch_plan_and_leaves_the_target_a
     assert_eq!(
         atom["atom"],
         json!({
-            "key": format!("directory:{}", project.target().display()),
+            "key": key_of("directory", &project.target()),
             "paths": ["directory"],
             "resource": { "Directory": { "Present": { "path": project.target() } } },
         }),
@@ -1226,70 +1285,64 @@ fn the_preview_tool_returns_the_change_set_of_a_plan_of_two_epochs_and_leaves_th
 
     assert_eq!(run.code, Some(0), "{run}");
     let value = value(&result);
-    let target = project.target().display().to_string();
-    let parent = format!("directory:{target}");
-    let child = format!("directory:{target}/child");
-    // The changes of both epochs, then the handler the second one fires.
+    let target = project.target();
+    let child = target.join("child");
+    // The changes of both epochs, then the handler the second one fires,
+    // where the plan hangs one.
     // The child was probed with no parent there, and its change is
     // predicted all the same, and marked.
-    assert_eq!(
-        value["entries"],
-        json!([
-            {
-                "entry": "atom",
-                "key": parent,
-                "paths": ["parent"],
-                "resource_type": "directory",
-                "follows_a_change": false,
-                "pulled_in": false,
-                "answer": "Change",
-                "kind": "Added",
-                "left_offline": null,
-                "waits_on": [],
-                "error": null,
-                "change": format!("Directory::Create(path = {target})"),
-                "shortened": [],
-            },
-            {
-                "entry": "atom",
-                "key": child,
-                "paths": ["child"],
-                "resource_type": "directory",
-                "follows_a_change": true,
-                "pulled_in": false,
-                "answer": "Change",
-                "kind": "Added",
-                "left_offline": null,
-                "waits_on": [],
-                "error": null,
-                "change": format!("Directory::Create(path = {target}/child)"),
-                "shortened": [],
-            },
-            {
-                "entry": "handler",
-                "item": "child",
-                "left_offline": "",
-                "atoms": [child],
-                "operations": format!("Command(touch {target}/fired)"),
-                "owed": null,
-                "shortened": [],
-            },
-        ]),
-        "{run}"
-    );
+    let mut entries = vec![
+        json!({
+            "entry": "atom",
+            "key": key_of("directory", &target),
+            "paths": ["parent"],
+            "resource_type": "directory",
+            "follows_a_change": false,
+            "pulled_in": false,
+            "answer": "Change",
+            "kind": "Added",
+            "left_offline": null,
+            "waits_on": [],
+            "error": null,
+            "change": format!("Directory::Create(path = {})", target.display()),
+            "shortened": [],
+        }),
+        json!({
+            "entry": "atom",
+            "key": key_of("directory", &child),
+            "paths": ["child"],
+            "resource_type": "directory",
+            "follows_a_change": true,
+            "pulled_in": false,
+            "answer": "Change",
+            "kind": "Added",
+            "left_offline": null,
+            "waits_on": [],
+            "error": null,
+            "change": format!("Directory::Create(path = {})", child.display()),
+            "shortened": [],
+        }),
+    ];
+    let handlers = handler_entries(&project);
+    let fired = handlers.len();
+    entries.extend(handlers);
+    assert_eq!(value["entries"], json!(entries), "{run}");
     assert_eq!(value["cut"], Value::Null, "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "failed": 0, "handlers": 1, "removals": 0 }),
+        json!({ "atoms": 2, "would_change": 2, "unknown": 0, "failed": 0, "handlers": fired, "removals": 0 }),
         "{run}"
     );
     let digest = value["digest"].as_str().expect("the digest is a string");
     assert!(is_a_digest(digest), "{digest:?}: {run}");
     assert_eq!(
         value["covers"],
-        "The whole plan: an answer for each of its 2 atom(s). 2 atom(s) would change. \
-         The digest and the counts are of the whole change set, \
-         whatever was cut from the list.",
+        format!(
+            "{}2 atom(s) would change. \
+             The digest and the counts are of the whole change set, \
+             whatever was cut from the list.",
+            covers_every_atom(2)
+        ),
         "{run}"
     );
 
@@ -1327,6 +1380,8 @@ fn the_digest_the_preview_tool_returns_is_the_one_lusid_s_own_preview_gives() {
     assert_ne!(of_tool, of_tool_after, "a digest names one change set");
 }
 
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn an_atom_the_change_set_marks_unknown_comes_back_from_the_preview_tool_as_unknown() {
     // The plan writes a program and then probes a command through it, so
@@ -1398,31 +1453,30 @@ fn the_preview_tool_lists_an_atom_that_would_not_change_after_those_that_would()
     let value = value(&result);
     let entries = value["entries"].as_array().expect("entries is an array");
     // The parent's key is first in the order of the keys, and it would not
-    // change, so it stands last: after the child and the handler.
-    let listed: Vec<(&Value, &Value)> = entries
+    // change, so it stands last: after the child, and after the handler
+    // where the plan hangs one.
+    let text = |value: &Value| value.as_str().expect("a text").to_owned();
+    let listed: Vec<[String; 2]> = entries
         .iter()
         .map(|entry| match entry["entry"].as_str() {
-            Some("atom") => (&entry["paths"][0], &entry["answer"]),
-            _ => (&entry["item"], &entry["entry"]),
+            Some("atom") => [text(&entry["paths"][0]), text(&entry["answer"])],
+            _ => [text(&entry["item"]), text(&entry["entry"])],
         })
         .collect();
-    assert_eq!(
-        listed,
-        [
-            (&json!("child"), &json!("Change")),
-            (&json!("child"), &json!("handler")),
-            (&json!("parent"), &json!("NoChange")),
-        ],
-        "{run}"
-    );
+    let handlers = handler_entries(&project).len();
+    let mut wanted = vec![["child", "Change"]];
+    wanted.extend(vec![["child", "handler"]; handlers]);
+    wanted.push(["parent", "NoChange"]);
+    assert_eq!(listed, wanted, "{run}");
     // Nothing would change ahead of the child, so its answer is what an
     // apply would find.
     assert_eq!(entries[0]["follows_a_change"], false, "{run}");
-    assert_eq!(entries[2]["kind"], Value::Null, "{run}");
-    assert_eq!(entries[2]["change"], Value::Null, "{run}");
+    let last = entries.last().expect("the parent's entry");
+    assert_eq!(last["kind"], Value::Null, "{run}");
+    assert_eq!(last["change"], Value::Null, "{run}");
     assert_eq!(
         value["counts"],
-        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "failed": 0, "handlers": 1, "removals": 0 }),
+        json!({ "atoms": 2, "would_change": 1, "unknown": 0, "failed": 0, "handlers": handlers, "removals": 0 }),
         "{run}"
     );
     assert!(
@@ -1458,11 +1512,7 @@ fn the_preview_tool_shows_a_file_s_write_as_a_diff_and_names_its_atom_as_the_pla
         .collect();
     assert_eq!(atoms.len(), 1, "the plan's one atom: {run}");
     assert_eq!(entry["key"], atoms[0]["atom"]["key"], "{run}");
-    assert_eq!(
-        entry["key"],
-        format!("file:{}", project.target().display()),
-        "{run}"
-    );
+    assert_eq!(entry["key"], key_of("file", &project.target()), "{run}");
     assert_eq!(entry["paths"], atoms[0]["atom"]["paths"], "{run}");
     assert_eq!(entry["paths"], json!(["hello"]), "{run}");
     assert_eq!(entry["resource_type"], "file", "{run}");
@@ -1522,9 +1572,12 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
     let value = value(&result);
     assert_eq!(
         value["covers"],
-        "The whole plan: an answer for each of its 1 atom(s). Nothing would change. \
-         The digest and the counts are of the whole change set, \
-         whatever was cut from the list.",
+        format!(
+            "{}Nothing would change. \
+             The digest and the counts are of the whole change set, \
+             whatever was cut from the list.",
+            covers_every_atom(1)
+        ),
         "{run}"
     );
     assert_eq!(
@@ -1537,7 +1590,7 @@ fn the_preview_tool_says_nothing_would_change_on_a_plan_already_applied() {
         value["entries"],
         json!([{
             "entry": "atom",
-            "key": format!("directory:{}", project.target().display()),
+            "key": key_of("directory", &project.target()),
             "paths": ["directory"],
             "resource_type": "directory",
             "follows_a_change": false,
@@ -1599,15 +1652,18 @@ fn the_preview_tool_and_the_plain_log_each_say_that_the_set_names_another_plan_f
     );
 }
 
-/// A preview goes on past a probe that fails, and the tool returns its
-/// change set: the atom's entry is `Failed` with the probe's message, and
-/// `counts` says how many failed. The server keeps no such change set,
-/// so the apply tool is handed none.
-#[test]
-fn the_preview_tool_returns_the_change_set_of_a_preview_that_went_on_past_a_failed_probe_and_the_server_keeps_none()
- {
-    let project = ScratchProject::new();
-    project.write_plan(FAILING_PROBE_PLAN);
+/// Hold the preview tool to what it returns where the probe of `fails`
+/// fails. The preview goes on past it, and the tool returns its change
+/// set: the atom's entry is `Failed` with the probe's message, and
+/// `counts` says how many failed. The server keeps no such change set, so
+/// the apply tool is handed none.
+fn a_preview_past_a_failed_probe_is_returned_and_not_kept(
+    project: &ScratchProject,
+    fails: &ProbeFails,
+) {
+    // The plan's other atom, the directory, is there already.
+    fs::create_dir(project.target()).expect("make the target");
+    project.write_plan(&failing_probe_plan_beside_directory(project, fails));
 
     let person = Person::who_answers(yes());
     let ((preview, applied), run) = project.mcp_asking(&person, &[], async |client| {
@@ -1622,9 +1678,10 @@ fn the_preview_tool_returns_the_change_set_of_a_preview_that_went_on_past_a_fail
     assert_eq!(preview["counts"]["failed"], 1, "{run}");
     assert_eq!(preview["counts"]["atoms"], 2, "{run}");
     let failed = &preview["entries"][0];
+    assert_eq!(failed["key"], fails.key.as_str(), "{run}");
     assert_eq!(failed["answer"], "Failed", "{run}");
     let error = failed["error"].as_str().expect("the probe's message");
-    assert!(error.contains(NO_SUCH_PROGRAM), "{run}");
+    assert!(error.contains(&fails.says), "{run}");
     assert_eq!(preview["entries"][1]["answer"], "NoChange", "{run}");
     let covers = preview["covers"].as_str().expect("what it covers");
     assert!(covers.contains("The probe of 1 atom(s) failed"), "{run}");
@@ -1632,6 +1689,26 @@ fn the_preview_tool_returns_the_change_set_of_a_preview_that_went_on_past_a_fail
     // is asked.
     assert_eq!(applied.is_error, Some(true), "{applied:?}");
     assert!(person.asked().is_empty(), "{:?}", person.asked());
+}
+
+#[test]
+fn the_preview_tool_returns_the_change_set_of_a_preview_that_went_on_past_a_failed_probe_and_the_server_keeps_none()
+ {
+    let project = ScratchProject::new();
+    let fails = a_file_s_probe_fails(&project);
+    a_preview_past_a_failed_probe_is_returned_and_not_kept(&project, &fails);
+}
+
+/// A probe may meet a program that is not there before what its atom
+/// requires is applied, and its atom is then unknown. This atom requires
+/// nothing, so it has failed.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn the_preview_tool_returns_an_atom_whose_probe_names_a_program_on_no_machine_as_failed_and_the_server_keeps_no_change_set()
+ {
+    let fails = a_command_s_probe_fails();
+    a_preview_past_a_failed_probe_is_returned_and_not_kept(&ScratchProject::new(), &fails);
 }
 
 #[test]
@@ -1782,10 +1859,14 @@ fn the_preview_tool_with_a_selection_returns_the_change_set_of_that_part_with_wh
     );
     assert_eq!(
         part["covers"],
-        "The part of the plan that conf selects: an answer for each of its 2 atom(s), \
-         1 of them pulled in because a selected atom requires them. \
-         2 atom(s) would change. The digest and the counts are of the whole change set, \
-         whatever was cut from the list.",
+        format!(
+            "The part of the plan that conf selects: an answer for each of its 2 atom(s), \
+             1 of them pulled in because a selected atom requires them. \
+             {}2 atom(s) would change. \
+             The digest and the counts are of the whole change set, \
+             whatever was cut from the list.",
+            covers_of_a_side()
+        ),
         "{run}"
     );
     assert_eq!(
@@ -1818,11 +1899,15 @@ fn the_preview_tool_with_a_selection_returns_the_change_set_of_that_part_with_wh
 /// The plaintext of the secret [`secrets_project`] seals, which its plan
 /// names as a `@resource/secret`. It reads the same in JSON as it does
 /// here, so a search for it finds it in a protocol message too.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const SEALED_SECRET: &str = "Kp3mVx8-sealed-Tn6bQz4";
 
 /// The text of the file [`secrets_project`] keeps in the secrets directory
 /// as it is, which its plan takes as a file's source. No run decrypts it,
 /// so the worker's redactor does not hold it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const KEPT_SECRET: &str = "Wd5rHj2-kept-Lc9fGs7";
 
 /// A project with a sealed secret and a file kept in its secrets
@@ -1830,6 +1915,8 @@ const KEPT_SECRET: &str = "Wd5rHj2-kept-Lc9fGs7";
 /// and `kept`, and then holds `items`, more items of the plan, in which
 /// `{target}` stands for the target. Returns it with the identity that
 /// reads the secret.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn secrets_project(items: &str) -> (ScratchProject, String) {
     let project = ScratchProject::new();
     let identity = project.seal_secrets(&[("token", SEALED_SECRET)]);
@@ -1866,6 +1953,8 @@ setup: (params, system) =>
 
 /// Panics where the server wrote either secret of [`secrets_project`], in
 /// a protocol message or in its log, which holds its workers' logs too.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn holds_no_secret(server: &Run) {
     let at_debug = |target: &str| {
         let mut lines = server.stderr.lines();
@@ -1887,6 +1976,8 @@ fn holds_no_secret(server: &Run) {
     }
 }
 
+// Rests on a secret, whose type is for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn neither_the_plan_tree_nor_the_preview_tool_writes_a_secret_s_plaintext_in_a_result_or_in_the_server_s_log_under_log_debug()
  {
@@ -1935,6 +2026,8 @@ fn neither_the_plan_tree_nor_the_preview_tool_writes_a_secret_s_plaintext_in_a_r
 /// Have the session wait until the run `run` of `project` is over, with
 /// the server's stdout and stderr read meanwhile: at debug a worker logs
 /// more than a pipe holds, and would wait on a log nobody reads.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 async fn over(project: &ScratchProject, run: &str) {
     let record = project.record_file(run);
     tokio::task::spawn_blocking(move || wait_until_over(&record))
@@ -1944,11 +2037,16 @@ async fn over(project: &ScratchProject, run: &str) {
 
 /// The line the server logs once it has read an apply's stream and its
 /// worker's log to their end.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const WATCHED_TO_ITS_END: &str = "the server stopped watching an apply";
 
 /// The run reads both secrets, writes each to its file, and then fails in
 /// a command that prints both files, so the stream holds the text of the
 /// file kept in the secrets directory, which no redactor knows.
+// Rests on a secret, whose type is for Linux and macOS alone, and on
+// `command`.
+#[cfg(unix)]
 #[test]
 fn no_tool_that_starts_or_reads_a_run_writes_a_secret_s_plaintext_in_a_result_or_in_the_server_s_log_under_log_debug_over_a_run_that_fails_after_it_printed_the_secrets()
  {
@@ -2021,6 +2119,9 @@ fn no_tool_that_starts_or_reads_a_run_writes_a_secret_s_plaintext_in_a_result_or
 /// failed command's error holds the command's text, and a failed probe's
 /// the program it could not start. A result holds the plan's own text as
 /// the plan writes it, so this reads the errors alone.
+// Rests on a secret, whose type is for Linux and macOS alone, and on
+// `command`.
+#[cfg(unix)]
 #[test]
 fn an_error_s_message_in_a_result_of_run_events_and_of_plan_preview_holds_redacted_in_the_place_of_a_staged_secret()
  {

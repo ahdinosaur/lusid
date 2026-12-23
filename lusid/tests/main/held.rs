@@ -17,12 +17,13 @@
 //! test gives a held run, and then lets the run go.
 //!
 //! Every system builds the tests at the head of the file, which run a
-//! plan that holds no item, four that hold a run of one directory's
-//! plan, a cancel by name among them, the two of a `stat` line's
-//! reading, and those of `on_windows` at the file's end. Each other test
-//! is marked for Unix, under what it rests on: a signal, `command`, an
-//! `on_change`, the plain log's watch for a reader that has gone, or the
-//! helpers of a module a build for Windows leaves out.
+//! plan that holds no item, five that hold a run of one directory's
+//! plan, a cancel by name and a read through `lusid mcp` among them, the
+//! two of a `stat` line's reading, and those of `on_windows` at the
+//! file's end. Each other test is marked for Unix, under what it rests on:
+//! a signal, `command`, an `on_change`, the plain log's watch for a reader
+//! that has gone, the gate's wait beside a client's call, or the helpers
+//! of a module a build for Windows leaves out.
 
 use std::{
     fs,
@@ -62,17 +63,16 @@ use crate::harness::{
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
 use crate::harness::{Person, discover};
+use crate::mcp::value;
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use crate::mcp::{plan_preview, text, value};
+use crate::mcp::{plan_preview, text};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
 use crate::mcp_apply::{apply, apply_once, previewed, yes};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
 use crate::mcp_cancel::{run_cancel, yes_to_both};
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 use crate::mcp_runs::{run_events, runs_list};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
@@ -1268,8 +1268,7 @@ fn a_lusid_mcp_ended_by_a_signal_once_its_run_is_over_exits_128_and_the_signal_s
 
 /// The hold reaches a worker that `lusid mcp` starts, as it reaches one
 /// that a command starts: through the environment.
-// Rests on the helpers of the `mcp_*` modules, which a build for Windows
-// leaves out: no test starts `lusid mcp` there yet.
+// Rests on `Gate::held_meanwhile`, which the harness has for Unix alone.
 #[cfg(unix)]
 #[test]
 fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
@@ -1303,8 +1302,7 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
 /// The apply tool's run is its worker's own: the call returns the run's
 /// name while the run is held, the session reads the run meanwhile, and
 /// the run finishes after the server has gone.
-// Rests on the helpers of the `mcp_*` modules, which a build for Windows
-// leaves out: no test starts `lusid mcp` there yet.
+// Rests on `Gate::held_meanwhile`, which the harness has for Unix alone.
 #[cfg(unix)]
 #[test]
 fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finishes_once_the_server_has_gone()
@@ -1397,8 +1395,9 @@ const CANCELED_BEFORE_ITS_START: &str =
 /// The server reads the cancel its client sends: the call that brought a
 /// yes waits its turn behind a preview that is held, its client cancels
 /// it there, and its turn then comes. No apply starts.
-// Rests on the helpers of the `mcp_*` modules, which a build for Windows
-// leaves out: no test starts `lusid mcp` there yet.
+// Rests on `Gate::held_meanwhile`, which the harness has for Unix alone,
+// and on a gate that holds two runs, one after the other: Windows's holds
+// one.
 #[cfg(unix)]
 #[test]
 fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_turn_starts_no_run()
@@ -1481,9 +1480,6 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// A run in flight is read as far as it has got: the events tool never
 /// waits on one.
-// Rests on the helpers of the `mcp_*` modules, which a build for Windows
-// leaves out: no test starts `lusid mcp` there yet.
-#[cfg(unix)]
 #[test]
 fn for_a_run_held_at_an_event_the_events_tool_returns_what_the_record_holds_says_the_run_has_not_ended_and_returns_while_the_run_is_held()
  {
@@ -2515,8 +2511,10 @@ fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler
 /// event that said it, and each of the two events of what is owed is an
 /// entry that names its items. A cancel tool that finds the run over
 /// names it too.
-// Rests on the helpers of the `mcp_*` modules, which a build for Windows
-// leaves out: no test starts `lusid mcp` there yet.
+// Rests on an `on_change`, which a plan for Windows takes none of: no
+// operation is for it yet.
+// And on the helpers of `mcp_cancel`, a module a build for Windows leaves
+// out.
 #[cfg(unix)]
 #[test]
 fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_change_and_its_handler_name_the_handler_as_owed()

@@ -477,6 +477,20 @@ set = "lusid-test"
         self.dir.path().join("sets")
     }
 
+    /// The directory a local run here keeps its set in: [`sets_dir`] on
+    /// Linux and on a Mac, whose run is of both sides and keeps its set
+    /// among the machine's. On Windows the harness starts the worker as a
+    /// standard user ([`handed_rights`]), so the run keeps a set of the
+    /// user's, under its state directory.
+    ///
+    /// [`sets_dir`]: Self::sets_dir
+    pub fn sets_of_a_run(&self) -> PathBuf {
+        match OsKind::BUILT_FOR {
+            OsKind::Linux | OsKind::Macos => self.sets_dir(),
+            OsKind::Windows => self.paths().state_dir().join("sets"),
+        }
+    }
+
     fn records_dir(&self) -> PathBuf {
         self.paths().state_dir().join("runs")
     }

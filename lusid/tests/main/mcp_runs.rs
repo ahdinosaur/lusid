@@ -13,12 +13,14 @@ use std::fs;
 use rmcp::model::CallToolResult;
 use serde_json::{Value, json};
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::approved_apply::{chain_project, previewed};
 use crate::harness::{
     MACHINE, McpClient, PLAN_NAME, Run, ScratchProject, a_file_s_probe_fails, directory_plan,
-    failing_probe_plan_beside_directory,
+    failing_probe_plan_beside_directory, in_a_plan, key_of, text_in_a_plan,
 };
 use crate::mcp::{MAX_LIST_BYTES, call_with, directories_plan, text, value};
 
@@ -336,8 +338,8 @@ fn named_directories(project: &ScratchProject, names: &[&str]) -> String {
         "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
     for name in names {
         plan.push_str(&format!(
-            "  - module: \"@resource/directory\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: \"{}/{name}\"\n",
-            project.target().display()
+            "  - module: \"@resource/directory\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: {}\n",
+            in_a_plan(&project.target().join(name))
         ));
     }
     plan
@@ -350,8 +352,8 @@ fn named_files(project: &ScratchProject, names: &[&str]) -> String {
         "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
     for name in names {
         plan.push_str(&format!(
-            "  - module: \"@resource/file\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: \"{}/{name}\"\n",
-            project.target().display()
+            "  - module: \"@resource/file\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: {}\n",
+            in_a_plan(&project.target().join(name))
         ));
     }
     plan
@@ -378,7 +380,7 @@ fn the_preview_tool_names_a_file_an_apply_would_leave_since_it_is_not_as_lusid_w
 
     assert_eq!(server.code, Some(0), "{server}");
     let previewed = value(&previewed);
-    let key = format!("file:{}/edited", target.display());
+    let key = key_of("file", &target.join("edited"));
     assert_eq!(
         previewed["would_be_left"],
         json!([{ "key": key, "paths": ["edited"], "why": "not-as-written" }]),
@@ -412,7 +414,7 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
     project.write_plan(&named_directories(&project, &["kept", "found"]));
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
-    let set_file = project.sets_dir().join("lusid-test.json");
+    let set_file = project.sets_of_a_run().join("lusid-test.json");
     let mut set: Value =
         serde_json::from_str(&fs::read_to_string(&set_file).expect("read the set"))
             .expect("the set is JSON");
@@ -426,7 +428,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
     }));
     fs::write(&set_file, set.to_string()).expect("write the set");
     project.write_plan(&named_directories(&project, &["kept"]));
-    let key = |name: &str| json!({ "key": format!("directory:{}/{name}", target.display()), "paths": [name] });
+    let key =
+        |name: &str| json!({ "key": key_of("directory", &target.join(name)), "paths": [name] });
     let waits = json!({ "key": WAITS, "paths": ["made"] });
     let unnamed = json!({
         "no_set": false,
@@ -461,8 +464,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
     let forgotten = format!(
         "[set] the description stopped naming 1 thing(s) lusid found or changed, which an \
          apply forgets and leaves on the machine as lusid last left them: \
-         directory:{}/found (found)",
-        target.display()
+         {} (found)",
+        key_of("directory", &target.join("found"))
     );
     let waiting = format!(
         "[set] the description stopped naming 1 thing(s) lusid made, which stay on the \
@@ -527,6 +530,8 @@ fn the_events_tool_and_the_preview_tool_each_give_a_forgotten_key_and_a_waiting_
 /// on the machine and that lusid tracks it no longer, and the events
 /// tool gives its event as an entry with the key. What the command
 /// installed stands, and the next preview says nothing of the set.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn the_events_tool_and_the_preview_tool_each_give_a_thing_that_is_left() {
     let project = ScratchProject::new();
@@ -618,12 +623,12 @@ fn the_events_tool_and_the_preview_tool_each_give_a_key_the_plan_names_to_forget
     project.write_plan(&named_directories(&project, &["made", "other"]));
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
-    let key = |name: &str| format!("directory:{}/{name}", target.display());
+    let key = |name: &str| key_of("directory", &target.join(name));
     project.write_plan(&format!(
-        "name: \"scratch\"\nversion: \"0.1.0\"\n\nforget:\n  - \"{}\"\n  - \"{}\"\n\n\
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nforget:\n  - {}\n  - {}\n\n\
          setup: (params, system) => []\n",
-        key("made"),
-        key("other")
+        text_in_a_plan(&key("made")),
+        text_in_a_plan(&key("other"))
     ));
     let listed = |name: &str| json!({ "key": key(name), "paths": [name] });
     let unnamed = json!({
@@ -696,15 +701,13 @@ fn the_events_tool_and_the_preview_tool_each_give_a_key_the_plan_names_to_forget
 /// stands, and the other set is as it was.
 #[test]
 fn the_events_tool_and_the_preview_tool_each_give_a_key_another_set_holds_with_that_set_s_name() {
-    use std::os::unix::fs::PermissionsExt;
-
     let project = ScratchProject::new();
     let target = project.target();
     project.write_plan(&named_directories(&project, &["kept", "made"]));
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
     project.write_plan(&named_directories(&project, &["kept"]));
-    let made = format!("directory:{}/made", target.display());
+    let made = key_of("directory", &target.join("made"));
     let theirs = json!({
         "version": 2,
         "name": "wormfarm-nas",
@@ -718,9 +721,16 @@ fn the_events_tool_and_the_preview_tool_each_give_a_key_another_set_holds_with_t
         }],
     });
     let theirs = format!("{theirs}\n");
-    let other = project.sets_dir().join("wormfarm-nas.json");
+    let other = project.sets_of_a_run().join("wormfarm-nas.json");
     fs::write(&other, &theirs).expect("write the other set");
-    fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).expect("set its mode");
+    // What a test makes in the scratch directory is the user's own on
+    // Windows, and a set there is held to no mode.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o644)).expect("set its mode");
+    }
     let unnamed = json!({
         "no_set": false,
         "forgotten": [],
@@ -913,6 +923,8 @@ const MAX_READ_BYTES: usize = 96 * 1024;
 
 /// A plan of one command that prints the numbers 1 to `lines`, each on a
 /// line of its own.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn printing_plan(lines: u32) -> String {
     format!(
         r#"name: "scratch"
@@ -932,6 +944,8 @@ setup: (params, system) =>
 /// How many bytes each reading worker the server started says it wrote of
 /// a record, in the order they were started: the number in the line each
 /// logs once it has written its part.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn bytes_each_worker_wrote(server: &Run) -> Vec<usize> {
     server
         .stderr
@@ -950,6 +964,8 @@ fn bytes_each_worker_wrote(server: &Run) -> Vec<usize> {
 /// run's lines those are what it carried in and the final event. So this
 /// record, read a result at a time, is moved once, and each line of it
 /// still stands in one entry.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_the_worker_write_no_more_than_its_window_and_the_lines_that_say_how_the_run_ended()
  {
@@ -1027,14 +1043,22 @@ fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_
 /// The three secrets of [`secrets_printed`]: one of seven bytes, one that
 /// holds a newline, which an operation's output is cut at, and one sealed
 /// as an editor leaves a file, with a last newline.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const SHORT_SECRET: &str = "Zq7Xk9w";
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const CUT_SECRET: (&str, &str) = ("first-half-Kp3mVx8", "second-half-Tn6bQz4");
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const ENDED_SECRET: &str = "Hw4nLs9-ended-Bv2cJx6";
 
 /// A project with three sealed secrets, whose plan writes each to a file
 /// under its target and then runs a command that prints the first two
 /// files as they are, and the third in the middle of a line, without its
 /// last newline. Returns it with the identity that reads the secrets.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn secrets_printed() -> (ScratchProject, String) {
     let project = ScratchProject::new();
     let cut = format!("{}\n{}", CUT_SECRET.0, CUT_SECRET.1);
@@ -1082,6 +1106,9 @@ setup: (params, system) =>
     (project, identity.display().to_string())
 }
 
+// Rests on a secret, whose type is for Linux and macOS alone, and on
+// `command`.
+#[cfg(unix)]
 #[test]
 fn no_result_of_the_events_tool_holds_a_staged_secret_that_an_operation_printed_however_short_and_however_the_output_cut_it()
  {
@@ -1183,7 +1210,7 @@ fn for_a_run_that_ended_as_not_as_approved_the_last_result_of_the_events_tool_ho
     assert_eq!(
         ended["differences"],
         json!([{
-            "atom": format!("directory:{}/first", target.display()),
+            "atom": key_of("directory", &target.join("first")),
             "difference": "NoChange",
             "predicted": false,
             "item": null,
@@ -1277,6 +1304,8 @@ async fn operation_output(
 /// then every result of the output tool for that entry's operation: asked
 /// from the entry's `seq`, and then from each `next`, until a result is
 /// `done`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 async fn output_of_the_one_operation_that_printed(
     client: &McpClient,
     run: &str,
@@ -1313,6 +1342,8 @@ async fn output_of_the_one_operation_that_printed(
 }
 
 /// What `results` hold of the output `stream`, as one text.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn text_on(results: &[Value], stream: &str) -> String {
     let parts = results
         .iter()
@@ -1323,6 +1354,8 @@ fn text_on(results: &[Value], stream: &str) -> String {
         .collect()
 }
 
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn the_output_tool_returns_a_failed_operation_s_stderr_from_the_record_and_a_later_part_of_it_by_its_place()
  {
@@ -1360,6 +1393,8 @@ fn the_output_tool_returns_a_failed_operation_s_stderr_from_the_record_and_a_lat
     );
 }
 
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn the_output_tool_returns_the_lines_of_an_operation_that_succeeded_that_match_a_pattern_and_none_where_none_matches()
  {
@@ -1399,6 +1434,9 @@ fn the_output_tool_returns_the_lines_of_an_operation_that_succeeded_that_match_a
 /// The output tool returns the record's bytes, so what it holds of a
 /// secret the run decrypted is what the stream wrote in its place. The
 /// server's log holds each result again at debug, and no secret either.
+// Rests on a secret, whose type is for Linux and macOS alone, and on
+// `command`.
+#[cfg(unix)]
 #[test]
 fn the_output_tool_returns_redacted_and_never_the_bytes_of_a_secret_the_stream_redacted_and_the_server_s_log_under_log_debug_holds_none()
  {
@@ -1430,6 +1468,29 @@ fn the_output_tool_returns_redacted_and_never_the_bytes_of_a_secret_the_stream_r
     }
 }
 
+/// The record holds what another operation printed, and none of it is
+/// given for the one asked about.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn the_output_tool_returns_nothing_for_an_operation_the_record_does_not_hold() {
+    let project = ScratchProject::new();
+    project.write_plan(&printing_plan(3));
+    let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let (run, lines) = only_record(&project);
+
+    let (no_operation, server) = project.mcp(&["mcp"], async |client| {
+        operation_output(client, &run, "9.9", 0, None).await
+    });
+
+    assert_eq!(server.code, Some(0), "{server}");
+    assert_eq!(
+        value(&no_operation),
+        &json!({ "output": [], "cut": null, "next": lines.len(), "done": false })
+    );
+}
+
 /// A record of a stream of another version is refused by its version,
 /// before any line of it is read: one from before the stream redacted
 /// every secret whole among them, which may hold a secret in the clear.
@@ -1437,17 +1498,16 @@ fn the_output_tool_returns_redacted_and_never_the_bytes_of_a_secret_the_stream_r
 fn the_output_tool_refuses_a_record_another_version_of_lusid_wrote_a_text_that_is_no_operation_s_name_and_a_place_past_the_record()
  {
     let project = ScratchProject::new();
-    project.write_plan(&printing_plan(3));
+    project.write_plan(&directory_plan(&project.target()));
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
     let (run, lines) = only_record(&project);
     let past = lines.len() as u64 + 5;
 
-    let ((no_name, no_place, no_operation), server) = project.mcp(&["mcp"], async |client| {
+    let ((no_name, no_place), server) = project.mcp(&["mcp"], async |client| {
         (
             operation_output(client, &run, "0", 0, None).await,
             operation_output(client, &run, "0.0", past, None).await,
-            operation_output(client, &run, "9.9", 0, None).await,
         )
     });
     // The record as a worker of version 29 opened one.
@@ -1480,11 +1540,6 @@ fn the_output_tool_refuses_a_record_another_version_of_lusid_wrote_a_text_that_i
              ask from 0, or from the `next` of a result",
             past - 1
         )
-    );
-    // An operation the record does not hold printed nothing it holds.
-    assert_eq!(
-        value(&no_operation),
-        &json!({ "output": [], "cut": null, "next": lines.len(), "done": false })
     );
     let another_version = refusal(&another_version);
     assert!(
