@@ -23,6 +23,8 @@
 
 For directories, `sourced` recursively copies the tree, and a link in the tree is copied as a link.
 
+For a Windows machine a `sourced` file or directory takes no `mode`, `user` or `group`, and a source tree that holds a link is refused as the plan is read: see [On Windows](../reference/resources.md#on-windows).
+
 ## `linked` - symlink to the source
 
 ```yaml
@@ -34,7 +36,7 @@ For directories, `sourced` recursively copies the tree, and a link in the tree i
     path: system.user.home + "/.zshrc"
 ```
 
-- **What happens.** lusid creates a symlink at `path` pointing to `source`.
+- **What happens.** lusid creates a symlink at `path` pointing to `source`. Not for a Windows machine: lusid makes no link there, and the plan's read refuses the item.
 - **Drift.** Edits to `source` show up immediately - no re-apply needed.
 - **Mode / owner.** Refused. Linux symlinks don't have meaningful permissions of their own, and chmod / chown via the link would silently mutate the source file in your repo.
 - **Use when.** You're editing config files in place and want changes to take effect without re-applying. The classic dotfiles ergonomic.

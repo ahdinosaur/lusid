@@ -16,8 +16,8 @@ use crate::harness::{
     MACHINE, ScratchProject, final_line, not_this_machine, wait_for, within_budget,
 };
 
-/// A plan with no item: a plan that holds one is a mistake for a Windows
-/// machine, which no resource type is for yet.
+/// A plan with no item: it names no path, so it is one plan on every
+/// system.
 const EMPTY_PLAN: &str = "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
 
 /// A project whose worker has kept the record of one parse, and that

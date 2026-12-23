@@ -494,8 +494,11 @@ mod word_tests {
         for (key, value) in fields {
             map.insert((*key).to_owned(), s(value.clone()));
         }
-        AurParams::parse_params(s(Value::Object(map)), &ParamsContext::new("/project"))
-            .map_err(Spanned::into_inner)
+        AurParams::parse_params(
+            s(Value::Object(map)),
+            &ParamsContext::new("/project", OsKind::Linux),
+        )
+        .map_err(Spanned::into_inner)
     }
 
     fn word(word: &str) -> (&'static str, Value) {

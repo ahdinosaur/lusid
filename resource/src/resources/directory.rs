@@ -4,7 +4,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_ctx::Context;
-use lusid_fs::SymlinkTarget;
+use lusid_fs::{PathKind, SymlinkTarget};
 use lusid_operation::{
     Operation,
     operations::{
@@ -22,9 +22,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
+use crate::refused::Written;
 use crate::{
-    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
-    WhyLeft,
+    AtomKey, ChangeKind, First, Made, Offline, Refused, ResourceChangeTrait, ResourceType, Undo,
+    UndoReach, WhyLeft,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,22 +93,30 @@ pub enum DirectoryParams {
     },
 }
 
-/// Parse one name of `keep_only`. A name that is not a single path
-/// component is refused here, at plan load, so no apply starts with one.
-fn parse_entry_name(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
+/// Parse one name of `keep_only`, for a machine of `os`. A name that is
+/// not a single path component there is refused here, at plan load, so no
+/// apply starts with one.
+fn parse_entry_name(value: Spanned<Value>, os: OsKind) -> Result<String, Spanned<ParseError>> {
     let span = value.span();
     let name = parse_string(value)?;
-    if is_valid_entry_name(&name) {
-        Ok(name)
-    } else {
-        Err(Spanned::new(
-            ParseError::InvalidValue {
-                reason: "an entry name must be a single path component: not empty, not `.` or `..`, and with no `/` or NUL byte",
-                got: QuotedValue::new(Value::String(name)),
-            },
-            span,
-        ))
+    if is_valid_entry_name(os, &name) {
+        return Ok(name);
     }
+    let reason = match os {
+        OsKind::Linux | OsKind::Macos => {
+            "an entry name must be a single path component: not empty, not `.` or `..`, and with no `/` or NUL byte"
+        }
+        OsKind::Windows => {
+            "an entry name must be a single path component that Windows takes as written: not empty, not `.` or `..`, with none of `< > : \" / \\ | ? *` and no control character, not ending in a space or a period, and no device's name, as `NUL`"
+        }
+    };
+    Err(Spanned::new(
+        ParseError::InvalidValue {
+            reason,
+            got: QuotedValue::new(Value::String(name)),
+        },
+        span,
+    ))
 }
 
 impl DeclaredParams for DirectoryParams {
@@ -205,8 +214,12 @@ impl DeclaredParams for DirectoryParams {
                 mode: fields.optional_u32("mode")?.map(FileMode::new),
                 user: fields.optional_string("user")?.map(FileUser::new),
                 group: fields.optional_string("group")?.map(FileGroup::new),
-                keep_only: fields
-                    .optional("keep_only", |value| parse_list(value, parse_entry_name))?,
+                keep_only: {
+                    let os = fields.os();
+                    fields.optional("keep_only", |value| {
+                        parse_list(value, |name| parse_entry_name(name, os))
+                    })?
+                },
                 sudo: fields.optional_bool("sudo")?.unwrap_or(false),
             },
             "absent" => DirectoryParams::Absent {
@@ -215,6 +228,30 @@ impl DeclaredParams for DirectoryParams {
             },
             _ => unreachable!(),
         })
+    }
+}
+
+impl DirectoryParams {
+    /// What the item writes that a system may not take.
+    fn written(&self) -> Written {
+        match self {
+            DirectoryParams::Sourced {
+                mode, user, group, ..
+            }
+            | DirectoryParams::Present {
+                mode, user, group, ..
+            } => Written {
+                linked: false,
+                mode: mode.is_some(),
+                user: user.is_some(),
+                group: group.is_some(),
+            },
+            DirectoryParams::Linked { .. } => Written {
+                linked: true,
+                ..Written::default()
+            },
+            DirectoryParams::Absent { .. } => Written::default(),
+        }
     }
 }
 
@@ -341,13 +378,9 @@ impl DirectoryResource {
             return None;
         }
         let directory = path.to_string();
-        let under = key.name().strip_prefix(directory.trim_end_matches('/'))?;
-        let under = under.strip_prefix('/')?;
-        let entry = under.split('/').next().filter(|entry| !entry.is_empty())?;
-        Some(Under {
-            entry,
-            is_entry: entry.len() == under.len(),
-        })
+        let (entry, is_entry) =
+            lusid_system::entry_under(spelled_for(&directory), &directory, key.name())?;
+        Some(Under { entry, is_entry })
     }
 
     /// For the undo of a directory: the same undo, told that the run
@@ -398,6 +431,32 @@ impl DirectoryResource {
             _ => None,
         }
     }
+}
+
+/// The system whose rule the path of a file's or a directory's key is
+/// spelled by, read from its text: Windows for one from a drive's root,
+/// and else the rule Linux and macOS share. A key holds its path as the
+/// plan's parser held it to its system's one spelling, and no path passes
+/// both rules, so the text says which separator joins its parts. A set's
+/// entry names no system.
+fn spelled_for(path: &str) -> OsKind {
+    match lusid_system::is_absolute(OsKind::Windows, path) {
+        true => OsKind::Windows,
+        false => OsKind::Linux,
+    }
+}
+
+/// The entries of `found`, a directory's as its machine of `os` lists
+/// them, that a `keep_only` of `kept` removes: each that `kept` does not
+/// name. A name is compared as that system reads one, so on Windows an
+/// entry `Notes` is the `notes` a plan names, and stays. A named entry
+/// is never removed.
+fn entries_not_kept(os: OsKind, found: Vec<String>, kept: &[String]) -> Vec<String> {
+    let is_kept = |name: &String| {
+        kept.iter()
+            .any(|kept| lusid_system::is_same_name(os, kept, name))
+    };
+    found.into_iter().filter(|name| !is_kept(name)).collect()
 }
 
 /// Where a thing lies under a directory lusid made
@@ -635,7 +694,16 @@ pub struct Directory;
 #[async_trait]
 impl ResourceType for Directory {
     const ID: &'static str = "directory";
-    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos, OsKind::Windows];
+
+    /// A plan for Windows writes no link, no `mode`, no `user` and no
+    /// `group`: the directory takes what its folder gives.
+    fn refused_on(params: &Self::Params, os: OsKind) -> Option<Refused> {
+        match os {
+            OsKind::Linux | OsKind::Macos => None,
+            OsKind::Windows => params.written().refused_on_windows(Self::ID),
+        }
+    }
 
     type Params = DirectoryParams;
     type Resource = DirectoryResource;
@@ -882,12 +950,7 @@ impl ResourceType for Directory {
                     SymlinkTarget::Missing => DirectoryState::Absent,
                     SymlinkTarget::Symlink(_) => DirectoryState::NotADirectory,
                     SymlinkTarget::NotASymlink => {
-                        // The file type bits of a raw `st_mode`, and
-                        // those of a directory: the same on Linux and
-                        // macOS.
-                        const TYPE: u32 = 0o170000;
-                        const DIRECTORY: u32 = 0o040000;
-                        if probe::get_mode(at, *sudo).await? & TYPE != DIRECTORY {
+                        if probe::kind_of(at, *sudo).await? != PathKind::Directory {
                             DirectoryState::NotADirectory
                         } else {
                             let most = beside.saturating_add(1);
@@ -910,11 +973,8 @@ impl ResourceType for Directory {
                 if !probe::path_exists(path.as_path(), *sudo).await? {
                     DirectoryState::OnlyKept
                 } else {
-                    let extra: Vec<String> = probe::list_dir(path.as_path(), *sudo)
-                        .await?
-                        .into_iter()
-                        .filter(|name| !entries.contains(name))
-                        .collect();
+                    let found = probe::list_dir(path.as_path(), *sudo).await?;
+                    let extra = entries_not_kept(OsKind::BUILT_FOR, found, entries);
                     if extra.is_empty() {
                         DirectoryState::OnlyKept
                     } else {
@@ -1362,6 +1422,31 @@ mod tests {
         assert!(!apply_once(&mut ctx, &resource).await);
     }
 
+    /// Windows reads a name in any case, so an entry there that differs
+    /// from a kept name by case alone is the kept entry.
+    #[test]
+    fn a_kept_entry_is_never_removed_so_on_windows_an_entry_that_differs_from_a_kept_name_by_case_alone_stays()
+     {
+        let found = || vec!["Notes".to_owned(), "motd.txt".to_owned(), "old".to_owned()];
+        let kept = [
+            "notes".to_owned(),
+            "motd.txt".to_owned(),
+            "absent".to_owned(),
+        ];
+
+        assert_eq!(entries_not_kept(OsKind::Windows, found(), &kept), ["old"]);
+        for os in [OsKind::Linux, OsKind::Macos] {
+            assert_eq!(
+                entries_not_kept(os, found(), &kept),
+                ["Notes", "old"],
+                "{os}"
+            );
+        }
+        for os in [OsKind::Linux, OsKind::Macos, OsKind::Windows] {
+            assert_eq!(entries_not_kept(os, found(), &[]), found(), "{os}");
+        }
+    }
+
     #[tokio::test]
     async fn keep_only_with_an_empty_list_empties_the_directory() {
         let dir = tempdir().unwrap();
@@ -1540,9 +1625,11 @@ mod keep_only_parse_tests {
 
     #[test]
     fn present_without_keep_only_leaves_the_entries_alone() {
-        let params =
-            DirectoryParams::parse_params(present(vec![]), &ParamsContext::new("/project"))
-                .unwrap();
+        let params = DirectoryParams::parse_params(
+            present(vec![]),
+            &ParamsContext::new("/project", OsKind::Linux),
+        )
+        .unwrap();
         assert_eq!(kept(params.clone()), None);
         // Directory alone: no atom that could remove an entry.
         assert_eq!(Directory::resources(params).len(), 1);
@@ -1552,7 +1639,7 @@ mod keep_only_parse_tests {
     fn present_with_an_empty_keep_only_is_a_list_and_not_an_absent_field() {
         let params = DirectoryParams::parse_params(
             present(vec![("keep_only", names(&[]))]),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", OsKind::Linux),
         )
         .unwrap();
         assert_eq!(kept(params), Some(vec![]));
@@ -1566,7 +1653,7 @@ mod keep_only_parse_tests {
                 ("keep_only", names(&["ada", "grace"])),
                 ("sudo", Value::Boolean(true)),
             ]),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", OsKind::Linux),
         )
         .unwrap();
         let trees = Directory::resources(params);
@@ -1595,7 +1682,7 @@ mod keep_only_parse_tests {
         for bad in ["", ".", "..", "a/b", "/etc"] {
             let err = DirectoryParams::parse_params(
                 present(vec![("keep_only", names(&["ada", bad]))]),
-                &ParamsContext::new("/project"),
+                &ParamsContext::new("/project", OsKind::Linux),
             )
             .expect_err("an unsafe name should be refused");
             let ParseError::Field { key, error } = err.inner() else {
@@ -1618,9 +1705,11 @@ mod keep_only_parse_tests {
         map.insert("state".into(), s(Value::String("absent".into())));
         map.insert("path".into(), s(Value::String("/etc/held".into())));
         map.insert("keep_only".into(), s(names(&["ada"])));
-        let err =
-            DirectoryParams::parse_params(s(Value::Object(map)), &ParamsContext::new("/project"))
-                .unwrap_err();
+        let err = DirectoryParams::parse_params(
+            s(Value::Object(map)),
+            &ParamsContext::new("/project", OsKind::Linux),
+        )
+        .unwrap_err();
         assert!(matches!(err.inner(), ParseError::UnknownField { key, .. } if key == "keep_only"));
     }
 }
@@ -2144,6 +2233,57 @@ mod undo_tests {
             sudo: false,
         };
         assert_eq!(present.holds(&AtomKey::new("file", "/srv/site/a")), None);
+    }
+
+    /// A Windows path's parts are joined by `\`, and a key holds the path
+    /// as its plan wrote it. Read by `/`, a directory dropped with the
+    /// file in it would count that file as an entry the run does not
+    /// take, and be left.
+    #[test]
+    fn a_key_lies_under_a_windows_directory_s_undo_by_its_path_whose_parts_a_backslash_joins() {
+        let undo = unmade(Path::new(r"C:\srv\site"), 0);
+        let under = |key: AtomKey| {
+            undo.holds(&key)
+                .map(|under| (under.entry.to_owned(), under.is_entry))
+        };
+        let entry = |name: &str, is_entry| Some((name.to_owned(), is_entry));
+        assert_eq!(
+            under(AtomKey::new("file", r"C:\srv\site\index.html")),
+            entry("index.html", true)
+        );
+        assert_eq!(
+            under(AtomKey::new("directory", r"C:\srv\site\css")),
+            entry("css", true)
+        );
+        assert_eq!(
+            under(AtomKey::new("file", r"C:\srv\site\css\a.css")),
+            entry("css", false)
+        );
+        for key in [
+            AtomKey::new("file", r"C:\srv\site"),
+            AtomKey::new("file", r"C:\srv\site-b\index.html"),
+            AtomKey::new("file", r"D:\srv\site\index.html"),
+            AtomKey::new("file", r"C:\srv\site\index.html").with_aspect("mode"),
+        ] {
+            assert_eq!(under(key.clone()), None, "{key}");
+        }
+        let root = unmade(Path::new(r"C:\"), 0);
+        let users = AtomKey::new("directory", r"C:\Users");
+        assert_eq!(root.holds(&users).map(|under| under.entry), Some("Users"));
+
+        let undo = unmade(Path::new(r"C:\srv\site"), 2);
+        let holds = |entries: &[&str]| {
+            DirectoryState::Holds(entries.iter().map(|entry| (*entry).to_owned()).collect())
+        };
+        let taken = [
+            AtomKey::new("file", r"C:\srv\site\index.html"),
+            AtomKey::new("directory", r"C:\srv\site\css"),
+            AtomKey::new("file", r"C:\srv\site\js\app.js"),
+        ];
+        let counted = |entries: &[&str]| undo.counted_out(holds(entries), &taken).to_string();
+        assert_eq!(counted(&["css", "index.html"]), "Empty");
+        assert_eq!(counted(&["css", "index.html", "theirs"]), "Holds([theirs])");
+        assert_eq!(counted(&["js"]), "Holds([js])");
     }
 
     /// A directory that holds nothing but what the same run takes reads

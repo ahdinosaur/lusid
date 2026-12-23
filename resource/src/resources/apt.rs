@@ -1095,7 +1095,7 @@ mod word_tests {
     }
 
     fn parsed(fields: &[(&str, Value)]) -> Result<AptParams, ParseError> {
-        AptParams::parse_params(item(fields), &ParamsContext::new("/project"))
+        AptParams::parse_params(item(fields), &ParamsContext::new("/project", OsKind::Linux))
             .map_err(Spanned::into_inner)
     }
 

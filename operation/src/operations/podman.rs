@@ -302,7 +302,7 @@ mod tests {
                 ("action", Value::String("start".into())),
                 ("name", Value::String("web".into())),
             ]),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", lusid_system::OsKind::Linux),
         )
         .expect("parse");
         assert!(matches!(op, PodmanOperation::Start { .. }));
@@ -312,7 +312,7 @@ mod tests {
     fn parse_rejects_unknown_action() {
         let err = PodmanOperation::parse_params(
             obj(vec![("action", Value::String("create".into()))]),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", lusid_system::OsKind::Linux),
         )
         .expect_err("create is intentionally not author-facing");
         assert!(matches!(

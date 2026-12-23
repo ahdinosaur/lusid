@@ -8,6 +8,7 @@ pub use crate::catalog::{CatalogEntry, catalog};
 pub use crate::fetch::{Fetch, NotPinned};
 pub use crate::first::{Did, First};
 pub use crate::key::{AtomKey, AtomKeyError, Scope};
+pub use crate::refused::Refused;
 pub use crate::resources::*;
 pub use crate::undo::{Made, Undo, UndoReach, WhyLeft, Wrote};
 
@@ -28,6 +29,7 @@ pub mod fetch;
 pub mod first;
 pub mod key;
 pub mod probe;
+pub mod refused;
 mod resources;
 pub mod undo;
 
@@ -115,6 +117,15 @@ pub trait ResourceType {
     /// systems on purpose. No kind stands for every system: a system
     /// lusid learns later is refused until the type names it.
     const SYSTEMS: &'static [OsKind];
+
+    /// What of `params` a plan for a machine of `os` may not write, where
+    /// the type is for that system and one of its params is not: a file's
+    /// `mode` on Windows. Read from the declared system alone, never off a
+    /// machine. `None` for a type that takes each of its params on each
+    /// of its systems, as most do.
+    fn refused_on(_params: &Self::Params, _os: OsKind) -> Option<Refused> {
+        None
+    }
 
     /// User-facing params struct, parsed directly from the plan's Rimu value
     /// via [`DeclaredParams`]. Each variant of the struct/enum corresponds to an
@@ -1357,6 +1368,36 @@ pub enum HostPathValidationError {
         span: Span,
     },
 
+    /// A `sourced` directory, in a plan for Windows, whose source holds a
+    /// link: lusid makes no link on Windows, and a copy that followed one
+    /// would write what the source does not hold. `path` is the source
+    /// and `link` the link's place in it, with `/` between its parts.
+    #[error(
+        "source host-path {path} for @resource/directory resource holds a link, {link}, and lusid makes no link for windows: take the link out of the source, or leave the directory that holds it out of the plan"
+    )]
+    LinkInASourceForWindows {
+        path: SourceName,
+        link: String,
+        span: Span,
+    },
+
+    /// A `sourced` directory, in a plan for Windows, whose source is
+    /// itself a link: a copy of it would be a copy of what the link leads
+    /// to, and lusid follows no link there.
+    #[error(
+        "source host-path {path} for @resource/directory resource is a link, and lusid follows no link for windows: name the directory it leads to"
+    )]
+    LinkAsASourceForWindows { path: SourceName, span: Span },
+
+    /// A `sourced` file, in a plan for Windows, whose source lies in the
+    /// project's secrets directory. lusid keeps what it wrote of such a
+    /// file in a file beside the machine's set that only its owner may
+    /// read, and a worker for Windows writes no such file yet.
+    #[error(
+        "source host-path {path} for @resource/file resource lies in the project's secrets directory, and lusid writes no secret's file for windows yet: a plan for windows takes no source from there"
+    )]
+    SecretSourceForWindows { path: SourceName, span: Span },
+
     #[error(transparent)]
     Fs(#[from] FsError),
 }
@@ -1371,7 +1412,10 @@ impl HostPathValidationError {
             | Self::FileSourceNotFile { span, .. }
             | Self::DirectorySourceMissing { span, .. }
             | Self::DirectorySourceNotDirectory { span, .. }
-            | Self::LinkedFromAStagedCopy { span, .. } => span,
+            | Self::LinkedFromAStagedCopy { span, .. }
+            | Self::LinkInASourceForWindows { span, .. }
+            | Self::LinkAsASourceForWindows { span, .. }
+            | Self::SecretSourceForWindows { span, .. } => span,
             Self::Fs(_) => return None,
         };
         in_a_file(span.clone())
@@ -1438,11 +1482,21 @@ impl ResourceParams {
     /// classify correctly; deeper symlink chains are accepted whatever
     /// `tokio::fs::metadata` resolves them to.
     ///
+    /// For a machine of `os`, the declared system, a source is held to
+    /// what that system takes of it: the source of a `sourced` directory
+    /// for Windows holds no link, anywhere in its tree
+    /// ([`HostPathValidationError::LinkInASourceForWindows`]). On Linux and
+    /// on macOS a link in a source is copied as a link.
+    ///
     /// Plan-attributable variants of [`HostPathValidationError`] carry the
     /// source field's span so callers can surface a diagnostic that points
     /// at the offending `.lusid` line - see AGENTS.md "spans are
     /// load-bearing".
-    pub async fn validate_host_paths(&self, root: &Path) -> Result<(), HostPathValidationError> {
+    pub async fn validate_host_paths(
+        &self,
+        root: &Path,
+        os: OsKind,
+    ) -> Result<(), HostPathValidationError> {
         match self {
             ResourceParams::File(FileParams::Sourced {
                 source,
@@ -1458,13 +1512,52 @@ impl ResourceParams {
                 source,
                 source_span,
                 ..
-            })
-            | ResourceParams::Directory(DirectoryParams::Linked {
+            }) => {
+                check_source_is_directory(root, source, source_span).await?;
+                match os {
+                    OsKind::Linux | OsKind::Macos => Ok(()),
+                    OsKind::Windows => check_source_holds_no_link(root, source, source_span).await,
+                }
+            }
+            ResourceParams::Directory(DirectoryParams::Linked {
                 source,
                 source_span,
                 ..
             }) => check_source_is_directory(root, source, source_span).await,
             _ => Ok(()),
+        }
+    }
+
+    /// What a plan for a machine of `os` refuses these params for, where
+    /// their source is a secret of the project: a `sourced` file whose
+    /// source lies in `secrets_dir`, for Windows. The set records such a
+    /// file as a secret's, in the file beside it that a worker for
+    /// Windows does not write, so the item is refused here, as the plan
+    /// is read, and not by the apply that would record it.
+    ///
+    /// `secrets_dir` is the one [`ResourceParams::resources`] is handed.
+    pub fn secret_source_not_for(
+        &self,
+        root: &Path,
+        secrets_dir: &Path,
+        os: OsKind,
+    ) -> Option<HostPathValidationError> {
+        match (os, self) {
+            (OsKind::Linux | OsKind::Macos, _) => None,
+            (
+                OsKind::Windows,
+                ResourceParams::File(FileParams::Sourced {
+                    source,
+                    source_span,
+                    ..
+                }),
+            ) if file::is_secret_source(source, root, secrets_dir) => {
+                Some(HostPathValidationError::SecretSourceForWindows {
+                    path: source.clone(),
+                    span: source_span.clone(),
+                })
+            }
+            (OsKind::Windows, _) => None,
         }
     }
 
@@ -1571,6 +1664,64 @@ async fn check_source_is_directory(
             path: source.clone(),
             span: span.clone(),
         });
+    }
+    Ok(())
+}
+
+/// Refuse the source directory `source` where it is a link itself, or a
+/// link lies anywhere in its tree, by the first one a walk in the order
+/// of the names finds. The walk follows no link and reads each directory
+/// once, so its cost is that of the copy the source is for.
+async fn check_source_holds_no_link(
+    root: &Path,
+    source: &SourceName,
+    span: &Span,
+) -> Result<(), HostPathValidationError> {
+    let top = source.location(root);
+    let is_a_link = tokio::fs::symlink_metadata(&top)
+        .await
+        .map_err(|source| FsError::Metadata {
+            path: top.clone(),
+            source,
+        })?
+        .file_type()
+        .is_symlink();
+    if is_a_link {
+        return Err(HostPathValidationError::LinkAsASourceForWindows {
+            path: source.clone(),
+            span: span.clone(),
+        });
+    }
+    let mut directories = vec![top.clone()];
+    while let Some(directory) = directories.pop() {
+        let mut entries = lusid_fs::read_dir(&directory).await?;
+        entries.sort();
+        let mut below = Vec::new();
+        for entry in entries {
+            let kind = tokio::fs::symlink_metadata(&entry)
+                .await
+                .map_err(|source| FsError::Metadata {
+                    path: entry.clone(),
+                    source,
+                })?
+                .file_type();
+            if kind.is_symlink() {
+                let within = entry.strip_prefix(&top);
+                debug_assert!(within.is_ok(), "an entry of the walk lies under its top");
+                let within = within.unwrap_or(&entry);
+                let link = lusid_system::name_in_project(OsKind::BUILT_FOR, within);
+                return Err(HostPathValidationError::LinkInASourceForWindows {
+                    path: source.clone(),
+                    link: link.to_string_lossy().into_owned(),
+                    span: span.clone(),
+                });
+            }
+            if kind.is_dir() {
+                below.push(entry);
+            }
+        }
+        // The first of them is walked next.
+        directories.extend(below.into_iter().rev());
     }
     Ok(())
 }
@@ -1803,7 +1954,7 @@ mod tests {
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
         file_sourced(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .expect("file source should validate");
     }
@@ -1813,7 +1964,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing.txt");
         let err = file_sourced(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1828,7 +1979,7 @@ mod tests {
         let source = dir.path().join("a-dir");
         tokio::fs::create_dir(&source).await.unwrap();
         let err = file_sourced(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1849,7 +2000,7 @@ mod tests {
         let link = dir.path().join("link.txt");
         tokio::fs::symlink(&real, &link).await.unwrap();
         file_sourced(source_at(&link))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .expect("symlink to file should validate");
     }
@@ -1860,7 +2011,7 @@ mod tests {
         let source = dir.path().join("src");
         tokio::fs::create_dir(&source).await.unwrap();
         directory_sourced(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .expect("directory source should validate");
     }
@@ -1870,7 +2021,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing");
         let err = directory_sourced(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1885,13 +2036,91 @@ mod tests {
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
         let err = directory_sourced(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
             err,
             HostPathValidationError::DirectorySourceNotDirectory { .. }
         ));
+    }
+
+    /// lusid makes no link on Windows, so the source of a directory for a
+    /// Windows machine holds none, at any depth. On Linux and on macOS a
+    /// link in a source is copied as a link.
+    // Rests on a symlink made with no rights asked, which Unix alone has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_sourced_directory_whose_source_holds_a_link_is_refused_for_windows_by_the_link_s_place_and_taken_for_linux_and_macos()
+     {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("src");
+        std::fs::create_dir_all(source.join("a")).unwrap();
+        std::fs::create_dir_all(source.join("b/deep")).unwrap();
+        std::fs::write(source.join("a/file"), b"x").unwrap();
+        let params = directory_sourced(source_at(&source));
+        for os in OsKind::all() {
+            let validated = params.validate_host_paths(root(), *os).await;
+            validated.unwrap_or_else(|error| panic!("{os}: a source with no link: {error}"));
+        }
+
+        std::os::unix::fs::symlink("../../a/file", source.join("b/deep/link")).unwrap();
+        for os in [OsKind::Linux, OsKind::Macos] {
+            let validated = params.validate_host_paths(root(), os).await;
+            validated.unwrap_or_else(|error| panic!("{os}: a link is copied as a link: {error}"));
+        }
+        let error = params
+            .validate_host_paths(root(), OsKind::Windows)
+            .await
+            .expect_err("a link in a source for Windows");
+        let HostPathValidationError::LinkInASourceForWindows { link, .. } = &error else {
+            panic!("expected LinkInASourceForWindows, got {error:?}");
+        };
+        assert_eq!(link, "b/deep/link");
+        assert!(
+            error.to_string().ends_with(
+                "for @resource/directory resource holds a link, b/deep/link, and lusid makes no link for windows: take the link out of the source, or leave the directory that holds it out of the plan"
+            ),
+            "{error}"
+        );
+
+        // A link to a directory is a link too, and is not walked into.
+        std::fs::remove_file(source.join("b/deep/link")).unwrap();
+        std::os::unix::fs::symlink("b", source.join("also-b")).unwrap();
+        let error = params
+            .validate_host_paths(root(), OsKind::Windows)
+            .await
+            .expect_err("a link to a directory in a source for Windows");
+        assert!(
+            matches!(&error, HostPathValidationError::LinkInASourceForWindows { link, .. } if link == "also-b"),
+            "{error:?}"
+        );
+
+        // A source that is itself a link is not followed either.
+        let linked = dir.path().join("linked-src");
+        std::os::unix::fs::symlink(source.join("a"), &linked).unwrap();
+        let params = directory_sourced(source_at(&linked));
+        for os in [OsKind::Linux, OsKind::Macos] {
+            let validated = params.validate_host_paths(root(), os).await;
+            validated.unwrap_or_else(|error| panic!("{os}: a source that is a link: {error}"));
+        }
+        let error = params
+            .validate_host_paths(root(), OsKind::Windows)
+            .await
+            .expect_err("a source that is a link, for Windows");
+        assert!(
+            matches!(
+                &error,
+                HostPathValidationError::LinkAsASourceForWindows { .. }
+            ),
+            "{error:?}"
+        );
+        assert!(
+            error.to_string().ends_with(
+                "is a link, and lusid follows no link for windows: name the directory it leads to"
+            ),
+            "{error}"
+        );
     }
 
     // --- `state: "linked"` reuses the same file/directory checks ---------
@@ -1902,7 +2131,7 @@ mod tests {
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
         file_linked(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .expect("file source should validate");
     }
@@ -1912,7 +2141,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing.txt");
         let err = file_linked(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1927,7 +2156,7 @@ mod tests {
         let source = dir.path().join("a-dir");
         tokio::fs::create_dir(&source).await.unwrap();
         let err = file_linked(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1942,7 +2171,7 @@ mod tests {
         let source = dir.path().join("src");
         tokio::fs::create_dir(&source).await.unwrap();
         directory_linked(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .expect("directory source should validate");
     }
@@ -1952,7 +2181,7 @@ mod tests {
         let dir = tempdir().unwrap();
         let source = dir.path().join("missing");
         let err = directory_linked(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1967,7 +2196,7 @@ mod tests {
         let source = dir.path().join("src.txt");
         tokio::fs::write(&source, b"x").await.unwrap();
         let err = directory_linked(source_at(&source))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -1983,7 +2212,10 @@ mod tests {
             path: FilePath::new("/tmp/never-touched"),
             sudo: false,
         });
-        absent.validate_host_paths(root()).await.expect("no-op");
+        absent
+            .validate_host_paths(root(), OsKind::Linux)
+            .await
+            .expect("no-op");
     }
 
     // Rests on a symlink made with no rights asked, which Unix alone has.
@@ -1997,7 +2229,7 @@ mod tests {
         tokio::fs::symlink(&real_dir, &link).await.unwrap();
 
         let err = file_sourced(source_at(&link))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2020,7 +2252,7 @@ mod tests {
         tokio::fs::symlink(&dangling_target, &link).await.unwrap();
 
         let err = file_sourced(source_at(&link))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2039,7 +2271,7 @@ mod tests {
         tokio::fs::symlink(&dangling_target, &link).await.unwrap();
 
         let err = directory_sourced(source_at(&link))
-            .validate_host_paths(root())
+            .validate_host_paths(root(), OsKind::Linux)
             .await
             .unwrap_err();
         assert!(matches!(
@@ -2090,12 +2322,15 @@ mod tests {
         std::fs::create_dir(dir.path().join("files")).unwrap();
         std::fs::write(dir.path().join("files/motd"), b"x").unwrap();
         let params = file_sourced(motd);
-        let under_the_root = params.validate_host_paths(dir.path()).await;
+        let under_the_root = params.validate_host_paths(dir.path(), OsKind::Linux).await;
         under_the_root.expect("the source is there, under the root");
         // Under another root it is not there, and the error names the
         // source as the stream does, with no root in it.
         let elsewhere = dir.path().join("files");
-        let err = params.validate_host_paths(&elsewhere).await.unwrap_err();
+        let err = params
+            .validate_host_paths(&elsewhere, OsKind::Linux)
+            .await
+            .unwrap_err();
         assert_eq!(
             err.to_string(),
             "source host-path files/motd for @resource/file resource was not found"
@@ -2277,6 +2512,59 @@ mod dispatch_tests {
             json!({ "FlatpakRemote": { "Absent": { "name": "flathub", "user": true } } }),
         ] {
             assert_eq!(under_sudo(written.clone()), (false, false), "{written}");
+        }
+    }
+
+    // Rests on a path that starts with `/` being absolute on the machine
+    // lusid runs on, which Unix alone has.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_sourced_from_the_secrets_directory_is_refused_for_windows_at_its_source_and_taken_for_linux_and_macos()
+     {
+        let (root, secrets) = (Path::new("/proj"), Path::new("/proj/secrets"));
+        let sourced_from = |source: &str| {
+            ResourceParams::File(FileParams::Sourced {
+                source: SourceName::within(root, &root.join(source)),
+                source_span: empty_span(),
+                path: FilePath::new(r"C:\Users\ada\dest.txt"),
+                mode: None,
+                user: None,
+                group: None,
+                sudo: false,
+            })
+        };
+
+        let secret = sourced_from("secrets/api.txt");
+        for os in [OsKind::Linux, OsKind::Macos] {
+            assert!(
+                secret.secret_source_not_for(root, secrets, os).is_none(),
+                "{os}"
+            );
+        }
+        let refused = secret
+            .secret_source_not_for(root, secrets, OsKind::Windows)
+            .expect("a secret source, for Windows");
+        assert!(
+            matches!(
+                &refused,
+                HostPathValidationError::SecretSourceForWindows { .. }
+            ),
+            "{refused:?}"
+        );
+        assert!(
+            refused.to_string().ends_with(
+                "lies in the project's secrets directory, and lusid writes no secret's file for windows yet: a plan for windows takes no source from there"
+            ),
+            "{refused}"
+        );
+
+        // A source elsewhere in the project is no secret, for any system.
+        for os in OsKind::all() {
+            let plain = sourced_from("files/motd");
+            assert!(
+                plain.secret_source_not_for(root, secrets, *os).is_none(),
+                "{os}"
+            );
         }
     }
 

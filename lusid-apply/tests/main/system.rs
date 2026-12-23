@@ -158,8 +158,9 @@ fn a_plan_that_reads_the_user_of_a_system_handed_with_none_is_a_mistake_at_the_r
 /// The declared OS is held against the machine's before anything is
 /// probed, and the hostname against nothing: an entry may stand for many
 /// machines made from one image.
-// Rests on a plan that holds an item, which is a mistake for a Windows
-// machine until a resource type is for one.
+// Rests on a plan written for a Unix machine, which is a mistake for a
+// Windows one: it names a type that is not for Windows, or takes a
+// scratch path into its text as Unix spells one.
 #[cfg(unix)]
 #[test]
 fn a_worker_handed_another_os_than_its_machine_s_refuses_by_name_before_any_probe_and_one_handed_another_hostname_runs()

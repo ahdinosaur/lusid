@@ -215,7 +215,7 @@ mod tests {
                     .filter_map(|shape| shape.when.map(|when| when.param)),
             )
             .collect();
-        let project = ParamsContext::new("/project");
+        let project = ParamsContext::new("/project", OsKind::Linux);
         let mut found = Vec::new();
         let mut picked = BTreeSet::new();
         for when in shapes.iter().filter_map(|shape| shape.when) {
@@ -339,7 +339,7 @@ mod tests {
 
     #[test]
     fn each_type_says_the_systems_it_is_for() {
-        use OsKind::{Linux, Macos};
+        use OsKind::{Linux, Macos, Windows};
 
         let said: Vec<(&str, &[OsKind])> = catalog()
             .iter()
@@ -353,8 +353,8 @@ mod tests {
             ("brew", &[Macos]),
             ("command", &[Linux, Macos]),
             ("defaults", &[Macos]),
-            ("directory", &[Linux, Macos]),
-            ("file", &[Linux, Macos]),
+            ("directory", &[Linux, Macos, Windows]),
+            ("file", &[Linux, Macos, Windows]),
             ("flatpak", &[Linux]),
             ("flatpak-remote", &[Linux]),
             ("git", &[Linux, Macos]),
@@ -379,7 +379,11 @@ mod tests {
             entry.expect("the catalog holds the type")["systems"].clone()
         };
         assert_eq!(systems_of("apt"), serde_json::json!(["linux"]));
-        assert_eq!(systems_of("file"), serde_json::json!(["linux", "macos"]));
+        assert_eq!(
+            systems_of("file"),
+            serde_json::json!(["linux", "macos", "windows"])
+        );
+        assert_eq!(systems_of("git"), serde_json::json!(["linux", "macos"]));
         for entry in catalog.as_array().expect("a list") {
             let systems = entry["systems"].as_array().expect("a list");
             assert!(!systems.is_empty(), "{}", entry["resource_type"]);

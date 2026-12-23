@@ -3,7 +3,10 @@
 //! is not one name lists none. A machine's plan file is shown by its name,
 //! its place in the project, however the project is named.
 
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::fs;
+// Used by a test that rests on Unix alone.
+#[cfg(unix)]
+use std::{os::unix::fs::symlink, path::Path};
 
 use serde_json::{Value, json};
 
@@ -60,6 +63,8 @@ fn machines_list_json_prints_the_machines_as_one_array_and_nothing_else() {
     assert_eq!(machines, expected, "{run}");
 }
 
+// Rests on a link, which lusid's tests make on Unix alone.
+#[cfg(unix)]
 #[test]
 fn machines_list_json_gives_each_plan_by_its_name_whether_config_is_relative_absolute_or_a_symlink()
 {

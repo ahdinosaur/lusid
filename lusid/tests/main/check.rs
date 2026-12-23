@@ -955,10 +955,25 @@ setup: (params, system) =>
     assert!(listed.stdout.contains("windows-11"), "{listed}");
 }
 
-/// No resource type is for Windows yet, and a check holds a plan to the
-/// system its entry declares: `@resource/file` on line 5, from column 13.
+/// A plan of one item of `module`, whose params are `params`, each a line
+/// of the plan: the module on line 5 from column 13, and the first param
+/// on line 8.
+fn one_item_plan(module: &str, params: &[&str]) -> String {
+    let mut plan = format!(
+        "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n  - module: \"{module}\"\n    id: \"item\"\n    params:\n"
+    );
+    for param in params {
+        plan.push_str(&format!("      {param}\n"));
+    }
+    plan
+}
+
+/// A check holds a plan to the system its entry declares, on whatever
+/// machine it runs: a `file` and a `directory` are for Windows, at paths
+/// written the Windows way, and a type that is not for it is a mistake
+/// at the item that names it.
 #[test]
-fn check_of_a_windows_entry_whose_plan_names_a_resource_exits_1_with_a_mistake_at_the_item_that_names_the_resource_and_windows()
+fn check_of_a_windows_entry_whose_plan_holds_a_file_and_a_directory_at_windows_paths_exits_0_and_one_that_names_another_type_exits_1_at_the_item()
  {
     let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
     project.write_plan(
@@ -966,22 +981,200 @@ fn check_of_a_windows_entry_whose_plan_names_a_resource_exits_1_with_a_mistake_a
 version: "0.1.0"
 
 setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "notes"
+    params:
+      state: "present"
+      path: target_path(system.user.home) + "notes"
   - module: "@resource/file"
     id: "motd"
+    requires: ["notes"]
     params:
-      state: "absent"
-      path: system.user.home + "\\.motd"
+      state: "present"
+      path: system.user.home + "\\notes\\motd.txt"
 "#,
     );
 
     let run = project.lusid(&["check"]);
 
+    assert_eq!(run.code, Some(0), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!("[sound] desk: {PLAN_NAME}: 2 atom(s) in 2 epoch(s)\n"),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+
+    project.write_plan(&one_item_plan(
+        "@resource/git",
+        &[r#"repo: "https://example.invalid/x.git""#],
+    ));
+    let run = project.lusid(&["check"]);
     assert_eq!(run.code, Some(1), "{run}");
     assert_eq!(
         run.stdout,
         format!(
             "[mistake] desk (plan): {PLAN_NAME}:5:13: Failed to convert plan item to resource: \
-             `@resource/file` is not for windows: it is for linux, macos\n"
+             `@resource/git` is not for windows: it is for linux, macos\n"
+        ),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}
+
+/// A path is spelled for the system its entry declares, and the check
+/// that reads it runs on any system: a Unix path in a Windows entry's
+/// plan is a mistake at the path, and so is a Windows path in the plan
+/// of an entry that declares another system. Each path is on line 9,
+/// from column 13.
+#[test]
+fn check_of_a_windows_entry_refuses_a_unix_path_at_the_path_and_of_another_system_s_entry_a_windows_path()
+ {
+    let unix = r#"path: "/etc/motd""#;
+    let windows = r#"path: "C:\\Users\\ada\\motd.txt""#;
+    let plan = |path: &str| one_item_plan("@resource/file", &[r#"state: "present""#, path]);
+
+    let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
+    project.write_plan(&plan(windows));
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    project.write_plan(&plan(unix));
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        run.stdout
+            .starts_with(&format!("[mistake] desk (plan): {PLAN_NAME}:9:13: ")),
+        "{run}"
+    );
+    assert!(
+        run.stdout.trim_end().ends_with(
+            r#"Target-path string "/etc/motd" must start at a drive's root for windows, as "C:\Users""#
+        ),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+
+    let project = ScratchProject::with_config(&entry(ELSEWHERE, PLAN_NAME, ""));
+    project.write_plan(&plan(unix));
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(0), "{run}");
+    project.write_plan(&plan(windows));
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        run.stdout
+            .starts_with(&format!("[mistake] {ELSEWHERE} (plan): {PLAN_NAME}:9:13: ")),
+        "{run}"
+    );
+    assert!(
+        run.stdout
+            .trim_end()
+            .ends_with(r#"Target-path string "C:\Users\ada\motd.txt" must be absolute"#),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}
+
+/// What a Windows item may not write is a mistake at the param, by the
+/// param's name: a `mode`, a `user`, a `group` and `state: "linked"`, of
+/// a file and of a directory. And an `on_change` there is a mistake at
+/// the hook, by its operation's name.
+#[test]
+fn check_of_a_windows_entry_refuses_a_mode_a_user_a_group_a_linked_state_and_an_on_change_each_at_its_place_by_its_name()
+ {
+    let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
+    fs::write(project.project_dir().join("motd"), "hello\n").expect("write the source");
+    let path = r#"path: "C:\\Users\\ada\\thing""#;
+    for module in ["file", "directory"] {
+        // The state on line 8, the path on line 9, the param on line 10.
+        for (params, at, named) in [
+            (
+                [r#"state: "present""#, path, "mode: 0o644"],
+                "10:13",
+                "takes no `mode` for windows",
+            ),
+            (
+                [r#"state: "present""#, path, r#"user: "ada""#],
+                "10:13",
+                "takes no `user` for windows",
+            ),
+            (
+                [r#"state: "present""#, path, r#"group: "staff""#],
+                "10:14",
+                "takes no `group` for windows",
+            ),
+            (
+                [r#"state: "linked""#, path, r#"source: "./motd""#],
+                "8:14",
+                "takes no `state: \"linked\"` for windows",
+            ),
+        ] {
+            project.write_plan(&one_item_plan(&format!("@resource/{module}"), &params));
+            let run = project.lusid(&["check"]);
+            assert_eq!(run.code, Some(1), "{module} {params:?}: {run}");
+            let says = format!(
+                "[mistake] desk (plan): {PLAN_NAME}:{at}: Failed to convert plan item to \
+                 resource: `@resource/{module}` {named}"
+            );
+            assert!(run.stdout.starts_with(&says), "{module} {params:?}: {run}");
+            assert_no_worker_was_started(&project, &run);
+        }
+    }
+
+    let mut hooked = one_item_plan("@resource/file", &[r#"state: "present""#, path]);
+    hooked.push_str(
+        "    on_change:\n      - module: \"@operation/command\"\n        params: { command: \"dir\" }\n",
+    );
+    project.write_plan(&hooked);
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert_eq!(
+        run.stdout,
+        format!(
+            "[mistake] desk (plan): {PLAN_NAME}:11:17: Failed to convert plan item to resource: \
+             `@operation/command` is not for windows: no operation is for it yet, so a plan for \
+             it takes no `on_change`\n"
+        ),
+        "{run}"
+    );
+    assert_no_worker_was_started(&project, &run);
+}
+
+/// A file sourced from the project's secrets directory is a mistake for
+/// a Windows entry, at the item's `source`, on line 9 from column 15: a
+/// worker for Windows writes no file of what it wrote of a secret.
+#[test]
+fn check_of_a_windows_entry_refuses_a_file_sourced_from_the_secrets_directory_at_its_source() {
+    let project = ScratchProject::with_config(&windows_entry(WINDOWS_USER));
+    project.write_at("secrets/token", "a secret\n");
+    project.write_at("files/motd", "no secret\n");
+    let plan = |source: &str| {
+        one_item_plan(
+            "@resource/file",
+            &[
+                r#"state: "sourced""#,
+                &format!("source: \"{source}\""),
+                r#"path: "C:\\Users\\ada\\token""#,
+            ],
+        )
+    };
+
+    project.write_plan(&plan("./files/motd"));
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(0), "{run}");
+
+    project.write_plan(&plan("./secrets/token"));
+    let run = project.lusid(&["check"]);
+    assert_eq!(run.code, Some(1), "{run}");
+    assert!(
+        run.stdout
+            .starts_with(&format!("[mistake] desk (host-path): {PLAN_NAME}:9:15: ")),
+        "{run}"
+    );
+    assert!(
+        run.stdout.trim_end().ends_with(
+            "lies in the project's secrets directory, and lusid writes no secret's file for \
+             windows yet: a plan for windows takes no source from there"
         ),
         "{run}"
     );

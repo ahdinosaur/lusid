@@ -25,7 +25,7 @@
 use std::path::{Path, PathBuf};
 
 use lusid_cmd::{Command, CommandError, CommandOutcome};
-use lusid_fs::{self as fs, FsError, SymlinkTarget};
+use lusid_fs::{self as fs, FsError, PathKind, SymlinkTarget};
 use lusid_system::{NoWindowsCase, OsKind};
 #[cfg(unix)]
 use nix::unistd::{Group, User};
@@ -200,6 +200,32 @@ pub async fn get_mode(path: &Path, sudo: bool) -> Result<u32, ProbeError> {
         return Ok(fs::get_mode(path).await?);
     }
     stat_under_sudo(StatField::Mode, path).await
+}
+
+/// What is at `path`, with a link followed: a regular file, a directory
+/// or something else. A build for every system answers, where
+/// [`get_mode`] has no Windows case: a path has no `st_mode` there.
+///
+/// Sudo path reads the kind from the file type bits of the mode
+/// [`get_mode`] reads under `sudo`.
+pub async fn kind_of(path: &Path, sudo: bool) -> Result<PathKind, ProbeError> {
+    if !sudo {
+        return Ok(fs::kind_of(path).await?);
+    }
+    Ok(kind_of_mode(stat_under_sudo(StatField::Mode, path).await?))
+}
+
+/// The kind a raw `st_mode` says, by its file type bits: the same on
+/// Linux and macOS.
+fn kind_of_mode(mode: u32) -> PathKind {
+    const TYPE: u32 = 0o170000;
+    const REGULAR: u32 = 0o100000;
+    const DIRECTORY: u32 = 0o040000;
+    match mode & TYPE {
+        REGULAR => PathKind::File,
+        DIRECTORY => PathKind::Directory,
+        _ => PathKind::Other,
+    }
 }
 
 /// Look up the name of the owning user of `path`, following symlinks.
@@ -648,6 +674,18 @@ fn strip_trailing_newline(bytes: &[u8]) -> &[u8] {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn the_kind_of_a_mode_is_read_from_its_file_type_bits() {
+        assert_eq!(kind_of_mode(0o100644), PathKind::File);
+        assert_eq!(kind_of_mode(0o104755), PathKind::File);
+        assert_eq!(kind_of_mode(0o040755), PathKind::Directory);
+        assert_eq!(kind_of_mode(0o041777), PathKind::Directory);
+        // A pipe, a socket and a link that `stat -L` could not follow.
+        for other in [0o010644, 0o140755, 0o120777] {
+            assert_eq!(kind_of_mode(other), PathKind::Other, "{other:o}");
+        }
+    }
 
     fn p() -> &'static Path {
         Path::new("/probe/target")

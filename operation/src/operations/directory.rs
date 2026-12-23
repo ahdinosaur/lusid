@@ -4,6 +4,7 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_fs::{self as fs, FsError};
 use lusid_params::SourceName;
+use lusid_system::OsKind;
 use serde::{Deserialize, Serialize};
 use std::{fmt::Display, path::PathBuf, pin::Pin, time::SystemTime};
 use thiserror::Error;
@@ -59,8 +60,8 @@ pub enum DirectoryOperation {
 
     /// Remove the directory at `path` itself, where it holds nothing, and
     /// nothing under it: `rmdir`. One that holds anything fails the
-    /// operation and stays with all it holds, and so does a symlink at
-    /// the path. Emitted by the undo of a directory lusid made, so that a
+    /// operation and stays with all it holds, and so does a link at the
+    /// path, a junction on Windows among them. Emitted by the undo of a directory lusid made, so that a
     /// directory that gained an entry since its probe is never emptied.
     RemoveEmpty {
         path: FilePath,
@@ -109,16 +110,29 @@ impl DirectoryOperation {
     }
 }
 
-/// Is `name` one entry of a directory: a single path component that is
-/// neither empty, `.` nor `..`, and holds no `/` and no NUL byte?
+/// Is `name` one entry of a directory on a machine of `os`: a single path
+/// component?
+///
+/// Linux and macOS: it is neither empty, `.` nor `..`, and holds no `/`
+/// and no NUL byte.
+///
+/// Windows: it is a name Windows takes as it is written
+/// ([`lusid_system::is_windows_name`]), so it holds no `\` either, and is
+/// no second spelling of another entry's name.
 ///
 /// The one rule for a name that gets joined onto a directory's path and
 /// removed. A name that fails it would reach outside the directory (`..`,
 /// `a/b`) or be the directory itself (the empty name, `.`), so the plan
-/// parser refuses it and [`DirectoryOperation::RemoveEntries`] checks it
-/// again before it removes anything.
-pub fn is_valid_entry_name(name: &str) -> bool {
-    !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+/// parser refuses it, for the system the plan is for, and
+/// [`DirectoryOperation::RemoveEntries`] checks it again, for the system
+/// it runs on, before it removes anything.
+pub fn is_valid_entry_name(os: OsKind, name: &str) -> bool {
+    match os {
+        OsKind::Linux | OsKind::Macos => {
+            !name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\0'])
+        }
+        OsKind::Windows => lusid_system::is_windows_name(name),
+    }
 }
 
 /// Errors from applying a [`DirectoryOperation`]: filesystem I/O or a sudo
@@ -500,7 +514,7 @@ fn entry_paths(path: &FilePath, entries: &[String]) -> Result<Vec<PathBuf>, Dire
     entries
         .iter()
         .map(|name| {
-            if is_valid_entry_name(name) {
+            if is_valid_entry_name(OsKind::BUILT_FOR, name) {
                 Ok(path.as_path().join(name))
             } else {
                 Err(DirectoryApplyError::UnsafeEntryName {
@@ -580,11 +594,29 @@ mod tests {
 
     #[test]
     fn entry_name_must_be_a_single_path_component() {
-        for name in ["ada", ".hidden", "a b", "-rf", "..."] {
-            assert!(is_valid_entry_name(name), "{name:?} should be accepted");
+        for os in [OsKind::Linux, OsKind::Macos] {
+            for name in ["ada", ".hidden", "a b", "-rf", "...", r"a\b", "NUL", "a:b"] {
+                assert!(is_valid_entry_name(os, name), "{os}: {name:?}");
+            }
+            for name in ["", ".", "..", "a/b", "/", "/etc", "a/", "a\0b"] {
+                assert!(!is_valid_entry_name(os, name), "{os}: {name:?}");
+            }
         }
-        for name in ["", ".", "..", "a/b", "/", "/etc", "a/", "a\0b"] {
-            assert!(!is_valid_entry_name(name), "{name:?} should be refused");
+    }
+
+    /// On Windows `\` joins parts too, and a name that ends in a period
+    /// or names a device is another entry's, or none.
+    #[test]
+    fn an_entry_name_for_windows_is_a_name_windows_takes_as_written() {
+        let windows = OsKind::Windows;
+        for name in ["ada", ".hidden", "a b", "-rf", "motd.txt"] {
+            assert!(is_valid_entry_name(windows, name), "{name:?}");
+        }
+        for name in [
+            "", ".", "..", "...", "a/b", r"a\b", r"..\x", "a\0b", "a:b", "ada.", "ada ", "NUL",
+            "con.txt",
+        ] {
+            assert!(!is_valid_entry_name(windows, name), "{name:?}");
         }
     }
 

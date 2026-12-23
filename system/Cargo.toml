@@ -16,3 +16,4 @@ windows-sys = { workspace = true, features = ["Wdk_System_SystemServices", "Win3
 
 [dev-dependencies]
 serde_json = "1"
+tempfile = "3"

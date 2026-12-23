@@ -77,7 +77,7 @@ pub enum UserError {
     /// it, in an entry of a Windows machine. Write its parts with one `\`
     /// between them.
     #[error(
-        "a user's `home` {home:?} must be spelled one way for a windows machine: its parts joined by one `\\`, with no `/`, no `.` or `..` part, no empty part and no `\\` at its end"
+        "a user's `home` {home:?} must be spelled one way for a windows machine: its parts joined by one `\\`, with no `/`, no `.` or `..` part, no empty part and no `\\` at its end, each part a name Windows takes as written"
     )]
     HomeNotOneWindowsSpelling { home: PathBuf },
 }

@@ -22,6 +22,12 @@ Available operation modules are listed in `plan/src/operation.rs::AVAILABLE_OPER
 - [`@operation/systemd`](#operationsystemd) - reload / restart / start / stop a unit.
 - [`@operation/podman`](#operationpodman) - container actions.
 
+Each one starts a program of Linux's or of macOS's. None is for Windows yet, so an `on_change` in the plan of a machine whose [entry](./lusid-toml.md#os) declares Windows is a mistake at the hook, which names the operation, as the plan is read:
+
+```
+[mistake] desk (plan): plans/desk.lusid:11:17: Failed to convert plan item to resource: `@operation/command` is not for windows: no operation is for it yet, so a plan for it takes no `on_change`
+```
+
 ## Offline
 
 A worker that is told its machine is not booted (see the [resources reference](./resources.md#offline)) asks each operation what it does there, before any probe. It asks the `on_change` operations of each item that has an atom the run covers.

@@ -16,25 +16,22 @@
 //! A run is canceled with `lusid runs <machine> <run> --cancel`, which a
 //! test gives a held run, and then lets the run go.
 //!
-//! The tests at the head of the file run a plan that holds no item, and
-//! every system builds them: they are all a build for Windows runs of
-//! this file, beside those of `on_windows` at its end and the two of a
-//! `stat` line's reading. Each other test runs a plan that holds an
-//! item, which no resource type is for on Windows yet, or sends a signal,
-//! and is marked for Unix.
+//! Every system builds the tests at the head of the file, which run a
+//! plan that holds no item, three that hold a run of one directory's
+//! plan, the two of a `stat` line's reading, and those of `on_windows`
+//! at the file's end. Each other test is marked for Unix, under what it
+//! rests on: a signal, `command`, an `on_change`, a cancel by name, the
+//! plain log's watch for a reader that has gone, or the helpers of a
+//! module a build for Windows leaves out.
 
 use std::{
     fs,
-    io::{BufRead, BufReader},
+    io::{BufRead, BufReader, Read},
     process::{Child, ChildStdout},
 };
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use std::{
-    io::{Read, Write},
-    path::Path,
-    process::ChildStderr,
-};
+use std::{io::Write, path::Path, process::ChildStderr};
 
 // Rests on `prctl` and `waitid`, which `nix` gives on no Apple target.
 #[cfg(target_os = "linux")]
@@ -61,10 +58,13 @@ use serde_json::json;
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
-use crate::harness::{MACHINE, ScratchProject, Unread, wait_for, wait_until_over, within_budget};
+use crate::harness::{
+    MACHINE, ScratchProject, Unread, directory_plan, final_line, wait_for, wait_until_over,
+    within_budget,
+};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use crate::harness::{Gate, Person, Run, directory_plan, discover, final_line};
+use crate::harness::{Gate, Person, Run, discover};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
 use crate::mcp::{plan_preview, text, value};
@@ -81,8 +81,8 @@ use crate::mcp_runs::{run_events, runs_list};
 #[cfg(unix)]
 use crate::preview::program_then_command;
 
-/// A plan that holds no item: the one kind every system's worker applies,
-/// since no resource type is for Windows yet.
+/// A plan that holds no item: it names no path, so it is one plan on
+/// every system.
 const NO_ITEM_PLAN: &str =
     "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
 
@@ -264,13 +264,9 @@ fn an_apply_held_to_the_change_set_a_preview_of_a_plan_with_no_item_wrote_is_as_
 
 /// The event the tests here hold an apply at: it has found its change and
 /// approved it, and has not yet made it.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 const BEFORE_THE_CHANGE: &str = "OperationApplyStart";
 
 /// A project whose plan holds one directory present, at its target.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn one_directory_project() -> ScratchProject {
     let project = ScratchProject::new();
     project.write_plan(&directory_plan(&project.target()));
@@ -280,8 +276,6 @@ fn one_directory_project() -> ScratchProject {
 /// Hold that the run of the one record in `project` finished as an apply
 /// that made its change: the record ends with a final event that says it
 /// succeeded, and the target is as the plan wants it.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn assert_finished(project: &ScratchProject) {
     let record = project.only_record_file();
     let last = lines_of(&record).pop().expect("the record holds a line");
@@ -319,9 +313,6 @@ fn read_to(lusid: &mut Child, event: &'static str) -> (BufReader<ChildStdout>, S
     })
 }
 
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
-#[cfg(unix)]
 #[test]
 fn a_run_held_at_an_event_finishes_after_the_lusid_that_watched_it_is_killed_there() {
     let project = one_directory_project();
@@ -471,8 +462,7 @@ fn a_run_held_at_an_event_goes_to_its_end_while_the_lusid_that_started_it_is_sto
 
 /// `lusid` reads the run it started through the run's record, so what
 /// `--json` writes is the record, line for line.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn lusid_json_writes_every_line_of_the_run_it_started_equal_to_the_run_s_record() {
@@ -518,8 +508,7 @@ setup: (params, system) =>
 #[cfg(unix)]
 const BEFORE_THE_PROBES: &str = "ResourcesComplete";
 
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_run_finishes_after_the_reader_of_lusid_json_closes_its_end_and_lusid_says_which_run_it_left() {
@@ -560,8 +549,7 @@ fn a_run_finishes_after_the_reader_of_lusid_json_closes_its_end_and_lusid_says_w
 
 /// The plain log is written on stderr. Where nobody reads it any more,
 /// `lusid` ends with its own code, and no panic's, and the run goes on.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6() {
@@ -594,8 +582,7 @@ fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6(
 /// for as long as its command takes. A reader's end that another process
 /// held for a moment, as a child the reader started does until it runs
 /// its program, comes to the same.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_lusid_json_whose_reader_goes_while_the_run_writes_nothing_leaves_the_run_and_says_which() {
@@ -628,8 +615,7 @@ fn a_lusid_json_whose_reader_goes_while_the_run_writes_nothing_leaves_the_run_an
 }
 
 /// As above, for the plain log, which is written on stderr.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_plain_log_whose_reader_goes_while_the_run_writes_nothing_has_lusid_exit_6() {
@@ -1295,8 +1281,8 @@ fn a_lusid_mcp_ended_by_a_signal_once_its_run_is_over_exits_128_and_the_signal_s
 
 /// The hold reaches a worker that `lusid mcp` starts, as it reaches one
 /// that a command starts: through the environment.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on the helpers of the `mcp_*` modules, which a build for Windows
+// leaves out: no test starts `lusid mcp` there yet.
 #[cfg(unix)]
 #[test]
 fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
@@ -1330,8 +1316,8 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
 /// The apply tool's run is its worker's own: the call returns the run's
 /// name while the run is held, the session reads the run meanwhile, and
 /// the run finishes after the server has gone.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on the helpers of the `mcp_*` modules, which a build for Windows
+// leaves out: no test starts `lusid mcp` there yet.
 #[cfg(unix)]
 #[test]
 fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finishes_once_the_server_has_gone()
@@ -1424,8 +1410,8 @@ const CANCELED_BEFORE_ITS_START: &str =
 /// The server reads the cancel its client sends: the call that brought a
 /// yes waits its turn behind a preview that is held, its client cancels
 /// it there, and its turn then comes. No apply starts.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on the helpers of the `mcp_*` modules, which a build for Windows
+// leaves out: no test starts `lusid mcp` there yet.
 #[cfg(unix)]
 #[test]
 fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_turn_starts_no_run()
@@ -1508,8 +1494,8 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// A run in flight is read as far as it has got: the events tool never
 /// waits on one.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on the helpers of the `mcp_*` modules, which a build for Windows
+// leaves out: no test starts `lusid mcp` there yet.
 #[cfg(unix)]
 #[test]
 fn for_a_run_held_at_an_event_the_events_tool_returns_what_the_record_holds_says_the_run_has_not_ended_and_returns_while_the_run_is_held()
@@ -1587,9 +1573,7 @@ fn for_a_run_held_at_an_event_the_events_tool_returns_what_the_record_holds_says
 }
 
 /// The lines of the record at `record`, each as its text, with its newline.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
-fn text_lines_of(record: &Path) -> Vec<String> {
+fn text_lines_of(record: &std::path::Path) -> Vec<String> {
     fs::read_to_string(record)
         .expect("read the record")
         .split_inclusive('\n')
@@ -1600,8 +1584,6 @@ fn text_lines_of(record: &Path) -> Vec<String> {
 /// A front end attached to the run `run` of `project`, under `--json` and
 /// with `flags` after it: the `lusid` that follows the run, and the reader
 /// of what it writes on stdout.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn attach(project: &ScratchProject, run: &str, flags: &[&str]) -> (Child, BufReader<ChildStdout>) {
     let args = [&["runs", MACHINE, run, "--json"], flags].concat();
     let mut front_end = project.start(&args, &[]);
@@ -1612,8 +1594,6 @@ fn attach(project: &ScratchProject, run: &str, flags: &[&str]) -> (Child, BufRea
 /// Read what a front end writes as far as its first event named `event`,
 /// and return the reader with the lines read, that event's among them. So
 /// the front end is known to be attached, and to have got that far.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn lines_to(
     mut stdout: BufReader<ChildStdout>,
     event: &'static str,
@@ -1634,8 +1614,6 @@ fn lines_to(
 }
 
 /// The lines a front end writes from here to the end of its stdout.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn lines_to_the_end(mut stdout: BufReader<ChildStdout>) -> Vec<String> {
     within_budget("a front end to end", move || {
         let mut rest = String::new();
@@ -1670,8 +1648,7 @@ setup: (params, system) =>
       install: "false"
 "#;
 
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_front_end_attached_from_a_point_under_json_writes_every_event_from_it_on_and_exits_as_the_run_ended()
@@ -1724,9 +1701,6 @@ fn a_front_end_attached_from_a_point_under_json_writes_every_event_from_it_on_an
     }
 }
 
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
-#[cfg(unix)]
 #[test]
 fn a_front_end_attached_from_the_start_writes_the_whole_stream_equal_to_the_record() {
     let project = one_directory_project();
@@ -1766,8 +1740,7 @@ fn a_front_end_attached_from_the_start_writes_the_whole_stream_equal_to_the_reco
     assert_eq!(wait_for(lusid).code, Some(0));
 }
 
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_front_end_that_leaves_at_the_hold_and_one_that_attaches_after_it_each_see_their_events_and_the_run_finishes()
@@ -1819,9 +1792,6 @@ fn a_front_end_that_leaves_at_the_hold_and_one_that_attaches_after_it_each_see_t
     assert_eq!(wait_for(lusid).code, Some(0));
 }
 
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
-#[cfg(unix)]
 #[test]
 fn two_front_ends_attached_at_once_each_write_the_whole_stream() {
     let project = one_directory_project();
@@ -2090,8 +2060,8 @@ fn a_follower_under_json_whose_reader_goes_away_exits_6_and_says_which_run_it_st
 
 /// The plain log is written on stderr. Where nobody reads it any more the
 /// line has nowhere to go, and the code alone says the follower left.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on the plain log's watch for a reader that has gone, which
+// watches no pipe on Windows.
 #[cfg(unix)]
 #[test]
 fn a_follower_of_the_plain_log_whose_stderr_goes_away_exits_6() {
@@ -2215,8 +2185,8 @@ fn final_event(lines: &[String]) -> RunEnding {
 /// the run as far as its ask, and says yes to it. The run applies the
 /// change the preview could not know, and the `lusid` that started the run
 /// under `--json` exits 0.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on a front end that answers a run, which a build for Windows
+// refuses: a run there has no road yet.
 #[cfg(unix)]
 #[test]
 fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_applies_the_unknown_s_change_and_succeeds()
@@ -2279,8 +2249,7 @@ fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_appl
 /// run reads it under `--json` too. So nobody is there when the run asks:
 /// it ends as one that needs approval, each `lusid` exits 4, and nothing of
 /// the asked epoch is applied.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someone_there_and_the_run_needs_approval_with_exit_4()
@@ -2384,8 +2353,8 @@ fn tell_to_stop(project: &ScratchProject, run: &str) -> (Child, BufReader<ChildS
 /// once it is let go, and ends as aborted, as the `lusid` that started it
 /// and the one that canceled it both say. A cancel of the run once it
 /// has ended is refused by its name.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on a cancel by name, which a build for Windows refuses: a run
+// there has no road yet.
 #[cfg(unix)]
 #[test]
 fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go() {
@@ -2523,8 +2492,8 @@ fn canceled_between_the_change_and_its_handler() -> (ScratchProject, String) {
 /// last line of the run, after the final event's. So does the plain log
 /// of a record that holds no final event, as a killed worker leaves one,
 /// after the line that says the run did not end.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on an `on_change`, which a plan for Windows takes none of: no
+// operation is for it yet.
 #[cfg(unix)]
 #[test]
 fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler_names_the_handler_as_owed()
@@ -2571,8 +2540,8 @@ fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler
 /// event that said it, and each of the two events of what is owed is an
 /// entry that names its items. A cancel tool that finds the run over
 /// names it too.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on the helpers of the `mcp_*` modules, which a build for Windows
+// leaves out: no test starts `lusid mcp` there yet.
 #[cfg(unix)]
 #[test]
 fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_change_and_its_handler_name_the_handler_as_owed()
@@ -2631,8 +2600,8 @@ fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_
 
 /// A live run's plain log says the same: a handler that failed stays
 /// owed, and one that ran to a good end is settled and not left.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on an `on_change`, which a plan for Windows takes none of: no
+// operation is for it yet.
 #[cfg(unix)]
 #[test]
 fn the_plain_log_of_a_live_run_names_a_handler_that_failed_as_left_owed_and_one_that_ran_as_settled()
@@ -2665,8 +2634,8 @@ fn the_plain_log_of_a_live_run_names_a_handler_that_failed_as_left_owed_and_one_
 /// fires it. Where the handler fails again the log still reads to its
 /// end, and names the handler as left owed. An apply that cannot read the
 /// record before it says so on a line of its own, and fires nothing.
-// Rests on a plan that holds an item, which no resource type is for on
-// Windows yet.
+// Rests on an `on_change`, which a plan for Windows takes none of: no
+// operation is for it yet.
 #[cfg(unix)]
 #[test]
 fn the_plain_log_of_an_apply_names_what_it_carried_in_and_fires_it_and_names_a_record_it_could_not_read()

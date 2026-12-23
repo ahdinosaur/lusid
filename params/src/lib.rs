@@ -56,20 +56,33 @@ use crate::parse::expected;
 /// staged, which holds each file a param names at its place in the project,
 /// so a relative `host-path` given on the command line resolves the same
 /// way by every way in.
+///
+/// It holds the system the plan is for too, the kind of the declared OS,
+/// which a `target-path` is spelled for ([`parse_target_path`]). It is
+/// never the system of the machine that reads the plan: a check on Linux
+/// reads a Windows entry's plan.
 #[derive(Debug, Clone)]
 pub struct ParamsContext {
     root_path: PathBuf,
+    os: OsKind,
 }
 
 impl ParamsContext {
-    pub fn new(root_path: impl Into<PathBuf>) -> Self {
+    /// For the project at `root_path`, read for a machine of `os`.
+    pub fn new(root_path: impl Into<PathBuf>, os: OsKind) -> Self {
         Self {
             root_path: root_path.into(),
+            os,
         }
     }
 
     pub fn root_path(&self) -> &Path {
         &self.root_path
+    }
+
+    /// The system the plan is for.
+    pub fn os(&self) -> OsKind {
+        self.os
     }
 }
 
@@ -656,16 +669,14 @@ fn coerce_type(
         }
 
         // TargetPath: typed or a string, held to the rule a resource holds its
-        // own target paths to, so the error stands at the value the caller
-        // wrote. A string is re-emitted typed. No resolution: target paths
-        // live on the managed host.
+        // own target paths to, for the system the plan is for, so the error
+        // stands at the value the caller wrote. A string is re-emitted typed.
+        // No resolution: target paths live on the managed host.
         (ParamType::TargetPath, val @ (Value::TargetPath(_) | Value::String(_))) => {
-            let path =
-                parse_target_path(Spanned::new(val.clone(), span.clone())).map_err(|error| {
-                    ValidateValueError::Parse {
-                        expected_type: Box::new(param_type.clone()),
-                        error: Box::new(error),
-                    }
+            let path = parse_target_path(Spanned::new(val.clone(), span.clone()), ctx.os())
+                .map_err(|error| ValidateValueError::Parse {
+                    expected_type: Box::new(param_type.clone()),
+                    error: Box::new(error),
                 })?;
             let typed = match val {
                 Value::String(_) => Value::TargetPath(path.into()),
@@ -856,7 +867,7 @@ mod tests {
     use rimu::{Number, SourceId};
 
     fn ctx() -> ParamsContext {
-        ParamsContext::new("/project/root")
+        ParamsContext::new("/project/root", OsKind::Linux)
     }
 
     fn empty_span() -> Span {

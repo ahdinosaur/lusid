@@ -157,6 +157,12 @@ pub enum ParseError {
     /// Target-path string "{value}" must be spelled one way: with no "." or ".." part, no empty part and no "/" at its end
     TargetPathNotOneSpelling { value: String },
 
+    /// Target-path string "{value}" must start at a drive's root for windows, as "C:\Users"
+    TargetPathNotFromADrive { value: String },
+
+    /// Target-path string "{value}" must be spelled one way for windows: after the drive's root, parts joined by one "\", each a name Windows takes as written, with no "/", no "." or ".." part, no empty part and no "\" at its end
+    TargetPathNotOneWindowsSpelling { value: String },
+
     /// Unit name "{value}" ends in no unit type's suffix, as ".service" or ".timer": write the unit's whole name, as "{value}.service" for a service
     UnitNameWithoutType { value: String },
 
@@ -215,6 +221,8 @@ impl ParseError {
             | Self::HostPathNoSourceDir { .. }
             | Self::TargetPathNotAbsolute { .. }
             | Self::TargetPathNotOneSpelling { .. }
+            | Self::TargetPathNotFromADrive { .. }
+            | Self::TargetPathNotOneWindowsSpelling { .. }
             | Self::UnitNameWithoutType { .. }
             | Self::UnitNameCharacter { .. }
             | Self::UnitNameEmpty { .. }
@@ -240,6 +248,8 @@ impl ParseError {
             | Self::HostPathDotDotAfterSymlink { .. }
             | Self::TargetPathNotAbsolute { .. }
             | Self::TargetPathNotOneSpelling { .. }
+            | Self::TargetPathNotFromADrive { .. }
+            | Self::TargetPathNotOneWindowsSpelling { .. }
             | Self::UnitNameWithoutType { .. }
             | Self::UnitNameCharacter { .. }
             | Self::UnitNameEmpty { .. }
@@ -284,6 +294,9 @@ pub struct StructFields {
     asked: Vec<Asked>,
     /// The project's directory, which a `host-path` field is named within.
     root: PathBuf,
+    /// The system the plan is for, which a `target-path` field is spelled
+    /// for.
+    os: OsKind,
 }
 
 /// One key a parser asked [`StructFields`] for, and how it asked.
@@ -323,6 +336,7 @@ impl StructFields {
                 span,
                 asked: Vec::new(),
                 root: ctx.root_path().to_path_buf(),
+                os: ctx.os(),
             }),
             other => Err(Spanned::new(
                 ParseError::TypeMismatch {
@@ -497,7 +511,8 @@ impl StructFields {
     /// Convenience: read a required target-path field, returning the absolute
     /// path string verbatim.
     pub fn required_target_path(&mut self, key: &str) -> Result<String, Spanned<ParseError>> {
-        self.required(key, parse_target_path)
+        let os = self.os;
+        self.required(key, |value| parse_target_path(value, os))
     }
 
     /// Convenience: read an optional target-path field.
@@ -505,7 +520,14 @@ impl StructFields {
         &mut self,
         key: &str,
     ) -> Result<Option<String>, Spanned<ParseError>> {
-        self.optional(key, parse_target_path)
+        let os = self.os;
+        self.optional(key, |value| parse_target_path(value, os))
+    }
+
+    /// The system the plan is for: the kind of the declared OS. A parser
+    /// whose rule for a value differs by system asks it here.
+    pub fn os(&self) -> OsKind {
+        self.os
     }
 
     /// Convenience: read a required `Vec<String>` field.
@@ -710,12 +732,16 @@ fn parse_source_name(
     Ok(Spanned::new(SourceName::within(root, &location), span))
 }
 
-/// Parse a target-path field into an absolute path string on the managed host.
+/// Parse a target-path field into an absolute path string on a machine of
+/// `os`, the system the plan is for.
 ///
 /// Accepts a [`Value::TargetPath`], or a [`Value::String`]. Either way the
-/// path must be absolute and spelled the one way [`lusid_system::is_one_spelling`] allows
-/// a path of Linux or macOS, so that one location is written one way in every plan.
-pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseError>> {
+/// path must be absolute and spelled the one way
+/// [`lusid_system::is_one_spelling`] allows a path of `os`, so that one
+/// location is written one way in every plan. So a Windows entry's plan
+/// takes `C:\Users\ada` and refuses `/home/ada`, and a plan for Linux or
+/// macOS the reverse, whatever system reads the plan.
+pub fn parse_target_path(value: Spanned<Value>, os: OsKind) -> Result<String, Spanned<ParseError>> {
     let (value, span) = value.take();
     let path = match value {
         Value::TargetPath(path) => path.to_string(),
@@ -730,22 +756,19 @@ pub fn parse_target_path(value: Spanned<Value>) -> Result<String, Spanned<ParseE
             ));
         }
     };
-    // Note(cc): a plan's target path is held to the case Linux and macOS
-    // share, whatever system its entry declares, and whatever system this
-    // build is for. Trigger: a resource type that is for Windows, whose
-    // paths are held to that system's case.
-    let os = lusid_system::OsKind::Linux;
     if !lusid_system::is_absolute(os, &path) {
-        return Err(Spanned::new(
-            ParseError::TargetPathNotAbsolute { value: path },
-            span,
-        ));
+        let error = match os {
+            OsKind::Linux | OsKind::Macos => ParseError::TargetPathNotAbsolute { value: path },
+            OsKind::Windows => ParseError::TargetPathNotFromADrive { value: path },
+        };
+        return Err(Spanned::new(error, span));
     }
     if !lusid_system::is_one_spelling(os, &path) {
-        return Err(Spanned::new(
-            ParseError::TargetPathNotOneSpelling { value: path },
-            span,
-        ));
+        let error = match os {
+            OsKind::Linux | OsKind::Macos => ParseError::TargetPathNotOneSpelling { value: path },
+            OsKind::Windows => ParseError::TargetPathNotOneWindowsSpelling { value: path },
+        };
+        return Err(Spanned::new(error, span));
     }
     Ok(path)
 }
@@ -830,8 +853,8 @@ mod tests {
         let state = Value::String("present".into());
         map.insert("state".into(), Spanned::new(state, empty_span()));
         let value = Spanned::new(Value::Object(map), empty_span());
-        let mut fields =
-            StructFields::new(value, &ParamsContext::new("/project")).expect("an object");
+        let mut fields = StructFields::new(value, &ParamsContext::new("/project", OsKind::Linux))
+            .expect("an object");
 
         assert!(!fields.has("packages"));
         let state = fields.take_discriminator("state", &["present", "absent"]);
@@ -870,7 +893,8 @@ mod tests {
             }
             let value = Spanned::new(Value::Object(map), empty_span());
             let mut fields =
-                StructFields::new(value, &ParamsContext::new("/project")).expect("an object");
+                StructFields::new(value, &ParamsContext::new("/project", OsKind::Linux))
+                    .expect("an object");
 
             assert_eq!(fields.required_bool("enabled").ok(), Some(written));
             assert_eq!(fields.optional_bool("sudo").ok(), Some(Some(written)));
@@ -885,7 +909,8 @@ mod tests {
         let source = Value::String(written.into());
         map.insert("source".into(), Spanned::new(source, plan_file));
         let value = Spanned::new(Value::Object(map), empty_span());
-        let mut fields = StructFields::new(value, &ParamsContext::new(root)).expect("an object");
+        let mut fields =
+            StructFields::new(value, &ParamsContext::new(root, OsKind::Linux)).expect("an object");
         let name = fields.required_host_path_spanned("source");
         name.expect("a host path").take().0
     }
@@ -1058,7 +1083,7 @@ mod tests {
     #[test]
     fn parse_target_path_rejects_relative_string() {
         let value = Spanned::new(Value::String("rel".into()), empty_span());
-        let err = parse_target_path(value).unwrap_err();
+        let err = parse_target_path(value, OsKind::Linux).unwrap_err();
         assert!(matches!(
             err.inner(),
             ParseError::TargetPathNotAbsolute { .. }
@@ -1075,7 +1100,7 @@ mod tests {
 
         for one in ["/", "/etc", "/etc/b", "/etc/.b", "/etc/b..", "/etc/a b"] {
             for value in [typed(one), string(one)] {
-                let parsed = parse_target_path(Spanned::new(value, place.clone()));
+                let parsed = parse_target_path(Spanned::new(value, place.clone()), OsKind::Linux);
                 assert_eq!(parsed.ok().as_deref(), Some(one), "{one:?}");
             }
         }
@@ -1094,7 +1119,7 @@ mod tests {
         ];
         for other in others {
             for value in [typed(other), string(other)] {
-                let error = parse_target_path(Spanned::new(value, place.clone()))
+                let error = parse_target_path(Spanned::new(value, place.clone()), OsKind::Linux)
                     .expect_err("another spelling of a location is refused");
                 assert_eq!(error.span(), place, "{other:?}");
                 match error.inner() {
@@ -1105,11 +1130,80 @@ mod tests {
         }
     }
 
+    /// The system is the one the plan is for, whatever system this runs
+    /// on, for a typed target path and for a string alike.
+    #[test]
+    fn a_target_path_is_held_to_the_system_its_plan_is_for_so_a_windows_plan_takes_a_windows_path_and_refuses_a_unix_one_and_a_linux_plan_the_reverse()
+     {
+        let typed = |path: &str| Value::TargetPath(path.into());
+        let string = |path: &str| Value::String(path.into());
+        let place = span("/plans/foo.lusid");
+        let parsed = |value: Value, os| parse_target_path(Spanned::new(value, place.clone()), os);
+        let (unix, windows) = ("/home/ada/motd", r"C:\Users\ada\motd");
+
+        for value in [typed(windows), string(windows)] {
+            let taken = parsed(value.clone(), OsKind::Windows);
+            assert_eq!(taken.ok().as_deref(), Some(windows));
+            for os in [OsKind::Linux, OsKind::Macos] {
+                let error = parsed(value.clone(), os).expect_err("a Windows path");
+                assert_eq!(error.span(), place, "{os}");
+                assert!(
+                    matches!(error.inner(), ParseError::TargetPathNotAbsolute { value } if value == windows),
+                    "{os}: {error:?}"
+                );
+            }
+        }
+        for value in [typed(unix), string(unix)] {
+            for os in [OsKind::Linux, OsKind::Macos] {
+                let taken = parsed(value.clone(), os);
+                assert_eq!(taken.ok().as_deref(), Some(unix), "{os}");
+            }
+            let error = parsed(value, OsKind::Windows).expect_err("a Unix path");
+            assert_eq!(error.span(), place);
+            assert!(
+                matches!(error.inner(), ParseError::TargetPathNotFromADrive { value } if value == unix),
+                "{error:?}"
+            );
+            assert_eq!(
+                error.inner().to_string(),
+                r#"Target-path string "/home/ada/motd" must start at a drive's root for windows, as "C:\Users""#
+            );
+        }
+    }
+
+    #[test]
+    fn a_windows_target_path_spelled_another_way_or_with_a_part_windows_does_not_take_as_written_is_refused_at_its_place()
+     {
+        let place = span("/plans/foo.lusid");
+        for other in [
+            r"C:\Users\ada\",
+            r"C:\Users\\ada",
+            r"C:\Users\..\ada",
+            "C:\\Users/ada",
+            // What `+` gives of a path and a string that names a drive.
+            r"C:\Users\D:\me",
+            r"C:\Users\ada.",
+            r"C:\Users\NUL",
+        ] {
+            for value in [Value::TargetPath(other.into()), Value::String(other.into())] {
+                let error = parse_target_path(Spanned::new(value, place.clone()), OsKind::Windows)
+                    .expect_err("another spelling of a location is refused");
+                assert_eq!(error.span(), place, "{other:?}");
+                match error.inner() {
+                    ParseError::TargetPathNotOneWindowsSpelling { value } => {
+                        assert_eq!(value, other)
+                    }
+                    error => panic!("expected TargetPathNotOneWindowsSpelling, got {error:?}"),
+                }
+            }
+        }
+    }
+
     /// A typed target path is held to the rule as a string is.
     #[test]
     fn parse_target_path_rejects_a_relative_typed_value() {
         let value = Spanned::new(Value::TargetPath("rel".into()), empty_span());
-        let err = parse_target_path(value).unwrap_err();
+        let err = parse_target_path(value, OsKind::Linux).unwrap_err();
         assert!(matches!(
             err.inner(),
             ParseError::TargetPathNotAbsolute { .. }

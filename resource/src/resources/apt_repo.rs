@@ -1396,16 +1396,19 @@ mod parse_tests {
     }
 
     fn parse_error(fields: Vec<(&str, Value)>) -> ParseError {
-        AptRepoParams::parse_params(params(fields), &ParamsContext::new("/project"))
-            .unwrap_err()
-            .into_inner()
+        AptRepoParams::parse_params(
+            params(fields),
+            &ParamsContext::new("/project", OsKind::Linux),
+        )
+        .unwrap_err()
+        .into_inner()
     }
 
     #[test]
     fn a_flat_repository_writes_sources_with_no_components_line() {
         let params = AptRepoParams::parse_params(
             params(vec![("suites", list(&["/"]))]),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", OsKind::Linux),
         )
         .unwrap();
 
@@ -1482,7 +1485,7 @@ Signed-By: /etc/apt/keyrings/repo.asc
                     list(&["0218 2e60 104f cdc2 6eae  1b85 97a5 d4cb 8793 f200"]),
                 ),
             ]),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", OsKind::Linux),
         )
         .unwrap();
 
@@ -2062,7 +2065,7 @@ mod undo_tests {
         map.insert("state".into(), spanned(Value::String("absent".into())));
         let params = AptRepoParams::parse_params(
             spanned(Value::Object(map)),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", OsKind::Linux),
         )
         .unwrap();
         let resources = AptRepo::resources(params);
@@ -2110,7 +2113,7 @@ mod undo_tests {
         assert!(
             AptRepoParams::parse_params(
                 spanned(Value::Object(map)),
-                &ParamsContext::new("/project")
+                &ParamsContext::new("/project", OsKind::Linux)
             )
             .is_err()
         );

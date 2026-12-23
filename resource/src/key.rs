@@ -337,6 +337,8 @@ mod tests {
             "dev-disk-by\\x2dpath-pci\\x2d0000:00:1f.2.device",
             "web:8080",
             "a b\nc",
+            // A Windows path, whose drive brings a `:` of its own.
+            r"C:\Users\ada\notes\motd.txt",
         ] {
             let plain = AtomKey::new("file", name);
             let aspect = AtomKey::new("file", name).with_aspect("mode");

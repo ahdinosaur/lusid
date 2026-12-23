@@ -1,10 +1,10 @@
 //! The worker's binary, run over a scratch plan file.
 
-// Most of this harness is for the modules that run a plan that holds an
-// item, which a build for Windows leaves out until a resource type is
-// for Windows (`main.rs`). What only they call is unused in that build,
-// and is kept as it is: each slice that brings a module back calls it
-// again, and the one that brings the last back takes this line out.
+// Most of this harness is for the modules whose plans were written for
+// a Unix machine, which a build for Windows leaves out (`main.rs`). What
+// only they call is unused in that build, and is kept as it is: each
+// slice that brings a module back calls it again, and the one that
+// brings the last back takes this line out.
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::{
@@ -217,6 +217,15 @@ impl Scratch {
         let run = self.run(plan, &["--yes"]);
         assert_eq!(run.code, Some(0), "{run}");
     }
+}
+
+/// `path` as a plan's source writes a string: in quotes, with each `\`
+/// and each `"` behind a `\`. A scratch path on Windows holds a `\`
+/// between its parts, which a plan's string reads as the start of an
+/// escape.
+pub(crate) fn in_a_plan(path: &Path) -> String {
+    let path = path.to_str().expect("a scratch path is UTF-8");
+    format!("\"{}\"", path.replace('\\', r"\\").replace('"', "\\\""))
 }
 
 /// The directory the records of the runs in `dir` are kept in: under the

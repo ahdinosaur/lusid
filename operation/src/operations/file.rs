@@ -475,7 +475,7 @@ impl OperationType for File {
                 } else {
                     Ok((
                         Box::pin(async move {
-                            fs::remove_file(path.as_path()).await?;
+                            fs::remove_file_or_link(path.as_path()).await?;
                             Ok(())
                         }),
                         empty_stdout(),

@@ -20,7 +20,7 @@ use displaydoc::Display;
 use lusid_params::{
     ParamsContext, ParamsValidationError, ParseError, in_a_file, innermost_span, validate,
 };
-use lusid_resource::{ResourceParams, user::UserRefusal};
+use lusid_resource::{Refused, ResourceParams};
 use lusid_store::{Store, StoreError, StoreItemId};
 use lusid_system::{OsKind, System};
 use rimu::{Span, Spanned, Value};
@@ -165,6 +165,11 @@ pub async fn plan(
     system: &System,
 ) -> Result<Described, PlanError> {
     tracing::debug!("Plan {plan_id:?} with params {params_value:?}");
+    debug_assert_eq!(
+        ctx.os(),
+        system.os.kind(),
+        "a plan's paths are spelled for the system the plan is given"
+    );
     let mut forget = Vec::new();
     let children =
         plan_recursive(plan_id, &[], params_value, ctx, store, system, &mut forget).await?;
@@ -280,11 +285,21 @@ pub enum PlanItemToResourceError {
         span: Span,
     },
 
-    /// `@resource/user` {refusal}
-    UserNotOnSystem {
+    /// `@resource/{id}` {refused}
+    ParamNotOnSystem {
+        id: &'static str,
         /// What the item writes that its declared system does not take.
-        refusal: UserRefusal,
+        refused: Refused,
         /// The param, or the item's module string where it is left out.
+        span: Span,
+    },
+
+    /// `@operation/{id}` is not for {os}: no operation is for it yet, so a plan for it takes no `on_change`
+    OperationNotForSystem {
+        id: String,
+        /// The kind of the declared system's OS.
+        os: OsKind,
+        /// The operation's module string.
         span: Span,
     },
 
@@ -333,7 +348,8 @@ impl PlanItemToResourceError {
             Self::MissingParams { .. }
             | Self::UnsupportedResourceModuleId { .. }
             | Self::NotForSystem { .. }
-            | Self::UserNotOnSystem { .. }
+            | Self::ParamNotOnSystem { .. }
+            | Self::OperationNotForSystem { .. }
             | Self::OperationModuleAsTopLevel { .. }
             | Self::OnChangeOnNonResource { .. }
             | Self::OnChangeItemModuleNotAnOperation { .. }
@@ -347,7 +363,8 @@ impl PlanItemToResourceError {
             Self::Parse(error) => Some(innermost_span(error, ParseError::span)),
             Self::UnsupportedResourceModuleId { span, .. }
             | Self::NotForSystem { span, .. }
-            | Self::UserNotOnSystem { span, .. }
+            | Self::ParamNotOnSystem { span, .. }
+            | Self::OperationNotForSystem { span, .. }
             | Self::OperationModuleAsTopLevel { span, .. }
             | Self::OnChangeOnNonResource { span, .. }
             | Self::OnChangeItemModuleNotAnOperation { span, .. }
@@ -631,7 +648,7 @@ setup: (params, system) =>
             params.map(|params| {
                 to_rimu(params, SourceId::empty()).expect("the test's params convert")
             }),
-            &ParamsContext::new(dir.path()),
+            &ParamsContext::new(dir.path(), system.os.kind()),
             &mut Store::new(&dir.path().join("cache")),
             system,
         )
@@ -874,26 +891,28 @@ setup: (params, system) =>
         }
     }
 
-    /// No type says it is for Windows yet, so a plan for a Windows entry
-    /// that holds an item of any type is refused at that item, by the
-    /// type's name and `windows`, before its params are read. The types
-    /// are the catalog's, so a new one is held here too until it says it
-    /// is for Windows.
+    /// A `file` and a `directory` are for Windows, and no other type is
+    /// yet. So a plan for a Windows entry that holds an item of any other
+    /// type is refused at that item, by the type's name and `windows`,
+    /// before its params are read. The types are the catalog's, so a new
+    /// one is held here too until it says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_each_resource_type_is_refused_as_not_for_windows_by_the_type_s_name()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_and_a_directory_are_for_it()
      {
-        let system = System {
-            os: Os::Windows { version: 11 },
-            ..scratch_system()
-        };
+        let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
         assert!(!catalog.is_empty());
+        let mut for_windows = Vec::new();
         for entry in catalog {
             let id = entry.resource_type;
+            if entry.systems.contains(&OsKind::Windows) {
+                for_windows.push(id);
+                continue;
+            }
             let plan = names(&format!("@resource/{id}"));
             let error = planned_on(&[("plan.lusid", &plan)], None, &system)
                 .await
-                .expect_err("no type is for Windows");
+                .expect_err("the type is not for Windows");
             let PlanError::PlanItemToResource(error) = error else {
                 panic!("{id}: {error}");
             };
@@ -913,6 +932,235 @@ setup: (params, system) =>
                 "{id}"
             );
         }
+        for_windows.sort();
+        assert_eq!(for_windows, ["directory", "file"]);
+    }
+
+    fn a_windows_machine() -> System {
+        System {
+            os: Os::Windows { version: 11 },
+            user: Some(User {
+                name: "scratch".into(),
+                home: r"C:\Users\scratch".into(),
+                primary_group: None,
+            }),
+            ..scratch_system()
+        }
+    }
+
+    /// The path of a `file` or a `directory` item is spelled for the
+    /// system the plan is for, whatever system reads the plan: the
+    /// Windows way for a Windows entry, where a Unix path is a mistake at
+    /// the path, and the reverse for a Linux entry and a Mac's.
+    #[tokio::test]
+    async fn a_windows_entry_s_plan_takes_a_windows_path_and_refuses_a_unix_one_at_the_path_and_a_linux_entry_s_plan_does_the_reverse()
+     {
+        // As a plan's source writes them: `\\` is one `\` there.
+        let windows = r#""C:\\Users\\ada\\motd""#;
+        let typed_windows = r#"target_path("C:\\Users\\ada") + "motd""#;
+        let unix = r#""/home/ada/motd""#;
+        let typed_unix = r#"target_path("/home/ada") + "motd""#;
+        let read = async |module: &str, path: &str, system: &System| {
+            let plan = one_item_plan(module, &[r#"state: "present""#, &format!("path: {path}")]);
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, system).await;
+            (plan, read)
+        };
+        let path_of = |tree: PlanTree<ResourceParams>| {
+            let PlanTree::Branch { children, .. } = tree else {
+                panic!("a plan is a branch");
+            };
+            match &children[..] {
+                [PlanTree::Leaf { node, .. }] => match node {
+                    ResourceParams::File(lusid_resource::file::FileParams::Present {
+                        path,
+                        ..
+                    })
+                    | ResourceParams::Directory(
+                        lusid_resource::directory::DirectoryParams::Present { path, .. },
+                    ) => path.to_string(),
+                    other => panic!("{other}"),
+                },
+                other => panic!("one item: {other:?}"),
+            }
+        };
+
+        for module in ["@resource/file", "@resource/directory"] {
+            for path in [windows, typed_windows] {
+                let (_, taken) = read(module, path, &a_windows_machine()).await;
+                let taken = taken.unwrap_or_else(|error| panic!("{module} {path}: {error}"));
+                assert_eq!(path_of(taken), r"C:\Users\ada\motd", "{module} {path}");
+
+                for system in [scratch_system(), a_mac()] {
+                    let (plan, refused) = read(module, path, &system).await;
+                    let error = refused.expect_err("a Windows path in a plan for Unix");
+                    assert!(
+                        error.to_string().ends_with(r#"must be absolute"#),
+                        "{module} {path}: {error}"
+                    );
+                    let span = error.span().expect("the mistake has a place");
+                    assert_eq!(&plan[span.range()], path, "{module}");
+                }
+            }
+            for path in [unix, typed_unix] {
+                for system in [scratch_system(), a_mac()] {
+                    let (_, taken) = read(module, path, &system).await;
+                    let taken = taken.unwrap_or_else(|error| panic!("{module} {path}: {error}"));
+                    assert_eq!(path_of(taken), "/home/ada/motd", "{module} {path}");
+                }
+                let (plan, refused) = read(module, path, &a_windows_machine()).await;
+                let error = refused.expect_err("a Unix path in a plan for Windows");
+                assert!(
+                    error
+                        .to_string()
+                        .ends_with(r#"must start at a drive's root for windows, as "C:\Users""#),
+                    "{module} {path}: {error}"
+                );
+                let span = error.span().expect("the mistake has a place");
+                assert_eq!(&plan[span.range()], path, "{module}");
+            }
+        }
+    }
+
+    /// Windows holds who may reach a path in an access list, which lusid
+    /// does not write, and lusid makes no link there. So each of the four
+    /// is a mistake in a plan for a Windows entry, at the param, by the
+    /// param's name, as the plan is read. The same items read for Linux.
+    #[tokio::test]
+    async fn a_mode_a_user_a_group_and_a_linked_state_of_a_file_and_of_a_directory_are_each_refused_for_a_windows_entry_at_the_param_by_its_name()
+     {
+        let on = async |module: &str, params: &[&str], path: &str, system: &System| {
+            let mut lines = vec![format!("path: {path}")];
+            lines.extend(params.iter().map(|param| (*param).to_owned()));
+            let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+            let plan = one_item_plan(module, &lines);
+            let files = [("plan.lusid", plan.as_str()), ("motd", "x")];
+            let read = planned_on(&files, None, system).await;
+            (plan, read)
+        };
+        let windows_path = r#""C:\\lusid\\thing""#;
+        for thing in ["file", "directory"] {
+            let module = format!("@resource/{thing}");
+            for (params, at, says) in [
+                (
+                    &[r#"state: "present""#, "mode: 0o644"][..],
+                    "0o644",
+                    format!(
+                        "takes no `mode` for windows: a {thing} there has none, and takes the access its folder gives"
+                    ),
+                ),
+                (
+                    &[r#"state: "present""#, r#"user: "ada""#][..],
+                    "\"ada\"",
+                    format!(
+                        "takes no `user` for windows: lusid gives a {thing} no owner there, and it takes the access its folder gives"
+                    ),
+                ),
+                (
+                    &[r#"state: "present""#, r#"group: "staff""#][..],
+                    "\"staff\"",
+                    format!(
+                        "takes no `group` for windows: lusid gives a {thing} no group there, and it takes the access its folder gives"
+                    ),
+                ),
+                (
+                    &[r#"state: "sourced""#, r#"source: "./motd""#, "mode: 0o600"][..],
+                    "0o600",
+                    format!(
+                        "takes no `mode` for windows: a {thing} there has none, and takes the access its folder gives"
+                    ),
+                ),
+                (
+                    &[r#"state: "linked""#, r#"source: "./motd""#][..],
+                    "\"linked\"",
+                    "takes no `state: \"linked\"` for windows: lusid makes no link there. `state: \"sourced\"` copies the source".to_owned(),
+                ),
+            ] {
+                let (plan, read) = on(&module, params, windows_path, &a_windows_machine()).await;
+                let error = read.expect_err(&says);
+                let PlanError::PlanItemToResource(error) = error else {
+                    panic!("{module} {params:?}: {error}");
+                };
+                assert_eq!(error.to_string(), format!("`@resource/{thing}` {says}"));
+                let span = error.span().expect("the refusal has a place");
+                assert_eq!(&plan[span.start()..span.end()], at, "{module} {params:?}");
+
+                let (_, read) = on(&module, params, r#""/srv/thing""#, &scratch_system()).await;
+                read.unwrap_or_else(|error| panic!("for Linux, {module} {params:?}: {error}"));
+            }
+            // What a Windows item may write: each state but `linked`,
+            // and `sudo`, which marks the item as the administrator's.
+            for params in [
+                &[r#"state: "present""#][..],
+                &[r#"state: "present""#, "sudo: true"][..],
+                &[r#"state: "absent""#][..],
+                &[r#"state: "sourced""#, r#"source: "./motd""#][..],
+            ] {
+                let (_, read) = on(&module, params, windows_path, &a_windows_machine()).await;
+                read.unwrap_or_else(|error| panic!("{module} {params:?}: {error}"));
+            }
+        }
+    }
+
+    /// Each operation a hook can name starts a Unix program. So an
+    /// `on_change` in a plan for a Windows entry is a mistake at the
+    /// hook, by the operation's name, before the operation's params are
+    /// read. An id that names no operation is said as that there too.
+    #[tokio::test]
+    async fn an_on_change_in_a_windows_entry_s_plan_is_refused_at_the_hook_by_its_operation_s_name()
+    {
+        let hooked = |path: &str, operation: &str| {
+            format!(
+                r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/file"
+    id: "conf"
+    params:
+      state: "present"
+      path: {path}
+    on_change:
+      - module: "@operation/{operation}"
+        params: {{ wrong: true }}
+"#
+            )
+        };
+        let windows_path = r#""C:\\lusid\\conf""#;
+        for operation in crate::operation::AVAILABLE_OPERATION_MODULES {
+            let plan = hooked(windows_path, operation);
+            let error = planned_on(&[("plan.lusid", &plan)], None, &a_windows_machine())
+                .await
+                .expect_err("an operation in a plan for Windows");
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{operation}: {error}");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "`@operation/{operation}` is not for windows: no operation is for it yet, so a plan for it takes no `on_change`"
+                )
+            );
+            let span = error.span().expect("the refusal has a place");
+            assert_eq!(&plan[span.range()], format!("\"@operation/{operation}\""));
+
+            // For Linux the operation is read, and its params are the
+            // mistake.
+            let plan = hooked(r#""/etc/conf""#, operation);
+            let error = planned_on(&[("plan.lusid", &plan)], None, &scratch_system())
+                .await
+                .expect_err("the operation's params are wrong");
+            assert!(!error.to_string().contains("is not for"), "{error}");
+        }
+        let plan = hooked(windows_path, "nothing");
+        let error = planned_on(&[("plan.lusid", &plan)], None, &a_windows_machine())
+            .await
+            .expect_err("an id that names no operation");
+        assert!(
+            error
+                .to_string()
+                .contains("unknown @operation/ module: `nothing`"),
+            "{error}"
+        );
     }
 
     /// A plan of one item of `module` whose params are `params`, each a

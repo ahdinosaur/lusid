@@ -72,22 +72,7 @@ pub fn resource_module(
         Systemd::ID => resource_module_for_resource::<Systemd>(params, &span, ctx, os)
             .map(ResourceParams::Systemd),
         User::ID => {
-            // The parse takes the value apart, and a refusal is placed
-            // where the item wrote its param.
-            // Note(cc): `user` is the one type with a param a system
-            // refuses, so the check is in its arm. Trigger: a second such
-            // type, which makes it a function of `ResourceType`.
-            let written = params.clone();
-            let params = resource_module_for_resource::<User>(params, &span, ctx, os)?;
-            if let Some(refusal) = params.refused_on(os.kind()) {
-                let place = place_of_param(written.as_ref(), refusal.param());
-                return Err(PlanItemToResourceError::UserNotOnSystem {
-                    refusal,
-                    // A param the item leaves out is placed at its module.
-                    span: place.unwrap_or(span),
-                });
-            }
-            Ok(ResourceParams::User(params))
+            resource_module_for_resource::<User>(params, &span, ctx, os).map(ResourceParams::User)
         }
         Group::ID => {
             resource_module_for_resource::<Group>(params, &span, ctx, os).map(ResourceParams::Group)
@@ -101,8 +86,8 @@ pub fn resource_module(
 
 /// Where an item's params write `param`: the value's span, or `None` where
 /// the item leaves it out or its params are no object.
-fn place_of_param(params: Option<&Spanned<Value>>, param: &str) -> Option<Span> {
-    match params?.inner() {
+fn place_of_param(params: &Spanned<Value>, param: &str) -> Option<Span> {
+    match params.inner() {
         Value::Object(map) => map.get(param).map(|value| value.span().clone()),
         _ => None,
     }
@@ -110,7 +95,10 @@ fn place_of_param(params: Option<&Spanned<Value>>, param: &str) -> Option<Span> 
 
 /// `span` is the module string's, which an item with no params is placed
 /// by. A type that is not for `os` is refused before its params are read:
-/// what they should hold is nothing the plan's author can mend there.
+/// what they should hold is nothing the plan's author can mend there. A
+/// type that is for `os` and takes one of the item's params on another
+/// system alone is refused once they are read
+/// ([`ResourceType::refused_on`]), where the item writes that param.
 fn resource_module_for_resource<R: ResourceType>(
     params_value: Option<Spanned<Value>>,
     span: &Span,
@@ -127,5 +115,19 @@ fn resource_module_for_resource<R: ResourceType>(
     }
     let params_value = params_value
         .ok_or_else(|| PlanItemToResourceError::MissingParams { span: span.clone() })?;
-    R::Params::parse_params(params_value, ctx).map_err(PlanItemToResourceError::Parse)
+    // The parse takes the value apart, and a refusal is placed where the
+    // item wrote its param.
+    let written = params_value.clone();
+    let params =
+        R::Params::parse_params(params_value, ctx).map_err(PlanItemToResourceError::Parse)?;
+    if let Some(refused) = R::refused_on(&params, os.kind()) {
+        let place = place_of_param(&written, refused.param);
+        return Err(PlanItemToResourceError::ParamNotOnSystem {
+            id: R::ID,
+            refused,
+            // A param the item leaves out is placed at its module.
+            span: place.unwrap_or_else(|| span.clone()),
+        });
+    }
+    Ok(params)
 }

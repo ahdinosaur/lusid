@@ -2890,7 +2890,7 @@ async fn read_plan(
     // A run in a dev VM or over SSH resolves it the same way, against the
     // project's directory as its machine holds it: `lusid` stages the file
     // there, at its place in the project, or the dev VM mounts the project.
-    let params_ctx = ParamsContext::new(root_path);
+    let params_ctx = ParamsContext::new(root_path, system.os.kind());
 
     // Parse + evaluate to a tree of resource params.
     let Described {
@@ -2917,8 +2917,14 @@ async fn read_plan(
         .collect();
     let validations = items
         .iter()
-        .map(|params| params.validate_host_paths(root_path));
+        .map(|params| params.validate_host_paths(root_path, system.os.kind()));
     futures_util::future::try_join_all(validations).await?;
+    let secret_source = items
+        .iter()
+        .find_map(|params| params.secret_source_not_for(root_path, secrets_dir, system.os.kind()));
+    if let Some(refused) = secret_source {
+        return Err(refused.into());
+    }
     let sources = items
         .iter()
         .flat_map(|params| params.host_sources(root_path))
@@ -4999,7 +5005,7 @@ mod tests {
             let error = plan(
                 plan_id.clone(),
                 None,
-                &ParamsContext::new(self.dir.path()),
+                &ParamsContext::new(self.dir.path(), system.os.kind()),
                 &mut Store::new(&self.dir.path().join("cache")),
                 &system,
             )

@@ -22,14 +22,15 @@ pub fn copy_tree_flags() -> Result<&'static [&'static str], NoWindowsCase> {
 /// the page copies what the directory holds, where GNU's copies the
 /// directory.
 ///
-/// Windows: lusid copies no tree there yet. The case takes neither of
-/// the others, and refuses by name.
+/// Windows: lusid starts no `cp` there. Its copy of a tree is this
+/// crate's own, with no tool of the machine's (`copy_dir`), so the case
+/// takes neither of the others, and refuses by name.
 pub fn copy_tree_flags_on(os: OsKind) -> Result<&'static [&'static str], NoWindowsCase> {
     match os {
         OsKind::Linux => Ok(&["--recursive"]),
         OsKind::Macos => Ok(&["-R", "-P"]),
         OsKind::Windows => Err(NoWindowsCase {
-            piece: "a tree's copy",
+            piece: "a tree's copy by `cp`",
         }),
     }
 }
@@ -98,11 +99,11 @@ mod tests {
     }
 
     #[test]
-    fn a_tree_s_copy_and_a_link_over_a_path_are_each_refused_for_windows_by_name() {
+    fn a_tree_s_copy_by_cp_and_a_link_over_a_path_are_each_refused_for_windows_by_name() {
         let copy = copy_tree_flags_on(OsKind::Windows).unwrap_err();
         assert_eq!(
             copy.to_string(),
-            "lusid has no Windows case of a tree's copy yet"
+            "lusid has no Windows case of a tree's copy by `cp` yet"
         );
         let link = link_over_script_on(OsKind::Windows).unwrap_err();
         assert_eq!(

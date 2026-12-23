@@ -16,8 +16,7 @@ use crate::harness::{
 };
 
 /// A plan with no item: a run of it reads the plan and finds nothing to
-/// probe. A plan that holds an item is a mistake for a Windows machine,
-/// which no resource type is for yet.
+/// probe. It names no path, so it is one plan on every system.
 pub(crate) const EMPTY_PLAN: &str =
     "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
 

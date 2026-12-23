@@ -50,8 +50,9 @@ fn listing(dir: &Path) -> Runs {
     serde_json::from_str(&stdout).expect("the listing is one JSON document")
 }
 
-// Rests on a plan that holds an item, which is a mistake for a Windows
-// machine until a resource type is for one.
+// Rests on a plan written for a Unix machine, which is a mistake for a
+// Windows one: it names a type that is not for Windows, or takes a
+// scratch path into its text as Unix spells one.
 #[cfg(unix)]
 #[test]
 fn the_worker_lists_each_run_it_kept_a_record_of_newest_first_with_how_it_ended() {
@@ -109,8 +110,9 @@ fn the_worker_lists_no_run_where_none_was_kept_and_makes_no_directory_for_it() {
     );
 }
 
-// Rests on a plan that holds an item, which is a mistake for a Windows
-// machine until a resource type is for one.
+// Rests on a plan written for a Unix machine, which is a mistake for a
+// Windows one: it names a type that is not for Windows, or takes a
+// scratch path into its text as Unix spells one.
 #[cfg(unix)]
 #[test]
 fn the_worker_shows_a_run_s_record_as_the_bytes_its_run_wrote_and_refuses_a_run_with_no_record_by_name()
@@ -140,8 +142,9 @@ fn the_worker_shows_a_run_s_record_as_the_bytes_its_run_wrote_and_refuses_a_run_
     assert_eq!(records(dir).len(), 1, "a read kept a record");
 }
 
-// Rests on a plan that holds an item, which is a mistake for a Windows
-// machine until a resource type is for one.
+// Rests on a plan written for a Unix machine, which is a mistake for a
+// Windows one: it names a type that is not for Windows, or takes a
+// scratch path into its text as Unix spells one.
 #[cfg(unix)]
 #[test]
 fn a_run_name_that_is_not_of_the_worker_s_own_form_is_refused_and_no_file_it_would_name_is_read() {
@@ -227,8 +230,9 @@ fn a_read_takes_no_argument_of_a_run() {
     assert!(!records_dir(dir).exists(), "a refused read kept a record");
 }
 
-// Rests on a plan that holds an item, which is a mistake for a Windows
-// machine until a resource type is for one.
+// Rests on a plan written for a Unix machine, which is a mistake for a
+// Windows one: it names a type that is not for Windows, or takes a
+// scratch path into its text as Unix spells one.
 #[cfg(unix)]
 #[test]
 fn the_worker_shows_a_record_from_a_point_with_its_version_ahead_and_refuses_to_follow_from_past_a_run_s_end()
@@ -293,8 +297,9 @@ setup: (params, system) =>
 /// the bound, and each line that says how the run ended: of this run's,
 /// the line of what it carried in and the final event. So a record read a
 /// part at a time is moved once.
-// Rests on a plan that holds an item, which is a mistake for a Windows
-// machine until a resource type is for one.
+// Rests on a plan written for a Unix machine, which is a mistake for a
+// Windows one: it names a type that is not for Windows, or takes a
+// scratch path into its text as Unix spells one.
 #[cfg(unix)]
 #[test]
 fn the_worker_within_a_bound_writes_no_more_of_a_record_of_many_times_the_bound_than_the_bound_and_the_lines_that_say_how_it_ended_and_every_line_once()

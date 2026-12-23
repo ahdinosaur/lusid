@@ -26,8 +26,8 @@ A preview and an apply end with the same error, before any probe.
 | `brew` | macos |
 | `command` | linux, macos |
 | `defaults` | macos |
-| `directory` | linux, macos |
-| `file` | linux, macos |
+| `directory` | linux, macos, windows |
+| `file` | linux, macos, windows |
 | `flatpak` | linux |
 | `flatpak-remote` | linux |
 | `git` | linux, macos |
@@ -41,7 +41,9 @@ A preview and an apply end with the same error, before any probe.
 
 - A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
-- No type is for `windows` yet. A plan for a Windows entry that holds an item of any type has a mistake at that item, which names the type and `windows`. A plan that holds no item is sound.
+- `file` and `directory` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
+- A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`.
+- No [operation](./operations.md) is for `windows` yet, so an `on_change` in a Windows entry's plan is a mistake at the hook, which names the operation.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
 - The MCP tool [`resource_types`](./cli.md#tools) lists each type's `systems`. A test holds this table to that list.
 
@@ -51,9 +53,24 @@ A preview and an apply end with the same error, before any probe.
 
 A `target-path` a resource takes is absolute and spelled one way: with no `.` or `..` part, no empty part, so no `//`, and no `/` at its end, but for `/` itself. `/etc/nginx/nginx.conf` passes. `/etc/nginx/../nginx/nginx.conf`, `/etc//nginx/nginx.conf` and `/etc/nginx/` are each an error at the path's place.
 
-- One location then has one spelling in every plan, so the thing there has one [key](#keys).
+A path is spelled for the system its machine's [entry](./lusid-toml.md#os) declares, whatever machine reads the plan. So a check on Linux takes `C:\Users\ada` in a Windows entry's plan, and refuses it in a Linux entry's. And a Unix path in a Windows entry's plan is an error at the path:
+
+```
+[mistake] desk (plan): plans/desk.lusid:9:13: Failed to convert plan item to resource: Failed to parse parameters for resource: Failed to parse field "path": Target-path string "/etc/motd" must start at a drive's root for windows, as "C:\Users"
+```
+
+For a Windows entry the one spelling is:
+
+- A drive's letter, `:\`, then the parts with one `\` between them: `C:\Users\ada\notes`. A plan's string writes each `\` twice, as `"C:\\Users\\ada"`. A path [joined](./plan-syntax.md#rimu-features-useful-in-plans) by `target_path(...) + "notes"` needs none written.
+- No `/`, no `.` or `..` part, no empty part, and no `\` at the end, but for a drive's root, `C:\`.
+- No path with no drive, and none that starts `\\`: a share's path, `\\server\share\x`, and a device's or a verbatim one, `\\.\x` and `\\?\C:\x`.
+- Each part is a name Windows takes as it is written. It holds none of `< > : " | ? *` and no character below a space. It does not end in a space or a period, which Windows drops. And it is no device's name, with an extension or without: `CON`, `PRN`, `AUX`, `NUL`, and `COM` or `LPT` before a digit from `1` to `9` or one of `¹`, `²` and `³`, in any case.
+
+Then:
+
+- One location has one spelling in every plan, so the thing there has one [key](#keys).
 - Another spelling is refused, never rewritten. Taking a `..` out by the text would name another file where the part before it is a symlink, and a `/` at the end asks that the path be a directory.
-- The rule goes by the text alone. No symlink is followed, so two paths that pass may still reach one file.
+- The rule goes by the text alone. No symlink is followed, so two paths that pass may still reach one file. And Windows reads a name in any case, so `C:\Users\ada\Notes`, `C:\Users\ada\notes` and `c:\Users\ada\notes` all pass and are one directory there. They are three [keys](#keys), which lusid compares by their text: write a path one way.
 - A `target-path` param a plan [declares](./plan-syntax.md#param-schema) is held to the same rule, typed or a string, so another spelling is an error at the value its caller wrote, even where no resource reads it as a path.
 
 ---
@@ -68,6 +85,7 @@ Written as one string, a key is its head, a `:`, then its name:
 apt:curl
 file:/etc/nftables.conf
 file.mode:/etc/nftables.conf
+file:C:\Users\ada\notes\motd.txt
 systemd@user:syncthing.service
 command:web/migrate
 ```
@@ -75,7 +93,7 @@ command:web/migrate
 - The head starts with the resource type, as a plan names it after `@resource/`.
 - `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain. With no `@user`, the thing is the machine's own.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
-- The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`.
+- The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`. A Windows path holds a `:` of its own, after its drive, which is part of the name.
 
 A key with an aspect is a key of its own: a preview answers for it apart, and a machine's [list](./list.md) names it apart. A list that takes a file's content and its mode holds `file:<path>` and `file.mode:<path>`, each with the change it takes.
 
@@ -89,8 +107,8 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `brew` | `brew:formula/<package>` for a formula and `brew:cask/<package>` for a cask, one for each package. A formula and a cask of one name are two things on one machine, so the kind is in the name. |
 | `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
 | `defaults` | `defaults@user:<domain>/<key>` for a setting of the run's user, and `defaults:<domain>/<key>` with `sudo: true`, for the machine's. A domain holds no `/`, so the name reads one way. One key name in two domains is two keys, and so is one setting of the user's and of the machine's. |
-| `directory` | `directory:<path>`, then `directory.keep-only:<path>`, `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`, one for each of those fields the item sets. |
-| `file` | `file:<path>`, then `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`, one for each of those fields the item sets. |
+| `directory` | `directory:<path>`, then `directory.keep-only:<path>`, `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`, one for each of those fields the item sets. For a Windows entry only the first two: it takes no `mode`, `user` or `group`. |
+| `file` | `file:<path>`, then `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`, one for each of those fields the item sets. For a Windows entry only `file:<path>`. |
 | `flatpak` | `flatpak:<name>`, or `flatpak@user:<name>` with `user: true`. |
 | `flatpak-remote` | `flatpak-remote:<name>`, or `flatpak-remote@user:<name>` with `user: true`. |
 | `git` | `git:<path>`. |
@@ -117,6 +135,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 - A name the machine reads two ways: a unit's alias, as `sshd.service` for `ssh.service` on Debian 13, a package with its architecture, as `curl:amd64` for `curl`, and a Homebrew package by another of its names, as `python` for `python@3.13`.
 - A run as root, where the user's own containers are root's.
 - Two locations that reach one file through a symlink.
+- Two Windows paths that differ only in the case of a letter, which Windows reads as one.
 
 ### Two items, one key
 
@@ -734,6 +753,8 @@ With no `mode`, a file of the copy has the permission bits of its source as your
 
 `state: "absent"` removes the directory and all it holds. A directory lusid made that the description stops naming is removed only where it is empty: see [A type's undo](#a-types-undo).
 
+A directory for a Windows entry takes less, and is made with no tool of the machine's: see [On Windows](#on-windows).
+
 `keep_only` holds a `present` directory to the entries it names. Every other
 entry is removed: a file, a symlink (never what it points at) or a whole
 directory tree, a name starting with `.` included.
@@ -744,7 +765,13 @@ directory tree, a name starting with `.` included.
   write, before or after: a named entry is never removed.
 - Each name is one path component. An empty name, `.`, `..` and a name with a
   `/` or a NUL byte in it are refused when the plan loads, before anything is
-  applied.
+  applied. For a Windows entry each name is one Windows takes as it is written,
+  as a part of a [target path](#target-paths) is.
+- On Windows an entry whose name differs from a named one by case alone is the
+  named entry, and stays: Windows reads a name in any case. An entry there
+  whose name the rule above does not take, as a file named `CON`, fails the
+  apply and is named in the error: remove or rename it by hand. A junction
+  that is not named is removed itself, and never what it leads to.
 - A `path` that is not a directory fails the apply.
 - The removals of one directory are one change, which names each entry it
   removes. A second apply changes nothing.
@@ -792,12 +819,57 @@ What a `sourced` file is where its item leaves a field out:
 - **No `mode`.** The file has the permission bits of `source` as your machine holds it, by every way in: a source that is `0640` there is `0640` on the machine. The set-user-ID, set-group-ID and sticky bits are never copied. Under `sudo: true` the mode is `0644`, whatever the source's. Name a `mode` where the file's mode matters: a checkout's modes follow the umask it was made under.
 - A write replaces the file, so one that was there before keeps neither its owner nor its mode.
 
+A file for a Windows entry takes less, and is written with no tool of the machine's: see [On Windows](#on-windows).
+
 What a `mode`, a `user` and a `group` are to a write:
 
 - **The file is written at its `mode`.** A write of a `sourced` or a `present` file, new or edited, puts the file at `path` at the item's `mode`: not at its source's mode, not at `0644` under `sudo: true`, and not at one the umask gives. With no `sudo` the file is never at another mode. Under `sudo: true` it is `install` that writes: the one of GNU coreutils 9.7 was watched to keep the file its owner's alone, `0600`, while its bytes go in, and to set the `mode` after. So a file declared `0o600` is at no moment readable by anyone else, and a run that stops after the write leaves it at `0o600`.
 - **The file is written as its `user` and `group`'s.** A write gives the file the `user` and the `group` its item names. With no `sudo` the worker gives its sibling temp file them, then the `mode`, and renames it, so where it may give them the file at `path` is never another's. Under `sudo: true` `install` is handed `-o` and `-g`: the one of GNU coreutils 9.7 was watched to make the file root's at `0600` while its bytes go in, and to give it the owner and the `mode` after. So an edit to a file whose item names an owner leaves it that owner's once written, and no one else may read it before. A worker that is not root may give a file a group it is in and no other user, so it gives what it may, and a write under `sudo: true` hands `install` only a name that names someone on the machine, since `install` refuses any other and writes nothing. What a write does not give, it leaves as "No `user` and no `group`" says: the atoms of the `user` and the `group` run one layer later and fail there, saying why, as they would with no write.
 - **Each is still an atom of its own**, `file.mode:<path>`, `file.user:<path>` and `file.group:<path>`. After a write each finds nothing to do. Each changes its aspect where the bytes are as wanted and that aspect is not.
 - **Whichever item names it.** Where two items declare one file and one of them names a `mode`, a `user` or a `group`, the file's one write is so.
+
+### On Windows
+
+A `file` and a `directory` of a plan for a Windows entry, each at a path [written the Windows way](#target-paths):
+
+```yaml
+- module: "@resource/directory"
+  id: "notes"
+  params:
+    state: "present"
+    path: target_path(system.user.home) + "notes"
+
+- module: "@resource/file"
+  id: "motd"
+  requires: ["notes"]
+  params:
+    state: "sourced"
+    source: "./motd.txt"
+    path: system.user.home + "\\notes\\motd.txt"
+```
+
+What such an item may not write is a mistake at the param, which names it, as the plan is read and before any probe:
+
+```
+[mistake] desk (plan): plans/desk.lusid:10:13: Failed to convert plan item to resource: `@resource/file` takes no `mode` for windows: a file there has none, and takes the access its folder gives
+```
+
+- **No `mode`, no `user` and no `group`.** Windows holds who may reach a file in an access list, which lusid does not write. A file or a directory lusid makes takes the list its folder gives, as anything made there does. So no atom of a mode or an owner is made, and no write is told one.
+- **No `state: "linked"`.** lusid makes no link on Windows. `state: "sourced"` copies the source.
+- **No link in a `sourced` directory's source.** A source that holds a link is a mistake at the item's `source`, which names the link, as the plan is read: lusid copies no link on Windows, and does not follow one into what it leads to. So is a source that is itself a link. The same source is taken for Linux and for macOS, where the link stays a link.
+- **No source from the secrets directory.** A `sourced` file whose source lies in the project's `secrets/` is a mistake at the item's `source`, as the plan is read: lusid keeps what it wrote of a secret's file beside the machine's set, in a file only its owner may read, and writes no such file on Windows yet. The [`secret`](#resourcesecret) type is not for Windows either.
+- **No `on_change`.** No [operation](./operations.md) is for Windows yet.
+
+How it is written:
+
+- **With no tool of the machine's.** The worker itself makes, reads, copies and removes: no `cp`, no `stat` and no shell is started.
+- **A file is whole or not at all.** Its bytes go into a new file beside `path`, which is renamed over it, so `path` names the file that was there or the new one with all its bytes. Where the write or the rename fails, the file beside `path` is removed and the item fails.
+- **A file another program holds open** is renamed over where that program shares the file for deleting, and refused where it does not: the item fails with Windows's error, and the file stays as it was. Read on Windows 11 26H2. Close the program and apply again.
+- **A write replaces the file**, so one that was there keeps nothing: the new file has its folder's access list, not the old file's.
+- **A `sourced` file has its source's bytes and times**, and a `sourced` directory has its source's names and bytes: each directory and each file is made new. A copy of a tree that fails takes back what it made, so `path` holds the whole tree or is not there.
+- **An item marked `sudo: true` is the administrator's.** A standard user's run [leaves it and says so](./lusid-toml.md#side). An administrator's run of such an item is not built yet: lusid starts no `sudo` on Windows, and refuses by name where it would.
+
+What stays as on every system: the states `present`, `sourced` and `absent`, `keep_only`, the [keys](#keys), and [the undo](#a-types-undo). A file lusid made that the description stops naming is removed where it is still what lusid wrote, and a directory where it is empty. A junction is a link: a directory's undo leaves one at its path, with what it leads to, and a `keep_only` removes one it does not name, and never what it leads to. A probe of a `present` or a `sourced` item follows a link at its `path`, as on every system.
 
 ---
 

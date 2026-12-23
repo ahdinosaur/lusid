@@ -182,7 +182,7 @@ The `params:` block declares what params a plan accepts. Each field has a `type:
 | `"list"` | `[a, b, c]` | Requires `item: { type: ... }` for the element type. |
 | `"object"` | `{ k: v }` | Requires `value: { type: ... }` for the value type; keys are always strings. |
 | `"host-path"` | path string | Path on the operator's machine. Relative strings are resolved against the plan's source dir. It [lies in the project](#module-forms). |
-| `"target-path"` | absolute path string | Path on the managed host. Must be absolute and [spelled one way](./resources.md#target-paths), typed or a string, as a resource's is. |
+| `"target-path"` | absolute path string | Path on the managed host. Must be absolute and [spelled one way](./resources.md#target-paths), typed or a string, as a resource's is: a Unix path for a Linux or a macOS entry, and a Windows path, as `C:\Users\ada`, for a Windows entry. The other system's path is an error at the path. |
 
 ### Examples
 
@@ -235,6 +235,7 @@ The first case that matches wins. Use this when the same plan accepts a few shap
 ## Rimu features useful in plans
 
 - **String concatenation**: `system.user.home + "/.zshrc"`.
+- **A path joined by its system's separator**: `target_path(system.user.home) + ".zshrc"` is `/home/ada/.zshrc` for a Linux entry and `C:\Users\ada\.zshrc` for a Windows one. In a string, a `\` is written `\\`: `system.user.home + "\\.zshrc"`.
 - **Conditional items**: standard list-comprehension and conditional value expressions.
 - **List building**: comprehensions over `params.packages` to expand to per-package items.
 

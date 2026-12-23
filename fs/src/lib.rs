@@ -14,12 +14,18 @@
 //! - [`copy_dir`]: shells out to `cp`, with the flags [`tools`] gives for the system.
 //! - [`tools`]: what a system's `cp` and its rename over a path are handed.
 //!
-//! A mode, an owner, a link and a directory's sync are Unix's. A build for
-//! Windows leaves each function that rests on one out. In its place is one
-//! that refuses with [`NoWindowsCase`], which names the piece, but for
+//! A mode, an owner, a link made and a directory's sync are Unix's. A build
+//! for Windows leaves each function that rests on one out. In its place is
+//! one that refuses with [`NoWindowsCase`], which names the piece, but for
 //! [`get_owner_user`] and [`get_owner_group`]: each gives an entry of Unix's
 //! user database, which that build has no type for, so their callers hold
 //! the refusal.
+//!
+//! Windows has its own case of a write into place, of a file's copy and of
+//! a tree's: [`write_file_atomic_with_initial_mode`], [`copy_file_atomic_as`]
+//! and [`copy_dir`]. Each is handed no mode and no owner there, and refuses
+//! one by name: what it makes takes the access list its folder gives. Each
+//! is a thin function over a plain one that every system builds and tests.
 //
 // TODO(cc): like `lusid-cmd`, this crate relies on tokio features (`fs`, `io-util`,
 // `process`) that are enabled transitively via the workspace rather than declared in
@@ -29,8 +35,8 @@
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 #[cfg(unix)]
+use std::process::Stdio;
 use std::time::SystemTime;
 
 #[cfg(unix)]
@@ -41,6 +47,7 @@ use thiserror::Error;
 use tokio::fs::{self};
 use tokio::io::AsyncReadExt as _;
 use tokio::io::AsyncWriteExt;
+#[cfg(unix)]
 use tokio::process::Command;
 
 use lusid_system::NoWindowsCase;
@@ -254,6 +261,11 @@ pub enum FsError {
         source: std::io::Error,
     },
 
+    #[error(
+        "Cannot copy '{path}': it is a link, and a tree is copied on Windows only where it holds none"
+    )]
+    LinkInTree { path: PathBuf },
+
     #[error(transparent)]
     NoWindowsCase(#[from] NoWindowsCase),
 }
@@ -281,13 +293,6 @@ const A_DIRECTORY_S_SYNC: NoWindowsCase = NoWindowsCase {
     piece: "a file or a directory synced to the disk",
 };
 
-/// What a build for Windows refuses a write that is renamed into place
-/// with: every such write here keeps or sets a mode and an owner.
-#[cfg(windows)]
-const A_WRITE_INTO_PLACE: NoWindowsCase = NoWindowsCase {
-    piece: "a file written beside its path and renamed over it",
-};
-
 pub async fn create_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
     fs::create_dir_all(p)
@@ -313,6 +318,7 @@ pub async fn create_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
 /// the happy path. A future caller that bypasses that probe will need to
 /// rmdir `to` first or this helper should grow a "remove destination first"
 /// option.
+#[cfg(unix)]
 pub async fn copy_dir<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<(), FsError> {
     let from_path = from.as_ref();
     let to_path = to.as_ref();
@@ -346,6 +352,125 @@ pub async fn copy_dir<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<
             to: to_buf,
         })
     }
+}
+
+/// Windows's case: the tree is copied by this process, with no tool of
+/// the machine's ([`copy_tree_with_no_link`]). A link in the tree fails
+/// the copy by its path, and `to` must not be there.
+#[cfg(windows)]
+pub async fn copy_dir<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<(), FsError> {
+    copy_tree_with_no_link(from.as_ref(), to.as_ref()).await
+}
+
+/// Copy the directory tree at `from` to `to`, which is not there yet:
+/// each directory made new, and each file's bytes into a new file. So
+/// everything made takes what its folder gives, and nothing of the
+/// source but its names and its bytes.
+///
+/// A link fails the copy by its path, as [`FsError::LinkInTree`]: one in
+/// the tree, and `from` itself where it is one. A `to` that is there
+/// fails the copy before anything is made. A copy that fails after that
+/// removes what it made, so `to` is the whole tree or is not there.
+#[cfg(any(windows, test))]
+async fn copy_tree_with_no_link(from: &Path, to: &Path) -> Result<(), FsError> {
+    let top = fs::symlink_metadata(from)
+        .await
+        .map_err(|source| FsError::Metadata {
+            path: from.to_path_buf(),
+            source,
+        })?;
+    if top.file_type().is_symlink() {
+        return Err(FsError::LinkInTree {
+            path: from.to_path_buf(),
+        });
+    }
+    make_new_dir(to).await?;
+    let copied = copy_into_new_dir(from, to).await;
+    if copied.is_err() {
+        // The first failure is the one to say. Everything under `to` was
+        // made here, and holds no link.
+        let _ = fs::remove_dir_all(to).await;
+    }
+    copied
+}
+
+/// Make the directory `directory`, and fail where anything is there.
+#[cfg(any(windows, test))]
+async fn make_new_dir(directory: &Path) -> Result<(), FsError> {
+    fs::create_dir(directory)
+        .await
+        .map_err(|source| FsError::CreateDir {
+            path: directory.to_path_buf(),
+            source,
+        })
+}
+
+/// Copy what the directory `from` holds into `to`, a directory just made,
+/// as [`copy_tree_with_no_link`] says.
+#[cfg(any(windows, test))]
+async fn copy_into_new_dir(from: &Path, to: &Path) -> Result<(), FsError> {
+    let mut directories = vec![(from.to_path_buf(), to.to_path_buf())];
+    while let Some((from, to)) = directories.pop() {
+        for entry in read_dir(&from).await? {
+            let name = entry.file_name();
+            debug_assert!(name.is_some(), "a directory entry has a name");
+            let copy = to.join(name.unwrap_or_default());
+            let kind = fs::symlink_metadata(&entry)
+                .await
+                .map_err(|source| FsError::Metadata {
+                    path: entry.clone(),
+                    source,
+                })?
+                .file_type();
+            if kind.is_symlink() {
+                return Err(FsError::LinkInTree { path: entry });
+            }
+            if kind.is_dir() {
+                make_new_dir(&copy).await?;
+                directories.push((entry, copy));
+            } else {
+                copy_bytes_to_new(&entry, &copy).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Copy the bytes of the file at `from` into a new file at `to`, which
+/// must not be there, and give back the source's metadata, read from the
+/// open source.
+#[cfg(any(windows, test))]
+async fn copy_bytes_to_new(from: &Path, to: &Path) -> Result<std::fs::Metadata, FsError> {
+    let mut new_file = create_new_file(to).await?;
+    copy_bytes_into(from, to, &mut new_file).await
+}
+
+/// Copy the bytes of the file at `from` into `new_file`, the file just
+/// made at `to`, and give back the source's metadata, read from the open
+/// source.
+#[cfg(any(windows, test))]
+async fn copy_bytes_into(
+    from: &Path,
+    to: &Path,
+    new_file: &mut tokio::fs::File,
+) -> Result<std::fs::Metadata, FsError> {
+    let copy_file = |source| FsError::CopyFile {
+        from: from.to_path_buf(),
+        to: to.to_path_buf(),
+        source,
+    };
+    let mut source_file = open_file(from).await?;
+    tokio::io::copy(&mut source_file, new_file)
+        .await
+        .map_err(copy_file)?;
+    new_file.flush().await.map_err(copy_file)?;
+    source_file
+        .metadata()
+        .await
+        .map_err(|source| FsError::Metadata {
+            path: from.to_path_buf(),
+            source,
+        })
 }
 
 pub async fn read_dir<P: AsRef<Path>>(path: P) -> Result<Vec<PathBuf>, FsError> {
@@ -395,8 +520,20 @@ pub async fn read_dir_start<P: AsRef<Path>>(path: P, most: usize) -> Result<Vec<
 /// Remove the directory at `path` itself, where it holds nothing:
 /// `rmdir(2)`. One that holds anything fails and stays with all it holds,
 /// and so does a symlink at the path, which is never followed.
+///
+/// A link is refused here before the system is asked: `rmdir(2)` refuses
+/// one, and Windows removes a link to a directory, a junction among
+/// them, as it removes an empty directory.
 pub async fn remove_empty_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
+    let remove_dir = |source| FsError::RemoveDir {
+        path: p.to_path_buf(),
+        source,
+    };
+    let metadata = fs::symlink_metadata(p).await.map_err(remove_dir)?;
+    if metadata.file_type().is_symlink() {
+        return Err(remove_dir(std::io::ErrorKind::NotADirectory.into()));
+    }
     fs::remove_dir(p)
         .await
         .map_err(|source| FsError::RemoveDir {
@@ -418,6 +555,9 @@ pub async fn remove_dir<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
 /// Remove whatever is at `path`: a regular file, a symlink or a directory
 /// tree. A symlink is removed itself and never followed, so its target
 /// stays. A path that is already missing is success, like `rm -rf`.
+///
+/// On Windows that holds of a link to a directory too, a junction among
+/// them ([`remove_file_or_link`]).
 pub async fn remove_path<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     let p = path.as_ref();
     let metadata = match fs::symlink_metadata(p).await {
@@ -433,8 +573,48 @@ pub async fn remove_path<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
     if metadata.is_dir() {
         remove_dir(p).await
     } else {
+        remove_file_or_link(p).await
+    }
+}
+
+/// Remove the file or the link at `path`, itself: never what a link
+/// leads to, and never a directory, which fails.
+///
+/// On Windows a link to a directory, a junction among them, is removed
+/// by the system's removal of a directory: Windows deletes none as a
+/// file. The link goes and what it leads to stays.
+pub async fn remove_file_or_link<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
+    let p = path.as_ref();
+    let is_a_link_to_a_directory = fs::symlink_metadata(p)
+        .await
+        .is_ok_and(|metadata| is_a_link_to_a_directory(&metadata));
+    if is_a_link_to_a_directory {
+        fs::remove_dir(p)
+            .await
+            .map_err(|source| FsError::RemoveDir {
+                path: p.to_path_buf(),
+                source,
+            })
+    } else {
+        // A path that could not be read is the removal's to refuse.
         remove_file(p).await
     }
+}
+
+/// Whether `metadata`, read of a path itself, is of a link that the
+/// system removes as a directory. On Unix a link is removed as a file
+/// whatever it leads to.
+#[cfg(unix)]
+fn is_a_link_to_a_directory(_metadata: &std::fs::Metadata) -> bool {
+    false
+}
+
+/// Windows's case: a symbolic link to a directory, or a junction.
+#[cfg(windows)]
+fn is_a_link_to_a_directory(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::FileTypeExt as _;
+
+    metadata.file_type().is_symlink_dir()
 }
 
 pub async fn setup_directory_access<P: AsRef<Path>>(path: P) -> Result<(), FsError> {
@@ -453,6 +633,33 @@ pub async fn setup_directory_access<P: AsRef<Path>>(path: P) -> Result<(), FsErr
         });
     }
     Ok(())
+}
+
+/// What is at a path, with a link followed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Directory,
+    /// Anything else: a pipe, a socket, a device.
+    Other,
+}
+
+/// What is at `path`, with a link followed, as [`get_mode`] follows one.
+pub async fn kind_of<P: AsRef<Path>>(path: P) -> Result<PathKind, FsError> {
+    let p = path.as_ref();
+    let metadata = fs::metadata(p).await.map_err(|source| FsError::Metadata {
+        path: p.to_path_buf(),
+        source,
+    })?;
+    Ok(if metadata.is_file() {
+        PathKind::File
+    } else if metadata.is_dir() {
+        PathKind::Directory
+    } else {
+        PathKind::Other
+    })
 }
 
 #[cfg(unix)]
@@ -768,6 +975,20 @@ pub async fn create_file<P: AsRef<Path>>(path: P) -> Result<tokio::fs::File, FsE
         })
 }
 
+/// Make a new file at `path` to write, and fail where anything is there.
+#[cfg(any(windows, test))]
+async fn create_new_file(path: &Path) -> Result<tokio::fs::File, FsError> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await
+        .map_err(|source| FsError::CreateFile {
+            path: path.to_path_buf(),
+            source,
+        })
+}
+
 pub async fn open_file<P: AsRef<Path>>(path: P) -> Result<tokio::fs::File, FsError> {
     let p = path.as_ref();
     fs::File::open(p).await.map_err(|source| FsError::OpenFile {
@@ -867,15 +1088,69 @@ pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
     Ok(())
 }
 
-/// Windows's case: refused, by name, before anything is written.
+/// Windows's case: the bytes go into a new file beside `path`, which is
+/// renamed over it ([`write_beside_and_rename`]). A mode and an owner
+/// are each refused by name, before anything is written.
+///
+/// Nothing of a file that was at `path` is kept: the new file takes the
+/// access list its folder gives, as every file made there does, and not
+/// the list of the file it replaces.
 #[cfg(windows)]
 pub async fn write_file_atomic_with_initial_mode<P: AsRef<Path>>(
-    _path: P,
-    _data: &[u8],
-    _initial_mode: Option<u32>,
-    _owner: Owner<'_>,
+    path: P,
+    data: &[u8],
+    initial_mode: Option<u32>,
+    owner: Owner<'_>,
 ) -> Result<(), FsError> {
-    Err(A_WRITE_INTO_PLACE.into())
+    takes_no_mode_and_no_owner(initial_mode, owner)?;
+    write_beside_and_rename(path.as_ref(), data).await
+}
+
+/// What Windows's case of a write is handed beside its bytes: nothing. A
+/// mode or an owner is refused by name.
+#[cfg(windows)]
+fn takes_no_mode_and_no_owner(mode: Option<u32>, owner: Owner<'_>) -> Result<(), NoWindowsCase> {
+    if mode.is_some() {
+        return Err(A_MODE);
+    }
+    if owner != Owner::default() {
+        return Err(AN_OWNER);
+    }
+    Ok(())
+}
+
+/// Write `data` to `path`, whole or not at all: into a new file beside
+/// `path`, which is then renamed over it. `path` names the file that was
+/// there, or the new one with all its bytes, and never a part of either.
+///
+/// Where the write or the rename fails, the file beside `path` is
+/// removed, so a write that is refused leaves the directory as it was. On
+/// Windows a rename over a file that another program holds open is
+/// refused unless that program shares the file to delete: read on Windows
+/// 11 26H2, where a holder that shares reading alone refused the rename
+/// with the system's error 5, and one that shares deleting did not.
+#[cfg(any(windows, test))]
+async fn write_beside_and_rename(path: &Path, data: &[u8]) -> Result<(), FsError> {
+    let temp_path = temporary_path_for(path);
+    // Made before the part that removes it on a failure: a file that was
+    // at this name already is another writer's, and stays.
+    let mut file = create_new_file(&temp_path).await?;
+    let written = async {
+        let write_file = |source| FsError::WriteFile {
+            path: temp_path.clone(),
+            source,
+        };
+        file.write_all(data).await.map_err(write_file)?;
+        file.flush().await.map_err(write_file)?;
+        drop(file);
+        rename_file(&temp_path, path).await
+    }
+    .await;
+    if written.is_err() {
+        // The first failure is the one to say.
+        let _ = fs::remove_file(&temp_path).await;
+    }
+    written
 }
 
 /// The mode a file that is to end at a given mode is made with: its owner
@@ -921,7 +1196,8 @@ pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
     rename_file(&temp_path, dest_path).await
 }
 
-/// Windows's case: refused, by name, before anything is written.
+/// Windows's case: refused, by name, before anything is written. A file
+/// has no mode there.
 #[cfg(windows)]
 pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
     _path: P,
@@ -929,7 +1205,7 @@ pub async fn write_file_atomic_at_mode<P: AsRef<Path>>(
     _mode: u32,
     _owner: Owner<'_>,
 ) -> Result<(), FsError> {
-    Err(A_WRITE_INTO_PLACE.into())
+    Err(A_MODE.into())
 }
 
 /// Write `data` to `path` so that the name is on the disk only with all of
@@ -1274,15 +1550,53 @@ pub async fn copy_file_atomic_as<F: AsRef<Path>, T: AsRef<Path>>(
     Ok(())
 }
 
-/// Windows's case: refused, by name, before anything is written.
+/// Windows's case: the source's bytes go into a new file beside `to`,
+/// which takes the source's times and is renamed over `to`
+/// ([`copy_beside_and_rename`]). A mode and an owner are each refused by
+/// name, before anything is written.
+///
+/// The copy takes nothing else of its source and nothing of a file that
+/// was at `to`: its access list is the one its folder gives.
 #[cfg(windows)]
 pub async fn copy_file_atomic_as<F: AsRef<Path>, T: AsRef<Path>>(
-    _from: F,
-    _to: T,
-    _mode: Option<u32>,
-    _owner: Owner<'_>,
+    from: F,
+    to: T,
+    mode: Option<u32>,
+    owner: Owner<'_>,
 ) -> Result<(), FsError> {
-    Err(A_WRITE_INTO_PLACE.into())
+    takes_no_mode_and_no_owner(mode, owner)?;
+    copy_beside_and_rename(from.as_ref(), to.as_ref()).await
+}
+
+/// Copy the file at `from` to `to`, whole or not at all, as
+/// [`write_beside_and_rename`] writes one: the bytes into a new file
+/// beside `to`, which is given the source's times and renamed over `to`.
+/// A copy that fails removes the file beside `to`.
+#[cfg(any(windows, test))]
+async fn copy_beside_and_rename(from: &Path, to: &Path) -> Result<(), FsError> {
+    let temp_path = temporary_path_for(to);
+    // Made before the part that removes it on a failure: a file that was
+    // at this name already is another writer's, and stays.
+    let mut new_file = create_new_file(&temp_path).await?;
+    let copied = async {
+        let source = copy_bytes_into(from, &temp_path, &mut new_file).await?;
+        let set_times = |source| FsError::SetFileTimes { source };
+        let times = std::fs::FileTimes::new()
+            .set_accessed(source.accessed().map_err(set_times)?)
+            .set_modified(source.modified().map_err(set_times)?);
+        // The times are set through the handle the bytes went in by,
+        // which may write.
+        let new_file = new_file.into_std().await;
+        new_file.set_times(times).map_err(set_times)?;
+        drop(new_file);
+        rename_file(&temp_path, to).await
+    }
+    .await;
+    if copied.is_err() {
+        // The first failure is the one to say.
+        let _ = fs::remove_file(&temp_path).await;
+    }
+    copied
 }
 
 pub async fn rename_file<F: AsRef<Path>, T: AsRef<Path>>(from: F, to: T) -> Result<(), FsError> {
@@ -1358,7 +1672,9 @@ pub async fn create_symlink_atomic<F: AsRef<Path>, T: AsRef<Path>>(
 /// then got replaced before the readlink. We translate `EINVAL` from
 /// `readlink` (path is no longer a symlink) into `NotASymlink` for that
 /// reason.
-#[cfg(unix)]
+///
+/// On Windows a junction is a link here, as a symbolic link is: each is
+/// read itself and never followed.
 pub async fn probe_symlink<P: AsRef<Path>>(path: P) -> Result<SymlinkTarget, FsError> {
     let p = path.as_ref();
     let metadata = match fs::symlink_metadata(p).await {
@@ -1378,7 +1694,7 @@ pub async fn probe_symlink<P: AsRef<Path>>(path: P) -> Result<SymlinkTarget, FsE
     }
     match fs::read_link(p).await {
         Ok(target) => Ok(SymlinkTarget::Symlink(target)),
-        Err(err) if err.raw_os_error() == Some(nix::libc::EINVAL) => Ok(SymlinkTarget::NotASymlink),
+        Err(err) if err.raw_os_error() == Some(NOT_A_LINK) => Ok(SymlinkTarget::NotASymlink),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(SymlinkTarget::Missing),
         Err(source) => Err(FsError::ReadSymlink {
             path: p.to_path_buf(),
@@ -1387,18 +1703,23 @@ pub async fn probe_symlink<P: AsRef<Path>>(path: P) -> Result<SymlinkTarget, FsE
     }
 }
 
-/// Windows's case: refused, by name.
+/// The system's error for a link's read of what is no link: `EINVAL` from
+/// `readlink(2)`.
+#[cfg(unix)]
+const NOT_A_LINK: i32 = nix::libc::EINVAL;
+
+/// The system's error for a link's read of what is no link:
+/// `ERROR_NOT_A_REPARSE_POINT`, read on Windows 11 26H2 of a regular
+/// file.
+#[cfg(windows)]
+const NOT_A_LINK: i32 = 4390;
+
+/// Windows's case: refused, by name. lusid makes no link there.
 #[cfg(windows)]
 pub async fn create_symlink_atomic<F: AsRef<Path>, T: AsRef<Path>>(
     _from: F,
     _to: T,
 ) -> Result<(), FsError> {
-    Err(A_LINK.into())
-}
-
-/// Windows's case: refused, by name.
-#[cfg(windows)]
-pub async fn probe_symlink<P: AsRef<Path>>(_path: P) -> Result<SymlinkTarget, FsError> {
     Err(A_LINK.into())
 }
 
@@ -1414,7 +1735,6 @@ pub enum SymlinkTarget {
 // Sibling temp path: `<path>.<nanos>.tmp`. Nanosecond resolution is effectively
 // collision-free for sequential writes to the same target; parallel writers to the
 // same target would be racing anyway and the final `rename` is atomic.
-#[cfg(unix)]
 fn temporary_path_for(path: &Path) -> PathBuf {
     let time = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -1469,6 +1789,344 @@ mod tests {
         let dir = tempdir().unwrap();
         remove_path(dir.path().join("missing")).await.unwrap();
     }
+
+    /// The name of everything in `dir`, in order.
+    pub(super) fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Windows's write, which every system builds: a new file, and one
+    /// over a file that is there, each whole and with nothing left
+    /// beside it.
+    #[tokio::test]
+    async fn a_write_beside_a_path_renamed_over_it_leaves_the_bytes_whole_and_no_file_beside_it() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("motd.txt");
+
+        write_beside_and_rename(&path, b"first").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"first");
+
+        write_beside_and_rename(&path, b"second, and longer")
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"second, and longer");
+
+        write_beside_and_rename(&path, b"").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        assert_eq!(names_in(dir.path()), ["motd.txt"]);
+    }
+
+    /// A rename that is refused leaves what was at the path, and the file
+    /// beside it is removed: here over a directory that holds a file,
+    /// which no system renames a file over.
+    #[tokio::test]
+    async fn a_write_or_a_copy_whose_rename_is_refused_leaves_what_was_there_and_no_file_beside_it()
+    {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("taken");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("theirs"), b"theirs").unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"new").unwrap();
+
+        let written = write_beside_and_rename(&path, b"new").await;
+        assert!(
+            matches!(written, Err(FsError::RenameFile { .. })),
+            "{written:?}"
+        );
+        let copied = copy_beside_and_rename(&source, &path).await;
+        assert!(
+            matches!(copied, Err(FsError::RenameFile { .. })),
+            "{copied:?}"
+        );
+
+        assert_eq!(names_in(dir.path()), ["source", "taken"]);
+        assert_eq!(std::fs::read(path.join("theirs")).unwrap(), b"theirs");
+    }
+
+    /// Windows's copy of a file, which every system builds: the source's
+    /// bytes and its times, over whatever file was there.
+    #[tokio::test]
+    async fn a_copy_beside_a_path_renamed_over_it_has_its_source_s_bytes_and_times() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"from the project").unwrap();
+        let long_ago = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000);
+        let times = std::fs::FileTimes::new().set_modified(long_ago);
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&source)
+            .unwrap();
+        file.set_times(times).unwrap();
+        drop(file);
+        let path = dir.path().join("copy.conf");
+        std::fs::write(&path, b"what was there").unwrap();
+
+        copy_beside_and_rename(&source, &path).await.unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"from the project");
+        let modified = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert_eq!(modified, long_ago);
+        assert_eq!(names_in(dir.path()), ["copy.conf", "source"]);
+
+        let missing = copy_beside_and_rename(&dir.path().join("gone"), &path).await;
+        assert!(
+            matches!(missing, Err(FsError::OpenFile { .. })),
+            "{missing:?}"
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"from the project");
+        assert_eq!(names_in(dir.path()), ["copy.conf", "source"]);
+    }
+
+    /// Windows's copy of a tree, which every system builds: each
+    /// directory and each file's bytes, into a path that holds nothing.
+    #[tokio::test]
+    async fn a_tree_s_copy_with_no_link_copies_each_directory_and_each_file_and_refuses_a_target_that_is_there()
+     {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("nested").join("deeper")).unwrap();
+        std::fs::create_dir(source.join("empty")).unwrap();
+        std::fs::write(source.join("top"), b"top").unwrap();
+        std::fs::write(source.join("nested").join("deeper").join("inner"), b"inner").unwrap();
+        let target = dir.path().join("target");
+
+        copy_tree_with_no_link(&source, &target).await.unwrap();
+
+        assert_eq!(names_in(&target), ["empty", "nested", "top"]);
+        assert_eq!(names_in(&target.join("empty")), [] as [&str; 0]);
+        assert_eq!(std::fs::read(target.join("top")).unwrap(), b"top");
+        let inner = target.join("nested").join("deeper").join("inner");
+        assert_eq!(std::fs::read(inner).unwrap(), b"inner");
+
+        // Nothing is copied into a directory that is there.
+        let again = copy_tree_with_no_link(&source, &target).await;
+        assert!(matches!(again, Err(FsError::CreateDir { .. })), "{again:?}");
+        assert_eq!(names_in(&target), ["empty", "nested", "top"]);
+        // Nor where the directory above is not.
+        let orphan = copy_tree_with_no_link(&source, &dir.path().join("no").join("where")).await;
+        assert!(
+            matches!(orphan, Err(FsError::CreateDir { .. })),
+            "{orphan:?}"
+        );
+        assert!(!dir.path().join("no").exists());
+    }
+
+    #[tokio::test]
+    async fn the_kind_of_a_path_tells_a_file_from_a_directory_and_a_missing_path_is_an_error() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(kind_of(&file).await.unwrap(), PathKind::File);
+        assert_eq!(kind_of(dir.path()).await.unwrap(), PathKind::Directory);
+        let missing = kind_of(dir.path().join("gone")).await;
+        assert!(
+            matches!(missing, Err(FsError::Metadata { .. })),
+            "{missing:?}"
+        );
+    }
+
+    /// The probe of a link reads the path itself on every system: a
+    /// file and a directory are each something that is no link, and a
+    /// path that holds nothing is missing.
+    #[tokio::test]
+    async fn the_probe_of_a_link_reads_a_file_and_a_directory_as_no_link_and_nothing_as_missing() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"x").unwrap();
+        assert_eq!(
+            probe_symlink(&file).await.unwrap(),
+            SymlinkTarget::NotASymlink
+        );
+        assert_eq!(
+            probe_symlink(dir.path()).await.unwrap(),
+            SymlinkTarget::NotASymlink
+        );
+        let gone = dir.path().join("gone");
+        assert_eq!(probe_symlink(&gone).await.unwrap(), SymlinkTarget::Missing);
+        let under_gone = gone.join("deeper");
+        assert_eq!(
+            probe_symlink(&under_gone).await.unwrap(),
+            SymlinkTarget::Missing
+        );
+    }
+}
+
+// Rests on what Windows does with a file another program holds open, with
+// a junction, and with a mode and an owner, each test here: a Windows
+// machine alone shows it.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    use super::tests::names_in;
+    use super::*;
+    use tempfile::tempdir;
+
+    /// `FILE_SHARE_READ`, of `CreateFileW`'s share mode.
+    const SHARE_READ: u32 = 0x1;
+    /// The system's `ERROR_ACCESS_DENIED`.
+    const ACCESS_DENIED: i32 = 5;
+
+    /// A program that holds the file open and shares deleting, as Rust's
+    /// own `File::open` does, does not stop the write: it goes on reading
+    /// the file it opened, and the path names the new one.
+    #[tokio::test]
+    async fn a_write_over_a_file_another_handle_holds_open_to_share_deleting_goes_through() {
+        use std::io::Read as _;
+
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("held.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let mut holder = std::fs::File::open(&path).unwrap();
+
+        write_beside_and_rename(&path, b"new").await.unwrap();
+
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        let mut held = Vec::new();
+        holder.read_to_end(&mut held).unwrap();
+        assert_eq!(held, b"old", "the holder reads the file it opened");
+        drop(holder);
+        assert_eq!(names_in(dir.path()), ["held.txt"]);
+    }
+
+    /// A program that holds the file open and does not share deleting
+    /// stops the write, whole: the path holds what it held, the file
+    /// beside it is gone, and the error is the rename's, with the
+    /// system's code.
+    #[tokio::test]
+    async fn a_write_over_a_file_another_handle_holds_open_with_no_delete_shared_is_refused_and_leaves_the_file_and_nothing_beside_it()
+     {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("held.txt");
+        std::fs::write(&path, b"old").unwrap();
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(SHARE_READ)
+            .open(&path)
+            .unwrap();
+
+        let refused = write_beside_and_rename(&path, b"new").await;
+
+        let Err(FsError::RenameFile { source, .. }) = &refused else {
+            panic!("expected the rename to be refused, got {refused:?}");
+        };
+        assert_eq!(source.raw_os_error(), Some(ACCESS_DENIED), "{source}");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(names_in(dir.path()), ["held.txt"]);
+
+        drop(holder);
+        write_beside_and_rename(&path, b"new").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+    }
+
+    /// A mode and an owner are each refused by name, before a byte is
+    /// written, and with neither the write and the copy go through.
+    #[tokio::test]
+    async fn a_write_and_a_copy_handed_a_mode_or_an_owner_are_each_refused_by_name_and_write_nothing()
+     {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("motd.txt");
+        let source = dir.path().join("source");
+        std::fs::write(&source, b"x").unwrap();
+        let ada = Owner {
+            user: Some("ada"),
+            group: None,
+        };
+        let says = |refused: Result<(), FsError>| refused.unwrap_err().to_string();
+
+        let a_mode = "lusid has no Windows case of a file's mode yet";
+        let an_owner = "lusid has no Windows case of a file's owner yet";
+        let none = Owner::default();
+        let written = write_file_atomic_with_initial_mode(&path, b"x", Some(0o600), none).await;
+        assert_eq!(says(written), a_mode);
+        let written = write_file_atomic_with_initial_mode(&path, b"x", None, ada).await;
+        assert_eq!(says(written), an_owner);
+        assert_eq!(
+            says(write_file_atomic_at_mode(&path, b"x", 0o644, none).await),
+            a_mode
+        );
+        assert_eq!(
+            says(copy_file_atomic_as(&source, &path, Some(0o644), none).await),
+            a_mode
+        );
+        assert_eq!(
+            says(copy_file_atomic_as(&source, &path, None, ada).await),
+            an_owner
+        );
+        assert_eq!(names_in(dir.path()), ["source"]);
+
+        write_file_atomic_with_initial_mode(&path, b"written", None, none)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"written");
+        copy_file_atomic_as(&source, &path, None, none)
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"x");
+        assert_eq!(names_in(dir.path()), ["motd.txt", "source"]);
+    }
+
+    /// Make a junction at `link` that leads to `to`, with `cmd`'s own
+    /// `mklink /J`, which asks no right of a standard user.
+    fn junction(link: &Path, to: &Path) {
+        let made = std::process::Command::new("cmd")
+            .args(["/d", "/c", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .expect("start cmd");
+        assert!(made.status.success(), "{made:?}");
+    }
+
+    /// A junction is a link: the probe reads it as one, a tree that
+    /// holds one is not copied past it, and its removal takes the
+    /// junction and leaves what it leads to. A link's read of a regular
+    /// file fails with the code the probe takes for "no link after all".
+    #[tokio::test]
+    async fn a_junction_is_read_as_a_link_a_tree_that_holds_one_is_refused_by_its_path_and_its_removal_leaves_what_it_leads_to()
+     {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir_all(source.join("real")).unwrap();
+        std::fs::write(source.join("real").join("file"), b"x").unwrap();
+        let link = source.join("zz-junction");
+        junction(&link, &source.join("real"));
+
+        assert!(matches!(
+            probe_symlink(&link).await.unwrap(),
+            SymlinkTarget::Symlink(_)
+        ));
+        let copied = copy_tree_with_no_link(&source, &dir.path().join("target")).await;
+        let Err(FsError::LinkInTree { path }) = &copied else {
+            panic!("expected the junction to be refused, got {copied:?}");
+        };
+        assert_eq!(path, &link);
+        let no_link = std::fs::read_link(source.join("real").join("file")).unwrap_err();
+        assert_eq!(no_link.raw_os_error(), Some(NOT_A_LINK), "{no_link}");
+
+        // The removal of an empty directory refuses the junction, which
+        // stays.
+        let refused = remove_empty_dir(&link).await;
+        assert!(
+            matches!(refused, Err(FsError::RemoveDir { .. })),
+            "{refused:?}"
+        );
+        assert!(std::fs::symlink_metadata(&link).is_ok());
+
+        // The junction is removed itself, and what it led to stays.
+        remove_path(&link).await.unwrap();
+        assert!(std::fs::symlink_metadata(&link).is_err());
+        assert_eq!(
+            std::fs::read(source.join("real").join("file")).unwrap(),
+            b"x"
+        );
+    }
 }
 
 // Rests on a link, a mode, an owner or a directory's sync, each test here,
@@ -1478,6 +2136,36 @@ mod tests {
 mod unix_tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// Windows's copy of a tree copies no link, and says which it met.
+    #[tokio::test]
+    async fn a_tree_s_copy_with_no_link_refuses_a_tree_that_holds_one_by_the_link_s_path() {
+        let dir = tempdir().unwrap();
+        let source = dir.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("file"), b"x").unwrap();
+        let link = source.join("link");
+        std::os::unix::fs::symlink("file", &link).unwrap();
+
+        let copied = copy_tree_with_no_link(&source, &dir.path().join("target")).await;
+
+        let Err(FsError::LinkInTree { path }) = &copied else {
+            panic!("expected the link to be refused, got {copied:?}");
+        };
+        assert_eq!(path, &link);
+        // The copy that failed took back what it had made.
+        assert!(!dir.path().join("target").exists());
+
+        // A source that is itself a link is not followed.
+        let linked = dir.path().join("linked-source");
+        std::os::unix::fs::symlink(&source, &linked).unwrap();
+        let copied = copy_tree_with_no_link(&linked, &dir.path().join("target")).await;
+        assert!(
+            matches!(&copied, Err(FsError::LinkInTree { path }) if path == &linked),
+            "{copied:?}"
+        );
+        assert!(!dir.path().join("target").exists());
+    }
 
     #[tokio::test]
     async fn write_file_durable_writes_the_bytes_over_what_was_there_and_leaves_no_other_file() {

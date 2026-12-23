@@ -4,7 +4,7 @@ use std::path::Path;
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_ctx::Context;
-use lusid_fs::SymlinkTarget;
+use lusid_fs::{PathKind, SymlinkTarget};
 use lusid_operation::{
     Operation,
     operations::file::{
@@ -19,9 +19,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::probe::{self, ProbeError};
+use crate::refused::Written;
 use crate::{
-    AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
-    WhyLeft, Wrote,
+    AtomKey, ChangeKind, First, Made, Offline, Refused, ResourceChangeTrait, ResourceType, Undo,
+    UndoReach, WhyLeft, Wrote,
 };
 
 /// Byte payload of a file as it appears in [`FileState`] / [`FileChange`].
@@ -296,6 +297,30 @@ impl DeclaredParams for FileParams {
             },
             _ => unreachable!(),
         })
+    }
+}
+
+impl FileParams {
+    /// What the item writes that a system may not take.
+    fn written(&self) -> Written {
+        match self {
+            FileParams::Sourced {
+                mode, user, group, ..
+            }
+            | FileParams::Present {
+                mode, user, group, ..
+            } => Written {
+                linked: false,
+                mode: mode.is_some(),
+                user: user.is_some(),
+                group: group.is_some(),
+            },
+            FileParams::Linked { .. } => Written {
+                linked: true,
+                ..Written::default()
+            },
+            FileParams::Absent { .. } => Written::default(),
+        }
     }
 }
 
@@ -854,7 +879,18 @@ pub struct File;
 #[async_trait]
 impl ResourceType for File {
     const ID: &'static str = "file";
-    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos, OsKind::Windows];
+
+    /// A plan for Windows writes no link, no `mode`, no `user` and no
+    /// `group`: the file takes what its folder gives. So no atom of a
+    /// file's mode or owner is made for a Windows machine, and no write
+    /// there is told one ([`FileResource::told`]).
+    fn refused_on(params: &Self::Params, os: OsKind) -> Option<Refused> {
+        match os {
+            OsKind::Linux | OsKind::Macos => None,
+            OsKind::Windows => params.written().refused_on_windows(Self::ID),
+        }
+    }
 
     type Params = FileParams;
     type Resource = FileResource;
@@ -1177,12 +1213,7 @@ impl ResourceType for File {
                     (_, None | Some(Wrote::Secret)) => return Ok(FileState::NothingRecorded),
                     (SymlinkTarget::Symlink(_), wrote) => Some(*wrote == Some(Wrote::Link)),
                     (SymlinkTarget::NotASymlink, Some(wrote @ Wrote::Bytes { len, .. })) => {
-                        // The file type bits of a raw `st_mode`, and
-                        // those of a regular file: the same on Linux
-                        // and macOS.
-                        const TYPE: u32 = 0o170000;
-                        const REGULAR: u32 = 0o100000;
-                        let regular = probe::get_mode(at, *sudo).await? & TYPE == REGULAR;
+                        let regular = probe::kind_of(at, *sudo).await? == PathKind::File;
                         Some(
                             regular
                                 && Wrote::bytes(

@@ -6,9 +6,9 @@
 //! A worker for Linux or for a Mac is told the side, by `--side user`.
 //! One built for Windows reads the rights it was started with, which
 //! say the side, so the tests of that reading are built for Windows
-//! alone. A plan that holds an item is a mistake for a Windows machine
-//! until a resource type is for one, so these are the runs a worker
-//! built for Windows makes today.
+//! alone. A plan with no item needs no path spelled for a system, so
+//! every test here is one plan on every system. `files` holds a user's
+//! run of a plan that writes.
 
 use std::{fs, path::Path};
 
@@ -33,7 +33,7 @@ const AS_THE_USER: [&str; 2] = ["--side", "user"];
 const AS_THE_USER: [&str; 2] = ["--rights", "standard"];
 
 /// `args` after what makes the run the user's own.
-fn as_the_user<'args>(args: &[&'args str]) -> Vec<&'args str> {
+pub(crate) fn as_the_user<'args>(args: &[&'args str]) -> Vec<&'args str> {
     [&AS_THE_USER[..], args].concat()
 }
 

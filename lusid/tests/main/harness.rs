@@ -11,9 +11,9 @@
 //! from the code as it stands. Any other build fails every test here by
 //! name, see [`ScratchProject::new`].
 //!
-//! Built on every system. No resource type is for Windows yet, so most
-//! modules that use this are left out there (`main.rs`), and with them
-//! the helpers only they call.
+//! Built on every system. Most modules that use this hold plans written
+//! for a Unix machine and are left out of a build for Windows
+//! (`main.rs`), and with them the helpers only they call.
 
 // One line where each helper that only a left-out module calls would
 // carry a mark: on Windows nearly every helper here is one. The slice
@@ -2053,10 +2053,19 @@ setup: (params, system) =>
     id: "directory"
     params:
       state: "present"
-      path: "{}"
+      path: {}
 "#,
-        path.display()
+        in_a_plan(path)
     )
+}
+
+/// `path` as a plan's source writes a string: in quotes, with each `\`
+/// and each `"` behind a `\`. A scratch path on Windows holds a `\`
+/// between its parts, which a plan's string reads as the start of an
+/// escape.
+pub fn in_a_plan(path: &Path) -> String {
+    let path = path.to_str().expect("a scratch path is UTF-8");
+    format!("\"{}\"", path.replace('\\', r"\\").replace('"', "\\\""))
 }
 
 /// The program the failing probe of [`FAILING_PROBE_PLAN`] names, which is

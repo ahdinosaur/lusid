@@ -203,15 +203,15 @@ A macOS entry is one with no `remote`, run on the Mac it declares:
 - Its plan names only the resource types that are [for macOS](./resources.md#systems). An item of any other type is a mistake.
 - lusid is built on the Mac itself, with [`just build-here`](../installation.md): no release holds a build for a Mac yet.
 
-A Windows entry is one with no `remote`, as a macOS entry is. Today a `lusid` built for Windows previews and applies it on the machine it is on, for a plan that holds no item:
+A Windows entry is one with no `remote`, as a macOS entry is. Today a `lusid` built for Windows previews and applies it on the machine it is on, for a plan of files and directories:
 
 - `lusid check` reads its plan as it reads any entry's, on any machine.
-- No resource type is [for Windows](./resources.md#systems) yet. A plan that holds an item of any type is a mistake at that item, and a plan that holds none is sound.
+- Its plan names only the resource types that are [for Windows](./resources.md#systems): a [`file` and a `directory`](./resources.md#on-windows), at paths written the Windows way. An item of any other type is a mistake at that item, and so is an `on_change`.
 - With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Windows machine over SSH, has no dev VM for one and builds no root of one.
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
 - [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
-- A build of lusid for Windows [previews and applies the entry](./cli.md#a-build-for-windows) on the machine it is on, as a standard user: a plan that holds no item, with [the user's own set](#side) kept. No resource type is for Windows yet. `lusid runs` there lists and shows the records a worker kept.
+- A build of lusid for Windows [previews and applies the entry](./cli.md#a-build-for-windows) on the machine it is on, as a standard user: the items of [the user's side](#side), with the user's own set kept. `lusid runs` there lists and shows the records a worker kept.
 - `windows` is the release alone, which a worker on the machine reads from the build the machine says: 11 from build 22000 on, and 10 before it. A release of Windows Server has no number of this kind: an entry declares none, and the worker's reading of such a machine refuses it by name.
 
 ### `user`
@@ -235,6 +235,7 @@ The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cl
 - **A Windows entry** writes its `home` the Windows way, and the rule is the Windows one whatever machine reads the file:
   - It starts at a drive's root: a letter, `:` and `\`, as `C:\`. A UNC path, as `\\server\share`, and a device path, as `\\?\C:\x`, are refused.
   - Its parts are joined by one `\`. A `/`, a `.` or `..` part, an empty part, and a `\` at its end are refused. A drive's root alone, `C:\`, is taken.
+  - Each part is a name Windows takes as it is written, as a part of a plan's [target path](./resources.md#target-paths) is: none of `< > : " | ? *`, no space or period at its end, and no device's name, as `CON`.
   - Two homes that pass may differ by case alone, as `C:\Users\me` and `c:\users\me`. The rule reads the text, and the text does not say whether they are one directory.
   - It names no `primary_group`: a file on Windows takes no group, so a plan has none to read, and an entry that writes the key is refused. A plan that reads `system.user.primary_group` for such an entry has a mistake at the read.
   - In TOML a literal string, in single quotes, holds each `\` as written.

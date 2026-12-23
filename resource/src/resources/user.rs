@@ -433,6 +433,13 @@ impl ResourceType for User {
     const ID: &'static str = "user";
     const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
 
+    fn refused_on(params: &Self::Params, os: OsKind) -> Option<crate::Refused> {
+        params.refused_on(os).map(|refusal| crate::Refused {
+            param: refusal.param(),
+            says: refusal.to_string(),
+        })
+    }
+
     type Params = UserParams;
     type Resource = UserResource;
 

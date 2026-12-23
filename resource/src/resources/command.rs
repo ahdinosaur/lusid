@@ -639,7 +639,7 @@ mod params_tests {
             .collect();
         CommandParams::parse_params(
             spanned(Value::Object(fields)),
-            &ParamsContext::new("/project"),
+            &ParamsContext::new("/project", OsKind::Linux),
         )
     }
 
