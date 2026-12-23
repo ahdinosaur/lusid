@@ -2,6 +2,11 @@
 //! whole plan would change on it and changes nothing a plan manages. A
 //! person reads the changes in the plain log, on stderr, and under
 //! `--json` a program reads the change set in the worker's stream.
+//!
+//! Every system builds the tests of a plan of a file and a directory, at
+//! scratch paths written into the plan as the machine spells them
+//! ([`in_a_plan`]). A test of an atom that cannot be probed yet has a
+//! `command` for it, which no plan for Windows holds, and is marked.
 
 use std::path::Path;
 
@@ -10,14 +15,16 @@ use lusid_apply_stdio::{
 };
 
 use crate::harness::{
-    MACHINE, Run, ScratchProject, TOOL, directory_plan, ending, events, final_line,
-    program_then_command_plan,
+    MACHINE, Run, ScratchProject, directory_plan, ending, events, final_line, in_a_plan, key_of,
 };
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{TOOL, program_then_command_plan};
 
-/// A plan of two epochs: the directory at `target`, and a file in it,
-/// which requires the directory.
+/// A plan of two epochs: the directory at `target`, and the file `file`
+/// in it, which requires the directory.
 fn two_epoch_plan(target: &Path) -> String {
-    let target = target.display();
+    let (file, dir) = (in_a_plan(&target.join("file")), in_a_plan(target));
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -27,13 +34,13 @@ setup: (params, system) =>
     id: "file"
     params:
       state: "present"
-      path: "{target}/file"
+      path: {file}
     requires: ["dir"]
   - module: "@resource/directory"
     id: "dir"
     params:
       state: "present"
-      path: "{target}"
+      path: {dir}
 "#
     )
 }
@@ -97,8 +104,8 @@ fn a_preview_of_two_epochs_prints_the_dependent_atom_s_change_among_the_changes_
     // 0 is the code `docs/reference/cli.md` gives a preview that
     // succeeded, whether or not it found a change.
     assert_eq!(run.code, Some(0), "{run}");
-    let directory = format!("directory:{}", target.display());
-    let file = format!("file:{}/file", target.display());
+    let directory = key_of("directory", &target);
+    let file = key_of("file", &target.join("file"));
     let changes = would_change(&run);
     assert_eq!(changes.len(), 2, "{run}");
     // Each change is named by its atom's key, then gives its kind and the
@@ -168,13 +175,13 @@ fn under_json_every_line_of_a_preview_s_stdout_is_an_event_and_its_change_set_ho
         changes,
         [
             (
-                format!("directory:{}", target.display()),
+                key_of("directory", &target),
                 vec!["dir".to_owned()],
                 "directory",
                 ChangeKind::Added,
             ),
             (
-                format!("file:{}/file", target.display()),
+                key_of("file", &target.join("file")),
                 vec!["file".to_owned()],
                 "file",
                 ChangeKind::Added,
@@ -250,6 +257,8 @@ fn a_preview_takes_no_yes() {
 /// A project that holds [`program_then_command_plan`], whose `check` item
 /// has `is_installed` as its probe. `{tool}` in it stands for the program
 /// the plan writes.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn program_then_command(is_installed: &str) -> ScratchProject {
     let project = ScratchProject::where_a_program_runs();
     project.write_source("tool", TOOL);
@@ -271,6 +280,9 @@ pub(crate) fn answer_for<'set>(change_set: &'set ChangeSet, key: &str) -> &'set 
 /// preview applies nothing, so the program is not there when the command
 /// is probed: the probe cannot be started, and what the command requires
 /// is still to be applied.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_preview_marks_a_command_unknown_whose_probe_runs_a_program_the_plan_is_still_to_write_and_leaves_the_target_as_it_was()
  {
@@ -331,6 +343,9 @@ fn a_preview_marks_a_command_unknown_whose_probe_runs_a_program_the_plan_is_stil
 
 /// An unknown atom does not end the probes of its epoch: another atom
 /// that requires the program too is probed with it, and is answered.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_preview_answers_for_an_atom_probed_in_one_epoch_with_an_atom_that_is_unknown() {
     let project = program_then_command("{tool}");
@@ -377,6 +392,9 @@ fn a_preview_answers_for_an_atom_probed_in_one_epoch_with_an_atom_that_is_unknow
 /// starts, and finds no program to run. That is an answer, not installed,
 /// and the change it leads to is predicted though it rests on the write of
 /// the program.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn a_preview_predicts_the_change_of_an_atom_that_rests_on_an_earlier_change_and_can_be_probed() {
     let project = program_then_command("sh {tool}");
@@ -405,6 +423,9 @@ fn a_preview_predicts_the_change_of_an_atom_that_rests_on_an_earlier_change_and_
 /// atom requires is still to be applied. Here `check` requires the
 /// directory alone, which is there already. Another item would change in
 /// the epoch before it, and `check` does not require that one.
+// Rests on `command`, a resource type for Linux and macOS alone, whose
+// probe names a program that is on no machine.
+#[cfg(unix)]
 #[test]
 fn a_preview_marks_as_failed_an_atom_whose_probe_cannot_run_with_nothing_it_requires_still_to_be_applied_and_names_it()
  {
@@ -467,6 +488,9 @@ setup: (params, system) =>
 /// An apply is as it was: it probes the command in its epoch, after the
 /// program is written, so the probe starts. Then a preview's probe starts
 /// too, and its answer is what the program says.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_exits_non_zero_is_a_change()
  {
@@ -511,35 +535,63 @@ fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_ex
     assert!(!installed.exists(), "a preview ran the command: {run}");
 }
 
-/// A plan of three items. The probe of `not-found` names a program that
-/// is on no machine, and the item requires nothing, so its probe fails.
-/// `after` requires it, and `beside` stands apart.
-fn plan_with_a_probe_that_fails(target: &Path) -> String {
-    let target = target.display();
-    format!(
-        r#"name: "scratch"
-version: "0.1.0"
+/// An item whose probe fails, and what a test reads of that failure.
+struct ProbeFails {
+    /// The item's lines in a plan. Its id is `fails`, and it requires
+    /// nothing.
+    item: String,
 
-setup: (params, system) =>
-  - module: "@resource/command"
-    id: "not-found"
+    /// The key of its atom.
+    key: String,
+
+    /// What the probe's message says of the thing it could not read or
+    /// start.
+    says: String,
+}
+
+/// An item whose probe fails on every system, with what makes it fail put
+/// in place in `project`: a file that is to hold what the project's
+/// `source` holds, at a path beside the target where a directory stands.
+/// Its probe reads the bytes there, which no system gives of a directory.
+fn a_file_s_probe_fails(project: &ScratchProject) -> ProbeFails {
+    project.write_source("source", "wanted\n");
+    let in_the_way = project.target().with_file_name("in-the-way");
+    std::fs::create_dir(&in_the_way).expect("make the directory in the way");
+    let item = format!(
+        r#"  - module: "@resource/file"
+    id: "fails"
+    params:
+      state: "sourced"
+      source: "./source"
+      path: {}
+"#,
+        in_a_plan(&in_the_way)
+    );
+    ProbeFails {
+        item,
+        key: key_of("file", &in_the_way),
+        says: format!("Cannot read file '{}'", in_the_way.display()),
+    }
+}
+
+/// An item whose probe names a program that is on no machine. A probe may
+/// meet such a failure before what its atom requires is applied, and this
+/// item requires nothing, so its atom has failed.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+fn a_command_s_probe_fails() -> ProbeFails {
+    ProbeFails {
+        item: r#"  - module: "@resource/command"
+    id: "fails"
     params:
       status: "install"
       is_installed: "lusid-test-no-such-program"
       install: "true"
-  - module: "@resource/directory"
-    id: "after"
-    params:
-      state: "present"
-      path: "{target}/after"
-    requires: ["not-found"]
-  - module: "@resource/directory"
-    id: "beside"
-    params:
-      state: "present"
-      path: "{target}/beside"
 "#
-    )
+        .to_owned(),
+        key: "command:fails".to_owned(),
+        says: "lusid-test-no-such-program".to_owned(),
+    }
 }
 
 /// A preview goes on past a probe that fails, and `lusid` exits 1. The
@@ -548,13 +600,35 @@ setup: (params, system) =>
 /// on, and the change of the atom that stands apart. Under `--json` the
 /// stream holds the same change set, and an apply handed it is refused
 /// by the atom's key before any probe, with 3.
-#[test]
-fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_and_an_apply_handed_that_change_set_is_refused()
- {
-    let project = ScratchProject::new();
-    std::fs::create_dir(project.target()).expect("make the scratch target");
-    project.write_plan(&plan_with_a_probe_that_fails(&project.target()));
-    let after = format!("directory:{}/after", project.target().display());
+///
+/// The plan is the item of `fails`, the directory `after`, which requires
+/// it, and the directory `beside`, which stands apart.
+fn a_preview_goes_on_past(project: &ScratchProject, fails: &ProbeFails) {
+    let ProbeFails { item, key, says } = fails;
+    let target = project.target();
+    std::fs::create_dir(&target).expect("make the scratch target");
+    let (after, beside) = (target.join("after"), target.join("beside"));
+    project.write_plan(&format!(
+        r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+{item}  - module: "@resource/directory"
+    id: "after"
+    params:
+      state: "present"
+      path: {}
+    requires: ["fails"]
+  - module: "@resource/directory"
+    id: "beside"
+    params:
+      state: "present"
+      path: {}
+"#,
+        in_a_plan(&after),
+        in_a_plan(&beside),
+    ));
+    let after = key_of("directory", &after);
 
     let run = project.lusid(&["preview", MACHINE]);
 
@@ -576,14 +650,13 @@ fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_an
     };
     let failed = line("[failed] ");
     assert!(
-        failed.starts_with("[failed] command:not-found ")
-            && failed.contains("lusid-test-no-such-program"),
+        failed.starts_with(&format!("[failed] {key} ")) && failed.contains(says),
         "{run}"
     );
     let unknown = line("[unknown] ");
     assert!(
         unknown.starts_with(&format!("[unknown] {after} "))
-            && unknown.ends_with(": waits on command:not-found"),
+            && unknown.ends_with(&format!(": waits on {key}")),
         "{run}"
     );
     assert_eq!(would_change(&run).len(), 1, "{run}");
@@ -595,15 +668,12 @@ fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_an
     let json = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(json.code, Some(1), "{json}");
     let change_set = change_set(&json);
-    assert!(
-        answer_for(&change_set, "command:not-found").is_failed(),
-        "{json}"
-    );
+    assert!(answer_for(&change_set, key).is_failed(), "{json}");
     let Answer::Unknown { waits_on } = &answer_for(&change_set, &after).answer else {
         panic!("{json}");
     };
     assert_eq!(waits_on.len(), 1, "{json}");
-    assert_eq!(waits_on[0].to_string(), "command:not-found", "{json}");
+    assert_eq!(&waits_on[0].to_string(), key, "{json}");
     assert!(matches!(
         ending(&json),
         RunEnding::Failed { error } if matches!(&error.kind, RunErrorKind::Probes { atoms } if atoms.len() == 1)
@@ -616,7 +686,7 @@ fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_an
     let refused = final_line(&apply);
     assert!(
         refused.starts_with("run failed (change-set): ")
-            && refused.contains("command:not-found")
+            && refused.contains(key)
             && refused.contains("whose probe failed"),
         "{apply}"
     );
@@ -625,4 +695,19 @@ fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_an
         .expect("read the target")
         .collect();
     assert!(held.is_empty(), "{apply}");
+}
+
+#[test]
+fn a_preview_goes_on_past_a_probe_that_fails_shows_its_change_set_and_exits_1_and_an_apply_handed_that_change_set_is_refused()
+ {
+    let project = ScratchProject::new();
+    a_preview_goes_on_past(&project, &a_file_s_probe_fails(&project));
+}
+
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn a_preview_goes_on_past_a_probe_whose_program_is_on_no_machine_and_an_apply_handed_its_change_set_is_refused()
+ {
+    a_preview_goes_on_past(&ScratchProject::new(), &a_command_s_probe_fails());
 }

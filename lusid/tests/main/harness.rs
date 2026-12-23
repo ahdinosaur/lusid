@@ -2068,6 +2068,13 @@ pub fn in_a_plan(path: &Path) -> String {
     format!("\"{}\"", path.replace('\\', r"\\").replace('"', "\\\""))
 }
 
+/// The key of the `kind`, `file` or `directory`, at `path`: the path as
+/// the machine spells it, which is how the plan's string reads once its
+/// escapes are taken.
+pub fn key_of(kind: &str, path: &Path) -> String {
+    format!("{kind}:{}", path.display())
+}
+
 /// The program the failing probe of [`FAILING_PROBE_PLAN`] names, which is
 /// on no machine.
 pub const NO_SUCH_PROGRAM: &str = "lusid-test-no-such-program";

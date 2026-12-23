@@ -2,15 +2,16 @@
 //! `lusid` runs on, with no machine reached. What stands in for a machine
 //! is what its entry in `lusid.toml` declares.
 //!
-//! Every project here but one declares machines that are not the one the
-//! test runs on: another hostname, another architecture and another OS,
-//! and a `remote` whose host does not resolve.
+//! Every project here but those of [`here`] declares machines that are
+//! not the one the test runs on. Each has another hostname, and one of an
+//! [`entry`] has another architecture and another OS too, and a `remote`
+//! whose host does not resolve.
 
-use std::fs;
+use std::{fs, path::Path};
 
 use serde_json::{Value, json};
 
-use lusid_system::{Arch, Hostname, Linux, Os};
+use lusid_system::{Arch, Hostname, Linux, Os, OsKind};
 
 use crate::harness::{
     MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, this_os, this_os_toml,
@@ -27,6 +28,14 @@ const NO_SUCH_HOST: &str = "lusid-test-no-such-host.invalid";
 
 /// The login of every entry's `remote`, which is no user a plan reads.
 const LOGIN: &str = "lusid-test-login";
+
+/// A path of the machine of an [`entry`], spelled for the Linux the entry
+/// declares, on whatever system the test runs. A check writes nothing
+/// there, and no test here applies a plan that names it.
+const PATH_ELSEWHERE: &str = "/srv/lusid-test";
+
+/// The user of an entry for Linux or for a Mac, whom no test runs as.
+const UNIX_USER: &str = r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#;
 
 /// An architecture that is not this machine's.
 fn another_arch() -> Arch {
@@ -199,9 +208,7 @@ setup: (params, system) =>
 
 #[test]
 fn a_plan_that_reads_the_user_is_given_the_user_its_entry_declares() {
-    let project = elsewhere(
-        r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#,
-    );
+    let project = elsewhere(UNIX_USER);
     project.write_plan(READS_THE_USER);
     let declared = "users/home/lusid-test-user/lusid-test-user.lusid-test-group";
     project.write_at(declared, "motd\n");
@@ -334,10 +341,8 @@ fn under_json_check_writes_one_object_that_holds_a_mistake_s_plan_file_and_its_p
 
 #[test]
 fn under_json_a_sound_plan_holds_what_stood_in_for_its_machine_and_what_it_read_to() {
-    let project = elsewhere(
-        r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#,
-    );
-    project.write_plan(&directory_plan(&project.target()));
+    let project = elsewhere(UNIX_USER);
+    project.write_plan(&directory_plan(Path::new(PATH_ELSEWHERE)));
 
     let run = project.lusid(&["check", "--json"]);
 
@@ -478,7 +483,7 @@ setup: (params, system) => []
 #[test]
 fn check_of_a_sound_plan_never_says_no_changes() {
     let project = elsewhere("");
-    project.write_plan(&directory_plan(&project.target()));
+    project.write_plan(&directory_plan(Path::new(PATH_ELSEWHERE)));
 
     // With the log at `info`, so that a line of the log would be read too.
     for args in [
@@ -502,16 +507,17 @@ fn check_of_a_sound_plan_never_says_no_changes() {
 #[test]
 fn a_check_needs_nothing_of_this_machine_s_environment() {
     let project = elsewhere("");
-    project.write_plan(&directory_plan(&project.target()));
+    project.write_plan(&directory_plan(Path::new(PATH_ELSEWHERE)));
 
-    // No home and no directory of lusid's own: a check keeps nothing, so
-    // it has no use for either.
+    // No home and no directory of lusid's own, by any system's variable:
+    // a check keeps nothing, so it has no use for either.
     let unset = [
         "HOME",
         "XDG_CACHE_HOME",
         "XDG_DATA_HOME",
         "XDG_RUNTIME_DIR",
         "XDG_STATE_HOME",
+        "LOCALAPPDATA",
     ];
     let run = project.lusid_without(&unset, &["check"]);
 
@@ -542,14 +548,31 @@ set = "lusid-test"
     ))
 }
 
+/// The line of an entry of this machine that declares a user who is not
+/// the one the test runs as, and the directory `made` in their home, each
+/// spelled as the system this test was built for spells it.
+fn declared_user() -> (&'static str, &'static str) {
+    match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => (UNIX_USER, "/home/lusid-test-user/made"),
+        OsKind::Windows => (WINDOWS_USER, r"C:\Users\ada\made"),
+    }
+}
+
+/// `text` as a string of JSON holds it, which writes a Windows path's `\`
+/// as `\\`.
+fn in_json(text: &str) -> String {
+    let quoted = Value::from(text).to_string();
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// A run reads the user its entry declares, as a check does, and not the
 /// user its worker runs as, whose home the harness sets beside the
-/// project.
+/// project. On Windows that home is no account's own directory, so there
+/// the path the preview names is the proof.
 #[test]
 fn a_run_reads_the_user_its_entry_declares_and_not_the_one_its_worker_runs_as() {
-    let project = here(
-        r#"user = { name = "lusid-test-user", home = "/home/lusid-test-user", primary_group = "lusid-test-group" }"#,
-    );
+    let (user, made) = declared_user();
+    let project = here(user);
     project.write_plan(
         r#"name: "scratch"
 version: "0.1.0"
@@ -559,16 +582,16 @@ setup: (params, system) =>
     id: "made"
     params:
       state: "present"
-      path: system.user.home + "/made"
+      path: target_path(system.user.home) + "made"
 "#,
     );
 
     let run = project.lusid(&["preview", MACHINE, "--json"]);
 
     assert_eq!(run.code, Some(0), "{run}");
-    assert!(run.stdout.contains("/home/lusid-test-user/made"), "{run}");
-    let home = project.project_dir().with_file_name("home");
-    assert!(!run.stdout.contains(&home.display().to_string()), "{run}");
+    assert!(run.stdout.contains(&in_json(made)), "{run}");
+    let home = project.home().display().to_string();
+    assert!(!run.stdout.contains(&in_json(&home)), "{run}");
 }
 
 /// A check and a run of one entry read one thing: where the entry
@@ -618,7 +641,7 @@ fn check_with_no_machine_reads_every_machine_s_plan_and_with_one_reads_that_one(
     let config = entry("mistaken", "mistaken.lusid", "") + &entry("sound", "sound.lusid", "");
     let project = ScratchProject::with_config(&config);
     project.write_at("mistaken.lusid", MISTAKEN_PLAN);
-    project.write_at("sound.lusid", &directory_plan(&project.target()));
+    project.write_at("sound.lusid", &directory_plan(Path::new(PATH_ELSEWHERE)));
     let sound_line = "[sound] sound: sound.lusid: 1 atom(s) in 1 epoch(s)";
 
     // Every machine, in the order of their ids, the sound one after the
@@ -683,7 +706,7 @@ fn check_calls_a_linked_item_a_mistake_for_a_machine_whose_entry_has_a_remote_an
         .collect::<Vec<_>>()
         .join("\n");
     let project = ScratchProject::with_config(&(with_a_remote + &with_none));
-    let link = project.target().join("motd");
+    let link = format!("{PATH_ELSEWHERE}/motd");
     project.write_at("files/motd", "hello\n");
     project.write_plan(&format!(
         r#"name: "scratch"
@@ -695,9 +718,8 @@ setup: (params, system) =>
     params:
       state: "linked"
       source: "./files/motd"
-      path: "{}"
-"#,
-        link.display()
+      path: "{link}"
+"#
     ));
 
     let run = project.lusid(&["check"]);
@@ -708,7 +730,7 @@ setup: (params, system) =>
     // Placed where the plan writes the source.
     let place = format!("[mistake] reached (host-path): {PLAN_NAME}:9:15: ");
     assert!(lines[0].starts_with(&place), "{run}");
-    assert!(lines[0].contains(&link.display().to_string()), "{run}");
+    assert!(lines[0].contains(&link), "{run}");
     assert!(lines[0].contains(r#"state: "sourced""#), "{run}");
     assert_eq!(
         lines[1],

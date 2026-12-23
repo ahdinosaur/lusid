@@ -9,12 +9,17 @@ use lusid_apply_stdio::{RunEnding, STREAM_VERSION};
 use lusid_system::Hostname;
 
 use crate::harness::{
-    MACHINE, Run, ScratchProject, directory_plan, ending, final_line, lines, not_this_machine,
-    opening, version_opening,
+    MACHINE, Run, ScratchProject, directory_plan, ending, final_line, key_of, lines, opening,
+    version_opening,
 };
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+use crate::harness::not_this_machine;
 use crate::preview::{change_set, would_change};
 
 /// A hostname that is no machine's the tests run on.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
 const ANOTHER_HOSTNAME: &str = "lusid-test-another-machine";
 
 /// Whether `run` started a worker: the plain log has a line for the final
@@ -37,8 +42,11 @@ fn preview_of_a_machine_prints_its_changes_and_leaves_the_target_as_it_was_and_a
     assert_eq!(preview.code, Some(0), "{preview}");
     let changes = would_change(&preview);
     assert_eq!(changes.len(), 1, "{preview}");
-    let directory = format!("directory:{} ", target.display());
-    assert!(changes[0].starts_with(&directory), "{preview}");
+    let directory = key_of("directory", &target);
+    assert!(
+        changes[0].starts_with(&format!("{directory} ")),
+        "{preview}"
+    );
     assert!(changes[0].contains(": added: "), "{preview}");
     assert_eq!(
         final_line(&preview),
