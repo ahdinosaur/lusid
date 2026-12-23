@@ -396,9 +396,9 @@ mod on_windows {
 
     /// The test's door, `--rights`, hands a worker the rights it is to
     /// read itself as holding, so each side's decisions run in whatever
-    /// session the suite runs in.
+    /// session the suite runs in. An entry's `side` is held to them.
     #[test]
-    fn a_worker_handed_a_standard_user_s_rights_takes_the_user_s_side_and_one_handed_an_administrator_s_is_refused_by_name()
+    fn a_worker_handed_a_standard_user_s_rights_takes_the_user_s_side_and_one_handed_an_administrator_s_the_machine_s_and_a_side_that_differs_is_refused_by_name()
      {
         let scratch = Scratch::new();
         let dir = scratch.dir.path();
@@ -415,18 +415,26 @@ mod on_windows {
         }
         assert_eq!(names_in(&users_sets(dir)), [format!("{SET}.json")]);
         fs::remove_dir_all(users_sets(dir)).expect("take the set away");
+        assert!(!sets_dir(dir).exists(), "the machine's sets were made");
+
+        // An administrator's rights give the machine's side, whose set
+        // is the machine's: here, in the directory the test handed.
+        for args in [
+            &["--rights", "administrator", "--yes"][..],
+            &["--rights", "administrator", "--side", "machine", "--yes"],
+            &["--rights", "administrator", "--preview"],
+        ] {
+            let run = scratch.run(EMPTY_PLAN, args);
+            assert_eq!(run.code, Some(0), "{args:?}: {run}");
+            assert_eq!(the_event(&run, "RunLeaves")["side"], "machine", "{run}");
+        }
+        assert_eq!(names_in(&sets_dir(dir)), [format!("{SET}.json")]);
+        assert!(!users_sets(dir).exists(), "a user's set was kept");
+        fs::remove_dir_all(sets_dir(dir)).expect("take the set away");
 
         for (args, says) in [
             (
-                &["--rights", "administrator"][..],
-                "lusid has no Windows case of an administrator's run yet",
-            ),
-            (
-                &["--rights", "administrator", "--side", "machine"],
-                "lusid has no Windows case of an administrator's run yet",
-            ),
-            (
-                &["--rights", "administrator", "--side", "user"],
+                &["--rights", "administrator", "--side", "user"][..],
                 "its worker holds an administrator's rights, which apply the machine's side",
             ),
             (
@@ -442,6 +450,7 @@ mod on_windows {
                 // Nothing of the plan was read, and no set was kept.
                 assert!(run.events_named("PipelineInfo").is_empty(), "{run}");
                 assert!(!users_sets(dir).exists(), "{args:?}: a set was kept");
+                assert!(!sets_dir(dir).exists(), "{args:?}: a set was kept");
             }
         }
 
@@ -453,29 +462,24 @@ mod on_windows {
 
     /// The real reading, with no door: the worker takes the side the
     /// session's own rights give. A standard user's session applies the
-    /// user's side, and one that holds an administrator's rights is
-    /// refused by name, until the machine's side is built.
+    /// user's side and keeps the user's set, and one that holds an
+    /// administrator's rights applies the machine's and keeps the
+    /// machine's, in the directory the test handed.
     #[test]
     fn a_worker_handed_no_rights_reads_the_ones_its_session_holds_and_takes_the_side_they_give() {
         let scratch = Scratch::new();
+        let dir = scratch.dir.path();
 
         let run = scratch.run(EMPTY_PLAN, &["--yes"]);
 
-        if this_session_holds_an_administrator_s_rights() {
-            let message = refused_by_its_environment(&run);
-            assert!(
-                message.contains("this worker holds an administrator's rights"),
-                "{message}"
-            );
-            assert!(!users_sets(scratch.dir.path()).exists(), "a set was kept");
-        } else {
-            assert_eq!(run.code, Some(0), "{run}");
-            assert_eq!(the_event(&run, "RunLeaves")["side"], "user", "{run}");
-            assert_eq!(
-                names_in(&users_sets(scratch.dir.path())),
-                [format!("{SET}.json")]
-            );
-        }
+        assert_eq!(run.code, Some(0), "{run}");
+        let (side, kept, not_kept) = match this_session_holds_an_administrator_s_rights() {
+            true => ("machine", sets_dir(dir), users_sets(dir)),
+            false => ("user", users_sets(dir), sets_dir(dir)),
+        };
+        assert_eq!(the_event(&run, "RunLeaves")["side"], side, "{run}");
+        assert_eq!(names_in(&kept), [format!("{SET}.json")]);
+        assert!(!not_kept.exists(), "the other side's set was kept");
     }
 
     /// The directory a test hands the worker for the machine's sets is

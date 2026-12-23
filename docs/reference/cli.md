@@ -58,7 +58,7 @@ A build for Windows starts a run on the machine it is on, and reads the machine'
 | [`machines list`](#machines-list) | Lists the machines. |
 | [`secrets ls`, `check`, `cat` and `rekey`](#secrets-subcommand) | Each as on every system. `cat` and `rekey` look for the default identity under `HOME`, which a session over OpenSSH there has: in a session with none, name the identity with `--identity`. |
 | `secrets edit` | Refused: it has no temporary file that its user alone reads. lusid exits `1`. |
-| [`preview` and `apply`](#preview-machine-and-apply-machine) | Each starts a run on this machine, which [goes on without lusid](#a-run-goes-on-without-lusid). A standard user's run is of [the user's side](./lusid-toml.md#side). One started as an administrator is refused by its worker, by name. A [`file` and a `directory`](./resources.md#on-windows) are for Windows, and an item of another type is a mistake at that item. |
+| [`preview` and `apply`](#preview-machine-and-apply-machine) | Each starts a run on this machine, which [goes on without lusid](#a-run-goes-on-without-lusid). A standard user's run is of [the user's side](./lusid-toml.md#side), and one started as an administrator of the machine's: neither asks for a password. A [`file` and a `directory`](./resources.md#on-windows) are for Windows, and an item of another type is a mistake at that item. |
 | [`runs`](#runs-machine) | Lists the runs the machine keeps a record of, and shows or follows one, as on every system, but that the terminal UI answers no ask of a run it follows: a run there has no road yet. `--cancel` is refused by name for the same cause. |
 | [`mcp`](#mcp) | The server starts and lists every tool. A tool that starts a run starts it as `preview` and `apply` do, and a tool that reads a machine's records starts the worker that reads. `run_cancel` asks, and its cancel is then refused by name as `--cancel` is. Any tool called with `dev` is a tool error that holds the refusal of its way, and so are `plan_rehearse` and `dev_run_cancel`: the dev VM. |
 | `ssh`, `--dev`, `--root` and an entry with a `remote` | Refused as the table above has it. |
@@ -754,7 +754,7 @@ lusid --config ./lusid.toml preview my-server --dev
 A preview reaches its machine as an `apply` of it does, and starts the worker there in its preview mode, `lusid-apply --preview`. The worker probes every atom of every epoch and computes each change, or with [`--select`](#selecting-a-part-of-a-plan) every atom of a part of the plan. It asks about no change and runs no operation, so a preview takes no `--yes` and needs no terminal. One thing it may ask for: where it probes an item with `sudo: true` on a machine whose `sudo` wants a password, [the password](#a-step-that-needs-root). Its last word is the change set: for every atom whether it would change, or that the preview could not know, each `on_change` handler that would fire, and a digest of what it holds. See [Epochs](../concepts/dependencies.md#epochs) for what a preview predicts.
 
 - Reaching the machine writes lusid's own files, as for an apply. With `--dev` it boots the machine's VM where it is not running. Over SSH it stages the plan directory, what the plan reads of the project outside it and the plan's secrets in a directory of the run's own under `/var/lib/lusid/stage/<user>`, and puts the worker at `/var/lib/lusid/lusid-apply`. The run removes its directory at its end. The table under [Tools](#tools) has each way in full.
-- A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -A`.
+- A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -A`, and on Windows it is an administrator's worker's own read.
 
 For a person on a terminal, a preview draws the terminal UI. Once the change set is in, the screen holds the whole preview:
 
@@ -1330,7 +1330,7 @@ The result is the change set for a reader, and not the one an apply takes. It gi
 
 A name that names nothing fails the run before any probe, as it does [under `--select`](#selecting-a-part-of-a-plan), and is a tool error that names it. A text that is no name, as a path with an empty part, is a tool error before any run.
 
-A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -A`.
+A probe reads the machine, with one exception a preview cannot rule out: the probe of a `@resource/command` atom runs the command its plan gives as `is_installed`. The probe of an atom with `sudo: true` runs under `sudo -A`, and on Windows it is an administrator's worker's own read.
 
 Reaching the machine does what the table above says for each way in, and the tool's description says it too.
 

@@ -27,15 +27,23 @@
 //!
 //! - **Where.** A user's own sets lie under that user's state directory,
 //!   as on every system. The machine's lie in `lusid\sets` in the
-//!   directory `%ProgramData%` names. A run there reads them and writes
-//!   none yet.
+//!   directory `%ProgramData%` names. A user's run reads them, and an
+//!   administrator's writes them itself: a worker there starts no
+//!   `sudo`, so no start of itself keeps a set for it.
 //! - **Whose.** A directory and a set in it are held by their owner and
 //!   their access list (`written_by` in `alone.rs`): the owner is one
 //!   of the set's writers, and the list allows any other account to
 //!   read alone. A user's writers are that account, the system and the
 //!   administrators, and the machine's are the last two.
 //!   `%ProgramData%` lets every user add a directory, so one planted
-//!   there is another account's and is refused, never read.
+//!   there is another account's and is refused, never read. `lusid`,
+//!   the directory above the machine's sets, is held to the same
+//!   writers: whoever owns it could take `sets` out of it.
+//! - **Made.** The machine's two directories and each set in them are
+//!   made the administrators' own, with a list that takes nothing from
+//!   above: the system and the administrators write, and every
+//!   signed-in user reads. A user's own take their list from the
+//!   directory they are made in.
 //! - **Through what was opened.** Windows opens nothing through a
 //!   directory's handle. The directory is held open with no delete
 //!   shared, which keeps it and each directory above it from being
@@ -601,6 +609,27 @@ fn said_as_the_machines(name: &str) -> String {
     format!("{name} (the machine's)")
 }
 
+/// What the directory above the machine's sets fails by, on Windows
+/// ([`SetError::AboveNotHeld`]). Each reads on after that directory's
+/// name.
+#[derive(Error, Debug)]
+pub enum NotHeldAbove {
+    /// A link, a junction among them, or a file stands there.
+    #[error("is no real directory: a link or a file stands there. Move it away")]
+    NotReal,
+
+    /// It is there and cannot be opened or looked at.
+    #[error("cannot be read: {0}")]
+    Unread(#[source] io::Error),
+
+    /// It is another account's, or one that another account can write.
+    /// Whoever can write it can take the sets out of it.
+    #[error(
+        "is not the system's and the administrators' alone to write: {0}. Whoever can write it can take the sets out of it, so nothing under it is read or written: an administrator removes it, once it is known to hold nothing of lusid's"
+    )]
+    NotKept(#[source] crate::alone::NotKept),
+}
+
 /// Why a run's set could not be read or kept. Each names the directory or
 /// the set's file.
 #[derive(Error, Debug)]
@@ -635,6 +664,18 @@ pub enum SetError {
         /// What its owner or its access list fails by.
         #[source]
         why: crate::alone::NotKept,
+    },
+
+    /// On Windows: `lusid`, the directory the machine's sets lie in,
+    /// is not held as the sets are. Whoever can write it can take the
+    /// sets out of it, so no set is read or written under it.
+    #[error("the directory above the machine's sets, {}, {why}", dir.display())]
+    AboveNotHeld {
+        /// The directory above the machine's sets.
+        dir: PathBuf,
+        /// What it fails by.
+        #[source]
+        why: NotHeldAbove,
     },
 
     /// On Windows: the set's file is another account's, or one that
@@ -956,17 +997,6 @@ pub enum SetError {
     },
 }
 
-/// Make the directory `dir` at mode `0755`, whatever the umask, where
-/// nothing stands there. What stands there is left as it is.
-#[cfg(unix)]
-fn make_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::create_dir(dir) {
-        Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)),
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
 impl Sets {
     /// The machine's own sets, where [`machines_sets_dir`] says for the
     /// system this worker was built for ([`OsKind::BUILT_FOR`]), the one
@@ -1258,7 +1288,11 @@ impl Sets {
     /// may not write the machine's sets ([`Sets::may_be_kept`]).
     pub fn keep(&self, name: &SetName, plan: &str) -> Result<Kept, SetError> {
         self.may_be_kept()?;
-        let made = || {
+        let unmade = |source| SetError::MakeDir {
+            dir: self.dir.clone(),
+            source,
+        };
+        let made_above = || {
             // A path of one part has an empty one above it, which is the
             // directory the worker stands in.
             let named = |dir: &&Path| !dir.as_os_str().is_empty();
@@ -1266,14 +1300,16 @@ impl Sets {
                 if let Some(higher) = above.parent().filter(named) {
                     std::fs::create_dir_all(higher)?;
                 }
-                make_dir(above)?;
+                self.make_dir(above)?;
             }
-            make_dir(&self.dir)
+            Ok(())
         };
-        made().map_err(|source| SetError::MakeDir {
-            dir: self.dir.clone(),
-            source,
-        })?;
+        made_above().map_err(unmade)?;
+        // Before anything is made in it: a directory that stood there
+        // already is held to its writers first, where its system holds
+        // one.
+        self.above_is_held()?;
+        self.make_dir(&self.dir).map_err(unmade)?;
         let dir = self.open()?.ok_or_else(|| SetError::ReadDir {
             dir: self.dir.clone(),
             source: io::ErrorKind::NotFound.into(),
@@ -1309,6 +1345,8 @@ impl Sets {
             secrets_path: self.secrets_path(name),
             secrets,
             name: name.clone(),
+            #[cfg(windows)]
+            owner: self.owner,
             set: Set {
                 version: SET_VERSION,
                 name: name.to_string(),
@@ -1424,7 +1462,8 @@ impl Sets {
     /// asks anyone for a password.
     ///
     /// A worker's own sets it may always write, and who it runs as is
-    /// not read for them: a process on Windows has no uid to read.
+    /// not read for them.
+    #[cfg(unix)]
     pub fn may_be_kept(&self) -> Result<(), SetError> {
         match self.owner {
             Owner::ThisUser => Ok(()),
@@ -1432,8 +1471,21 @@ impl Sets {
         }
     }
 
+    /// Windows's case: always. A process there has no uid to read, and
+    /// a worker starts no `sudo` to keep a set as another. The run that
+    /// keeps the machine's sets is one its worker's rights gave the
+    /// machine's side (`rights::side_by`), an administrator's, and any
+    /// other keeps sets of its own. A worker that holds no such rights
+    /// and is handed the machine's sets all the same is refused by the
+    /// system, by name, as it makes the directory or writes the set.
+    #[cfg(windows)]
+    pub fn may_be_kept(&self) -> Result<(), SetError> {
+        Ok(())
+    }
+
     /// Whether a worker that runs as `uid` may write these sets: the
     /// machine's own are root's alone to write.
+    #[cfg(any(unix, test))]
     fn may_be_written_by(&self, uid: u32) -> Result<(), SetError> {
         match self.owner {
             Owner::Root if uid != 0 => Err(SetError::NotRoot {
@@ -1441,6 +1493,26 @@ impl Sets {
                 uid,
             }),
             Owner::Root | Owner::ThisUser => Ok(()),
+        }
+    }
+
+    /// Unix's case: nothing above the sets is held, and the answer is
+    /// that it is there. The directory above the machine's is made
+    /// under one that only root writes, `/var/lib` on Linux, and any
+    /// other directory lies under what is its user's already.
+    #[cfg(unix)]
+    fn above_is_held(&self) -> Result<bool, SetError> {
+        Ok(true)
+    }
+
+    /// Make the directory `dir` at mode `0755`, whatever the umask, where
+    /// nothing stands there. What stands there is left as it is.
+    #[cfg(unix)]
+    fn make_dir(&self, dir: &Path) -> io::Result<()> {
+        match std::fs::create_dir(dir) {
+            Ok(()) => std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)),
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+            Err(error) => Err(error),
         }
     }
 
@@ -1600,18 +1672,6 @@ impl Sets {
     }
 }
 
-/// Windows's case: make the directory `dir` where nothing stands there.
-/// It takes its access list from the directory above it, so it is its
-/// account's where that one is, as under a user's `%LOCALAPPDATA%`.
-/// What stands there is left as it is.
-#[cfg(windows)]
-fn make_dir(dir: &Path) -> io::Result<()> {
-    match std::fs::create_dir(dir) {
-        Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
-        _ => Ok(()),
-    }
-}
-
 /// Take the lock of the one writer of the sets in `dir`, the directory
 /// as it was opened and checked, with no wait. Unix's case: the lock is
 /// on the directory itself, so nothing more is held, and no file is
@@ -1627,6 +1687,13 @@ fn writer_s_lock(dir: &File) -> Result<Option<File>, TryLockError> {
 /// 26H2 on 2026-12-23, `LockFileEx` on one failed with the system's
 /// error 87, and on a file a second handle's try was refused until the
 /// first was closed.
+// Note(cc): in the machine's sets every signed-in user may open this
+// file to read, and `LockFileEx`'s page asks only for a handle opened
+// to read or to write. So a user's program can likely hold the
+// machine's one writer out, as any user on Linux can with `flock` on
+// the directory. Inferred from the page, and run on no machine. A list
+// of its own for this one file, when a slice holds the machine's sets
+// against a user who means to stop a run.
 #[cfg(windows)]
 fn writer_s_lock(dir: &File) -> Result<Option<File>, TryLockError> {
     let lock = crate::alone::lies_at(dir)
@@ -1667,6 +1734,66 @@ fn open_itself(path: &Path, share: Option<u32>) -> io::Result<File> {
 /// checked.
 #[cfg(windows)]
 impl Sets {
+    /// Windows's case: make the directory `dir` where nothing stands
+    /// there. What stands there is left as it is, and held to its
+    /// writers once it is opened.
+    ///
+    /// A directory of the worker's own takes its access list from the
+    /// directory above it, so it is its account's where that one is,
+    /// as under a user's `%LOCALAPPDATA%`. One of the machine's is made
+    /// the administrators' own, with a list that takes nothing from
+    /// above ([`THE_MACHINE_S_DIRECTORY`](crate::alone::THE_MACHINE_S_DIRECTORY)):
+    /// `%ProgramData%` would hand it an entry by which every user adds
+    /// to what is in it.
+    fn make_dir(&self, dir: &Path) -> io::Result<()> {
+        let made = match self.owner {
+            Owner::ThisUser => std::fs::create_dir(dir),
+            Owner::Root => crate::alone::make_dir_as(dir, crate::alone::THE_MACHINE_S_DIRECTORY),
+        };
+        match made {
+            Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+            _ => Ok(()),
+        }
+    }
+
+    /// Hold the directory above the machine's sets, `lusid`, to the
+    /// machine's writers, and say whether it is there: `false` where
+    /// nothing stands at it, and so no set of the machine's is there.
+    ///
+    /// Whoever owns that directory can rename `sets` out of it, and a
+    /// read would then find no set where an administrator kept one. Any
+    /// user can make it first in `%ProgramData%`. So one that is there
+    /// and is not the system's or the administrators' alone to write
+    /// is refused by its name ([`SetError::AboveNotHeld`]), as a link
+    /// there is, before `sets` is opened and before a writer makes
+    /// `sets` in it. A directory a test handed the worker, and a user's own,
+    /// lie under what is that account's already, and nothing above
+    /// either is read.
+    fn above_is_held(&self) -> Result<bool, SetError> {
+        let named = |dir: &&Path| !dir.as_os_str().is_empty();
+        let above = match (self.owner, self.dir.parent().filter(named)) {
+            (Owner::Root, Some(above)) => above,
+            (Owner::ThisUser, _) | (Owner::Root, None) => return Ok(true),
+        };
+        let not_held = |why| SetError::AboveNotHeld {
+            dir: above.to_owned(),
+            why,
+        };
+        let unread = |source| not_held(NotHeldAbove::Unread(source));
+        let opened = match open_itself(above, None) {
+            Ok(opened) => opened,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(source) => return Err(unread(source)),
+        };
+        let found = opened.metadata().map_err(unread)?;
+        if found.file_type().is_symlink() || !found.is_dir() {
+            return Err(not_held(NotHeldAbove::NotReal));
+        }
+        self.held_to_its_writers(&opened, unread)?
+            .map_err(|why| not_held(NotHeldAbove::NotKept(why)))?;
+        Ok(true)
+    }
+
     /// Hold that `opened`, the directory or a file of it, is its
     /// writers' alone to write, by its owner and its access list
     /// ([`written_by`](crate::alone::written_by)): the worker's own
@@ -1695,8 +1822,12 @@ impl Sets {
     /// real directory, it is its owner's, and no other account can write
     /// it. `None` where nothing stands there. A link, a junction among
     /// them, is opened itself and refused: whoever put it there chose
-    /// where it leads.
+    /// where it leads. The directory above the machine's is held first
+    /// ([`Sets::above_is_held`]).
     fn open(&self) -> Result<Option<File>, SetError> {
+        if !self.above_is_held()? {
+            return Ok(None);
+        }
         let unread = |source| SetError::ReadDir {
             dir: self.dir.clone(),
             source,
@@ -1740,9 +1871,11 @@ impl Sets {
 
     /// Read the set `name` in `dir`, the directory as it was opened and
     /// checked, and hold its file to what the directory is held to.
-    /// `None` where no file of the name is there. A file takes its
-    /// access list from the directory it is made in, and keeps it when
-    /// it is renamed over the set.
+    /// `None` where no file of the name is there. A file keeps the
+    /// owner and the access list it was made with when it is renamed
+    /// over the set: its directory's for a set of the worker's own, and
+    /// the ones the worker gave it for a set of the machine's
+    /// ([`Kept::write_whole`]).
     fn read_in(&self, dir: &File, name: &SetName) -> Result<Option<Set>, SetError> {
         let path = self.set_path(name);
         let unread = |source: io::Error| SetError::Read {
@@ -1812,8 +1945,12 @@ impl Kept {
     }
 
     /// Write `text` into the new file `new` of the sets' directory and
-    /// rename it over `over`. The file takes its access list from the
-    /// directory, so `mode` says nothing there.
+    /// rename it over `over`. A set of the worker's own takes its
+    /// access list from the directory. One of the machine's is made the
+    /// administrators' own, with the list its directory hands on
+    /// ([`THE_MACHINE_S_FILE`](crate::alone::THE_MACHINE_S_FILE)): the
+    /// next read holds it to that owner, whoever the system would have
+    /// given a file this process makes. `mode` says nothing there.
     ///
     /// The rename replaces a set that a reader holds open, and that
     /// reader reads on what it opened. Read on Windows 11 26H2 on
@@ -1831,10 +1968,13 @@ impl Kept {
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
             _ => {}
         }
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&new)?;
+        let mut file = match self.owner {
+            Owner::ThisUser => std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&new)?,
+            Owner::Root => crate::alone::make_file_as(&new, crate::alone::THE_MACHINE_S_FILE)?,
+        };
         file.write_all(text.as_bytes())?;
         file.sync_all()?;
         drop(file);
@@ -1901,6 +2041,11 @@ pub struct Kept {
     secrets_path: PathBuf,
 
     name: SetName,
+
+    /// Whose the set is, which on Windows says what its file is made
+    /// with. Unix's write is told a mode.
+    #[cfg(windows)]
+    owner: Owner,
 
     /// What the set holds, as its last write left it.
     set: Set,
@@ -3590,33 +3735,52 @@ mod windows_tests {
         assert!(!dir.join("db.json").exists(), "nothing was written");
     }
 
+    /// The machine's sets in `dir`, as [`Sets::of_the_machine`] makes
+    /// them of the machine's own directory.
+    fn the_machine_s_in(dir: &Path) -> Sets {
+        Sets {
+            dir: dir.to_owned(),
+            owner: Owner::Root,
+            machines: None,
+        }
+    }
+
     /// A directory this account made and holds is no directory of the
-    /// machine's: the machine's sets are the system's and the
-    /// administrators' alone, so one any user could have made first is
-    /// refused by that account's name, and never read as holding no set.
+    /// machine's: the machine's sets and the directory above them are
+    /// the system's and the administrators' alone, so one any user
+    /// could have made first is refused by that account's name, and
+    /// never read as holding no set. The directory above is held first,
+    /// since whoever owns it could take the sets out of it.
     #[test]
-    fn a_directory_this_account_made_is_refused_as_the_machine_s_sets_by_the_account_s_name() {
+    fn a_directory_this_account_made_is_refused_as_the_machine_s_sets_or_as_the_one_above_them_by_the_account_s_name()
+     {
         let scratch = TempDir::new().unwrap();
-        let dir = scratch.path().join("sets");
+        let above = scratch.path().join("lusid");
+        let dir = above.join("sets");
         drop(
             Sets::handed(dir.clone())
                 .keep(&name("web"), "web.lusid")
                 .expect("keep the set"),
         );
-        let machines = Sets {
-            dir: dir.clone(),
-            owner: Owner::Root,
-            machines: None,
-        };
+        let machines = the_machine_s_in(&dir);
 
         let account = crate::alone::this_account().unwrap();
         for refused in [
             machines.read(&name("web")).map(drop).unwrap_err(),
             machines.others(&name("db")).map(drop).unwrap_err(),
+            machines
+                .keep(&name("web"), "web.lusid")
+                .map(drop)
+                .unwrap_err(),
         ] {
-            let SetError::DirNotHeld { why, .. } = &refused else {
+            let SetError::AboveNotHeld {
+                dir: held,
+                why: NotHeldAbove::NotKept(why),
+            } = &refused
+            else {
                 panic!("{refused:?}");
             };
+            assert_eq!(*held, above, "the directory above is held first");
             let names_this_account = match why {
                 NotKept::Owner { owner, .. } => *owner == account,
                 // What an administrator's session makes is the
@@ -3627,19 +3791,227 @@ mod windows_tests {
             };
             assert!(names_this_account, "{refused:?}");
             let said = refused.to_string();
-            for named in [dir.to_str().unwrap(), "the system and the administrators"] {
+            for named in [
+                "the directory above the machine's sets",
+                above.to_str().unwrap(),
+                "the system's and the administrators' alone to write",
+            ] {
                 assert!(said.contains(named), "{named:?} is not in: {said}");
             }
         }
-        // One that is not there holds no set, and nothing is made.
-        let nowhere = Sets {
-            dir: scratch.path().join("no-sets"),
-            owner: Owner::Root,
-            machines: None,
-        };
+
+        // A junction at the directory above, which any account can
+        // make, is opened itself and refused wherever it leads, and so
+        // is a file there.
+        let linked = scratch.path().join("linked");
+        let made = ["/c", "mklink", "/J", linked.to_str().unwrap()];
+        ran("cmd", &[&made[..], &[above.to_str().unwrap()]].concat());
+        let file = scratch.path().join("file");
+        std::fs::write(&file, "").unwrap();
+        for at in [&linked, &file] {
+            let machines = the_machine_s_in(&at.join("sets"));
+            for refused in [
+                machines.read(&name("web")).map(drop).unwrap_err(),
+                machines.others(&name("db")).map(drop).unwrap_err(),
+            ] {
+                assert!(
+                    matches!(
+                        &refused,
+                        SetError::AboveNotHeld { dir, why: NotHeldAbove::NotReal } if dir == at
+                    ),
+                    "{refused:?}"
+                );
+            }
+        }
+        // Where nothing stands above, there is no set, and nothing is
+        // made.
+        let nowhere = the_machine_s_in(&scratch.path().join("no-lusid").join("sets"));
         assert_eq!(nowhere.read(&name("web")).unwrap(), None);
         assert_eq!(nowhere.others(&name("web")).unwrap(), Others::default());
-        assert!(!scratch.path().join("no-sets").exists());
+        assert!(!scratch.path().join("no-lusid").exists());
+    }
+
+    use crate::alone::{ADMINISTRATORS, SYSTEM};
+
+    /// The signed-in users, as every Windows machine names them: a
+    /// well-known SID.
+    const SIGNED_IN: &str = "S-1-5-11";
+
+    /// Every right to a file, `FILE_ALL_ACCESS`, as a list holds it.
+    const ALL: u32 = 0x1f01ff;
+
+    /// The rights that only read a file or a directory, as a list
+    /// holds them: `FILE_GENERIC_READ` with `FILE_GENERIC_EXECUTE`.
+    const READS: u32 = 0x1200a9;
+
+    /// What [`security_of`](crate::alone::security_of) reads of `path`
+    /// itself.
+    fn security_at(path: &Path) -> crate::alone::Security {
+        let opened = open_itself(path, None).expect("open what was made");
+        crate::alone::security_of(&opened).expect("read its owner and its list")
+    }
+
+    /// What the worker makes as the machine's own reads as: the
+    /// administrators', with a list of three entries and nothing from
+    /// above.
+    fn the_machine_s_own() -> crate::alone::Security {
+        use crate::alone::Entry::Allows;
+
+        let allows = |account: &str, rights| Allows {
+            account: account.to_owned(),
+            rights,
+        };
+        crate::alone::Security {
+            owner: ADMINISTRATORS.to_owned(),
+            list: Some(vec![
+                allows(SYSTEM, ALL),
+                allows(ADMINISTRATORS, ALL),
+                allows(SIGNED_IN, READS),
+            ]),
+        }
+    }
+
+    /// The machine's sets are made by the worker that first keeps one:
+    /// `lusid`, `sets` in it and each set, the administrators' own, with
+    /// a list that takes nothing from the directory above. What it made
+    /// passes each later read and write, and a user's run reads it as
+    /// the machine's. A set's file, the sets' directory or the one
+    /// above that another account can write is refused by name, each
+    /// with nothing read from it.
+    ///
+    /// Only an administrator's process may give a thing to the
+    /// administrators. So what this test holds rests on the session the
+    /// suite runs in: in a standard user's the making is refused by
+    /// name with the system's own error, and nothing is made, and in an
+    /// administrator's the sets are made and held as above.
+    #[test]
+    fn the_machine_s_sets_are_made_the_administrators_own_with_a_list_of_their_own_and_what_another_account_can_write_is_refused_by_name()
+     {
+        let scratch = TempDir::new().unwrap();
+        let above = scratch.path().join("lusid");
+        let machines = the_machine_s_in(&above.join("sets"));
+
+        let kept = machines.keep(&name("web"), "web.lusid");
+
+        match crate::rights::read().unwrap() {
+            crate::rights::Rights::Standard => {
+                let refused = kept.map(drop).unwrap_err();
+                assert!(
+                    matches!(
+                        &refused,
+                        SetError::MakeDir { dir, source }
+                            if *dir == machines.dir && source.raw_os_error() == Some(1307)
+                    ),
+                    "{refused:?}"
+                );
+                assert!(!above.exists(), "nothing was made");
+            }
+            crate::rights::Rights::Administrator => {
+                let kept = kept.expect("keep the machine's set");
+                made_as_the_machine_s(scratch.path(), &machines, kept);
+            }
+        }
+    }
+
+    /// The part of the test above that an administrator's session
+    /// holds: `kept` is the set `web` of `machines`, which lie in
+    /// `lusid\sets` under `scratch`, as its first writer holds it.
+    fn made_as_the_machine_s(scratch: &Path, machines: &Sets, mut kept: Kept) {
+        let above = scratch.join("lusid");
+        let dir = above.join("sets");
+        let set = dir.join("web.json");
+        let mut made = entry("file:/made");
+        made.sudo = true;
+        kept.record(vec![made.clone()], SecretsWrote::default())
+            .expect("record an entry");
+        drop(kept);
+
+        // The scratch directory above them lets this account write.
+        // None of the three took an entry from it.
+        for path in [&above, &dir, &set] {
+            assert_eq!(security_at(path), the_machine_s_own(), "{}", path.display());
+        }
+
+        // What the worker made passes: a read, the next writer, and a
+        // user's run, which reads it as the machine's.
+        let read = machines.read(&name("web")).expect("read the set");
+        assert_eq!(read.expect("the set is there").entries, [made.clone()]);
+        drop(
+            machines
+                .keep(&name("web"), "web.lusid")
+                .expect("keep it again"),
+        );
+        assert_eq!(
+            security_at(&set),
+            the_machine_s_own(),
+            "after a second write"
+        );
+        let users = Sets::of_a_user(&scratch.join("state"), machines.clone());
+        let others = users.others(&name("web")).expect("read the machine's sets");
+        assert_eq!(others.holding(&made.key), ["web (the machine's)"]);
+
+        // A set's file another account can write, in a directory that
+        // is held.
+        let grant = format!("*{USERS}:M");
+        ran("icacls", &[set.to_str().unwrap(), "/grant", &grant]);
+        for refused in [
+            machines.read(&name("web")).map(drop).unwrap_err(),
+            machines
+                .keep(&name("web"), "web.lusid")
+                .map(drop)
+                .unwrap_err(),
+            machines.others(&name("db")).map(drop).unwrap_err(),
+            users.others(&name("web")).map(drop).unwrap_err(),
+        ] {
+            let said = refused.to_string();
+            for named in [
+                set.to_str().unwrap(),
+                USERS,
+                "more than to read it",
+                "only the system and the administrators may write it",
+            ] {
+                assert!(said.contains(named), "{named:?} is not in: {said}");
+            }
+        }
+        std::fs::remove_file(&set).unwrap();
+
+        // The sets' directory, then the one above it, which is held
+        // first.
+        let refusals = || {
+            [
+                machines.read(&name("web")).map(drop).unwrap_err(),
+                machines.others(&name("db")).map(drop).unwrap_err(),
+                machines
+                    .keep(&name("db"), "db.lusid")
+                    .map(drop)
+                    .unwrap_err(),
+            ]
+        };
+        let_every_user_write(&dir);
+        for refused in refusals() {
+            assert!(
+                matches!(
+                    &refused,
+                    SetError::DirNotHeld { dir: held, why: NotKept::Writes { allowed, .. } }
+                        if *held == dir && allowed == USERS
+                ),
+                "{refused:?}"
+            );
+        }
+        let_every_user_write(&above);
+        for refused in refusals() {
+            assert!(
+                matches!(
+                    &refused,
+                    SetError::AboveNotHeld {
+                        dir: held,
+                        why: NotHeldAbove::NotKept(NotKept::Writes { allowed, .. }),
+                    } if *held == above && allowed == USERS
+                ),
+                "{refused:?}"
+            );
+        }
+        assert!(!dir.join("db.json").exists(), "nothing was written");
     }
 
     /// A junction, which any account can make, is opened itself and

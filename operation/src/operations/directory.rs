@@ -95,7 +95,10 @@ pub enum DirectoryOperation {
 }
 
 impl DirectoryOperation {
-    /// Whether the operation shells out under `sudo`: its item's `sudo: true`.
+    /// Whether the operation's item is marked `sudo: true`. On Linux and
+    /// on macOS such an operation shells out under `sudo`. On Windows it
+    /// is this process's own write, as `lusid_fs::tools::starts_a_tool_under_sudo`
+    /// says.
     pub fn under_sudo(&self) -> bool {
         match self {
             DirectoryOperation::Create { sudo, .. }
@@ -254,7 +257,7 @@ impl OperationType for Directory {
         match operation.clone() {
             DirectoryOperation::Create { path, sudo } => {
                 info!(sudo, "[directory] create: {}", path);
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_create_sudo(path).await
                 } else {
                     Ok((
@@ -271,7 +274,7 @@ impl OperationType for Directory {
                 info!(sudo, "[directory] create symlink: {} -> {}", path, source);
                 // The link leads to where this machine holds the source.
                 let source = source.location(ctx.root());
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_create_symlink_sudo(source, path).await
                 } else {
                     Ok((
@@ -287,7 +290,7 @@ impl OperationType for Directory {
             DirectoryOperation::CopyTree { source, path, sudo } => {
                 info!(sudo, "[directory] copy tree: {} -> {}", source, path);
                 let source = source.location(ctx.root());
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_copy_tree_sudo(source, path).await
                 } else {
                     Ok((
@@ -302,7 +305,7 @@ impl OperationType for Directory {
             }
             DirectoryOperation::Remove { path, sudo } => {
                 info!(sudo, "[directory] remove: {}", path);
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_remove_sudo(path).await
                 } else {
                     Ok((
@@ -317,7 +320,7 @@ impl OperationType for Directory {
             }
             DirectoryOperation::RemoveEmpty { path, sudo } => {
                 info!(sudo, "[directory] remove where empty: {}", path);
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_remove_empty_sudo(path).await
                 } else {
                     Ok((
@@ -337,7 +340,7 @@ impl OperationType for Directory {
             } => {
                 info!(sudo, "[directory] remove entries: {} {:?}", path, entries);
                 let targets = entry_paths(&path, &entries)?;
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_remove_entries_sudo(path, targets).await
                 } else {
                     Ok((
@@ -354,7 +357,7 @@ impl OperationType for Directory {
             }
             DirectoryOperation::ChangeMode { path, mode, sudo } => {
                 info!(sudo, "[directory] change mode: {} -> {}", path, mode);
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_change_mode_sudo(path, mode).await
                 } else {
                     Ok((
@@ -377,7 +380,7 @@ impl OperationType for Directory {
                     sudo,
                     "[directory] change owner: {} -> user {:?} + group {:?}", path, user, group
                 );
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_change_owner_sudo(path, user, group).await
                 } else {
                     Ok((

@@ -8,6 +8,29 @@
 
 use lusid_system::{NoWindowsCase, OsKind};
 
+/// Whether a read or a write of a file or a directory whose item is
+/// marked `sudo` goes to the system's tools, started under `sudo`, or is
+/// this process's own.
+pub fn starts_a_tool_under_sudo(sudo: bool) -> bool {
+    starts_a_tool_under_sudo_on(OsKind::BUILT_FOR, sudo)
+}
+
+/// [`starts_a_tool_under_sudo`] for `os`.
+///
+/// Linux and macOS: the mark says it. The worker is some user's, and
+/// what only root reaches is reached by a tool that `sudo` starts.
+///
+/// Windows: never. Lusid starts no `sudo` there, and no tool for a file
+/// or a directory. A worker holds the rights it was started with, and
+/// its run takes the side they give, so a marked item is reached by an
+/// administrator's worker alone, which reads and writes it itself.
+pub fn starts_a_tool_under_sudo_on(os: OsKind, sudo: bool) -> bool {
+    match os {
+        OsKind::Linux | OsKind::Macos => sudo,
+        OsKind::Windows => false,
+    }
+}
+
 /// The flags `cp` takes for a copy of a directory tree, before its two
 /// paths: the tree whole, with each link in it copied as a link.
 pub fn copy_tree_flags() -> Result<&'static [&'static str], NoWindowsCase> {
@@ -83,6 +106,22 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+
+    #[test]
+    fn a_marked_item_goes_to_a_tool_under_sudo_on_linux_and_on_macos_and_is_this_process_s_own_on_windows()
+     {
+        for os in [OsKind::Linux, OsKind::Macos] {
+            assert!(starts_a_tool_under_sudo_on(os, true), "{os}");
+            assert!(!starts_a_tool_under_sudo_on(os, false), "{os}");
+        }
+        for sudo in [true, false] {
+            assert!(!starts_a_tool_under_sudo_on(OsKind::Windows, sudo));
+            assert_eq!(
+                starts_a_tool_under_sudo(sudo),
+                starts_a_tool_under_sudo_on(OsKind::BUILT_FOR, sudo)
+            );
+        }
+    }
 
     #[test]
     fn the_copy_of_a_tree_takes_each_system_s_own_flags() {

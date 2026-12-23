@@ -21,6 +21,12 @@
 //! passwordlessly under `sudo -A`. The existing `sudo: true` apply path
 //! makes the same assumption for `install`/`chmod`/`chown`, so this
 //! does not raise the bar for operators who already use `sudo: true`.
+//!
+//! On Windows no probe starts a tool. A probe marked `sudo` is this
+//! process's own read there, made with the rights its worker holds:
+//! `lusid_fs::tools::starts_a_tool_under_sudo` is what each probe a
+//! build for Windows holds asks. The two that read an owner are Unix's
+//! alone, and branch on the mark.
 
 use std::path::{Path, PathBuf};
 
@@ -150,7 +156,7 @@ pub(crate) async fn cannot_probe_yet_without_its_program(says: impl Fn(CommandEr
 /// [`CommandError::Failure`] with the `sudo:` stderr attached (or
 /// [`CommandError::Spawn`] if `sudo`/`sh` themselves are missing).
 pub async fn path_exists(path: &Path, sudo: bool) -> Result<bool, ProbeError> {
-    if !sudo {
+    if !fs::tools::starts_a_tool_under_sudo(sudo) {
         return Ok(fs::path_exists(path).await?);
     }
     let mut cmd = Command::new("sh");
@@ -166,7 +172,7 @@ pub async fn path_exists(path: &Path, sudo: bool) -> Result<bool, ProbeError> {
 /// Sudo path uses `sudo -A cat -- <path>`. Stdout is captured verbatim,
 /// so the read is binary-safe and matches [`fs::read_file_to_bytes`].
 pub async fn read_file_to_bytes(path: &Path, sudo: bool) -> Result<Vec<u8>, ProbeError> {
-    if !sudo {
+    if !fs::tools::starts_a_tool_under_sudo(sudo) {
         return Ok(fs::read_file_to_bytes(path).await?);
     }
     let mut cmd = Command::new("cat");
@@ -181,7 +187,7 @@ pub async fn read_file_to_bytes(path: &Path, sudo: bool) -> Result<Vec<u8>, Prob
 /// Sudo path uses `sudo -A head -c <most> -- <path>`, binary-safe as
 /// [`read_file_to_bytes`] is.
 pub async fn read_file_start(path: &Path, most: u64, sudo: bool) -> Result<Vec<u8>, ProbeError> {
-    if !sudo {
+    if !fs::tools::starts_a_tool_under_sudo(sudo) {
         return Ok(fs::read_file_start(path, most).await?);
     }
     let mut cmd = Command::new("head");
@@ -196,7 +202,7 @@ pub async fn read_file_start(path: &Path, most: u64, sudo: bool) -> Result<Vec<u
 /// `lstat(2)`). Callers typically mask with `& 0o7777` to compare against
 /// a declared mode.
 pub async fn get_mode(path: &Path, sudo: bool) -> Result<u32, ProbeError> {
-    if !sudo {
+    if !fs::tools::starts_a_tool_under_sudo(sudo) {
         return Ok(fs::get_mode(path).await?);
     }
     stat_under_sudo(StatField::Mode, path).await
@@ -209,7 +215,7 @@ pub async fn get_mode(path: &Path, sudo: bool) -> Result<u32, ProbeError> {
 /// Sudo path reads the kind from the file type bits of the mode
 /// [`get_mode`] reads under `sudo`.
 pub async fn kind_of(path: &Path, sudo: bool) -> Result<PathKind, ProbeError> {
-    if !sudo {
+    if !fs::tools::starts_a_tool_under_sudo(sudo) {
         return Ok(fs::kind_of(path).await?);
     }
     Ok(kind_of_mode(stat_under_sudo(StatField::Mode, path).await?))
@@ -417,7 +423,7 @@ fn parse_macos_stat(path: &Path, out: &[u8]) -> Result<MacosStat, ProbeError> {
 /// the race as an apply-time error is acceptable - the operator can
 /// re-run and the second probe sees the regular file.
 pub async fn probe_symlink(path: &Path, sudo: bool) -> Result<SymlinkTarget, ProbeError> {
-    if !sudo {
+    if !fs::tools::starts_a_tool_under_sudo(sudo) {
         return Ok(fs::probe_symlink(path).await?);
     }
     let mut stat_cmd = Command::new("sh");
@@ -453,7 +459,7 @@ pub async fn probe_symlink(path: &Path, sudo: bool) -> Result<SymlinkTarget, Pro
 /// symlink to one is followed and a regular file fails with `ENOTDIR`,
 /// both as `readdir(3)` does on the user-mode path.
 pub async fn list_dir(path: &Path, sudo: bool) -> Result<Vec<String>, ProbeError> {
-    let mut names = if sudo {
+    let mut names = if fs::tools::starts_a_tool_under_sudo(sudo) {
         let out = list_dir_command(path).sudo().run().await?;
         parse_find_entries(path, &out)?
     } else {
@@ -492,7 +498,7 @@ pub async fn list_dir_start(
     most: usize,
     sudo: bool,
 ) -> Result<Vec<String>, ProbeError> {
-    let mut names: Vec<String> = if sudo {
+    let mut names: Vec<String> = if fs::tools::starts_a_tool_under_sudo(sudo) {
         let out = list_dir_start_command(path, most).sudo().run().await?;
         parse_find_start(path, &out, most)?
     } else {

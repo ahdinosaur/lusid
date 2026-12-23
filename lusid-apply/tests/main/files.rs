@@ -3,10 +3,11 @@
 //! nothing to change, and a description that stops naming one lusid made
 //! takes it back, where it is still what lusid wrote.
 //!
-//! Each run is the user's own, as [`as_the_user`] makes it: on Windows
-//! the worker applies the user's side alone. Every path is under the
-//! test's scratch target, written into the plan as the machine spells
-//! it: `/tmp/...` on Linux, and `C:\...` on Windows.
+//! Each run is the user's own, as [`as_the_user`] makes it, but those
+//! of the machine's side in `on_windows`: on Windows a worker applies
+//! the side its rights give, and a test hands it either's. Every path
+//! is under the test's scratch target, written into the plan as the
+//! machine spells it: `/tmp/...` on Linux, and `C:\...` on Windows.
 
 use std::{fs, path::Path};
 
@@ -92,9 +93,13 @@ fn succeeded(run: &Run, had_changes: bool) {
 
 /// The keys of the user's set of `scratch`, in the set's order.
 fn keys_kept(scratch: &Scratch) -> Vec<String> {
-    let set = state_dir(scratch.dir.path())
-        .join("sets")
-        .join(format!("{SET}.json"));
+    keys_in(&state_dir(scratch.dir.path()).join("sets"))
+}
+
+/// The keys of the run's set in the sets' directory `sets`, in the
+/// set's order.
+fn keys_in(sets: &Path) -> Vec<String> {
+    let set = sets.join(format!("{SET}.json"));
     let text = fs::read_to_string(set).expect("read the set");
     let set: Value = serde_json::from_str(&text).expect("the set is whole");
     let entries = set["entries"].as_array().expect("a set holds entries");
@@ -337,11 +342,222 @@ fn a_user_s_run_leaves_a_file_marked_sudo_to_the_machine_s_side_says_so_and_writ
 /// What only a worker built for Windows does with a file and a
 /// directory.
 // Rests on a worker built for Windows, which holds a plan's paths to
-// Windows's spelling and makes no link, and on a junction, which Windows
-// alone has.
+// Windows's spelling and makes no link, on a junction, which Windows
+// alone has, and on the rights a test hands such a worker.
 #[cfg(windows)]
 mod on_windows {
     use super::*;
+    use crate::harness::{sets_dir, start_worker, wait_for};
+
+    /// What hands a worker an administrator's rights, by the test's
+    /// door, whatever the session the suite runs in holds: its run is
+    /// the machine's side, and keeps the machine's set in the directory
+    /// every run here is handed.
+    const AS_AN_ADMINISTRATOR: [&str; 2] = ["--rights", "administrator"];
+
+    /// `args` after what makes the run an administrator's.
+    fn as_an_administrator<'args>(args: &[&'args str]) -> Vec<&'args str> {
+        [&AS_AN_ADMINISTRATOR[..], args].concat()
+    }
+
+    /// Run the worker over `plan` as an administrator's, with `args`,
+    /// on a machine whose `PATH` names no directory: a tool it started
+    /// for a file or a directory, as a worker for Unix starts `install`
+    /// and `stat` under `sudo`, would not be found, and its run would
+    /// fail.
+    fn as_an_administrator_with_no_tool(scratch: &Scratch, plan: &str, args: &[&str]) -> Run {
+        let no_path = [("PATH", String::new())];
+        let worker = start_worker(
+            scratch.dir.path(),
+            plan,
+            &as_an_administrator(args),
+            &no_path,
+        );
+        let (code, stdout, stderr) = wait_for(worker);
+        Run::of(code, stdout, stderr)
+    }
+
+    /// `item` marked as the machine's: the lines of an item of
+    /// `module`, with `sudo: true` among its params.
+    fn marked(module: &str, id: &str, params: &[String], requires: &[&str]) -> String {
+        let params = [params, &["sudo: true".to_owned()]].concat();
+        item(module, id, &params, requires)
+    }
+
+    /// The one `RunLeaves` of `run`: its side, and the atoms it leaves
+    /// to the other.
+    fn leaves(run: &Run) -> (Value, Value) {
+        let leaves = run.events_named("RunLeaves");
+        assert_eq!(leaves.len(), 1, "{run}");
+        (leaves[0]["side"].clone(), leaves[0]["atoms"].clone())
+    }
+
+    /// An administrator's worker has the rights from its start, so what
+    /// a worker for Unix does through a tool under `sudo` it does
+    /// itself: it writes the items marked `sudo: true`, leaves the rest
+    /// and says so, and keeps the machine's set. A standard user's run
+    /// of the same plan writes the rest and leaves the marked ones.
+    /// Each second apply finds nothing to change, and a marked file the
+    /// plan stops naming is taken back by the administrator's run.
+    #[test]
+    fn an_administrator_s_apply_writes_the_items_marked_sudo_itself_and_leaves_the_rest_and_a_standard_user_s_writes_the_rest()
+     {
+        let scratch = Scratch::new();
+        let dir = scratch.dir.path();
+        let target = scratch.target();
+        put_source(&scratch, "motd", b"the machine's word\n");
+        let own = target.join("own.txt");
+        let (held, motd) = (target.join("held"), target.join("held").join("motd.txt"));
+        let held_item = marked(
+            "directory",
+            "held",
+            &[
+                "state: \"present\"".to_owned(),
+                format!("path: {}", in_a_plan(&held)),
+            ],
+            &[],
+        );
+        let motd_item = marked(
+            "file",
+            "motd",
+            &[
+                "state: \"sourced\"".to_owned(),
+                "source: \"./motd\"".to_owned(),
+                format!("path: {}", in_a_plan(&motd)),
+            ],
+            &["held"],
+        );
+        let plan = plan_of(&[present("own", &own), held_item.clone(), motd_item]);
+        let machines = [key_of("directory", &held), key_of("file", &motd)];
+
+        let run = as_an_administrator_with_no_tool(&scratch, &plan, &["--yes"]);
+
+        succeeded(&run, true);
+        assert_eq!(
+            leaves(&run),
+            (json!("machine"), json!([key_of("file", &own)])),
+            "{run}"
+        );
+        assert_eq!(scratch.target_holds(), ["held"], "{run}");
+        assert_eq!(
+            fs::read(&motd).expect("read the file"),
+            b"the machine's word\n"
+        );
+        // The machine's set holds them, and no set of the user's was
+        // made.
+        assert_eq!(keys_in(&sets_dir(dir)), machines, "{run}");
+        assert!(!state_dir(dir).join("sets").exists(), "{run}");
+        let again = as_an_administrator_with_no_tool(&scratch, &plan, &["--yes"]);
+        succeeded(&again, false);
+
+        // The same plan, by a standard user: the rest, and none of the
+        // machine's.
+        let users = scratch.run(&plan, &as_the_user(&["--yes"]));
+        succeeded(&users, true);
+        assert_eq!(leaves(&users), (json!("user"), json!(machines)), "{users}");
+        assert_eq!(scratch.target_holds(), ["held", "own.txt"], "{users}");
+        assert_eq!(keys_kept(&scratch), [key_of("file", &own)], "{users}");
+        assert_eq!(keys_in(&sets_dir(dir)), machines, "{users}");
+        succeeded(&scratch.run(&plan, &as_the_user(&["--yes"])), false);
+
+        // A marked file the plan stops naming is the administrator's to
+        // take back: its removal reads and removes the file itself too.
+        let less = plan_of(&[present("own", &own), held_item]);
+        let took = as_an_administrator_with_no_tool(&scratch, &less, &["--yes"]);
+        succeeded(&took, true);
+        let removals = took.events_named("Removal");
+        assert_eq!(removals.len(), 1, "{took}");
+        assert_eq!(removals[0]["key"], key_of("file", &motd), "{took}");
+        assert_eq!(removals[0]["came"], json!({ "Removed": {} }), "{took}");
+        assert!(!motd.exists() && held.is_dir(), "{took}");
+        assert_eq!(keys_in(&sets_dir(dir)), [key_of("directory", &held)]);
+    }
+
+    /// The machine's users' group, as every Windows machine names it: a
+    /// well-known SID.
+    const USERS: &str = "S-1-5-32-545";
+
+    /// A thing the machine's set holds is never a user's run to remove:
+    /// a user's run reads the set an administrator's wrote, and names
+    /// it for a key its own plan stopped naming. A machine's set that
+    /// another account can write could say anything, so it refuses the
+    /// administrator's run and the user's by name, before any probe.
+    #[test]
+    fn a_user_s_run_reads_the_set_an_administrator_s_wrote_and_a_machine_s_set_another_account_can_write_refuses_both_by_name()
+     {
+        let scratch = Scratch::new();
+        let dir = scratch.dir.path();
+        let (shared, own) = (
+            scratch.target().join("shared.txt"),
+            scratch.target().join("own.txt"),
+        );
+        let params = [
+            "state: \"present\"".to_owned(),
+            format!("path: {}", in_a_plan(&shared)),
+        ];
+        // The user makes both, and the administrator then names one as
+        // the machine's.
+        let both = plan_of(&[present("own", &own), present("shared", &shared)]);
+        succeeded(&scratch.run(&both, &as_the_user(&["--yes"])), true);
+        let machines = plan_of(&[marked("file", "shared", &params, &[])]);
+        let found = scratch.run(&machines, &as_an_administrator(&["--yes"]));
+        succeeded(&found, false);
+        assert_eq!(keys_in(&sets_dir(dir)), [key_of("file", &shared)]);
+
+        let less = plan_of(&[present("own", &own)]);
+        let run = scratch.run(&less, &as_the_user(&["--yes"]));
+
+        succeeded(&run, false);
+        let unnamed = run.events_named("SetHoldsUnnamed");
+        assert_eq!(unnamed.len(), 1, "{run}");
+        assert_eq!(
+            unnamed[0]["held_by_others"],
+            json!([{
+                "key": key_of("file", &shared),
+                "paths": ["shared"],
+                "sets": [format!("{SET} (the machine's)")],
+            }]),
+            "{run}"
+        );
+        // The user's set drops it, and the file stays: it is the
+        // machine's now.
+        assert!(run.events_named("Removal").is_empty(), "{run}");
+        assert_eq!(scratch.target_holds(), ["own.txt", "shared.txt"], "{run}");
+        assert_eq!(keys_kept(&scratch), [key_of("file", &own)], "{run}");
+
+        let set = sets_dir(dir).join(format!("{SET}.json"));
+        let granted = std::process::Command::new("icacls")
+            .arg(&set)
+            .args(["/grant", &format!("*{USERS}:M")])
+            .output()
+            .expect("start icacls");
+        assert!(granted.status.success(), "{granted:?}");
+        for (plan, args) in [
+            (&machines, as_an_administrator(&["--yes"])),
+            (&machines, as_an_administrator(&["--preview"])),
+            (&less, as_the_user(&["--yes"])),
+            (&less, as_the_user(&["--preview"])),
+        ] {
+            let refused = scratch.run(plan, &args);
+
+            assert_eq!(refused.code, Some(2), "{args:?}: {refused}");
+            let ended = refused.events.last().expect("a final event");
+            let error = &ended["RunEnded"]["Failed"]["error"];
+            assert_eq!(error["kind"], "Environment", "{refused}");
+            let message = error["message"].as_str().expect("a message");
+            for said in [
+                set.to_str().expect("a scratch path is UTF-8"),
+                "is not its writers' alone to write",
+                USERS,
+            ] {
+                assert!(message.contains(said), "{said:?} is not in: {message}");
+            }
+            assert!(
+                refused.events_named("ResourceStateStart").is_empty(),
+                "{refused}"
+            );
+        }
+    }
 
     /// The one plan error of `run`, which ended before any probe: its
     /// message.

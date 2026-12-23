@@ -18,7 +18,7 @@ use std::{fmt, io, str::FromStr};
 
 use thiserror::Error;
 
-use lusid_system::{NoWindowsCase, OsKind};
+use lusid_system::OsKind;
 
 use crate::side::Side;
 
@@ -111,18 +111,7 @@ pub enum RightsError {
         "this run was told the user's side (`side = \"user\"`), and its worker holds an administrator's rights, which apply the machine's side: on Windows the rights a run is started with say its side, so start lusid with no administrator's rights, or take `side` out of the machine's entry"
     )]
     UsersSideAsAnAdministrator,
-
-    /// The worker holds an administrator's rights, and no worker built
-    /// for Windows applies the machine's side yet.
-    #[error("this worker holds an administrator's rights, which apply the machine's side: {0}")]
-    AnAdministratorsRun(#[source] NoWindowsCase),
 }
-
-/// What a worker that holds an administrator's rights is refused with,
-/// until the machine's side is built for Windows.
-const AN_ADMINISTRATORS_RUN: NoWindowsCase = NoWindowsCase {
-    piece: "an administrator's run",
-};
 
 /// The rights a worker built for `os` holds, as far as its run reads
 /// them: `None` on Linux and on a Mac, where a run is told its side and
@@ -151,10 +140,9 @@ pub(crate) fn held_on(
 ///
 /// A worker that reads no rights takes the side it was told, and
 /// applies both where it was told none. One that reads them takes the
-/// side they give: the user's for a standard user's, and never both. An
-/// entry's `side` is held to them there, and refused by name where the
-/// two differ. An administrator's rights are refused by name: the
-/// machine's side has no Windows case yet.
+/// side they give: the user's for a standard user's and the machine's
+/// for an administrator's, and never both. An entry's `side` is held to
+/// them there, and refused by name where the two differ.
 pub(crate) fn side_by(
     told: Option<Side>,
     rights: Option<Rights>,
@@ -168,9 +156,7 @@ pub(crate) fn side_by(
         (Some(Rights::Administrator), Some(Side::User)) => {
             Err(RightsError::UsersSideAsAnAdministrator)
         }
-        (Some(Rights::Administrator), None | Some(Side::Machine)) => {
-            Err(RightsError::AnAdministratorsRun(AN_ADMINISTRATORS_RUN))
-        }
+        (Some(Rights::Administrator), None | Some(Side::Machine)) => Ok(Some(Side::Machine)),
     }
 }
 
@@ -342,17 +328,15 @@ mod tests {
     }
 
     #[test]
-    fn an_administrator_s_rights_are_refused_by_name_and_an_entry_that_says_the_user_s_side_beside_them_by_its_own()
+    fn an_administrator_s_rights_give_the_machine_s_side_and_an_entry_that_says_the_user_s_is_refused_by_name()
      {
         for told in [None, Some(Side::Machine)] {
-            let refused = side_by(told, Some(Rights::Administrator)).unwrap_err();
             assert!(
-                matches!(refused, RightsError::AnAdministratorsRun(_)),
-                "{told:?}: {refused:?}"
-            );
-            assert_eq!(
-                refused.to_string(),
-                "this worker holds an administrator's rights, which apply the machine's side: lusid has no Windows case of an administrator's run yet"
+                matches!(
+                    side_by(told, Some(Rights::Administrator)),
+                    Ok(Some(Side::Machine))
+                ),
+                "{told:?}"
             );
         }
 
@@ -362,7 +346,11 @@ mod tests {
             "{refused:?}"
         );
         let said = refused.to_string();
-        for named in ["`side = \"user\"`", "an administrator's rights"] {
+        for named in [
+            "`side = \"user\"`",
+            "an administrator's rights",
+            "start lusid with no administrator's rights",
+        ] {
             assert!(said.contains(named), "{named:?} is not in: {said}");
         }
     }

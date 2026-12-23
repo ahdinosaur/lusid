@@ -252,7 +252,10 @@ pub enum FileOperation {
 }
 
 impl FileOperation {
-    /// Whether the operation shells out under `sudo`: its item's `sudo: true`.
+    /// Whether the operation's item is marked `sudo: true`. On Linux and
+    /// on macOS such an operation shells out under `sudo`. On Windows it
+    /// is this process's own write, as `lusid_fs::tools::starts_a_tool_under_sudo`
+    /// says.
     pub fn under_sudo(&self) -> bool {
         match self {
             FileOperation::Write { sudo, .. }
@@ -411,7 +414,7 @@ impl OperationType for File {
                         WriteSource::SecretBytes(secret.expose_secret().as_bytes().to_vec())
                     }
                 };
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_write_sudo(ctx, path, resolved, mode, &owner).await
                 } else {
                     Ok((
@@ -455,7 +458,7 @@ impl OperationType for File {
                 info!(sudo, "[file] create symlink: {} -> {}", path, source);
                 // The link leads to where this machine holds the source.
                 let source = source.location(ctx.root());
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_create_symlink_sudo(source, path).await
                 } else {
                     Ok((
@@ -470,7 +473,7 @@ impl OperationType for File {
             }
             FileOperation::Remove { path, sudo } => {
                 info!(sudo, "[file] remove file: {}", path);
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_remove_sudo(path).await
                 } else {
                     Ok((
@@ -485,7 +488,7 @@ impl OperationType for File {
             }
             FileOperation::ChangeMode { path, mode, sudo } => {
                 info!(sudo, "[file] change mode: {} -> {}", path, mode);
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_change_mode_sudo(path, mode).await
                 } else {
                     Ok((
@@ -508,7 +511,7 @@ impl OperationType for File {
                     sudo,
                     "[file] change user: {} -> user {:?} + group {:?}", path, user, group
                 );
-                if sudo {
+                if fs::tools::starts_a_tool_under_sudo(sudo) {
                     apply_change_owner_sudo(path, user, group).await
                 } else {
                     Ok((

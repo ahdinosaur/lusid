@@ -158,9 +158,9 @@ pub fn name_helper() -> Result<(), NoHelperError> {
 }
 
 /// Whether a worker built for `os` starts a `sudo`, and so names its
-/// helper to one. On Windows it starts none: a run there applies what
-/// the rights it was started with allow.
-fn starts_sudo(os: OsKind) -> bool {
+/// helper to one and authenticates its run to one. On Windows it starts
+/// none: a run there applies what the rights it was started with allow.
+pub(crate) fn starts_sudo(os: OsKind) -> bool {
     match os {
         OsKind::Linux | OsKind::Macos => true,
         OsKind::Windows => false,

@@ -15,18 +15,23 @@
 //! `written_by` is a second rule over the same reading, for what
 //! others may read and only its writers may change: a sets' directory
 //! and a set in it.
+//!
+//! What is the machine's own is made with its owner and its list from
+//! its first instant, and takes nothing from the directory above it:
+//! [`THE_MACHINE_S_DIRECTORY`] and [`THE_MACHINE_S_FILE`] are the two,
+//! and [`make_dir_as`] and [`make_file_as`] the calls.
 
 use thiserror::Error;
 
 /// The local system account, as every Windows machine names it: a
 /// well-known SID.
 #[cfg(any(windows, test))]
-const SYSTEM: &str = "S-1-5-18";
+pub(crate) const SYSTEM: &str = "S-1-5-18";
 
 /// The machine's administrators' group, as every Windows machine names
 /// it: a well-known SID.
 #[cfg(any(windows, test))]
-const ADMINISTRATORS: &str = "S-1-5-32-544";
+pub(crate) const ADMINISTRATORS: &str = "S-1-5-32-544";
 
 /// What was read of the security of a directory or a file: its owner,
 /// and its access list as the system holds it. An account is its SID as text, as
@@ -285,6 +290,37 @@ pub(crate) fn written_by(found: &Security, writers: Writers<'_>) -> Result<(), N
     Ok(())
 }
 
+/// The owner and the access list a directory of the machine's own is
+/// made with, as the text Windows reads a security descriptor from: the
+/// administrators own it, the system and the administrators hold every
+/// right to it and to what is made in it, and every signed-in user
+/// reads it. `P` keeps out what the directory above would hand on:
+/// `%ProgramData%` hands every user the right to add to what is made in
+/// it.
+///
+/// It is the owner and the three entries OpenSSH for Windows makes
+/// `%ProgramData%\ssh` with (`wmain_sshd.c` of
+/// `PowerShell/openssh-portable`, v10.4.0.0), whose text marks its list
+/// `PAI` where this one says `P`.
+///
+/// Read on Windows 11 on 2026-12-23, by the test of `set.rs` that makes
+/// the machine's sets over a scratch directory. In an administrator's
+/// session, over SSH, a directory made with this text read back as the
+/// administrators', with these three entries and none from the
+/// directory above. In a standard user's session the making was
+/// refused with the system's error 1307, "This security ID may not be
+/// assigned as the owner of this object".
+#[cfg(windows)]
+pub(crate) const THE_MACHINE_S_DIRECTORY: &str =
+    "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;AU)";
+
+/// [`THE_MACHINE_S_DIRECTORY`] for a file: the same owner and the same
+/// three entries, each of the file alone, which hands nothing on.
+#[cfg(windows)]
+pub(crate) const THE_MACHINE_S_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;AU)";
+
+#[cfg(windows)]
+pub(crate) use makes::{make_dir_as, make_file_as};
 #[cfg(windows)]
 pub(crate) use reads::{lies_at, security_of, this_account};
 
@@ -464,7 +500,7 @@ mod reads {
 
     /// Memory the system allocated for a call's answer, given back with
     /// `LocalFree` as this is dropped.
-    struct Local(*mut c_void);
+    pub(super) struct Local(pub(super) *mut c_void);
 
     impl Drop for Local {
         fn drop(&mut self) {
@@ -640,6 +676,120 @@ mod reads {
     }
 }
 
+/// The makings of a Windows machine: a directory and a file that hold
+/// their owner and their access list from their first instant. Each
+/// call is thin, and what it is told is one of this module's texts.
+#[cfg(windows)]
+mod makes {
+    use std::{
+        fs::File,
+        io,
+        os::windows::{ffi::OsStrExt, io::FromRawHandle},
+        path::Path,
+        ptr::null_mut,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE},
+        Security::{
+            Authorization::{
+                ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+            },
+            PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES,
+        },
+        Storage::FileSystem::{
+            CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE,
+            FILE_SHARE_READ, FILE_SHARE_WRITE,
+        },
+    };
+
+    use super::reads::Local;
+
+    /// The security descriptor `text` says, in the system's own form:
+    /// what a making is handed.
+    fn descriptor_of(text: &str) -> io::Result<Local> {
+        let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
+        let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
+        // SAFETY: `text` ends in a zero and lives through the call, and
+        // `descriptor` is where the call writes the address of what it
+        // allocated. Its size is not asked for.
+        let read = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                SDDL_REVISION_1,
+                &mut descriptor,
+                null_mut(),
+            )
+        };
+        if read == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Local(descriptor))
+    }
+
+    /// `path` as the system's calls take one: 16-bit units that end in
+    /// a zero.
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain([0]).collect()
+    }
+
+    /// What a making is handed `descriptor` in. No handle it makes is
+    /// handed on to a process this one starts.
+    fn attributes_of(descriptor: &Local) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor.0,
+            bInheritHandle: 0,
+        }
+    }
+
+    /// Make the directory `dir` with the owner and the access list
+    /// `security` says, from its first instant. Refused where anything
+    /// stands at `dir`, with the system's own kind of error, and where
+    /// this process may not give that owner.
+    pub(crate) fn make_dir_as(dir: &Path, security: &str) -> io::Result<()> {
+        let descriptor = descriptor_of(security)?;
+        let attributes = attributes_of(&descriptor);
+        let dir = wide(dir);
+        // SAFETY: `dir` ends in a zero, and `attributes` points to a
+        // descriptor that lives to the end of this function.
+        if unsafe { CreateDirectoryW(dir.as_ptr(), &attributes) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    /// Make the new file `file` with the owner and the access list
+    /// `security` says, from its first instant, and open it to write.
+    /// Refused where anything stands at `file`. It shares what a file
+    /// Rust makes shares.
+    pub(crate) fn make_file_as(file: &Path, security: &str) -> io::Result<File> {
+        let descriptor = descriptor_of(security)?;
+        let attributes = attributes_of(&descriptor);
+        let file = wide(file);
+        // SAFETY: `file` ends in a zero, and `attributes` points to a
+        // descriptor that lives to the end of this function. No
+        // template is given.
+        let made = unsafe {
+            CreateFileW(
+                file.as_ptr(),
+                GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                &attributes,
+                CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL,
+                null_mut(),
+            )
+        };
+        if made == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call succeeded, so `made` is an open handle that
+        // nothing else owns.
+        Ok(unsafe { File::from_raw_handle(made) })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,6 +943,13 @@ mod tests {
     /// `%ProgramData%\ssh`, which its OpenSSH server made: the text
     /// `O:BAG:SYD:PAI(A;OICI;0x1200a9;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`,
     /// as `Get-Acl` printed it there on 2026-12-23.
+    ///
+    /// A second machine of Windows 11 printed the same owner and the
+    /// same three entries, in an administrator's session on the same
+    /// day, of a directory made with that list marked `PAI`:
+    /// `O:BAG:<user>D:P(A;OICI;0x1200a9;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`.
+    /// What the worker makes with `THE_MACHINE_S_DIRECTORY` is read
+    /// back by a test of `set.rs`, on a Windows machine.
     fn kept_by_the_administrators() -> Security {
         Security {
             owner: ADMINISTRATORS.to_owned(),

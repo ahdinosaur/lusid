@@ -9,8 +9,10 @@
 //!   command is wrapped, and wraps nothing once the process is
 //!   [told it is offline](told_offline). `sudo` is named the process's
 //!   [askpass helper](sudo_asks_through), which it runs only where it wants a
-//!   password. On Windows such a command is never started: lusid starts no
-//!   `sudo` there, and the start is refused by name.
+//!   password. On Windows lusid starts no `sudo`: in a process that
+//!   [holds an administrator's rights](holds_an_administrator_s_rights) the
+//!   command is left as it is, and in any other it is never started, and
+//!   the start is refused by name.
 //! - Uniform `CommandError` variants for the common failure modes.
 //! - [`Command::handle`] for commands where success and failure both produce the
 //!   same value type (e.g. apt's `dpkg-query` check classifying a package as
@@ -66,6 +68,21 @@ pub fn told_offline() {
 /// not booted can answer instead.
 pub fn is_told_offline() -> bool {
     OFFLINE.load(Ordering::Relaxed)
+}
+
+/// Whether this process holds an administrator's rights, on Windows.
+static AN_ADMINISTRATOR_S: AtomicBool = AtomicBool::new(false);
+
+/// Say that this process holds an administrator's rights, on Windows:
+/// from here on [`Command::sudo`] leaves a command as it is, in every
+/// command of the process. Such a process has the rights from its
+/// start, so a command it starts needs nothing in front of it.
+///
+/// A worker built for Windows calls it once, where the rights it holds
+/// are an administrator's. A worker for Linux or for a Mac never does:
+/// its `sudo` is what gives a command root. Nothing takes it back.
+pub fn holds_an_administrator_s_rights() {
+    AN_ADMINISTRATOR_S.store(true, Ordering::Relaxed);
 }
 
 /// The program `sudo` runs for a password, where this process named one.
@@ -188,9 +205,10 @@ pub enum CommandError {
     NotThereUnderSudo { command: String },
 
     /// The command is one under `sudo`, built by a lusid for Windows,
-    /// which starts no `sudo`: nothing was started. A run there takes
+    /// which starts no `sudo`, in a process that holds no
+    /// administrator's rights: nothing was started. A run there takes
     /// the side its rights give, and no run of the user's side reaches
-    /// a command that needs root.
+    /// a command that needs an administrator.
     #[error("the command was not started: {command}: {refused}")]
     NoWindowsCase {
         command: String,
@@ -242,7 +260,8 @@ pub struct Command {
     stderr: bool,
 
     /// Why this command is never started, for one that its system has
-    /// no way to start: a command under `sudo` on Windows.
+    /// no way to start: on Windows, a command under `sudo` in a process
+    /// that holds no administrator's rights.
     never: Option<NoWindowsCase>,
 
     /// The flags Windows is to start the command with, beside those a
@@ -380,18 +399,42 @@ impl Command {
     /// command is returned as it is: the process is root in a root, where
     /// `sudo` has nothing to raise and may not be installed.
     ///
-    /// A build for Windows starts no `sudo`: the command this returns
-    /// there is never started, and its start is refused by name
-    /// ([`CommandError::NoWindowsCase`]).
+    /// A build for Windows starts no `sudo`. In a process that
+    /// [holds an administrator's rights](holds_an_administrator_s_rights)
+    /// the command is returned as it is: it has the rights already.
+    /// In any other the command this returns is never started, and its
+    /// start is refused by name ([`CommandError::NoWindowsCase`]).
     pub fn sudo(self) -> Self {
         let mark = helper_s_mark();
-        self.under_sudo_on(OsKind::BUILT_FOR, |command| {
+        let wrapped = |command: Self| {
             command.wrapped_in_sudo(
                 is_told_offline(),
                 ASKPASS.get().map(PathBuf::as_path),
                 &mark,
             )
-        })
+        };
+        self.with_root_on(
+            OsKind::BUILT_FOR,
+            AN_ADMINISTRATOR_S.load(Ordering::Relaxed),
+            wrapped,
+        )
+    }
+
+    /// This command as one that runs with root's rights, or on Windows
+    /// an administrator's, on the system `os`: as `wrapped` gives it
+    /// under `sudo` on Linux and on a Mac, and on Windows as it is in a
+    /// process that holds an administrator's rights, `administrator`,
+    /// and as one that is never started in any other.
+    fn with_root_on(
+        self,
+        os: OsKind,
+        administrator: bool,
+        wrapped: impl FnOnce(Self) -> Self,
+    ) -> Self {
+        match (os, administrator) {
+            (OsKind::Windows, true) => self,
+            (OsKind::Linux | OsKind::Macos | OsKind::Windows, _) => self.under_sudo_on(os, wrapped),
+        }
     }
 
     /// This command as `wrapped` gives it under `sudo`. On Windows it
@@ -984,9 +1027,36 @@ mod tests {
         );
         assert!(!refused.program_not_found());
 
-        // This build's own `sudo` is its system's case.
+        // This build's own `sudo` is its system's case. No test says
+        // that its process holds an administrator's rights.
         let built = asked_to_run().sudo();
         assert_eq!(built.never.is_some(), OsKind::BUILT_FOR == OsKind::Windows);
+    }
+
+    /// An administrator's process on Windows has the rights from its
+    /// start, so a command that needs them is started as it is, with no
+    /// `sudo` in front. On Linux and on a Mac nothing is read of such
+    /// rights: `sudo` is what gives a command root.
+    #[test]
+    fn a_command_that_needs_root_is_itself_in_an_administrator_s_process_on_windows_and_under_sudo_on_linux_and_on_macos()
+     {
+        let wrap = |command: Command| command.wrapped_in_sudo(false, None, ASKPASS_NOTHING);
+
+        let itself = asked_to_run().with_root_on(OsKind::Windows, true, wrap);
+        assert_eq!(itself.to_string(), "install -m 0644");
+        assert!(itself.never.is_none());
+
+        let never = asked_to_run().with_root_on(OsKind::Windows, false, wrap);
+        assert_eq!(never.to_string(), SUDO_A);
+        assert!(never.never.is_some());
+
+        for os in [OsKind::Linux, OsKind::Macos] {
+            for administrator in [true, false] {
+                let wrapped = asked_to_run().with_root_on(os, administrator, wrap);
+                assert_eq!(wrapped.to_string(), SUDO_A, "{os}");
+                assert!(wrapped.never.is_none(), "{os}");
+            }
+        }
     }
 
     #[test]

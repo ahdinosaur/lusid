@@ -2069,6 +2069,12 @@ async fn run(
                 lock::is_read_off_a_machine_by_a_worker_for(lusid_system::OsKind::BUILT_FOR)?;
             }
             let held = rights::held_on(lusid_system::OsKind::BUILT_FOR, rights, rights::read)?;
+            // An administrator's worker has the rights from its start:
+            // what a worker for Unix starts under `sudo`, it starts
+            // itself.
+            if held == Some(Rights::Administrator) {
+                lusid_cmd::holds_an_administrator_s_rights();
+            }
             (held, rights::side_by(side, held)?)
         }
     };
@@ -2499,7 +2505,12 @@ async fn run(
             || !(run.has_privileged_step() || as_root || reads_as_root),
         "a user's own run starts no sudo: the core refused what needs root, and its sets are its own",
     );
-    if !refused_by_its_set && (run.has_privileged_step() || as_root || reads_as_root) {
+    // A worker for Windows starts no `sudo`, so it authenticates to
+    // none: the rights it was started with are what its run has, and
+    // they gave the run its side.
+    let starts_sudo = askpass::starts_sudo(lusid_system::OsKind::BUILT_FOR);
+    if starts_sudo && !refused_by_its_set && (run.has_privileged_step() || as_root || reads_as_root)
+    {
         let took = match authenticate(&mut stops, epochs_count, again, redactor).await {
             // An apply whose set cannot be kept does not go on. Where the
             // set is all the run wanted root for, the refusal says so, by

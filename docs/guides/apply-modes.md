@@ -52,6 +52,8 @@ lusid --config ./lusid.toml apply desk           # as the user
 
 On a machine of your own, where you have `sudo`, write one entry with no `side`: one run applies both sides. [The reference](../reference/lusid-toml.md#side) has the rest.
 
+A Windows machine is applied twice too, and one entry with no `side` serves both runs: lusid applies the machine's side where it is started as an administrator, and the user's side where it is started as a standard user. It starts no `sudo` there and asks for no password.
+
 Once a run here has started it goes to its end, whatever becomes of lusid: a terminal that closes leaves it running, and so does `q` in the TUI. lusid says which run it left, and [the reference](../reference/cli.md#a-run-goes-on-without-lusid) says how to come back to it or stop it. Ctrl-C stops the run: the step in flight ends, nothing more is started, and lusid stays to the run's end and exits `130` for a run stopped so. A second Ctrl-C leaves it.
 
 ## Dev VM
