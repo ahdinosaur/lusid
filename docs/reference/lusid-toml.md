@@ -135,7 +135,7 @@ A side is for a machine with two accounts, an administrator and a user with no a
 - **A change set holds its side.** An apply held to the change set of another side's preview, or of a preview with no side, is refused as of another plan, and lusid exits `3`.
 - **On Windows the rights lusid is started with say the side**, and an entry needs no `side`. Lusid starts no `sudo` on Windows and has no helper there, so no run takes an administrator's rights in the middle, and none applies both sides.
   - **Started as a standard user**, a run applies the user's side. It keeps the user's own set, `sets\<name>.json` under `%LOCALAPPDATA%\lusid\state`, and reads the machine's sets.
-  - **Started as an administrator**, a run applies the machine's side: each item marked `sudo: true`. It leaves the rest and says so, and keeps the machine's set, in `lusid\sets` under `%ProgramData%`. It has the rights from its start, so it asks for no password and starts no second program.
+  - **Started as an administrator**, a run applies the machine's side: each item marked `sudo: true`, and each `user` and `windows-service`, which take no mark. It leaves the rest and says so, and keeps the machine's set, in `lusid\sets` under `%ProgramData%`. It has the rights from its start, so it asks for no password and starts no second program.
   - A machine with two accounts is applied twice, as on every system: once from an administrator's session and once from the user's. One entry serves both, since the rights say the side.
   - **A machine with Administrator protection turned on needs a person at its screen** for the machine's side. There an administrator's rights are given for one program at a time, behind a prompt on the screen, so a session over SSH may hold a standard user's rights alone, and lusid then applies the user's side. Lusid does not detect the setting, and nothing of this was read on such a machine.
   - An account in the administrators' group whose program is not elevated is a standard user's here, as Windows itself holds it.
@@ -217,6 +217,7 @@ A Windows entry is one with no `remote`, as a macOS entry is. Today a `lusid` bu
 - [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
 - A build of lusid for Windows [previews and applies the entry](./cli.md#a-build-for-windows) on the machine it is on: the items of [the user's side](#side) as a standard user, with the user's own set kept, and those of the machine's side as an administrator, with the machine's. `lusid runs` there lists and shows the records a worker kept.
+- lusid is built on the machine itself: see [How to install lusid on Windows](../installing-on-windows.md).
 - `windows` is the release alone, which a worker on the machine reads from the build the machine says: 11 from build 22000 on, and 10 before it. A release of Windows Server has no number of this kind: an entry declares none, and the worker's reading of such a machine refuses it by name.
 
 ### `user`
@@ -256,7 +257,7 @@ The user a plan reads as [`system.user`](./system.md), in a [`lusid check`](./cl
 
 - An entry with no `user` gives a plan no `system.user`, and a plan that reads it has a mistake at the read, in a check and in a run. A plan that reads no user needs none declared.
 - It is no login. [`remote.user`](#remote) is the user SSH connects as, and no plan reads that one.
-- The worker reads it and does not act as it. An operation runs as the user the worker runs as: whoever runs lusid for an entry with no `remote`, and root for one reached over SSH. Under [`--dev`](./cli.md#--dev) it is root for an entry with a `remote`. For one with none it is this `user`, whom the dev VM is made with as its login where it is not root, and the user of the cloud image where none is declared. A change of the name, the home or the primary group has the VM made with the old one refused until it is removed. What an item makes with no owner named is that user's. Declare the user the plan is written for.
+- The worker reads it and does not act as it. An operation runs as the user the worker runs as: whoever runs lusid for an entry with no `remote`, and root for one reached over SSH. Under [`--dev`](./cli.md#--dev) it is root for an entry with a `remote`. For one with none it is this `user`, whom the dev VM is made with as its login where it is not root, and the user of the cloud image where none is declared. A change of the name, the home or the primary group has the VM made with the old one refused until it is removed. What an item makes with no owner named is that user's, but for [an administrator's run on Windows](./system.md#the-user-is-read-not-acted-as). Declare the user the plan is written for.
 
 ### `remote`
 
@@ -312,9 +313,9 @@ A dev VM is made with a login whose `sudo` asks nothing, so that a run there ask
 
 ## ⚠️ Don't put secrets in `params`
 
-`params` values are forwarded to `lusid-apply --params <json>`, which puts them in the process's `argv[]`. Visible via `ps` and `/proc/<pid>/cmdline` to any UID on the target.
+`params` values are forwarded to `lusid-apply --params <json>`, which puts them in the process's `argv[]`. Visible via `ps`, and on Linux `/proc/<pid>/cmdline`, to any UID on the target. Who can read them on Windows was not read: take them as no secret there either.
 
-Use [`@resource/secret`](../guides/secrets.md) for sensitive values.
+Use [`@resource/secret`](../guides/secrets.md) for sensitive values. It is [not for Windows](./resources.md#systems): lusid has no type for a sensitive value there yet.
 
 ## See also
 

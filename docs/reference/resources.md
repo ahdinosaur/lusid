@@ -95,7 +95,7 @@ command:web/migrate
 ```
 
 - The head starts with the resource type, as a plan names it after `@resource/`.
-- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain, a winget package installed for that user. With no `@user`, the thing is the machine's own, but for a `registry` value: its name opens with its hive, which says whose it is.
+- `@user` follows the type for a thing that is the user's own, the user the run is as: a unit of that user's systemd instance, an app or a remote of that user's flatpak installation, a rootless container, a setting of that user's defaults, a launchd job of that user's login domain, a winget package installed for that user. With no `@user`, the thing is the machine's own, but for two types. A `registry` value's name opens with its hive, which says whose it is. A `scheduled-task` has one key whoever the task is for.
 - `.` and an aspect follow for an atom that holds one aspect of a thing, as a file's `mode`. With no aspect, the atom is the thing itself: that it is there, and what it holds.
 - The name is everything after the first `:`, as the plan gives it. A `brew` key's name opens with the package's kind, `formula/` or `cask/`. A Windows path holds a `:` of its own, after its drive, which is part of the name.
 
@@ -131,7 +131,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 What a key leaves out:
 
 - What the item asks of the thing: its `state`, its content, a package's being installed. Two items that ask different things of one file have one key.
-- `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. On a podman container `sudo` picks root's, another container of the same name, so it is in the key.
+- `sudo` on a file, a directory, a secret or a command, which is how the thing is reached. Nor is it in a scheduled task's key, though there it says whose the task is: one name is one task. On a podman container `sudo` picks root's, another container of the same name, so it is in the key.
 
 One key is of no item: `apt.lock:packages`, on a [locked machine](#on-a-locked-machine). The worker makes its atom from the machine's lock, so the atom has no path, its name is the fixed word `packages` and no plan gives it, and its aspect `lock` marks it as the lock's own. No package can have that key: a package's key has no aspect.
 
@@ -199,7 +199,7 @@ A [preview](./cli.md#preview) probes every atom before anything is applied. A pr
 
 Such an atom is **unknown** in the preview's change set, where both of these hold:
 
-- Its resource type says so, from what the probe met: a program the probe starts is not on the machine. The table below has each type.
+- Its resource type says so, from what the probe met: a program the probe starts is not on the machine, or, for a `windows-service` item with no `program`, no service has the name. The table below has each type.
 - Something the atom [requires](../concepts/dependencies.md) is still to be applied: an atom it requires would change or is unknown itself, or requires one that is, however far back.
 
 So give the item its order: an item whose probe runs a program that another item installs `requires` that item.
@@ -208,10 +208,11 @@ So give the item its order: an item whose probe runs a program that another item
 - Where nothing the atom requires is still to be applied, nothing in the plan can put the missing thing there. The probe has failed. An apply ends there. A preview marks the atom as failed and goes on: see [A probe that fails](./cli.md#a-probe-that-fails).
 - An atom that requires one whose probe failed, directly or through other atoms, is unknown too, whatever its own probe could say: a preview does not probe it.
 - A probe that fails any other way has failed, whatever its atom requires. A program that started and then failed is never read for why: its message is never read, and its exit is an answer only where the table below says so.
-- Under `sudo: true` the program that starts is `sudo`, which exits 1 where it refused and where the program it was to run is not there, and 1 is a program's own exit too. So a probe that reads its answer from an exit asks through `sh`: `sudo -A sh -c <script> <program> <arguments>`. The script looks for the program, runs it, and exits with a code of its own for each ending, none of them 1. The probe then answers only where the program ran:
+- On Linux and on macOS the program that starts under `sudo: true` is `sudo`, which exits 1 where it refused and where the program it was to run is not there, and 1 is a program's own exit too. So a probe that reads its answer from an exit asks through `sh`: `sudo -A sh -c <script> <program> <arguments>`. The script looks for the program, runs it, and exits with a code of its own for each ending, none of them 1. The probe then answers only where the program ran:
   - A `sudo` that ran nothing has failed the probe, whatever the reason: it asked for a password, its policy said no, or it may not run `sh`. Its message is in the error and is never read.
   - A program that is not there, as the user `sudo` runs it as finds it, is a program that is not on the machine: the atom is unknown or its probe has failed, as above.
   - So `sudo` must grant the user `sh`, and not the program alone.
+- On Windows no `sudo` starts: an administrator's run makes the probe of an item with `sudo: true` itself, as it makes any other.
 - An apply probes an atom once what it requires has been applied, so no atom is unknown in an apply.
 
 What each type's probe does where what it rests on is not there:
@@ -224,7 +225,7 @@ What each type's probe does where what it rests on is not there:
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `defaults` | Runs `defaults read-type`, then `defaults read` where the key holds a boolean, an integer, a float or a string. A key that is not set is an answer, and so is a domain that is not there. Any other failure of `defaults` fails the probe, and so does output that is no type or no value of its type. With `sudo: true` each runs under `sudo`. | `defaults` is not on the machine, or `sudo` under `sudo: true`. |
-| `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`. | Under `sudo: true`, `sudo` is not on the machine. Otherwise never. |
+| `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`, but on Windows, where an administrator's run reads as itself. | Under `sudo: true`, `sudo` is not on the machine, on Linux and macOS. Otherwise never. |
 | `flatpak` | Runs `flatpak`. An application that is not installed is an answer. | `flatpak` is not on the machine. |
 | `flatpak-remote` | Runs `flatpak`. An installation that is not set up is an answer: the remote is absent, or shipped where a package ships it: see `@resource/flatpak-remote`. | `flatpak` is not on the machine. |
 | `git` | Where the checkout's directory is not there, answers absent and runs nothing. Otherwise runs `git`. | The directory is there, and `git` is not on the machine. |
@@ -353,6 +354,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `git` | Left. The checkout stays as it is, and its entry is dropped. |
 | `command` | Left. What its `install` did stays, and its entry is dropped. |
 
+- **On Windows no removal starts `sudo`.** What an item with `sudo: true` made is removed by a run started as an administrator, as itself.
 - **Only a thing lusid made has an undo.** A thing lusid found or changed is left as lusid last left it and forgotten. A file's `mode`, `user` and `group` are never made, so they have none, and neither have a directory's, nor its `keep_only`.
 - **A thing that is left is still counted** by the refusal of a run that would remove [every thing lusid made](./cli.md#what-the-description-stopped-naming): a description that drops its last made thing is refused, whatever the thing's type, unless it names the thing's key in a [`forget`](./plan-syntax.md#keys-to-forget).
 - **A removal of a file or a directory never deletes data lusid did not write.** A package's removal is held another way, below: every package that needs it goes too, and the ask shows each. The set holds what lusid last wrote of each file, and a removal deletes only a file that is still that. Any other is left as it is, with no ask and no operation: the run says so by its key and drops it from the set, so lusid tracks it no longer.
@@ -362,7 +364,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
   - **A file with a secret's content is held to the same rule**: one a `secret` wrote, and one sourced from the secrets directory. It is deleted where its bytes are still the secret lusid last wrote, and left where they are not. Every user of the machine can read the set, and could check a guess at a secret against a digest, so the set says of such a file only that it is a secret's. The SHA-256 and the count of its bytes are in a file beside the set, `/var/lib/lusid/sets/<name>.secrets`, which is root's and which no other user reads.
     - A worker that is not root reads that file under `sudo`, a preview too. So a preview of a plan that dropped a secret asks for a password where `sudo` wants one, even where the secret's item had no `sudo: true`, until an apply has dropped the file from the set. Where `sudo` grants nothing the run is refused before any probe. A preview whose one need of root is this read says so by a message that names that file and each secret's file, and any other run by the message of the step it names first ([A step that needs root](./cli.md#a-step-that-needs-root)). Where `sudo` asks and nobody is there to answer, the run ends at the password's ask, as any run does.
     - Where the set says a secret and that file holds nothing of it, as after a person removed it, the secret's file is left, and the run says that nothing is recorded of it.
-  - **The set holds the SHA-256 of every other file lusid wrote**, whatever the file's `mode`. So keep bytes that other users of the machine must not be able to check a guess against under the secrets directory, and not only behind a mode.
+  - **The set holds the SHA-256 of every other file lusid wrote**, whatever the file's `mode`. So keep bytes that other users of the machine must not be able to check a guess against under the secrets directory, and not only behind a mode. A Windows entry's plan has [neither](#on-windows): keep such bytes out of it.
   - **A file lusid made before it kept what it wrote** is left, until an apply that still names it has recorded it again: any file an earlier lusid recorded with nothing of what it wrote, and a secret's file recorded before lusid kept a secret's digest. The run's line says that nothing is recorded of it, as it says of a secret's file whose digest is beside the set no longer, and says the two ways to take the file off the machine: delete it yourself, or give the description a `@resource/file` item with `state: "absent"` at its path for one run.
   - The file's `mode`, `user` and `group` do not count: a file whose bytes are as lusid wrote them is deleted whoever owns it now.
 - **A directory lusid made is removed only when empty.** What a directory holds may be what lusid did not write, so a removal takes the directory itself and nothing under it.
@@ -1150,7 +1152,7 @@ Keep one value of the Windows registry: one named value of one key, at one type 
 - **A key that is not there is made**, with each key above it that is not there. Each takes the access its parent key gives. Windows makes no key directly under `HKLM`: read on Windows 11, an item whose key is `HKLM` and one name that is not there fails with Windows's error 87.
 - **No key is ever removed.** `state: "absent"` deletes the value alone, and so does the [undo](#a-types-undo) of a value lusid made. A key lusid made to hold a value stays once the value is gone, empty or not: nothing says to lusid that it made the key, and a key may hold what lusid did not write. `reg delete` removes one by hand.
 - **Nothing is restarted.** A program that is running may not read a new value until it starts again. Lusid writes the value, and what Windows or a program then does with it is theirs. The second example is the value Microsoft's pages name for the update policy "Notify of download and installation", and nothing here promises what Windows does under it.
-- **No secret is a value's data.** The data is in the plan as written, and a preview's lines, the run's record and its stream each show it, with the data a write replaces. The registry holds it in the clear. So a password, or anything else that must stay secret, is never a registry item's data. Lusid owns no resource that stores a password or that signs a machine in by itself: a description that wants that uses a [`command`](#resourcecommand).
+- **No secret is a value's data.** The data is in the plan as written, and a preview's lines, the run's record and its stream each show it, with the data a write replaces. The registry holds it in the clear. So a password, or anything else that must stay secret, is never a registry item's data. Lusid owns no resource that stores a password or that signs a machine in by itself. On other systems a description that wants that uses a [`command`](#resourcecommand), which is not for Windows yet.
 - **A long value is shown by its size.** The probe reads a value's bytes where they are 2048 or fewer, or no more than the wanted data's. A longer one is shown as its type and its size, is never as wanted, and is written over by an item that wants other data.
 - **A standard user is refused under `HKCU\Software\Policies`**, read on Windows 11, with Windows's error 5. An administrator's run applies no `HKCU` item, so this version holds no value there. A policy of the machine's, under `HKLM`, is an administrator's item as any other.
 - **The 64-bit view.** Lusid is a 64-bit program, and reads and writes the registry's 64-bit view. It asks for no other.
@@ -1336,7 +1338,7 @@ Manage a user account, on Linux, on macOS and on Windows. [On macOS](#a-user-on-
 
 A user lusid made that the description stops naming is left in place, with its home: the run says so, and an apply drops it from the set. See [A type's undo](#a-types-undo). `state: "absent"` is what removes a user.
 
-`state: "absent"` removes the account with `userdel`, and its home too under `remove_home: true`. An account that still runs a process is not left for that: its processes are ended first.
+On Linux `state: "absent"` removes the account with `userdel`, and its home too under `remove_home: true`. An account that still runs a process is not left for that: its processes are ended first. [On macOS](#a-user-on-macos) and [on Windows](#a-user-on-windows) the removal is another.
 
 - **The change says so.** Where the account runs a process, the change reads `runs processes that are ended first`, in a preview and at an apply's ask. A yes to the removal is a yes to ending them.
 - **What is ended.** On a machine booted with systemd that has `loginctl`, the account's linger is turned off and its sessions and its user manager are ended. Then each process still left is sent `SIGTERM`, and ten seconds later `SIGKILL`. A process is the account's where its real, effective or saved user id is.

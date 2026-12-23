@@ -22,7 +22,7 @@ Check out the [examples](./examples/):
 
 ### Install
 
-Download `lusid` from [latest releases](https://github.com/ahdinosaur/lusid/releases). There is none for macOS yet: [build it on the Mac](./docs/installing-on-a-mac.md).
+Download `lusid` from [latest releases](https://github.com/ahdinosaur/lusid/releases). There is none for macOS or Windows yet: [build it on the Mac](./docs/installing-on-a-mac.md) or [on the Windows machine](./docs/installing-on-windows.md).
 
 The `lusid-apply` worker, which will execute the plan (on your local, virtual, or remote machine) is **embedded** into the `lusid` program at build-time.
 
@@ -223,8 +223,8 @@ An operation is an action that actually runs on your computer - installing a pac
 | `defaults` | [resource](./resource/src/resources/defaults.rs) | [operation](./operation/src/operations/defaults.rs) |
 | `directory` | [resource](./resource/src/resources/directory.rs) | [operation](./operation/src/operations/directory.rs) |
 | `file` | [resource](./resource/src/resources/file.rs) | [operation](./operation/src/operations/file.rs) |
-| `flatpak` | [resource](./resource/src/resources/flatpak.rs.rs) | [operation](./operation/src/operations/flatpak.rs) |
-| `flatpak-remote` | [resource](./resource/src/resources/flatpak_remote.rs.rs) | [operation](./operation/src/operations/flatpak_remote.rs) |
+| `flatpak` | [resource](./resource/src/resources/flatpak.rs) | [operation](./operation/src/operations/flatpak.rs) |
+| `flatpak-remote` | [resource](./resource/src/resources/flatpak_remote.rs) | [operation](./operation/src/operations/flatpak.rs) |
 | `git` | [resource](./resource/src/resources/git.rs) | [operation](./operation/src/operations/git.rs) |
 | `group` | [resource](./resource/src/resources/group.rs) | [operation](./operation/src/operations/group.rs) |
 | `launchd` | [resource](./resource/src/resources/launchd.rs) | [operation](./operation/src/operations/launchd.rs) |
@@ -232,7 +232,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | `podman` | [resource](./resource/src/resources/podman.rs) | [operation](./operation/src/operations/podman.rs) |
 | `registry` | [resource](./resource/src/resources/registry.rs) | [operation](./operation/src/operations/registry.rs) |
 | `scheduled-task` | [resource](./resource/src/resources/scheduled_task.rs) | [operation](./operation/src/operations/scheduled_task.rs) |
-| `secret` | [resource](./resource/src/resources/secret.rs) | [operation](./operation/src/operations/secret.rs) |
+| `secret` | [resource](./resource/src/resources/secret.rs) | [operation](./operation/src/operations/file.rs) |
 | `systemd` | [resource](./resource/src/resources/systemd.rs) | [operation](./operation/src/operations/systemd.rs) |
 | `user` | [resource](./resource/src/resources/user.rs) | [operation](./operation/src/operations/user.rs) |
 | `windows-service` | [resource](./resource/src/resources/windows_service.rs) | [operation](./operation/src/operations/windows_service.rs) |

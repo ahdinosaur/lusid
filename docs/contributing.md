@@ -207,7 +207,7 @@ A `lusid` built for Windows holds the local mode alone: `lusid check` reads a pr
 
 Each piece that rests on Unix is left out of the build, and refuses by name where a run would reach it. [`AGENTS.md`](../AGENTS.md), "Reaching a machine", says how such a piece is written.
 
-A Windows machine needs, before the first build:
+A Windows machine needs, before the first build, the tools below. [How to install lusid on Windows](./installing-on-windows.md) says how to install each but `cargo-nextest`:
 
 - `rustup`, which installs the toolchain `rust-toolchain.toml` pins as the first `cargo` runs.
 - Microsoft's C++ build tools with a Windows SDK. Three crates under the worker build with them: `psm` is assembled by its `ml64.exe`, and `stacker` and `aws-lc-sys` are compiled by its `cl.exe`. `aws-lc-sys` takes its assembly from the objects it ships, so it needs no NASM.
