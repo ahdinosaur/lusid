@@ -1,11 +1,19 @@
-//! `@resource/user`: a user account, on Linux and on macOS.
+//! `@resource/user`: a user account, on Linux, on macOS and on Windows.
 //!
-//! The atom, the probe's state and the change are the same on both. What
-//! differs is what a plan for macOS may write ([`UserParams::refused_on`]),
-//! how an account's processes are read, and the commands of each
-//! operation, which `lusid_operation::operations::user` holds.
+//! The atom, the probe's state and the change are one code for the three.
+//! What differs is what a plan for macOS or for Windows may write
+//! ([`UserParams::refused_on`]), how the account is read, how its
+//! processes are, and each operation, which
+//! `lusid_operation::operations::user` holds.
 //!
-//! The probe is one read for both systems. The account is looked up with
+//! On Windows the probe is two of the system's calls, which
+//! `lusid_operation::operations::user::windows` holds with what was read
+//! of them on a machine. An account there has no uid, no primary group and
+//! no shell that a plan picks, and its profile is Windows's to make, so a
+//! state read there holds the account's id, its full name and its local
+//! groups, and a group's name is one name in any case ([`User::change_on`]).
+//!
+//! The probe is one read for Linux and macOS. The account is looked up with
 //! `getpwnam_r`, through `nix::unistd::User::from_name` (nix 0.31.3,
 //! `src/unistd.rs`: `User` and `from_name` are built for every target but
 //! Redox, and `gecos` for every one but 32-bit Android). The groups are
@@ -24,11 +32,11 @@ use lusid_operation::{
     Operation,
     operations::{
         file::FilePath,
-        user::{UserOperation, macos::is_record_name},
+        user::{UserOperation, macos::is_record_name, windows},
     },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
-use lusid_system::{NoWindowsCase, OsKind};
+use lusid_system::OsKind;
 use rimu::Spanned;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -69,7 +77,7 @@ pub enum UserParams {
 }
 
 impl DeclaredParams for UserParams {
-    const MEANS: &'static str = "A user account. It sets no password. On macOS it is a local account, and an administrator is an account in the group `admin`.";
+    const MEANS: &'static str = "A user account. It sets no password. On macOS it is a local account, and an administrator is an account in the group `admin`. On Windows it is a local account that no password signs in to until a person gives it one, and an administrator is an account in the group `Administrators`.";
 
     const SHAPES: &'static [Shape] = {
         const NAME: Param = Param::new("name", Kind::String, "The account's name.");
@@ -83,42 +91,42 @@ impl DeclaredParams for UserParams {
                     Param::new(
                         "uid",
                         Kind::Number,
-                        "The account's id. On Linux the machine picks one where it is left out. On macOS nothing does, so it is required there.",
+                        "The account's id. On Linux the machine picks one where it is left out. On macOS nothing does, so it is required there. Refused on Windows, which gives each account its id.",
                     ),
                     Param::new(
                         "group",
                         Kind::String,
-                        "The account's primary group. Left out on macOS, it is `staff`.",
+                        "The account's primary group. Left out on macOS, it is `staff`. Refused on Windows, where an account has none to pick.",
                     ),
                     Param::new(
                         "append_groups",
                         Kind::StringList,
-                        "Groups the account must be in. A group the list leaves out is kept.",
+                        "Groups the account must be in. A group the list leaves out is kept. On Windows they are local groups, and a new account is in none the list does not name.",
                     ),
                     Param::new(
                         "comment",
                         Kind::String,
-                        "The account's comment, as a full name.",
+                        "The account's comment, as a full name. On Windows it is the account's full name, and Windows gives a new account its name as one where this is left out.",
                     ),
                     Param::new(
                         "home",
                         Kind::TargetPath,
-                        "The home directory. Left out on macOS, it is `/Users/<name>`.",
+                        "The home directory. Left out on macOS, it is `/Users/<name>`. Refused on Windows, which makes an account's profile when it first signs in.",
                     ),
                     Param::new(
                         "shell",
                         Kind::String,
-                        "The login shell, as `/bin/bash`. Left out on macOS, it is `/bin/zsh`.",
+                        "The login shell, as `/bin/bash`. Left out on macOS, it is `/bin/zsh`. Refused on Windows, where an account has none.",
                     ),
                     Param::new(
                         "system",
                         Kind::Boolean,
-                        "True to make a system account. False where it is left out. Refused on macOS, which has no such account.",
+                        "True to make a system account. False where it is left out. Refused on macOS and on Windows, which have no such account.",
                     ),
                     Param::new(
                         "create_home",
                         Kind::Boolean,
-                        "Whether to make the home directory. Left out, it is made for an account that is no system account.",
+                        "Whether to make the home directory. Left out, it is made for an account that is no system account. Refused on Windows, where lusid makes none.",
                     ),
                 ],
             ),
@@ -130,7 +138,7 @@ impl DeclaredParams for UserParams {
                 &[Param::new(
                     "remove_home",
                     Kind::Boolean,
-                    "True to remove the home directory too. False where it is left out.",
+                    "True to remove the home directory too. False where it is left out. Refused on Windows, where the account's profile is left.",
                 )],
             ),
         ]
@@ -173,8 +181,88 @@ pub enum UserRefusal {
     /// A `name` lusid does not write into a record's path, on macOS.
     NameOnMacos,
 
-    /// Any item, on Windows: lusid has no case of an account there yet.
-    OnWindows,
+    /// A `name` Windows takes for no local account
+    /// ([`windows::is_account_name`]).
+    NameOnWindows,
+
+    /// A param an account on Windows has nothing for.
+    NotOnWindows(NotOnWindows),
+
+    /// A `comment` or a group of `append_groups` that holds a zero
+    /// character, on Windows, where a text ends at one: the param.
+    ZeroOnWindows(&'static str),
+}
+
+/// A param of a `user` item that an account on Windows has nothing for,
+/// each refused whatever its value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotOnWindows {
+    /// Windows gives an account its id, the last part of its SID.
+    Uid,
+
+    /// A local account has no primary group that anything picks.
+    Group,
+
+    /// Windows makes an account's profile, at a path it chooses, when the
+    /// account first signs in.
+    Home,
+
+    /// An account has no login shell.
+    Shell,
+
+    /// Windows has no range of system accounts.
+    System,
+
+    /// lusid makes no profile: Windows does, at the first sign-in.
+    CreateHome,
+
+    /// lusid removes the account and leaves its profile.
+    RemoveHome,
+}
+
+impl NotOnWindows {
+    /// Every such param, in the order an item is refused for them.
+    pub const ALL: [NotOnWindows; 7] = [
+        NotOnWindows::Uid,
+        NotOnWindows::Group,
+        NotOnWindows::Home,
+        NotOnWindows::Shell,
+        NotOnWindows::System,
+        NotOnWindows::CreateHome,
+        NotOnWindows::RemoveHome,
+    ];
+
+    fn param(self) -> &'static str {
+        match self {
+            NotOnWindows::Uid => "uid",
+            NotOnWindows::Group => "group",
+            NotOnWindows::Home => "home",
+            NotOnWindows::Shell => "shell",
+            NotOnWindows::System => "system",
+            NotOnWindows::CreateHome => "create_home",
+            NotOnWindows::RemoveHome => "remove_home",
+        }
+    }
+
+    fn why(self) -> &'static str {
+        match self {
+            NotOnWindows::Uid => "Windows gives each account its id",
+            NotOnWindows::Group => {
+                "an account there has no primary group to pick. Name its groups in `append_groups`"
+            }
+            NotOnWindows::Home => {
+                "Windows makes an account's profile, where it chooses, when the account first signs in"
+            }
+            NotOnWindows::Shell => "an account there has no login shell",
+            NotOnWindows::System => "Windows has no system accounts of that kind",
+            NotOnWindows::CreateHome => {
+                "lusid makes no home there, and Windows makes an account's profile when the account first signs in"
+            }
+            NotOnWindows::RemoveHome => {
+                "lusid removes the account and leaves its profile, which may hold a person's files"
+            }
+        }
+    }
 }
 
 impl UserRefusal {
@@ -184,7 +272,9 @@ impl UserRefusal {
         match self {
             UserRefusal::SystemOnMacos => "system",
             UserRefusal::NoUidOnMacos => "uid",
-            UserRefusal::NameOnMacos | UserRefusal::OnWindows => "name",
+            UserRefusal::NameOnMacos | UserRefusal::NameOnWindows => "name",
+            UserRefusal::NotOnWindows(param) => param.param(),
+            UserRefusal::ZeroOnWindows(param) => param,
         }
     }
 }
@@ -201,8 +291,22 @@ impl Display for UserRefusal {
             UserRefusal::NameOnMacos => {
                 "takes for macos only a `name` of a letter or `_`, then letters, digits, `_`, `-` and `.`: the name is a part of the account's record"
             }
-            UserRefusal::OnWindows => {
-                "takes no `name` for windows yet: lusid has no Windows case of an account"
+            UserRefusal::NameOnWindows => {
+                "takes for windows only a `name` of 1 to 20 characters that is not all spaces, with no period at its end, no control character and none of `\" / \\ [ ] : | < > + = ; , ? *`"
+            }
+            UserRefusal::ZeroOnWindows(param) => {
+                return write!(
+                    f,
+                    "takes no `{param}` that holds a zero character for windows: Windows ends a text at one"
+                );
+            }
+            UserRefusal::NotOnWindows(param) => {
+                return write!(
+                    f,
+                    "takes no `{}` for windows: {}",
+                    param.param(),
+                    param.why()
+                );
             }
         })
     }
@@ -215,16 +319,25 @@ impl UserParams {
     /// `remove_home`, `create_home`, `group`, `append_groups`, `comment`,
     /// `home` and `shell` each have their meaning on macOS.
     ///
-    /// The type is not for Windows, so a plan for it is refused whole
-    /// before its params are read, and none reaches this. One that did
-    /// is refused here, by name.
+    /// On Windows an item takes a `name`, `append_groups` and a `comment`,
+    /// and no other param at any value: the first of [`NotOnWindows::ALL`]
+    /// it writes is the refusal. A zero character in a text is one too.
     pub fn refused_on(&self, os: OsKind) -> Option<UserRefusal> {
+        let (UserParams::Present { name, .. } | UserParams::Absent { name, .. }) = self;
         match os {
             OsKind::Linux => return None,
             OsKind::Macos => {}
-            OsKind::Windows => return Some(UserRefusal::OnWindows),
+            OsKind::Windows => {
+                if !windows::is_account_name(name) {
+                    return Some(UserRefusal::NameOnWindows);
+                }
+                return NotOnWindows::ALL
+                    .into_iter()
+                    .find(|param| self.writes(*param))
+                    .map(UserRefusal::NotOnWindows)
+                    .or_else(|| self.holds_a_zero().map(UserRefusal::ZeroOnWindows));
+            }
         }
-        let (UserParams::Present { name, .. } | UserParams::Absent { name, .. }) = self;
         if !is_record_name(name) {
             return Some(UserRefusal::NameOnMacos);
         }
@@ -234,6 +347,51 @@ impl UserParams {
             } => Some(UserRefusal::SystemOnMacos),
             UserParams::Present { uid: None, .. } => Some(UserRefusal::NoUidOnMacos),
             UserParams::Present { .. } | UserParams::Absent { .. } => None,
+        }
+    }
+
+    /// The first of `comment` and `append_groups` whose text holds a zero
+    /// character. A `name` that holds one is refused as a name.
+    fn holds_a_zero(&self) -> Option<&'static str> {
+        let UserParams::Present {
+            comment,
+            append_groups,
+            ..
+        } = self
+        else {
+            return None;
+        };
+        let holds = |text: &String| text.contains('\0');
+        if comment.as_ref().is_some_and(holds) {
+            return Some("comment");
+        }
+        let groups = append_groups.as_deref().unwrap_or_default();
+        groups.iter().any(holds).then_some("append_groups")
+    }
+
+    /// Whether the item writes `param`, at any value.
+    fn writes(&self, param: NotOnWindows) -> bool {
+        match self {
+            UserParams::Present {
+                uid,
+                group,
+                home,
+                shell,
+                system,
+                create_home,
+                ..
+            } => match param {
+                NotOnWindows::Uid => uid.is_some(),
+                NotOnWindows::Group => group.is_some(),
+                NotOnWindows::Home => home.is_some(),
+                NotOnWindows::Shell => shell.is_some(),
+                NotOnWindows::System => system.is_some(),
+                NotOnWindows::CreateHome => create_home.is_some(),
+                NotOnWindows::RemoveHome => false,
+            },
+            UserParams::Absent { remove_home, .. } => {
+                param == NotOnWindows::RemoveHome && remove_home.is_some()
+            }
         }
     }
 }
@@ -288,6 +446,11 @@ impl Display for UserResource {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UserState {
     Absent,
+    /// On Windows the `uid` is the last part of the account's SID, the
+    /// `comment` its full name and the `extra_groups` its local groups.
+    /// The `primary_group` and the `shell` are empty there, and the
+    /// `home` is what the account database holds as one, which is empty
+    /// for an account nobody gave one and is no profile's path.
     Present {
         uid: u32,
         primary_group: String,
@@ -312,10 +475,17 @@ impl Display for UserState {
                 home,
                 shell,
                 ..
-            } => write!(
-                f,
-                "User::Present(uid = {uid}, group = {primary_group}, home = {home}, shell = {shell})"
-            ),
+            } => {
+                // An account on Windows has no group and no shell to show,
+                // and mostly no home.
+                write!(f, "User::Present(uid = {uid}")?;
+                for (label, value) in [("group", primary_group), ("home", home), ("shell", shell)] {
+                    if !value.is_empty() {
+                        write!(f, ", {label} = {value}")?;
+                    }
+                }
+                write!(f, ")")
+            }
         }
     }
 }
@@ -325,8 +495,10 @@ pub enum UserStateError {
     #[error(transparent)]
     Command(#[from] CommandError),
 
+    /// On Windows, a read of the account that failed: it says neither
+    /// that the account is there nor that it is not.
     #[error(transparent)]
-    NoWindowsCase(#[from] NoWindowsCase),
+    Windows(#[from] windows::ReadError),
 
     /// The lookup in the passwd database failed, so the probe cannot say
     /// whether the user is there. The cause is the machine's: its
@@ -431,7 +603,7 @@ pub struct User;
 #[async_trait]
 impl ResourceType for User {
     const ID: &'static str = "user";
-    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos];
+    const SYSTEMS: &'static [OsKind] = &[OsKind::Linux, OsKind::Macos, OsKind::Windows];
 
     fn refused_on(params: &Self::Params, os: OsKind) -> Option<crate::Refused> {
         params.refused_on(os).map(|refusal| crate::Refused {
@@ -515,22 +687,22 @@ impl ResourceType for User {
     type StateError = UserStateError;
 
     /// The probe starts `id`, for a user that is there. The lookups before
-    /// it start no program.
+    /// it start no program, and the probe on Windows starts none at all.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         matches!(error, UserStateError::Command(error) if error.program_not_found())
     }
 
-    /// Windows's case: refused, by name. The type is not for Windows, so
-    /// no plan reaches it.
+    /// Windows's case: the system's two reads of the account, which
+    /// change nothing and answer for a standard user too. No process of
+    /// the account is read.
     #[cfg(windows)]
     async fn state(
         _ctx: &mut Context,
-        _resource: &Self::Resource,
+        resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        Err(NoWindowsCase {
-            piece: "a `user` item's probe",
-        }
-        .into())
+        let (UserResource::Present { name, .. } | UserResource::Absent { name, .. }) = resource;
+        let account = windows::found(name, windows::read(name))?;
+        Ok(found_on_windows(account))
     }
 
     #[cfg(unix)]
@@ -582,6 +754,82 @@ impl ResourceType for User {
     type Change = UserChange;
 
     fn change(resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
+        Self::change_on(OsKind::BUILT_FOR, resource, state)
+    }
+
+    fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>> {
+        const ENDED: &str = "end-processes";
+        let op = match change {
+            UserChange::Create {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+                system,
+                create_home,
+            } => Operation::User(UserOperation::Add {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+                system,
+                create_home,
+            }),
+            UserChange::Modify {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+            } => Operation::User(UserOperation::Modify {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+            }),
+            UserChange::Delete {
+                name,
+                remove_home,
+                ends_processes: true,
+            } => {
+                return vec![
+                    CausalityTree::leaf(
+                        CausalityMeta::id(ENDED.into()),
+                        Operation::User(UserOperation::EndProcesses { name: name.clone() }),
+                    ),
+                    CausalityTree::leaf(
+                        CausalityMeta::requires(vec![ENDED.into()]),
+                        Operation::User(UserOperation::Delete { name, remove_home }),
+                    ),
+                ];
+            }
+            UserChange::Delete {
+                name,
+                remove_home,
+                ends_processes: false,
+            } => Operation::User(UserOperation::Delete { name, remove_home }),
+        };
+        vec![CausalityTree::leaf(CausalityMeta::default(), op)]
+    }
+}
+
+impl User {
+    /// The change that takes an account from `state` to what `resource`
+    /// wants, on `os`. One code for the three systems, but for a group's
+    /// name, which Windows reads in any case. A
+    /// worker asks for its own system's ([`ResourceType::change`]).
+    pub fn change_on(os: OsKind, resource: &UserResource, state: &UserState) -> Option<UserChange> {
         match (resource, state) {
             (UserResource::Absent { .. }, UserState::Absent) => None,
 
@@ -652,17 +900,21 @@ impl ResourceType for User {
                     // The primary group is one the account is in, so an
                     // item that lists it asks nothing more: the one the
                     // account is left with, where the item names another.
+                    // An account on Windows is read with no primary group.
                     let primary = group.as_deref().unwrap_or(current_primary_group);
-                    let current: BTreeSet<&str> = current_extra_groups
+                    let current: BTreeSet<String> = current_extra_groups
                         .iter()
                         .map(String::as_str)
                         .chain([primary])
+                        .filter(|group| !group.is_empty())
+                        .map(|group| group_as_compared(os, group))
                         .collect();
-                    let mut seen: BTreeSet<&str> = BTreeSet::new();
+                    let mut seen: BTreeSet<String> = BTreeSet::new();
                     let missing: Vec<String> = declared
                         .iter()
                         .filter(|group| {
-                            !current.contains(group.as_str()) && seen.insert(group.as_str())
+                            let group = group_as_compared(os, group);
+                            !current.contains(&group) && seen.insert(group)
                         })
                         .cloned()
                         .collect();
@@ -715,71 +967,31 @@ impl ResourceType for User {
             }
         }
     }
+}
 
-    fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>> {
-        const ENDED: &str = "end-processes";
-        let op = match change {
-            UserChange::Create {
-                name,
-                uid,
-                primary_group,
-                append_groups,
-                comment,
-                home,
-                shell,
-                system,
-                create_home,
-            } => Operation::User(UserOperation::Add {
-                name,
-                uid,
-                primary_group,
-                append_groups,
-                comment,
-                home,
-                shell,
-                system,
-                create_home,
-            }),
-            UserChange::Modify {
-                name,
-                uid,
-                primary_group,
-                append_groups,
-                comment,
-                home,
-                shell,
-            } => Operation::User(UserOperation::Modify {
-                name,
-                uid,
-                primary_group,
-                append_groups,
-                comment,
-                home,
-                shell,
-            }),
-            UserChange::Delete {
-                name,
-                remove_home,
-                ends_processes: true,
-            } => {
-                return vec![
-                    CausalityTree::leaf(
-                        CausalityMeta::id(ENDED.into()),
-                        Operation::User(UserOperation::EndProcesses { name: name.clone() }),
-                    ),
-                    CausalityTree::leaf(
-                        CausalityMeta::requires(vec![ENDED.into()]),
-                        Operation::User(UserOperation::Delete { name, remove_home }),
-                    ),
-                ];
-            }
-            UserChange::Delete {
-                name,
-                remove_home,
-                ends_processes: false,
-            } => Operation::User(UserOperation::Delete { name, remove_home }),
-        };
-        vec![CausalityTree::leaf(CausalityMeta::default(), op)]
+/// A group's name as it is compared with another on `os`: as written on
+/// Linux and on macOS, and in any case on Windows.
+fn group_as_compared(os: OsKind, group: &str) -> String {
+    match os {
+        OsKind::Linux | OsKind::Macos => group.to_string(),
+        OsKind::Windows => windows::group_as_compared(group),
+    }
+}
+
+/// The state of an account as a read on Windows found it.
+#[cfg(any(windows, test))]
+fn found_on_windows(account: Option<windows::Account>) -> UserState {
+    let Some(windows::Account { info, groups }) = account else {
+        return UserState::Absent;
+    };
+    UserState::Present {
+        uid: info.rid,
+        primary_group: String::new(),
+        extra_groups: groups,
+        comment: info.full_name,
+        home: info.home_dir,
+        shell: String::new(),
+        runs_a_process: None,
     }
 }
 
@@ -1239,7 +1451,7 @@ mod macos_tests {
     fn a_user_s_change_on_macos_is_a_create_a_modify_a_delete_or_none_for_each_pair_of_wanted_and_found()
      {
         let change = |wanted: &UserResource, found: &UserState| {
-            User::change(wanted, found).map(|change| change.to_string())
+            User::change_on(OsKind::Macos, wanted, found).map(|change| change.to_string())
         };
         let gone = UserResource::Absent {
             name: "ada".into(),
@@ -1277,7 +1489,7 @@ mod macos_tests {
             home,
             shell,
             ..
-        }) = User::change(&wanted(Some(&["admin", "staff"])), &standard)
+        }) = User::change_on(OsKind::Macos, &wanted(Some(&["admin", "staff"])), &standard)
         else {
             panic!("a standard user that is to be an administrator is modified");
         };
@@ -1308,7 +1520,7 @@ mod macos_tests {
             primary_group,
             append_groups,
             ..
-        }) = User::change(&moved, &standard)
+        }) = User::change_on(OsKind::Macos, &moved, &standard)
         else {
             panic!("a new primary group is a change");
         };
@@ -1366,15 +1578,10 @@ mod macos_tests {
         ] {
             assert_eq!(on(&params, OsKind::Linux), None);
         }
-        // Windows takes none of them yet, whatever the item writes.
-        for params in [present("ada", Some(502), None), absent("ada")] {
-            assert_eq!(on(&params, OsKind::Windows), Some(UserRefusal::OnWindows));
-        }
         for refusal in [
             UserRefusal::SystemOnMacos,
             UserRefusal::NoUidOnMacos,
             UserRefusal::NameOnMacos,
-            UserRefusal::OnWindows,
         ] {
             assert!(
                 refusal
@@ -1382,6 +1589,339 @@ mod macos_tests {
                     .contains(&format!("`{}`", refusal.param())),
                 "{refusal}"
             );
+        }
+    }
+}
+
+/// The type on Windows: what a plan for a Windows machine may write, the
+/// state of an account as it is read there, and the change for each pair
+/// of wanted and found. The parse of a reading and the steps of each
+/// change are tested in `lusid-operation`.
+#[cfg(test)]
+mod windows_tests {
+    use super::*;
+
+    /// The account `lusid-test` as a machine of Windows 11 gave it in an
+    /// administrator's session over SSH: once lusid's
+    /// own apply had made it, with no group and its name as its full
+    /// name, and once a second apply had given it the full name
+    /// `Lusid Test` and added it to `Users`.
+    fn as_made() -> Option<windows::Account> {
+        Some(windows::Account {
+            info: windows::Info {
+                rid: 1004,
+                full_name: "lusid-test".into(),
+                home_dir: "".into(),
+            },
+            groups: Vec::new(),
+        })
+    }
+
+    fn as_changed() -> Option<windows::Account> {
+        Some(windows::Account {
+            info: windows::Info {
+                rid: 1004,
+                full_name: "Lusid Test".into(),
+                home_dir: "".into(),
+            },
+            groups: vec!["Users".into()],
+        })
+    }
+
+    fn wanted(groups: Option<&[&str]>, comment: Option<&str>) -> UserResource {
+        UserResource::Present {
+            name: "lusid-test".into(),
+            uid: None,
+            group: None,
+            append_groups: groups
+                .map(|groups| groups.iter().map(|group| group.to_string()).collect()),
+            comment: comment.map(str::to_string),
+            home: None,
+            shell: None,
+            system: false,
+            // What an atom holds where its item says nothing of a home.
+            create_home: true,
+        }
+    }
+
+    #[test]
+    fn an_account_read_on_windows_is_a_state_of_its_id_its_full_name_and_its_local_groups() {
+        assert!(matches!(found_on_windows(None), UserState::Absent));
+        let state = found_on_windows(as_changed());
+        assert_eq!(state.to_string(), "User::Present(uid = 1004)");
+        let UserState::Present {
+            extra_groups,
+            comment,
+            runs_a_process,
+            ..
+        } = state
+        else {
+            panic!("the account is there");
+        };
+        assert_eq!(extra_groups, ["Users"]);
+        assert_eq!(comment, "Lusid Test");
+        // No process of an account is read on Windows.
+        assert_eq!(runs_a_process, None);
+    }
+
+    #[test]
+    fn a_user_s_change_on_windows_is_a_create_a_modify_a_delete_or_none_for_each_pair_of_wanted_and_found()
+     {
+        let on_windows = |wanted: &UserResource, found: Option<windows::Account>| {
+            User::change_on(OsKind::Windows, wanted, &found_on_windows(found))
+        };
+        let change = |wanted: &UserResource, found| {
+            on_windows(wanted, found).map(|change| change.to_string())
+        };
+        let gone = UserResource::Absent {
+            name: "lusid-test".into(),
+            remove_home: false,
+        };
+
+        // An account as wanted is no change: one that names nothing but
+        // the account, and one whose full name and group are as found.
+        assert_eq!(change(&wanted(None, None), as_made()), None);
+        assert_eq!(change(&wanted(Some(&[]), None), as_made()), None);
+        assert_eq!(
+            change(&wanted(Some(&["Users"]), Some("Lusid Test")), as_changed()),
+            None
+        );
+        // A list of groups is appended to: the account stays in `Users`
+        // under an item that names none.
+        assert_eq!(change(&wanted(None, None), as_changed()), None);
+        assert_eq!(change(&gone, None), None);
+
+        // A group's name is one name in any case, as Windows reads it.
+        assert_eq!(
+            change(&wanted(Some(&["users", "USERS"]), None), as_changed()),
+            None
+        );
+        // Linux reads the same two as two groups.
+        let Some(UserChange::Modify { append_groups, .. }) = User::change_on(
+            OsKind::Linux,
+            &wanted(Some(&["users"]), None),
+            &found_on_windows(as_changed()),
+        ) else {
+            panic!("a group of another case is another group on Linux");
+        };
+        assert_eq!(append_groups, Some(vec!["users".to_string()]));
+
+        assert_eq!(
+            change(&wanted(Some(&["Users"]), None), None).as_deref(),
+            Some("User::Create(name = lusid-test)")
+        );
+        // No process of the account is read, so none is ended first.
+        assert_eq!(
+            change(&gone, as_changed()).as_deref(),
+            Some("User::Delete(name = lusid-test, remove_home = false)")
+        );
+
+        // An account as `NetUserAdd` made it, wanted with a full name and
+        // in two groups, is given the name and joins each group once.
+        let Some(UserChange::Modify {
+            uid,
+            primary_group,
+            append_groups,
+            comment,
+            home,
+            shell,
+            ..
+        }) = on_windows(
+            &wanted(
+                Some(&["Users", "Administrators", "administrators"]),
+                Some("Lusid Test"),
+            ),
+            as_made(),
+        )
+        else {
+            panic!("an account with no group and another full name is modified");
+        };
+        assert_eq!(
+            append_groups,
+            Some(vec!["Users".to_string(), "Administrators".to_string()])
+        );
+        assert_eq!(comment.as_deref(), Some("Lusid Test"));
+        assert!(uid.is_none() && primary_group.is_none() && home.is_none() && shell.is_none());
+
+        // A group with no name is no group the account is in: the item is
+        // a change, and what Windows makes of such a group was not read.
+        let Some(UserChange::Modify { append_groups, .. }) =
+            on_windows(&wanted(Some(&[""]), None), as_changed())
+        else {
+            panic!("a group with no name is not one the account is in");
+        };
+        assert_eq!(append_groups, Some(vec![String::new()]));
+
+        // One it is already in is left out of the change.
+        let Some(UserChange::Modify {
+            append_groups,
+            comment,
+            ..
+        }) = on_windows(
+            &wanted(Some(&["Administrators", "Users"]), Some("Lusid Test")),
+            as_changed(),
+        )
+        else {
+            panic!("a group the account is not in is a change");
+        };
+        assert_eq!(append_groups, Some(vec!["Administrators".to_string()]));
+        assert_eq!(comment, None);
+    }
+
+    #[test]
+    fn a_user_item_for_windows_is_refused_each_param_an_account_there_has_nothing_for_and_a_name_windows_does_not_take()
+     {
+        let windows = OsKind::Windows;
+        let present = || UserParams::Present {
+            name: "lusid-test".into(),
+            uid: None,
+            group: None,
+            append_groups: Some(vec!["Users".into()]),
+            comment: Some("Lusid Test".into()),
+            home: None,
+            shell: None,
+            system: None,
+            create_home: None,
+        };
+        let absent = |remove_home| UserParams::Absent {
+            name: "lusid-test".into(),
+            remove_home,
+        };
+        // What a Windows item may write.
+        assert_eq!(present().refused_on(windows), None);
+        assert_eq!(absent(None).refused_on(windows), None);
+
+        let with = |write: fn(&mut UserParams)| {
+            let mut params = present();
+            write(&mut params);
+            params
+        };
+        let refused: [(UserParams, NotOnWindows); 9] = [
+            (
+                with(|params| {
+                    if let UserParams::Present { uid, .. } = params {
+                        *uid = Some(1500);
+                    }
+                }),
+                NotOnWindows::Uid,
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { group, .. } = params {
+                        *group = Some("Users".into());
+                    }
+                }),
+                NotOnWindows::Group,
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { home, .. } = params {
+                        *home = Some(FilePath::new(r"C:\Users\lusid-test"));
+                    }
+                }),
+                NotOnWindows::Home,
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { shell, .. } = params {
+                        *shell = Some("powershell.exe".into());
+                    }
+                }),
+                NotOnWindows::Shell,
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { system, .. } = params {
+                        *system = Some(true);
+                    }
+                }),
+                NotOnWindows::System,
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { system, .. } = params {
+                        *system = Some(false);
+                    }
+                }),
+                NotOnWindows::System,
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { create_home, .. } = params {
+                        *create_home = Some(false);
+                    }
+                }),
+                NotOnWindows::CreateHome,
+            ),
+            (absent(Some(true)), NotOnWindows::RemoveHome),
+            (absent(Some(false)), NotOnWindows::RemoveHome),
+        ];
+        let mut seen = Vec::new();
+        for (params, param) in refused {
+            let refusal = params.refused_on(windows).expect("a refusal");
+            assert_eq!(refusal, UserRefusal::NotOnWindows(param), "{params}");
+            assert!(
+                refusal
+                    .to_string()
+                    .starts_with(&format!("takes no `{}` for windows: ", refusal.param())),
+                "{refusal}"
+            );
+            // Linux takes each of them.
+            assert_eq!(params.refused_on(OsKind::Linux), None, "{params}");
+            if !seen.contains(&param) {
+                seen.push(param);
+            }
+        }
+        assert_eq!(seen, NotOnWindows::ALL);
+
+        // A text that holds a zero character, where Windows ends a text.
+        for (zeroed, param) in [
+            (
+                with(|params| {
+                    if let UserParams::Present { comment, .. } = params {
+                        *comment = Some("Lusid\0Test".into());
+                    }
+                }),
+                "comment",
+            ),
+            (
+                with(|params| {
+                    if let UserParams::Present { append_groups, .. } = params {
+                        *append_groups = Some(vec!["Users".into(), "Users\0x".into()]);
+                    }
+                }),
+                "append_groups",
+            ),
+        ] {
+            let refusal = zeroed.refused_on(windows).expect("a refusal");
+            assert_eq!(refusal, UserRefusal::ZeroOnWindows(param));
+            assert_eq!(refusal.param(), param);
+            assert!(refusal.to_string().contains(&format!("`{param}`")));
+        }
+
+        // An item that writes two is refused for the first of the order.
+        let two = with(|params| {
+            if let UserParams::Present { shell, uid, .. } = params {
+                *shell = Some("cmd.exe".into());
+                *uid = Some(1500);
+            }
+        });
+        assert_eq!(
+            two.refused_on(windows),
+            Some(UserRefusal::NotOnWindows(NotOnWindows::Uid))
+        );
+
+        // The name is read first, for an account that is to be there and
+        // for one that is to be gone.
+        for name in ["a/b", "ada.", "an-account-s-name-too-long"] {
+            let gone = UserParams::Absent {
+                name: name.into(),
+                remove_home: Some(true),
+            };
+            let refusal = gone.refused_on(windows).expect("a refusal");
+            assert_eq!(refusal, UserRefusal::NameOnWindows, "{name}");
+            assert_eq!(refusal.param(), "name");
+            assert!(refusal.to_string().contains("`name`"), "{refusal}");
         }
     }
 }

@@ -364,7 +364,7 @@ mod tests {
             ("podman", &[Linux]),
             ("secret", &[Linux, Macos]),
             ("systemd", &[Linux]),
-            ("user", &[Linux, Macos]),
+            ("user", &[Linux, Macos, Windows]),
         ];
         assert_eq!(said, wanted);
     }

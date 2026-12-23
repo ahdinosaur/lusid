@@ -2,7 +2,8 @@
 //! file here is a module of it.
 //!
 //! A worker built for Windows applies a `file` and a `directory`, at
-//! paths written the Windows way, and no other resource type. Most
+//! paths written the Windows way, and a `user`, and no other resource
+//! type. Most
 //! modules here were written for a Unix machine: their plans name a type
 //! that is not for Windows, or take a scratch path into the plan's text
 //! as Unix spells one. Such a module is left out of a build for Windows,

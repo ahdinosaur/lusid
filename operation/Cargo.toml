@@ -26,6 +26,12 @@ tracing.workspace = true
 serde.workspace = true
 url.workspace = true
 
+# The calls that read and change a local account on Windows, and the
+# bytes of a new account's password.
+[target.'cfg(windows)'.dependencies]
+getrandom = "0.4.2"
+windows-sys = { workspace = true, features = ["Win32_NetworkManagement_NetManagement", "Win32_Security", "Win32_System_WindowsProgramming"] }
+
 [dev-dependencies]
 indexmap.workspace = true
 serde_json.workspace = true

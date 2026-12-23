@@ -2812,6 +2812,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "displaydoc",
+ "getrandom 0.4.2",
  "indexmap",
  "lusid-cmd",
  "lusid-ctx",
@@ -2832,6 +2833,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

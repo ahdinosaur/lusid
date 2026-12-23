@@ -1,8 +1,8 @@
 //! The tests that run the built `lusid` binary, as one program: each file
 //! here is a module of it, and [`harness`] is what they share.
 //!
-//! A `file` and a `directory` are for Windows, and no other resource
-//! type. Most modules here were written for a Unix machine: their plans
+//! A `file`, a `directory` and a `user` are for Windows, and no other
+//! resource type. Most modules here were written for a Unix machine: their plans
 //! name a type that is not for Windows, or take a scratch path into the
 //! plan's text as Unix spells one. Such a module is left out of a build
 //! for Windows, and so is one that calls its helpers. A few of its tests

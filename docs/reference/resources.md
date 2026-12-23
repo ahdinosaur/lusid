@@ -37,12 +37,12 @@ A preview and an apply end with the same error, before any probe.
 | `podman` | linux |
 | `secret` | linux, macos |
 | `systemd` | linux |
-| `user` | linux, macos |
+| `user` | linux, macos, windows |
 
 - A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
-- `file` and `directory` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
-- A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`.
+- `file`, `directory` and `user` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
+- A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`, and [seven params less](#a-user-on-windows) for `windows`.
 - No [operation](./operations.md) is for `windows` yet, so an `on_change` in a Windows entry's plan is a mistake at the hook, which names the operation.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
 - The MCP tool [`resource_types`](./cli.md#tools) lists each type's `systems`. A test holds this table to that list.
@@ -136,6 +136,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 - A run as root, where the user's own containers are root's.
 - Two locations that reach one file through a symlink.
 - Two Windows paths that differ only in the case of a letter, which Windows reads as one.
+- Two names of a [user on Windows](#a-user-on-windows) that differ only in the case of a letter, which Windows reads as one account.
 
 ### Two items, one key
 
@@ -215,7 +216,7 @@ What each type's probe does where what it rests on is not there:
 | `launchd` | Runs `launchctl print` for the job in its domain, as the run's user, with no `sudo`: `gui/<uid>/<name>` for a user's job, and `system/<name>` for the machine's. A job that is not loaded is an answer. Where that print fails for a user's job, a second one asks for the domain `gui/<uid>` itself. A domain that is not there is an answer for a job wanted not loaded, and fails the probe by name for a job wanted loaded. Any other failure of `launchctl` fails the probe. | `launchctl` is not on the machine. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
-| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. | `id` is not on the machine. |
+| `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. On Windows it asks the system for the account and for its local groups, starts no program and reads no process: an account that is not there is an answer, and a read that failed is not. | `id` is not on the machine, on Linux and on macOS. |
 
 ---
 
@@ -1161,7 +1162,7 @@ The word is the answer, and the exit code says no more than the word does: `syst
 
 ## `@resource/user`
 
-Manage a user account, on Linux and on macOS. [On macOS](#a-user-on-macos) it is a local account.
+Manage a user account, on Linux, on macOS and on Windows. [On macOS](#a-user-on-macos) and [on Windows](#a-user-on-windows) it is a local account.
 
 ```yaml
 - module: "@resource/user"
@@ -1196,7 +1197,7 @@ A user lusid made that the description stops naming is left in place, with its h
 - **An apply held to a preview's change set** stops as not as approved where the account ran no process at the preview and runs one now, or the other way around: take a fresh preview.
 - **On a machine that is not booted** no process is read and none is ended.
 
-The plan does not set passwords. On Linux, combine with `@resource/command` shelling out to `chpasswd` for that - see the [arch-desktop example](../../examples/arch-desktop/).
+The plan does not set passwords, on any system. On Linux, combine with `@resource/command` shelling out to `chpasswd` for that - see the [arch-desktop example](../../examples/arch-desktop/).
 
 ### A user on macOS
 
@@ -1246,3 +1247,58 @@ What a person does before:
 - **The account's name stays in each group's list of members.** `dscl` removes the record alone. An account made later under the same name is in those groups: take the name out by hand with `dseditgroup -o edit -d <name> -t user <group>`.
 
 The probe was run on a Mac, macOS 26.6.2, over the Mac's own account and over a name no account has. An account was made there with its home, and removed with it, by a person who applied the machine's side of the [macos example](../../examples/macos/): the next probe read the account `dscl` made, and macOS refused neither change. No run there has added an account to a group, or changed an account that was already there.
+
+### A user on Windows
+
+On Windows the item manages a local account: an entry of the machine's own account database. Lusid reads and changes it by the system's own calls, and starts no program.
+
+```yaml
+- module: "@resource/user"
+  id: "kiosk"
+  params:
+    state: "present"
+    name: "kiosk"
+    comment: "Kiosk"
+    append_groups: ["Users"]
+```
+
+- **The item is the administrator's, with no mark on it.** A `user` is of the machine's [side](./lusid-toml.md#side) on every system. A standard user's run leaves it and says so, and a run started as an administrator makes the account itself.
+- **It takes `name`, `append_groups` and `comment`**, and `state: "absent"` takes `name` alone. Each other param is a mistake at the param, at any value, which a [`lusid check`](./cli.md#check) says for an entry whose `os` is Windows:
+
+```
+[mistake] desk (plan): plans/desk.lusid:10:12: Failed to convert plan item to resource: `@resource/user` takes no `uid` for windows: Windows gives each account its id
+```
+
+| Param | Why Windows takes none |
+| --- | --- |
+| `uid` | Windows gives each account its id. |
+| `group` | An account there has no primary group to pick. Name its groups in `append_groups`. |
+| `home`, `create_home` | Windows makes an account's profile, the directory under `C:\Users`, when the account first signs in. Lusid makes none and picks no path for it. |
+| `shell` | An account there has no login shell. |
+| `system` | Windows has no system accounts of that kind. |
+| `remove_home` | Lusid removes the account and leaves its profile. |
+
+- **`name`** is 1 to 20 characters and not all spaces, with no period at its end, no control character and none of `" / \ [ ] : | < > + = ; , ? *`, which is Windows's own rule. Windows reads a name in any case, so `Kiosk` and `kiosk` are one account there. They are two [keys](#keys), which lusid compares by their text: write a name one way.
+- **`comment`** is the account's full name. Where it is left out, Windows gives a new account its name as its full name. A `comment` or a group that holds a zero character is a mistake at the param: Windows ends a text at one.
+- **`append_groups`** names local groups that are there, each in any case: lusid makes no group on Windows. The list is appended to, as on every system, and lusid takes no account out of a group. A group is named as the machine names it. Not read on a machine: a Windows in another language than English, where `Users` and `Administrators` may have other names.
+- **A new account is in no group but those the list names.** Windows puts it in none. `Users` is the group of an ordinary account, and **an administrator is an account in `Administrators`**.
+- **A step that fails leaves the steps before it.** An account is made, then named, then added to each group, each by one call. A group that is not there fails the item with the account made, and the next apply finds the account and takes the rest.
+
+An account lusid makes has a password that nobody holds. Windows has no mark for an account with no password: an account whose password is empty is one a person at the screen signs in to. So lusid draws 32 bytes from the system's generator, gives the account their text as its password, and keeps it nowhere: not in the set, the record, the stream or a log. The account is enabled.
+
+- **No password signs in to it** until a person gives it one. Read on Windows 11: a sign-in to an account lusid made was refused with no password and with a guess, each as "the user name or password is incorrect", at the screen's kind of sign-in and at the network's. Once `net user` had given the account a password, the same sign-in passed with it.
+- **A key may sign in to it with no password**, where the machine runs OpenSSH's server. For an account in the administrators' group that server reads one file for every administrator: Microsoft's page on its configuration says `%programdata%/ssh/administrators_authorized_keys` "is used instead" of the account's own file. So whoever holds a key in that file, who can already sign in as an administrator, can likely sign in as a new account in `Administrators` at once. Not run on a machine. An account in no such group has no file of keys until someone writes one into its profile: read on Windows 11, a key that opens the machine's administrators was refused for an account lusid made in `Users` alone.
+- **What a person does after**: gives it a password, as an administrator, with `net user <name> *`. Lusid never does, holds none, and leaves the one a person gave: the next apply finds nothing to change.
+- **The machine's policy on a password's age holds for the account.** Lusid sets no flag that keeps a password from expiring, so one a person gives it expires as the machine's policy says: the machine read gave a new account 42 days.
+- **A machine whose policy asks for a complex password** should take the one lusid draws, by Microsoft's page of that policy: 44 characters with an upper case letter, a lower case letter and a digit, and without the account's name or a part of it. Where a policy refuses it all the same, the item fails with Windows's error 2245, by the page of the call. Not read on a machine: the machines read had no such policy on.
+
+`state: "absent"` removes the account, and nothing more:
+
+- **Lusid removes no profile.** Where the account ever signed in, the directory under `C:\Users` is data lusid did not write. Not read on a machine: whether Windows keeps that directory once the account is gone. The page of the call says nothing of it.
+- **No process is read, and none is ended.** The change says nothing of what the account runs: sign it out first. Microsoft's page of the call says "An account cannot be deleted while a user or application is accessing a server resource". Not read on a machine: what Windows does with the removal of an account that is signed in or runs a process.
+- **The account the run is as is refused**, by name, as the change is applied.
+- Not read on a machine: the removal of an account Windows ships, such as `Administrator`.
+
+A user lusid made that the description stops naming is left, as on every system.
+
+Read on two machines of Windows 11, over SSH: both reads answer in a standard user's session and in an administrator's. In the administrator's, one apply made an account with a full name and in `Users`, a second found nothing to change, and a last removed it. Another apply made an account alone, and the next, of a plan that named it and added it to a group, changed it so. No directory was made under `C:\Users`.

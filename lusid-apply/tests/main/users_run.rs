@@ -350,7 +350,8 @@ fn a_second_apply_is_refused_while_an_apply_is_held_and_a_second_writer_is_refus
 }
 
 /// What only a worker built for Windows does: read the rights it was
-/// started with, hold a sets' directory by its access list, refuse a
+/// started with, leave a `user` item to the side that holds an
+/// administrator's, hold a sets' directory by its access list, refuse a
 /// cancel and an attach by name, having no road, and leave its console
 /// and wait on no reader where it was told to carry on.
 // Rests on a worker built for Windows, which reads the rights it was
@@ -392,6 +393,38 @@ mod on_windows {
             "the session's integrity level is none of the three: {groups}"
         );
         holds(high) || holds(system)
+    }
+
+    /// A `user` item is the machine's on Windows, with no mark on it. A
+    /// standard user's run leaves it to the machine's side and says so.
+    /// An administrator's preview reads this machine's accounts for it,
+    /// finds none of a name lusid never makes, and shows the account as
+    /// one to make. Neither makes an account: no test of the suite does.
+    #[test]
+    fn a_standard_user_s_run_leaves_a_user_item_to_the_machine_s_side_and_an_administrator_s_preview_reads_the_account_as_one_to_make()
+     {
+        let scratch = Scratch::new();
+        let plan = "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n  \
+                    - module: \"@resource/user\"\n    id: \"account\"\n    params:\n      \
+                    state: \"present\"\n      name: \"lusid-no-such-user\"\n      \
+                    append_groups: [\"Users\"]\n";
+        let account = "user:lusid-no-such-user";
+
+        let users = scratch.run(plan, &["--rights", "standard", "--yes"]);
+        assert_eq!(users.code, Some(0), "{users}");
+        let leaves = the_event(&users, "RunLeaves");
+        assert_eq!(leaves["side"], "user", "{users}");
+        assert_eq!(leaves["atoms"], json!([account]), "{users}");
+        assert_eq!(users.events.last(), Some(&succeeded()), "{users}");
+
+        let preview = scratch.run(plan, &["--rights", "administrator", "--preview"]);
+        assert_eq!(preview.code, Some(0), "{preview}");
+        let change = the_event(&preview, "ResourceChangesNode");
+        assert_eq!(change["atom"], account, "{preview}");
+        let made = &change["change"]["User"]["Create"];
+        assert_eq!(made["name"], "lusid-no-such-user", "{preview}");
+        assert_eq!(made["append_groups"], json!(["Users"]), "{preview}");
+        assert!(preview.events_named("OperationApplyStart").is_empty());
     }
 
     /// The test's door, `--rights`, hands a worker the rights it is to

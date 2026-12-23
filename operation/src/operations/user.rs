@@ -1,12 +1,16 @@
-//! The operations of a user account, each with a case for Linux and one for
-//! macOS. [`OsKind::BUILT_FOR`] picks the case in [`User::apply`] and in
-//! [`processes_of`], and nowhere else: each case is a plain function of its
-//! inputs, built and tested on every system.
+//! The operations of a user account, each with a case for Linux, one for
+//! macOS and one for Windows. [`OsKind::BUILT_FOR`] picks the case in
+//! [`User::apply`] and in [`processes_of`], and nowhere else: each case is a
+//! plain function of its inputs, built and tested on every system, down to
+//! the commands of Linux and macOS and the steps of Windows. The calls that
+//! take a step of Windows's are in a build for Windows alone.
 //!
 //! On Linux an account is changed by shadow's `useradd`, `usermod` and
 //! `userdel`. On macOS it is a record of the local directory node, changed by
 //! Apple's `dscl`, with `dseditgroup` for a group's members and
-//! `createhomedir` for the home ([`macos`]).
+//! `createhomedir` for the home ([`macos`]). On Windows it is an entry of
+//! the machine's account database, changed by the system's own calls with
+//! no program started ([`windows`]).
 
 use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
@@ -22,15 +26,17 @@ use std::{
     process::ExitStatus,
 };
 use thiserror::Error;
-use tokio::process::{ChildStderr, ChildStdout};
+use tokio::io::AsyncRead;
 use tracing::info;
 
 use crate::spawn::{spawn_checked, spawn_read};
+use crate::sudo::{empty_stderr, empty_stdout};
 use crate::{Offline, OperationType};
 
 use crate::operations::file::FilePath;
 
 pub mod macos;
+pub mod windows;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum UserOperation {
@@ -165,7 +171,7 @@ pub fn processes_of(uid: u32) -> io::Result<Vec<Process>> {
         OsKind::Macos => macos::processes_listed(uid),
         OsKind::Windows => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "lusid has no Windows case of an account's processes yet",
+            "lusid reads no account's processes on Windows",
         )),
     }
 }
@@ -355,10 +361,37 @@ pub enum UserApplyError {
     )]
     HomeNotRemoved { name: String, home: String },
 
-    /// The worker was built for Windows, where lusid makes, changes and
-    /// removes no account yet.
-    #[error("lusid has no Windows case of an account's operations yet")]
-    NotOnWindows,
+    /// On Windows an account is changed by the system's calls, so no
+    /// operation there is a command, and lusid ends no account's
+    /// processes. No plan reaches this: an account's processes are not
+    /// read there.
+    #[error("lusid starts no program for an account on Windows, and ends no account's processes")]
+    NoProgramOnWindows,
+
+    /// The operation holds what an account on Windows has nothing for. A
+    /// plan for a Windows entry is refused it as it is read.
+    #[error("the account `{name}` is given a `{param}`, which an account on Windows does not take")]
+    ParamNotOnWindows { name: String, param: &'static str },
+
+    /// On Windows nothing says which account a run is as but the system,
+    /// and it did not say.
+    #[error("could not read which account this run is as: {source}")]
+    RunAs {
+        #[source]
+        source: io::Error,
+    },
+
+    /// The plan wants the account the run is as gone. Run as another
+    /// administrator to remove it.
+    #[error(
+        "the account `{name}` is the one this run is as, and a run removes no account it is as"
+    )]
+    OwnAccountOnWindows { name: String },
+
+    /// A call that changes an account on Windows was refused, or was not
+    /// made.
+    #[error(transparent)]
+    Windows(#[from] windows::StepError),
 }
 
 impl UserOperation {
@@ -516,6 +549,87 @@ impl UserOperation {
         }
     }
 
+    /// The Windows case of the same operations: the steps of
+    /// [`windows`], in order. `run_as` gives the account the run is as,
+    /// and is asked only by a removal.
+    ///
+    /// An account that is made is given no home: Windows makes its
+    /// profile when it first signs in, so `create_home` says nothing
+    /// here.
+    fn for_windows(
+        &self,
+        run_as: impl FnOnce() -> io::Result<String>,
+    ) -> Result<Vec<windows::Step>, UserApplyError> {
+        let refuse = |name: &str, given: &[(&'static str, bool)]| match given
+            .iter()
+            .find(|(_, is_given)| *is_given)
+        {
+            Some((param, _)) => Err(UserApplyError::ParamNotOnWindows {
+                name: name.to_string(),
+                param,
+            }),
+            None => Ok(()),
+        };
+        match self {
+            UserOperation::Add {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+                system,
+                create_home: _,
+            } => {
+                refuse(
+                    name,
+                    &[
+                        ("uid", uid.is_some()),
+                        ("group", primary_group.is_some()),
+                        ("home", home.is_some()),
+                        ("shell", shell.is_some()),
+                        ("system", *system),
+                    ],
+                )?;
+                Ok(windows::add_steps(name, append_groups, comment.as_deref()))
+            }
+            UserOperation::Modify {
+                name,
+                uid,
+                primary_group,
+                append_groups,
+                comment,
+                home,
+                shell,
+            } => {
+                refuse(
+                    name,
+                    &[
+                        ("uid", uid.is_some()),
+                        ("group", primary_group.is_some()),
+                        ("home", home.is_some()),
+                        ("shell", shell.is_some()),
+                    ],
+                )?;
+                Ok(windows::modify_steps(
+                    name,
+                    append_groups.as_deref().unwrap_or_default(),
+                    comment.as_deref(),
+                ))
+            }
+            UserOperation::Delete { name, remove_home } => {
+                refuse(name, &[("remove_home", *remove_home)])?;
+                let run_as = run_as().map_err(|source| UserApplyError::RunAs { source })?;
+                if windows::is_the_run_s_account(name, &run_as) {
+                    return Err(UserApplyError::OwnAccountOnWindows { name: name.clone() });
+                }
+                Ok(vec![windows::Step::Delete { name: name.clone() }])
+            }
+            UserOperation::EndProcesses { .. } => Err(UserApplyError::NoProgramOnWindows),
+        }
+    }
+
     /// The command of an operation that is no script of its own, for `os`.
     fn command_on(&self, os: OsKind) -> Result<Command, UserApplyError> {
         match os {
@@ -533,7 +647,7 @@ impl UserOperation {
                 cmd.args(["-c", &macos::script_of(&steps)]);
                 Ok(cmd)
             }
-            OsKind::Windows => Err(UserApplyError::NotOnWindows),
+            OsKind::Windows => Err(UserApplyError::NoProgramOnWindows),
         }
     }
 }
@@ -541,13 +655,13 @@ impl UserOperation {
 /// The script that ends an account's processes on `os`, which takes the
 /// account's name, its uid and the seconds each step is given.
 ///
-/// Windows: lusid ends no account's processes there yet. The case takes
+/// Windows: lusid ends no account's processes there. The case takes
 /// neither of the others, and refuses by name.
 fn end_processes_script(os: OsKind) -> Result<String, UserApplyError> {
     match os {
         OsKind::Linux => Ok(END_PROCESSES_SCRIPT.to_string()),
         OsKind::Macos => Ok(macos::end_processes_script()),
-        OsKind::Windows => Err(UserApplyError::NotOnWindows),
+        OsKind::Windows => Err(UserApplyError::NoProgramOnWindows),
     }
 }
 
@@ -633,8 +747,8 @@ impl OperationType for User {
 
     type ApplyOutput = Pin<Box<dyn Future<Output = Result<(), Self::ApplyError>> + Send + 'static>>;
     type ApplyError = UserApplyError;
-    type ApplyStdout = ChildStdout;
-    type ApplyStderr = ChildStderr;
+    type ApplyStdout = Pin<Box<dyn AsyncRead + Send + 'static>>;
+    type ApplyStderr = Pin<Box<dyn AsyncRead + Send + 'static>>;
 
     async fn apply(
         _ctx: &mut Context,
@@ -652,7 +766,8 @@ impl OperationType for User {
                     return Err(UserApplyError::EndProcessesOffline { name: name.clone() });
                 }
                 let script = end_processes_script(OsKind::BUILT_FOR)?;
-                let run_as = lusid_fs::real_uid().map_err(|_| UserApplyError::NotOnWindows)?;
+                let run_as =
+                    lusid_fs::real_uid().map_err(|_| UserApplyError::NoProgramOnWindows)?;
                 let uid = uid_to_end(
                     name,
                     lusid_fs::uid_of_user(name),
@@ -663,13 +778,30 @@ impl OperationType for User {
                     .arg(uid.to_string())
                     .arg(PROCESSES_END_WITHIN_SECONDS.to_string());
                 let name = name.clone();
-                return spawn_read(cmd.sudo(), move |status| {
+                let (ended, stdout, stderr) = spawn_read(cmd.sudo(), move |status| {
                     end_of_the_ending(&name, status, || processes_of(uid))
                 })
-                .await;
+                .await?;
+                return Ok((ended, Box::pin(stdout), Box::pin(stderr)));
             }
         }
-        spawn_checked(operation.command_on(OsKind::BUILT_FOR)?.sudo()).await
+        match OsKind::BUILT_FOR {
+            // The worker's own calls: an administrator's worker holds the
+            // rights from its start, and any other is refused by Windows.
+            OsKind::Windows => {
+                let steps = operation.for_windows(windows::this_account)?;
+                Ok((
+                    Box::pin(async move { Ok(windows::take_each(&steps)?) }),
+                    empty_stdout(),
+                    empty_stderr(),
+                ))
+            }
+            os @ (OsKind::Linux | OsKind::Macos) => {
+                let (changed, stdout, stderr) =
+                    spawn_checked(operation.command_on(os)?.sudo()).await?;
+                Ok((changed, Box::pin(stdout), Box::pin(stderr)))
+            }
+        }
     }
 }
 
@@ -950,6 +1082,90 @@ mod tests {
     }
 
     #[test]
+    fn each_operation_of_a_user_for_windows_is_the_steps_of_the_system_s_calls_and_a_param_windows_has_nothing_for_is_refused()
+     {
+        let run_as = || Ok("grace".to_string());
+        let unasked = || -> io::Result<String> { panic!("only a removal asks who the run is as") };
+        let lines = |steps: Vec<windows::Step>| -> Vec<String> {
+            steps.iter().map(windows::Step::to_string).collect()
+        };
+        let made = UserOperation::Add {
+            name: "ada".into(),
+            uid: None,
+            primary_group: None,
+            append_groups: vec!["Users".into()],
+            comment: Some("Ada Lovelace".into()),
+            home: None,
+            shell: None,
+            system: false,
+            // What an atom holds where its item says nothing of a home.
+            create_home: true,
+        };
+        assert_eq!(
+            lines(made.for_windows(unasked).expect("the steps")),
+            [
+                "make the account `ada`",
+                "give the account `ada` the full name `Ada Lovelace`",
+                "add the account `ada` to the local group `Users`",
+            ]
+        );
+        let changed = UserOperation::Modify {
+            name: "ada".into(),
+            uid: None,
+            primary_group: None,
+            append_groups: Some(vec!["Administrators".into()]),
+            comment: None,
+            home: None,
+            shell: None,
+        };
+        assert_eq!(
+            lines(changed.for_windows(unasked).expect("the steps")),
+            ["add the account `ada` to the local group `Administrators`"]
+        );
+        assert_eq!(
+            lines(delete(false).for_windows(run_as).expect("the steps")),
+            ["remove the account `ada`"]
+        );
+
+        // The account the run is as is never removed, in any case of its
+        // name.
+        let own = delete(false).for_windows(|| Ok("ADA".to_string()));
+        assert!(
+            matches!(&own, Err(UserApplyError::OwnAccountOnWindows { name }) if name == "ada"),
+            "{own:?}"
+        );
+        let unread = delete(false).for_windows(|| Err(io::Error::other("no name")));
+        assert!(
+            matches!(&unread, Err(UserApplyError::RunAs { .. })),
+            "{unread:?}"
+        );
+
+        // What a plan for Windows is refused as it is read is refused
+        // here too, by the param's name, and makes no step.
+        let refused = |operation: UserOperation| match operation.for_windows(unasked) {
+            Err(UserApplyError::ParamNotOnWindows { name, param }) => {
+                assert_eq!(name, "ada");
+                param
+            }
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(add()), "uid");
+        assert_eq!(refused(modify()), "group");
+        assert_eq!(refused(delete(true)), "remove_home");
+        let ends = UserOperation::EndProcesses { name: "ada".into() };
+        let ends = ends.for_windows(unasked);
+        assert!(
+            matches!(ends, Err(UserApplyError::NoProgramOnWindows)),
+            "{ends:?}"
+        );
+        let no_command = delete(false).command_on(OsKind::Windows);
+        assert!(
+            matches!(no_command, Err(UserApplyError::NoProgramOnWindows)),
+            "{no_command:?}"
+        );
+    }
+
+    #[test]
     fn the_script_that_ends_an_account_s_processes_is_each_system_s_own() {
         let script = |os| end_processes_script(os).expect("the system has a script");
         assert_eq!(script(OsKind::Linux), END_PROCESSES_SCRIPT);
@@ -961,7 +1177,7 @@ mod tests {
         assert!(!END_PROCESSES_SCRIPT.contains("ps -A"));
         let windows = end_processes_script(OsKind::Windows);
         assert!(
-            matches!(windows, Err(UserApplyError::NotOnWindows)),
+            matches!(windows, Err(UserApplyError::NoProgramOnWindows)),
             "{windows:?}"
         );
     }

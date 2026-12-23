@@ -208,10 +208,10 @@ A macOS entry is one with no `remote`, run on the Mac it declares:
 - Its plan names only the resource types that are [for macOS](./resources.md#systems). An item of any other type is a mistake.
 - lusid is built on the Mac itself, with [`just build-here`](../installation.md): no release holds a build for a Mac yet.
 
-A Windows entry is one with no `remote`, as a macOS entry is. Today a `lusid` built for Windows previews and applies it on the machine it is on, for a plan of files and directories:
+A Windows entry is one with no `remote`, as a macOS entry is. Today a `lusid` built for Windows previews and applies it on the machine it is on, for a plan of files, directories and local accounts:
 
 - `lusid check` reads its plan as it reads any entry's, on any machine.
-- Its plan names only the resource types that are [for Windows](./resources.md#systems): a [`file` and a `directory`](./resources.md#on-windows), at paths written the Windows way. An item of any other type is a mistake at that item, and so is an `on_change`.
+- Its plan names only the resource types that are [for Windows](./resources.md#systems): a [`file` and a `directory`](./resources.md#on-windows), at paths written the Windows way, and a [`user`](./resources.md#a-user-on-windows). An item of any other type is a mistake at that item, and so is an `on_change`.
 - With a `remote`, under `--dev` or under `--root` it is refused by name before any worker starts. lusid reaches no Windows machine over SSH, has no dev VM for one and builds no root of one.
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
 - [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.

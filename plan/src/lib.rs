@@ -891,13 +891,13 @@ setup: (params, system) =>
         }
     }
 
-    /// A `file` and a `directory` are for Windows, and no other type is
-    /// yet. So a plan for a Windows entry that holds an item of any other
-    /// type is refused at that item, by the type's name and `windows`,
-    /// before its params are read. The types are the catalog's, so a new
-    /// one is held here too until it says it is for Windows.
+    /// A `file`, a `directory` and a `user` are for Windows, and no other
+    /// type is yet. So a plan for a Windows entry that holds an item of
+    /// any other type is refused at that item, by the type's name and
+    /// `windows`, before its params are read. The types are the catalog's,
+    /// so a new one is held here too until it says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_and_a_directory_are_for_it()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_and_a_user_are_for_it()
      {
         let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
@@ -933,7 +933,7 @@ setup: (params, system) =>
             );
         }
         for_windows.sort();
-        assert_eq!(for_windows, ["directory", "file"]);
+        assert_eq!(for_windows, ["directory", "file", "user"]);
     }
 
     fn a_windows_machine() -> System {
@@ -1097,6 +1097,152 @@ setup: (params, system) =>
             ] {
                 let (_, read) = on(&module, params, windows_path, &a_windows_machine()).await;
                 read.unwrap_or_else(|error| panic!("{module} {params:?}: {error}"));
+            }
+        }
+    }
+
+    /// A plan for a Windows entry that names `@resource/user` is read: an
+    /// account that is to be there, with its local groups and its full
+    /// name, and one that is to be gone. An account there has no uid, no
+    /// primary group, no shell and no home that a plan picks, so each of
+    /// those params is a mistake at the param, by its name, as the plan is
+    /// read, and so is a name Windows takes for no account. The same items
+    /// read for Linux.
+    #[tokio::test]
+    async fn a_windows_entry_s_plan_that_names_a_user_is_read_and_each_param_an_account_there_has_nothing_for_is_refused_at_the_param_by_its_name()
+     {
+        let on = async |params: &[&str], system: &System| {
+            let plan = one_item_plan("@resource/user", params);
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, system).await;
+            (plan, read)
+        };
+        let present = r#"state: "present""#;
+        let absent = r#"state: "absent""#;
+        let named = r#"name: "lusid-test""#;
+
+        // What a Windows item may write.
+        let (_, read) = on(
+            &[
+                present,
+                named,
+                r#"append_groups: ["Users", "Administrators"]"#,
+                r#"comment: "Lusid Test""#,
+            ],
+            &a_windows_machine(),
+        )
+        .await;
+        let PlanTree::Branch { children, .. } = read.expect("the plan is read") else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        let ResourceParams::User(lusid_resource::user::UserParams::Present {
+            name,
+            append_groups,
+            comment,
+            ..
+        }) = node
+        else {
+            panic!("{node}");
+        };
+        assert_eq!(name, "lusid-test");
+        assert_eq!(
+            append_groups.as_deref(),
+            Some(&["Users".to_string(), "Administrators".to_string()][..])
+        );
+        assert_eq!(comment.as_deref(), Some("Lusid Test"));
+        let (_, read) = on(&[absent, named], &a_windows_machine()).await;
+        read.expect("an account that is to be gone is read");
+
+        for (state, param, at, says) in [
+            (
+                present,
+                "uid: 1500",
+                "1500",
+                "takes no `uid` for windows: Windows gives each account its id",
+            ),
+            (
+                present,
+                r#"group: "Users""#,
+                "\"Users\"",
+                "takes no `group` for windows: an account there has no primary group to pick. Name its groups in `append_groups`",
+            ),
+            (
+                present,
+                r#"shell: "powershell.exe""#,
+                "\"powershell.exe\"",
+                "takes no `shell` for windows: an account there has no login shell",
+            ),
+            (
+                present,
+                "system: true",
+                "true",
+                "takes no `system` for windows: Windows has no system accounts of that kind",
+            ),
+            (
+                present,
+                "create_home: false",
+                "false",
+                "takes no `create_home` for windows: lusid makes no home there, and Windows makes an account's profile when the account first signs in",
+            ),
+            (
+                absent,
+                "remove_home: true",
+                "true",
+                "takes no `remove_home` for windows: lusid removes the account and leaves its profile, which may hold a person's files",
+            ),
+        ] {
+            let (plan, read) = on(&[state, named, param], &a_windows_machine()).await;
+            let error = read.expect_err(says);
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{param}: {error}");
+            };
+            assert_eq!(error.to_string(), format!("`@resource/user` {says}"));
+            let span = error.span().expect("the refusal has a place");
+            assert_eq!(&plan[span.start()..span.end()], at, "{param}");
+
+            let (_, read) = on(&[state, named, param], &scratch_system()).await;
+            read.unwrap_or_else(|error| panic!("for Linux, {param}: {error}"));
+        }
+
+        // A `home` is a path of the machine's, so each system reads its own
+        // spelling of one.
+        let says = "takes no `home` for windows: Windows makes an account's profile, where it chooses, when the account first signs in";
+        let home = r#"home: "C:\\Users\\lusid-test""#;
+        let (plan, read) = on(&[present, named, home], &a_windows_machine()).await;
+        let PlanError::PlanItemToResource(error) = read.expect_err(says) else {
+            panic!("a `home` is refused as the item's");
+        };
+        assert_eq!(error.to_string(), format!("`@resource/user` {says}"));
+        let span = error.span().expect("the refusal has a place");
+        assert_eq!(
+            &plan[span.start()..span.end()],
+            r#""C:\\Users\\lusid-test""#
+        );
+        let (_, read) = on(
+            &[present, named, r#"home: "/home/lusid-test""#],
+            &scratch_system(),
+        )
+        .await;
+        read.expect("Linux takes a home");
+
+        // A name Windows takes for no account, at the name.
+        for name in [r#""a/b""#, r#""lusid.""#, r#""an-account-s-name-too-long""#] {
+            for state in [present, absent] {
+                let written = format!("name: {name}");
+                let (plan, read) = on(&[state, &written], &a_windows_machine()).await;
+                let PlanError::PlanItemToResource(error) = read.expect_err("no such name") else {
+                    panic!("{name}: a name is refused as the item's");
+                };
+                assert!(
+                    error
+                        .to_string()
+                        .starts_with("`@resource/user` takes for windows only a `name` of"),
+                    "{error}"
+                );
+                let span = error.span().expect("the refusal has a place");
+                assert_eq!(&plan[span.start()..span.end()], name);
             }
         }
     }
