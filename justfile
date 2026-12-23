@@ -4,8 +4,9 @@ export LUSID_APPLY_BINARIES_DIR := justfile_directory() / "embed"
 
 # On Windows a recipe's lines are PowerShell's, which is Windows's own:
 # `just` there finds no `sh` unless Git's own is put on the `PATH`.
-# `build-here` and `test` each have a Windows form below. Every other
-# recipe is written for `sh`, and is for Linux or for a Mac.
+# `build-here` and `test` each have a Windows form below, and the recipes
+# of the windows example are for Windows alone. Every other recipe is
+# written for `sh`, and is for Linux or for a Mac.
 set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
 
 # Show available recipes.
@@ -181,3 +182,69 @@ macos-example-apply-machine: macos-example-entries
 macos-example-take-back-machine: macos-example-entries
   {{ macos_example_lusid }} apply mac-machine-back --yes
   defaults read /Library/Preferences/lusid.example > /dev/null 2>&1 || sudo rm -f /Library/Preferences/lusid.example.plist
+
+# -----------------------------------------------------------------------------
+# Example: examples/windows
+#
+# One Windows machine, applied twice from one description: the user's side
+# from a standard user's session and the machine's side from an
+# administrator's. Each recipe is for Windows alone, and calls the `lusid`
+# that `just build-here` built and no `cargo`, so whoever runs one needs no
+# toolchain. `examples/windows/README.md` says what each side changes.
+
+windows_example := justfile_directory() + '\examples\windows'
+windows_example_lusid := "& '" + justfile_directory() + '\target\release\lusid.exe' + "' --config '" + windows_example + '\this-windows.toml' + "' --no-tui"
+windows_example_log := justfile_directory() + '\target\windows-example'
+
+# A run on this machine is held to its entry's hostname and OS, and the
+# example's entries declare an example's machine. The script is started
+# with `-ExecutionPolicy Bypass`, for that one process: Windows runs no
+# script file by default.
+
+# Write `examples\windows\this-windows.toml`: the windows example's entries with this machine's hostname, arch, Windows release and user.
+[windows]
+windows-example-entries:
+  powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '{{ windows_example }}\this-windows.ps1'
+
+# Asks nothing: each apply runs under `--yes`, with the plain log, which
+# lusid writes on stderr. The second one's is kept, each line as its text,
+# and held to its last line. Windows PowerShell exits 1 after a program
+# whose stderr it redirected, whatever the program's code, so that line
+# ends with lusid's own. The code is set to 1 first: where `lusid.exe` is
+# not there to start, PowerShell sets none, and an `exit` of none is 0.
+
+# Apply the windows example's user's side twice, as a standard user, and fail unless the second apply ends `run succeeded: no changes`.
+[windows]
+windows-example-apply-user: windows-example-entries
+  {{ windows_example_lusid }} apply win-user --yes
+  $global:LASTEXITCODE = 1; {{ windows_example_lusid }} apply win-user --yes 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath '{{ windows_example_log }}-user.log'; exit $LASTEXITCODE
+  powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '{{ windows_example }}\ended-unchanged.ps1' '{{ windows_example_log }}-user.log'
+
+# lusid removes no registry key, so the key it made for the value stays,
+# empty: the last line removes it where it holds no value and no key.
+
+# Take the windows example's user's side back, as a standard user: each thing it made, gone.
+[windows]
+windows-example-take-back-user: windows-example-entries
+  {{ windows_example_lusid }} apply win-user-back --yes
+  if (Test-Path -LiteralPath 'HKCU:\Software\lusid-example') { $key = Get-Item -LiteralPath 'HKCU:\Software\lusid-example'; if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) { Remove-Item -LiteralPath 'HKCU:\Software\lusid-example' } }
+
+# Run it in an administrator's session, which has its rights from its
+# start: lusid asks for no password on Windows, so the plain log serves as
+# it does for the user's side.
+
+# Apply the windows example's machine's side twice, as an administrator, and fail unless the second apply ends `run succeeded: no changes`.
+[windows]
+windows-example-apply-machine: windows-example-entries
+  {{ windows_example_lusid }} apply win-machine --yes
+  $global:LASTEXITCODE = 1; {{ windows_example_lusid }} apply win-machine --yes 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -FilePath '{{ windows_example_log }}-machine.log'; exit $LASTEXITCODE
+  powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File '{{ windows_example }}\ended-unchanged.ps1' '{{ windows_example_log }}-machine.log'
+
+# The last line removes the value's empty key, as the user's take-back
+# does.
+
+# Take the windows example's machine's side back, as an administrator: each thing it made, gone.
+[windows]
+windows-example-take-back-machine: windows-example-entries
+  {{ windows_example_lusid }} apply win-machine-back --yes
+  if (Test-Path -LiteralPath 'HKLM:\SOFTWARE\lusid-example') { $key = Get-Item -LiteralPath 'HKLM:\SOFTWARE\lusid-example'; if ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0) { Remove-Item -LiteralPath 'HKLM:\SOFTWARE\lusid-example' } }

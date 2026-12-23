@@ -1,0 +1,110 @@
+name: "windows-example-take-back"
+version: "0.1.0"
+
+# Each thing `windows.lusid` names, named as gone. A plan that only
+# stopped naming them would not serve: lusid leaves an account it made,
+# and refuses a run whose plan names nothing its set holds as made.
+#
+# The order is the other way around: a task and a service go before the
+# script they start, and the script before its directory.
+
+params: {}
+
+setup: (params, system) =>
+  # The user's side: `lusid apply win-user-back`, started as a standard
+  # user.
+
+  - module: "@resource/scheduled-task"
+    id: "user-task"
+    params:
+      name: "lusid-example-user-task"
+      state: "absent"
+
+  - module: "@resource/file"
+    id: "hello-script"
+    requires:
+      - "user-task"
+    params:
+      state: "absent"
+      path: target_path(system.user.home) + "lusid-example" + "hello.cmd"
+
+  # `state: "absent"` removes a directory with all it holds.
+  - module: "@resource/directory"
+    id: "example-dir"
+    requires:
+      - "hello-script"
+    params:
+      state: "absent"
+      path: target_path(system.user.home) + "lusid-example"
+
+  # The value goes, and its key stays: lusid removes no key.
+  - module: "@resource/registry"
+    id: "greeting"
+    params:
+      key: "HKCU\\Software\\lusid-example"
+      name: "greeting"
+      state: "absent"
+
+  - module: "@resource/winget"
+    id: "shfmt"
+    params:
+      id: "mvdan.shfmt"
+      state: "absent"
+
+  # The machine's side: `lusid apply win-machine-back`, started as an
+  # administrator.
+
+  - module: "@resource/windows-service"
+    id: "service"
+    params:
+      name: "lusid-example-service"
+      state: "absent"
+
+  - module: "@resource/scheduled-task"
+    id: "machine-task"
+    params:
+      name: "lusid-example-machine-task"
+      state: "absent"
+      sudo: true
+
+  - module: "@resource/file"
+    id: "machine-script"
+    requires:
+      - "service"
+      - "machine-task"
+    params:
+      state: "absent"
+      path: "C:\\Program Files\\lusid-example\\hello.cmd"
+      sudo: true
+
+  - module: "@resource/directory"
+    id: "machine-dir"
+    requires:
+      - "machine-script"
+    params:
+      state: "absent"
+      path: "C:\\Program Files\\lusid-example"
+      sudo: true
+
+  - module: "@resource/registry"
+    id: "volume"
+    params:
+      key: "HKLM\\SOFTWARE\\lusid-example"
+      name: "volume"
+      state: "absent"
+      sudo: true
+
+  - module: "@resource/winget"
+    id: "yq"
+    params:
+      id: "MikeFarah.yq"
+      state: "absent"
+      sudo: true
+
+  # The account goes, and a profile it has under `C:\Users` stays: this
+  # one never signed in, so it has none.
+  - module: "@resource/user"
+    id: "account"
+    params:
+      state: "absent"
+      name: "lusid-example"

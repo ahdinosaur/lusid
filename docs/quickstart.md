@@ -88,7 +88,7 @@ Same plan, second time: the preview finds nothing to change, so lusid asks nothi
 
 ## Next
 
-- Try the [runnable examples](../examples/) - nginx cluster, Arch desktop, dotfiles, and one Mac applied by its user and its administrator.
+- Try the [runnable examples](../examples/) - nginx cluster, Arch desktop, dotfiles, and one Mac and one Windows machine, each applied by its user and its administrator.
 - Learn the **[Plan structure](./concepts/plans.md)**.
 - Add **[dependencies between resources](./concepts/dependencies.md)**.
 - Apply to a **[VM or remote machine](./guides/apply-modes.md)**.

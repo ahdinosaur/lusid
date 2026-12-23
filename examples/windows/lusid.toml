@@ -1,0 +1,48 @@
+# One Windows machine, applied twice from one description: the machine's
+# side from an administrator's session and the user's side from a standard
+# user's. Lusid starts no `sudo` on Windows: the rights it is started with
+# say the side. Two more entries take each side back.
+#
+# The four entries declare one machine, and differ in their `side` and
+# their plan file. A `side` is held to the rights, so an entry started
+# from the other kind of session is refused by name. The `hostname`,
+# `arch`, `os` and `user` here are an example's: lusid holds an entry with
+# no `remote` to the machine it runs on, so `just windows-example-entries`
+# writes `this-windows.toml` beside this file, with this machine's own in
+# their place, and the recipes read that file.
+
+[machines.win-machine]
+hostname = "my-pc"
+arch = "x86-64"
+os = { type = "windows", windows = 11 }
+user = { name = "me", home = 'C:\Users\me' }
+plan = "./windows.lusid"
+set = "lusid-example"
+side = "machine"
+
+[machines.win-user]
+hostname = "my-pc"
+arch = "x86-64"
+os = { type = "windows", windows = 11 }
+user = { name = "me", home = 'C:\Users\me' }
+plan = "./windows.lusid"
+set = "lusid-example"
+side = "user"
+
+[machines.win-machine-back]
+hostname = "my-pc"
+arch = "x86-64"
+os = { type = "windows", windows = 11 }
+user = { name = "me", home = 'C:\Users\me' }
+plan = "./take-back.lusid"
+set = "lusid-example"
+side = "machine"
+
+[machines.win-user-back]
+hostname = "my-pc"
+arch = "x86-64"
+os = { type = "windows", windows = 11 }
+user = { name = "me", home = 'C:\Users\me' }
+plan = "./take-back.lusid"
+set = "lusid-example"
+side = "user"

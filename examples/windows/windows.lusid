@@ -1,0 +1,136 @@
+name: "windows-example"
+version: "0.1.0"
+
+# One of each thing lusid manages on a Windows machine, under names that
+# say they are lusid's example: the registry keys, the tasks, the service
+# and the account are each `lusid-example`, alone or at the start of the
+# name, and the files lie in a directory of that name. The two packages
+# are named as winget's source names them. `take-back.lusid` names each of
+# them as gone.
+#
+# An item's side is read from what it needs: the machine's side is each
+# item marked `sudo: true`, the service and the account, and the user's
+# side is the rest. A run of one side leaves the other, so the two halves
+# below are two applies.
+
+params: {}
+
+setup: (params, system) =>
+  # The user's side: `lusid apply win-user`, started as a standard user.
+
+  # A winget package of the user's own: one portable program, with no
+  # dependencies.
+  - module: "@resource/winget"
+    id: "shfmt"
+    params:
+      id: "mvdan.shfmt"
+
+  # A value of the user's own hive. The key is made with it.
+  - module: "@resource/registry"
+    id: "greeting"
+    params:
+      key: "HKCU\\Software\\lusid-example"
+      name: "greeting"
+      type: "REG_SZ"
+      data: "tēnā koe"
+
+  - module: "@resource/directory"
+    id: "example-dir"
+    params:
+      state: "present"
+      path: target_path(system.user.home) + "lusid-example"
+
+  # A script that does nothing, which the task below starts.
+  - module: "@resource/file"
+    id: "hello-script"
+    requires:
+      - "example-dir"
+    params:
+      state: "sourced"
+      source: "./files/hello.cmd"
+      path: target_path(system.user.home) + "lusid-example" + "hello.cmd"
+
+  # A task of the user's: it starts the script at this user's sign-in. A
+  # task is made from its item's own fields, and a `file` item puts its
+  # program there.
+  - module: "@resource/scheduled-task"
+    id: "user-task"
+    requires:
+      - "hello-script"
+    params:
+      name: "lusid-example-user-task"
+      program: system.user.home + "\\lusid-example\\hello.cmd"
+
+  # The machine's side: `lusid apply win-machine`, started as an
+  # administrator.
+
+  # A winget package of the machine's, installed for every user.
+  - module: "@resource/winget"
+    id: "yq"
+    params:
+      id: "MikeFarah.yq"
+      sudo: true
+
+  # A value of the machine's hive.
+  - module: "@resource/registry"
+    id: "volume"
+    params:
+      key: "HKLM\\SOFTWARE\\lusid-example"
+      name: "volume"
+      type: "REG_DWORD"
+      data: 50
+      sudo: true
+
+  # A directory and a script where only an administrator writes.
+  - module: "@resource/directory"
+    id: "machine-dir"
+    params:
+      state: "present"
+      path: "C:\\Program Files\\lusid-example"
+      sudo: true
+
+  - module: "@resource/file"
+    id: "machine-script"
+    requires:
+      - "machine-dir"
+    params:
+      state: "sourced"
+      source: "./files/hello.cmd"
+      path: "C:\\Program Files\\lusid-example\\hello.cmd"
+      sudo: true
+
+  # A task of the machine's: it starts the script as the machine starts,
+  # as an account of Windows's own that has no password.
+  - module: "@resource/scheduled-task"
+    id: "machine-task"
+    requires:
+      - "machine-script"
+    params:
+      name: "lusid-example-machine-task"
+      program: "C:\\Program Files\\lusid-example\\hello.cmd"
+      account: "LocalService"
+      sudo: true
+
+  # A service, made and never started. A program that runs as a service
+  # speaks to the service manager, which a script cannot, so this one
+  # starts on demand and nothing asks for it.
+  - module: "@resource/windows-service"
+    id: "service"
+    requires:
+      - "machine-script"
+    params:
+      name: "lusid-example-service"
+      program: "C:\\Program Files\\lusid-example\\hello.cmd"
+      account: "LocalService"
+      start: "demand"
+      running: false
+
+  # A local account in one group. Nobody holds its password, so no
+  # password signs in to it.
+  - module: "@resource/user"
+    id: "account"
+    params:
+      state: "present"
+      name: "lusid-example"
+      comment: "lusid's example account"
+      append_groups: ["Users"]

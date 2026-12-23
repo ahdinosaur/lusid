@@ -200,8 +200,8 @@ Each has a Windows form in the `justfile`, under `[windows]`, beside the form fo
 - **A recipe's lines are PowerShell's on Windows** (`set windows-shell`). `just` runs a recipe with `sh` unless it is told another shell, and Git for Windows puts no `sh` on the `PATH` by default: there `just` 1.42.4 ends with "could not find the shell". PowerShell is Windows's own, `powershell.exe` under its `System32`.
 - **`just build-here`** gives `.\target\release\lusid.exe`, with the one worker of this machine embedded. Its second line takes `LUSID_APPLY_BINARIES_DIR` out of cargo's environment and names the worker cargo built, as `env -u` does in the other form.
 - **`just test`** runs the tests of the whole workspace but `lusid-ssh` and `lusid-vm`, which no build for Windows holds, then the doctests. Extra arguments go to `cargo nextest run`, as on every system.
-- Every other recipe of the `justfile` is written for `sh`, and is for Linux or for a Mac.
-- **A service to try a [`windows-service`](./reference/resources.md#resourcewindows-service) item with** is `cargo build --release -p lusid-operation --example lusid-test-service`, which gives `.\target\release\examples\lusid-test-service.exe`: a program that runs as a service and does nothing else. No test of the suite makes a service, so a change to that type is tried by hand, in an administrator's session, with a plan that makes a service from that program under a name that says it is a test, and takes it back.
+- The recipes of [the windows example](#the-windows-example) are for Windows alone. Every other recipe of the `justfile` is written for `sh`, and is for Linux or for a Mac.
+- **A service to try a [`windows-service`](./reference/resources.md#resourcewindows-service) item with** is `cargo build --release -p lusid-operation --example lusid-test-service`, which gives `.\target\release\examples\lusid-test-service.exe`: a program that runs as a service and does nothing else. No test of the suite makes a service, and [the windows example](#the-windows-example) makes one that it never starts. So a change to how that type starts or stops a service is tried by hand, in an administrator's session, with a plan that makes a service from that program under a name that says it is a test, and takes it back.
 
 A `lusid` built for Windows holds the local mode alone: `lusid check` reads a project's plans there, `preview` and `apply` start a run on the machine, which goes on without `lusid`, and `lusid runs` lists and shows the records a worker kept. [The CLI reference](./reference/cli.md#a-build-for-windows) says what it does with each command. A worker a standard user starts, through `lusid` or by hand, previews and applies a plan of files, directories, [registry values](./reference/resources.md#resourceregistry) of the user's own hive, [scheduled tasks](./reference/resources.md#resourcescheduled-task) of the user's own and [winget packages](./reference/resources.md#resourcewinget) of the user's own, keeps the run's record under `%LOCALAPPDATA%\lusid\state\runs` and the user's set under `%LOCALAPPDATA%\lusid\state\sets`, and lists and shows its records, as `--list-runs` and `--show-run`. One an administrator starts applies the items marked `sudo: true`, each [`user`](./reference/resources.md#a-user-on-windows) and each [`windows-service`](./reference/resources.md#resourcewindows-service), and keeps the machine's set under `%ProgramData%\lusid\sets`. A `file`, a `directory`, a `registry` value, a `scheduled-task`, a `user`, a `windows-service` and a `winget` package are for Windows, and an item of another type is a mistake at that item. A run that reaches a piece with no Windows case ends with a refusal that names it, and exits non-zero. A preview that would write a lock ends with "lusid has no Windows case of a machine's lock read off the machine yet".
 
@@ -221,11 +221,12 @@ No push runs anything on Windows. A change is proven there by the two recipes ru
 ```sh
 ssh <windows> 'New-Item -ItemType Directory -Force <scratch>\lusid | Out-Null'
 tar -cf - --exclude target --exclude .git . | ssh <windows> 'tar -xf - -C <scratch>/lusid'
-ssh <windows> 'cd <scratch>\lusid; $env:RUSTFLAGS = "-Dwarnings"; just build-here; if ($LASTEXITCODE -eq 0) { just test }; exit $LASTEXITCODE'
+ssh <windows> 'cd <scratch>\lusid; $env:RUSTFLAGS = "-Dwarnings"; $global:LASTEXITCODE = 1; just build-here; if ($LASTEXITCODE -eq 0) { just test }; exit $LASTEXITCODE'
 ```
 
 - `<windows>` is the machine as `ssh` names it, and `<scratch>` a directory there of the run's own, removed once the work is done.
 - The copy is the checkout as it stands, uncommitted work included. `tar` leaves on the machine a file that was removed here, so remove it there by name.
+- `$global:LASTEXITCODE = 1` comes first, since PowerShell sets no code where `just` is not there to start, and an `exit` of none is 0: read on Windows 11, the line without it gave `ssh` the exit status 0 over a program that was not there.
 - `$env:RUSTFLAGS = "-Dwarnings"` fails the build on a warning of the compiler's, as CI does on Linux. A build for Windows compiles lines no build for Linux does, so a warning there is seen nowhere else.
 - Windows ends no command at a time limit of its own, and ending the SSH client ends nothing on the machine. A machine that others share runs each command under a limit of its own making. Where that limit is a job that lets no process leave it, a run a test starts through `lusid` is started in the job, and ends with it.
 - The suite passes in a standard user's session and in an administrator's. A test hands a worker the rights it reads itself as holding, and a directory for the machine's sets, so no test writes `%ProgramData%\lusid`. One thing only an administrator's session shows: that the machine's sets are made the administrators' own, which `set::windows_tests` holds there, and holds as refused by name in a standard user's.
@@ -259,6 +260,33 @@ just macos-example-take-back-machine
 - **Read the names first.** The [example's page](../examples/macos/README.md#before-you-run-it) lists the commands that say the Mac holds none of them.
 - **A take-back leaves lusid's own files**: the user's set and each run's record under `~/Library/Application Support/lusid`, the worker lusid unpacked under `~/Library/Caches/lusid`, and the machine's set under `/Library/Application Support/lusid`, which is root's. On a Mac that keeps nothing else of lusid's, remove the three once no run is in flight.
 - **A reading that differs on the Mac** is fixed in its resource, and the Mac's output goes into that type's recorded readings.
+
+### The windows example
+
+[`examples/windows`](../examples/windows/) is one description of a Windows machine that uses each resource type that is for Windows alone, `winget`, `registry`, `scheduled-task` and `windows-service`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item, and no `on_change`: lusid has none of them for Windows. The suite proves the probes of `winget`, `registry`, `scheduled-task`, `windows-service` and a Windows `user` over recorded readings, on any system, and on a Windows machine it reads that machine's own winget, registry, Task Scheduler, service manager and accounts and changes none of them. It writes files and directories there, under a scratch directory. The example is what installs a package, writes a value, registers a task, and makes a service and an account on a real Windows machine, and takes each back, so a change to one of those is proven there. It starts and stops no service: that is still tried by hand, as [On Windows](#on-windows) says.
+
+`lusid check` reads the example in the suite, on every system. On a Windows machine, after `just build-here`, four recipes apply it and take it back. Each is for Windows alone, and calls `.\target\release\lusid.exe` and no `cargo`:
+
+```powershell
+just windows-example-apply-user        # the user's side, twice: a standard user's session
+just windows-example-take-back-user
+just windows-example-apply-machine     # the machine's side, twice: an administrator's session
+just windows-example-take-back-machine
+```
+
+- **Each recipe writes the entries first.** A run on this machine is held to its entry's `hostname` and `os`, so `examples/windows/this-windows.ps1` writes `this-windows.toml` from `lusid.toml`, with the machine's own hostname, arch, Windows release and user. The file is ignored by git.
+- **An apply recipe applies twice**, and fails unless the second apply's last line is `run succeeded: no changes`: `examples/windows/ended-unchanged.ps1` holds the log to it, and has its tests in `lusid/tests/main/examples.rs`, which a Windows machine runs.
+- **Each script is started with `-ExecutionPolicy Bypass`**, for that one process: Windows runs no script file by default. A machine whose policy is set by its organization may refuse it all the same, by PowerShell's own words.
+- **The rights say the side.** The user's recipes run in a standard user's session and the machine's in an administrator's, and each entry's `side` is held to the session's rights, so a recipe run in the other kind of session is refused by name. Both run under `--yes` with the plain log and ask nothing, so both run over SSH:
+
+  ```sh
+  ssh <windows> 'cd <scratch>\lusid; $global:LASTEXITCODE = 1; just windows-example-apply-user; if ($LASTEXITCODE -eq 0) { just windows-example-take-back-user }; exit $LASTEXITCODE'
+  ```
+
+  Where the machine runs each command under a job that lets no process leave it, each run is started in that job, as [On Windows](#on-windows) says: the recipe waits for its run to end, so the run ends first.
+- **Read the names first.** The [example's page](../examples/windows/README.md#before-you-run-it) lists the commands that say the machine holds none of them.
+- **A take-back leaves lusid's own files, and what winget leaves of a portable package.** The example's page, [What stays after the take-back](../examples/windows/README.md#what-stays-after-the-take-back), says which, and what to remove on a machine that keeps nothing else of lusid's.
+- **A reading that differs on the machine** is fixed in its resource, and the machine's output goes into that type's recorded readings.
 
 The `justfile` has shortcuts for the examples - e.g. `just nginx-cluster-apply-a` chains the worker build, CLI build, and apply.
 
