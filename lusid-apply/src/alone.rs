@@ -11,6 +11,10 @@
 //! [`alone`] is the rule, a plain function of what was read, built and
 //! tested on every system. [`security_of`] and [`this_account`] are the
 //! reads, which only a build for Windows holds.
+//!
+//! `written_by` is a second rule over the same reading, for what
+//! others may read and only its writers may change: a sets' directory
+//! and a set in it.
 
 use thiserror::Error;
 
@@ -24,8 +28,8 @@ const SYSTEM: &str = "S-1-5-18";
 #[cfg(any(windows, test))]
 const ADMINISTRATORS: &str = "S-1-5-32-544";
 
-/// What was read of a directory's security: its owner, and its access
-/// list as the system holds it. An account is its SID as text, as
+/// What was read of the security of a directory or a file: its owner,
+/// and its access list as the system holds it. An account is its SID as text, as
 /// `S-1-5-18`.
 #[cfg(any(windows, test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,11 +159,137 @@ pub(crate) fn alone(found: &Security, account: &str) -> Result<(), NotAlone> {
     Ok(())
 }
 
+/// Every right an entry may allow an account that is no writer: to read
+/// a file or list a directory, to pass through it and to read its
+/// attributes and its security, `FILE_GENERIC_READ` with
+/// `FILE_GENERIC_EXECUTE` (`0x1200a9`), and the two generic rights that
+/// stand for them, `GENERIC_READ` and `GENERIC_EXECUTE` (`winnt.h`).
+/// Any other bit is refused: the rule names what only reads, and never
+/// lists what writes.
+#[cfg(any(windows, test))]
+const READS_ALONE: u32 = 0x0012_00a9 | 0x8000_0000 | 0x2000_0000;
+
+/// Who may write a directory or a file that others may read.
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writers<'account> {
+    /// The system and the administrators, and no other account: what
+    /// is the machine's own.
+    TheMachine,
+
+    /// Those two and this account, the one a run is as: what is a
+    /// user's own.
+    ThisAccount(&'account str),
+}
+
+#[cfg(any(windows, test))]
+impl Writers<'_> {
+    fn hold(self, named: &str) -> bool {
+        named == SYSTEM
+            || named == ADMINISTRATORS
+            || matches!(self, Writers::ThisAccount(account) if account == named)
+    }
+
+    /// Who they are, for a refusal to say.
+    fn words(self) -> String {
+        match self {
+            Writers::TheMachine => "the system and the administrators".to_owned(),
+            Writers::ThisAccount(account) => {
+                format!("the account of this run ({account}), the system and the administrators")
+            }
+        }
+    }
+}
+
+/// Why a directory or a file is not its writers' alone to write.
+#[derive(Error, Debug, Clone, PartialEq, Eq)]
+pub enum NotKept {
+    /// Its owner is another account, which can give itself any right to
+    /// it.
+    #[error("its owner is the account {owner}, and only {writers} may own it")]
+    Owner {
+        /// The account that owns it.
+        owner: String,
+        /// Who may own it, in words.
+        writers: String,
+    },
+
+    /// It has no access list, which lets every account read and write
+    /// it.
+    #[error("it has no access list, so every account can write it")]
+    NoList,
+
+    /// Its list allows another account more than to read it, of itself
+    /// or of what is made in it.
+    #[error(
+        "its access list allows the account {allowed} the rights {rights:#x}, which are more than to read it, and only {writers} may write it"
+    )]
+    Writes {
+        /// The account the entry allows.
+        allowed: String,
+        /// The entry's mask.
+        rights: u32,
+        /// Who may write it, in words.
+        writers: String,
+    },
+
+    /// Its list holds an entry lusid does not read the meaning of, so it
+    /// cannot say that the entry lets no other account write.
+    #[error(
+        "its access list holds an entry of type {kind}, which lusid does not read, so it cannot say that the entry lets no other account write"
+    )]
+    UnreadEntry {
+        /// The number of the entry's type.
+        kind: u8,
+    },
+}
+
+/// Hold that what `found` was read of is written by `writers` alone,
+/// whoever reads it: a set says what a removal may delete, so one that
+/// another account could have written is never read.
+///
+/// - Its owner is one of `writers`. An owner can always change the
+///   list.
+/// - Every entry that allows another account a right allows it to read
+///   alone ([`READS_ALONE`]), whether the entry is of the thing itself
+///   or only handed on to what is made in it: a set takes its list from
+///   its directory.
+/// - An entry that denies only takes away, and passes.
+/// - An entry of a kind that is not read is refused, and so is a list
+///   that is not there.
+#[cfg(any(windows, test))]
+pub(crate) fn written_by(found: &Security, writers: Writers<'_>) -> Result<(), NotKept> {
+    if !writers.hold(&found.owner) {
+        return Err(NotKept::Owner {
+            owner: found.owner.clone(),
+            writers: writers.words(),
+        });
+    }
+    let list = found.list.as_ref().ok_or(NotKept::NoList)?;
+    for entry in list {
+        match entry {
+            Entry::Allows {
+                account: allowed,
+                rights,
+            } if !writers.hold(allowed) && rights & !READS_ALONE != 0 => {
+                return Err(NotKept::Writes {
+                    allowed: allowed.clone(),
+                    rights: *rights,
+                    writers: writers.words(),
+                });
+            }
+            Entry::Allows { .. } | Entry::Denies { .. } => {}
+            Entry::Other { kind } => return Err(NotKept::UnreadEntry { kind: *kind }),
+        }
+    }
+    Ok(())
+}
+
 #[cfg(windows)]
 pub(crate) use reads::{lies_at, security_of, this_account};
 
 /// The reads of a Windows machine. Each call is thin: what is decided
-/// from a reading is [`alone`].
+/// from a reading is [`alone`] or [`written_by`].
 #[cfg(windows)]
 mod reads {
     use std::{
@@ -232,8 +362,9 @@ mod reads {
         Ok(String::from_utf16_lossy(units))
     }
 
-    /// The owner and the access list of the directory `dir` is open on:
-    /// of what was opened, and not of what stands at a path.
+    /// The owner and the access list of what `dir` is open on, a
+    /// directory or a file: of what was opened, and not of what stands
+    /// at a path.
     pub(crate) fn security_of(dir: &File) -> io::Result<Security> {
         let mut owner: PSID = null_mut();
         let mut list: *mut ACL = null_mut();
@@ -502,6 +633,219 @@ mod tests {
         assert_eq!(
             alone(&unread, DESK_ACCOUNT),
             Err(NotAlone::UnreadEntry { kind: 9 })
+        );
+    }
+
+    /// Another user of the machine the readings were taken on, its
+    /// numbers changed as [`DESK_ACCOUNT`]'s are.
+    const ANOTHER_USER: &str = "S-1-5-21-1004336348-1177238915-682003330-1001";
+
+    /// The machine's users' group, the signed-in users and whoever made
+    /// a thing, as every Windows machine names them.
+    const USERS: &str = "S-1-5-32-545";
+    const SIGNED_IN: &str = "S-1-5-11";
+    const WHOEVER_MADE_IT: &str = "S-1-3-0";
+
+    /// To read and to pass through, `FILE_GENERIC_READ` with
+    /// `FILE_GENERIC_EXECUTE`, as the desk's entries for its users hold
+    /// it.
+    const READS: u32 = 0x1200a9;
+
+    /// The same Windows machine's reading of a directory its
+    /// administrators keep and every signed-in user reads,
+    /// `%ProgramData%\ssh`, which its OpenSSH server made: the text
+    /// `O:BAG:SYD:PAI(A;OICI;0x1200a9;;;AU)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`,
+    /// as `Get-Acl` printed it there on 2026-12-23.
+    fn kept_by_the_administrators() -> Security {
+        Security {
+            owner: ADMINISTRATORS.to_owned(),
+            list: Some(vec![
+                allows(SIGNED_IN, READS),
+                allows(SYSTEM, ALL),
+                allows(ADMINISTRATORS, ALL),
+            ]),
+        }
+    }
+
+    /// The same machine's reading of a directory a standard user made
+    /// in `%ProgramData%`, on 2026-12-23: it is that user's, and takes
+    /// from `%ProgramData%` an entry that lets every user add a file
+    /// and a directory to it. As `Get-Acl` printed it, the account's
+    /// numbers changed:
+    /// `O:<user>D:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;ID;FA;;;<user>)(A;OICIIOID;GA;;;CO)(A;OICIID;0x1200a9;;;BU)(A;CIID;DCLCRPCR;;;BU)`.
+    fn made_in_program_data_by_a_standard_user() -> Security {
+        Security {
+            owner: DESK_ACCOUNT.to_owned(),
+            list: Some(vec![
+                allows(SYSTEM, ALL),
+                allows(ADMINISTRATORS, ALL),
+                allows(DESK_ACCOUNT, ALL),
+                allows(WHOEVER_MADE_IT, 0x1000_0000),
+                allows(USERS, READS),
+                allows(USERS, 0x116),
+            ]),
+        }
+    }
+
+    #[test]
+    fn a_directory_its_writers_keep_passes_whoever_reads_it_and_one_another_account_owns_is_refused()
+     {
+        // The machine's own: the administrators keep it, and every
+        // signed-in user reads it.
+        let machines = kept_by_the_administrators();
+        assert_eq!(written_by(&machines, Writers::TheMachine), Ok(()));
+        assert_eq!(
+            written_by(&machines, Writers::ThisAccount(DESK_ACCOUNT)),
+            Ok(())
+        );
+
+        // A user's own, under its profile.
+        let users = from_a_desk();
+        assert_eq!(
+            written_by(&users, Writers::ThisAccount(DESK_ACCOUNT)),
+            Ok(())
+        );
+        // It is no directory of the machine's: a user owns it.
+        let refused = written_by(&users, Writers::TheMachine).unwrap_err();
+        assert_eq!(
+            refused,
+            NotKept::Owner {
+                owner: DESK_ACCOUNT.to_owned(),
+                writers: "the system and the administrators".to_owned(),
+            }
+        );
+        // Nor is it another user's.
+        let refused = written_by(&users, Writers::ThisAccount(ANOTHER_USER)).unwrap_err();
+        assert!(
+            matches!(&refused, NotKept::Owner { owner, .. } if owner == DESK_ACCOUNT),
+            "{refused:?}"
+        );
+        let said = refused.to_string();
+        assert!(
+            said.contains(DESK_ACCOUNT) && said.contains(ANOTHER_USER),
+            "{said}"
+        );
+    }
+
+    /// `%ProgramData%` lets every user add a directory to it, so one of
+    /// the name lusid reads may have been made first by any of them.
+    #[test]
+    fn a_directory_a_standard_user_made_in_program_data_is_refused_as_the_machine_s_and_as_that_user_s()
+     {
+        let planted = made_in_program_data_by_a_standard_user();
+
+        let refused = written_by(&planted, Writers::TheMachine).unwrap_err();
+        assert!(
+            matches!(&refused, NotKept::Owner { owner, .. } if owner == DESK_ACCOUNT),
+            "{refused:?}"
+        );
+
+        // The user owns it, and it still lets whoever makes a thing in
+        // it, and every user, write there.
+        let refused = written_by(&planted, Writers::ThisAccount(DESK_ACCOUNT)).unwrap_err();
+        assert_eq!(
+            refused,
+            NotKept::Writes {
+                allowed: WHOEVER_MADE_IT.to_owned(),
+                rights: 0x1000_0000,
+                writers: format!(
+                    "the account of this run ({DESK_ACCOUNT}), the system and the administrators"
+                ),
+            }
+        );
+        let said = refused.to_string();
+        assert!(
+            said.contains(WHOEVER_MADE_IT) && said.contains("0x10000000"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn an_entry_that_allows_another_account_more_than_to_read_is_refused_and_one_that_reads_alone_is_not()
+     {
+        // The users' group allowed to modify, as `icacls /grant
+        // *S-1-5-32-545:(OI)(CI)M` left a directory on the desk
+        // (`0x1301bf`), then single rights that write: to add a file,
+        // to delete, to change the list, to take ownership, and the
+        // generic rights to write and to do all.
+        for rights in [
+            0x1301bf,
+            0x2,
+            0x4,
+            0x40,
+            0x1_0000,
+            0x4_0000,
+            0x8_0000,
+            0x4000_0000,
+            0x1000_0000,
+            READS | 0x100,
+        ] {
+            for writers in [Writers::TheMachine, Writers::ThisAccount(DESK_ACCOUNT)] {
+                let mut found = kept_by_the_administrators();
+                found.list.as_mut().unwrap().push(allows(USERS, rights));
+
+                let refused = written_by(&found, writers).unwrap_err();
+
+                assert!(
+                    matches!(
+                        &refused,
+                        NotKept::Writes { allowed, rights: held, .. }
+                            if allowed == USERS && *held == rights
+                    ),
+                    "{rights:#x}: {refused:?}"
+                );
+            }
+        }
+
+        // To read alone, by the file's rights or by the generic ones.
+        for rights in [READS, 0x120089, 0x8000_0000, 0x2000_0000, 0xa000_0000] {
+            let mut found = kept_by_the_administrators();
+            found.list.as_mut().unwrap().push(allows(USERS, rights));
+            assert_eq!(
+                written_by(&found, Writers::TheMachine),
+                Ok(()),
+                "{rights:#x}"
+            );
+        }
+
+        // The run's own account may write what is its own, and not
+        // what is the machine's.
+        let mut found = kept_by_the_administrators();
+        found.list.as_mut().unwrap().push(allows(DESK_ACCOUNT, ALL));
+        assert_eq!(
+            written_by(&found, Writers::ThisAccount(DESK_ACCOUNT)),
+            Ok(())
+        );
+        assert!(matches!(
+            written_by(&found, Writers::TheMachine),
+            Err(NotKept::Writes { .. })
+        ));
+    }
+
+    #[test]
+    fn what_has_no_list_or_an_entry_that_is_not_read_is_no_writers_alone_and_an_entry_that_denies_passes()
+     {
+        let no_list = Security {
+            list: None,
+            ..kept_by_the_administrators()
+        };
+        assert_eq!(
+            written_by(&no_list, Writers::TheMachine),
+            Err(NotKept::NoList)
+        );
+
+        let mut denies = kept_by_the_administrators();
+        denies.list.as_mut().unwrap().push(Entry::Denies {
+            account: USERS.to_owned(),
+            rights: ALL,
+        });
+        assert_eq!(written_by(&denies, Writers::TheMachine), Ok(()));
+
+        let mut unread = kept_by_the_administrators();
+        unread.list.as_mut().unwrap().push(Entry::Other { kind: 9 });
+        assert_eq!(
+            written_by(&unread, Writers::TheMachine),
+            Err(NotKept::UnreadEntry { kind: 9 })
         );
     }
 }

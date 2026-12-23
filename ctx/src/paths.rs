@@ -102,6 +102,29 @@ pub enum PathsError {
 /// The variable a Windows user's directories are read from.
 const LOCAL_APP_DATA: &str = "LOCALAPPDATA";
 
+/// The variable the directory of a Windows machine's own is read from:
+/// the one its programs keep what every user of the machine shares in,
+/// `C:\ProgramData` unless the machine was set up with another.
+const PROGRAM_DATA: &str = "ProgramData";
+
+/// lusid's directory in the one the variable `name` holds on a Windows
+/// machine, as `var` reads it: `<value>\lusid`, as text. The variable is
+/// refused by its name where it is not set, and where it is no path
+/// from a drive's root in its one spelling ([`is_one_spelling`]): what
+/// lies under it is named by joining to its text with `\`, on every
+/// system this is built on.
+fn windows_lusid_dir(
+    var: impl Fn(&str) -> Result<String, VarError>,
+    name: &'static str,
+) -> Result<String, PathsError> {
+    let value = read_var(var, name)?.ok_or(PathsError::NotSet { name })?;
+    if !is_one_spelling(OsKind::Windows, &value) {
+        return Err(PathsError::NotFromADrive { name, value });
+    }
+    // A drive's root ends in its `\`, and any other path in a part.
+    Ok(format!("{}\\{PROJECT_NAME}", value.trim_end_matches('\\')))
+}
+
 /// The value of the variable `name`, as `var` reads it, or `None` where it
 /// is not set.
 fn read_var(
@@ -342,13 +365,7 @@ impl Paths {
     /// administrator's worker keeps its state under its own profile, as
     /// any user's does, so this takes no uid.
     pub fn windows(var: impl Fn(&str) -> Result<String, VarError>) -> Result<Paths, PathsError> {
-        let name = LOCAL_APP_DATA;
-        let value = read_var(var, name)?.ok_or(PathsError::NotSet { name })?;
-        if !is_one_spelling(OsKind::Windows, &value) {
-            return Err(PathsError::NotFromADrive { name, value });
-        }
-        // A drive's root ends in its `\`, and any other path in a part.
-        let lusid = format!("{}\\{PROJECT_NAME}", value.trim_end_matches('\\'));
+        let lusid = windows_lusid_dir(var, LOCAL_APP_DATA)?;
         let under = |part: &str| PathBuf::from(format!("{lusid}\\{part}"));
 
         Ok(Paths::new(
@@ -357,6 +374,21 @@ impl Paths {
             under("cache"),
             under("state"),
         ))
+    }
+
+    /// Where lusid keeps what is a Windows machine's own and no user's,
+    /// from the environment `var` reads: `lusid` in the directory
+    /// `%ProgramData%` names, the one variable read. It is refused as
+    /// [`Paths::windows`] refuses its own.
+    ///
+    /// Nothing here makes the directory or says who may write it.
+    /// `%ProgramData%` lets every user of the machine add a directory to
+    /// it, so whoever reads this one holds it to its owner and its
+    /// access list first.
+    pub fn windows_machines_dir(
+        var: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<PathBuf, PathsError> {
+        windows_lusid_dir(var, PROGRAM_DATA).map(PathBuf::from)
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -694,6 +726,45 @@ mod tests {
 
         assert_eq!(paths.data_dir(), Path::new(r"D:\lusid"));
         assert_eq!(paths.state_dir(), Path::new(r"D:\lusid\state"));
+    }
+
+    #[test]
+    fn windows_names_the_machine_s_own_directory_under_its_program_data_and_refuses_that_variable_by_its_name()
+     {
+        let read = |value: &'static str| {
+            Paths::windows_machines_dir(move |name: &str| match name {
+                "ProgramData" => Ok(value.to_owned()),
+                other => panic!("{other} is read, and ProgramData alone gives the directory"),
+            })
+        };
+
+        assert_eq!(
+            read(r"C:\ProgramData").unwrap(),
+            Path::new(r"C:\ProgramData\lusid")
+        );
+        assert_eq!(read(r"D:\").unwrap(), Path::new(r"D:\lusid"));
+
+        // A user's own directory stands in for nothing.
+        let error = Paths::windows_machines_dir(env(&[("LOCALAPPDATA", LOCAL_APP_DATA_OF_A_USER)]))
+            .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                PathsError::NotSet {
+                    name: "ProgramData"
+                }
+            ),
+            "{error:?}"
+        );
+
+        for value in ["", "ProgramData", "C:/ProgramData", r"C:\ProgramData\"] {
+            let error = read(value).unwrap_err();
+            assert!(
+                matches!(&error, PathsError::NotFromADrive { name: "ProgramData", value: held } if held == value),
+                "ProgramData={value}: {error:?}"
+            );
+            assert!(error.to_string().contains("ProgramData"), "{error}");
+        }
     }
 
     #[test]

@@ -18,7 +18,8 @@ use crate::harness::{
 /// A plan with no item: a run of it reads the plan and finds nothing to
 /// probe. A plan that holds an item is a mistake for a Windows machine,
 /// which no resource type is for yet.
-const EMPTY_PLAN: &str = "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
+pub(crate) const EMPTY_PLAN: &str =
+    "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
 
 /// The event a parse is held at: the run has named itself, and has read
 /// nothing of the plan.

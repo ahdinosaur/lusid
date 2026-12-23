@@ -2747,6 +2747,7 @@ name = "lusid-cmd"
 version = "0.2.0"
 dependencies = [
  "async-promise",
+ "lusid-system",
  "shell-words",
  "thiserror 2.0.18",
  "tokio",

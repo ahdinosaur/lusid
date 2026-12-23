@@ -51,6 +51,13 @@
 //! of the run's user that writes the road by hand can write a part of a
 //! line, and that part joins what is written next.
 //!
+//! A run on Windows has the first door alone. Windows has no FIFO, and
+//! the road's case there is not built, so [`Road::of_a_run`] gives none,
+//! and a reading worker that would attach or cancel is refused by name
+//! ([`takes_a_front_end`], [`cancel`]). The run reads its starter's stdin
+//! where that is a pipe, which is what a program that starts the worker
+//! hands it, and reads any other stdin as nobody there.
+//!
 //! An open door says that a process holds it, and nothing of whether a
 //! person is behind it: over SSH the holder is the server's session, and a
 //! screen left open holds its door for as long as it is up. So an ask
@@ -156,9 +163,6 @@ fn road_name(run: &RunName) -> String {
 /// comes later, at an ask.
 #[derive(Error, Debug)]
 pub enum AnswersError {
-    #[error(transparent)]
-    NoWindowsCase(#[from] lusid_system::NoWindowsCase),
-
     /// The records' directory cannot be listed for the roads that runs
     /// which were killed left in it. The run holds the directory open,
     /// and has just made sure of it, so something changed it since: look
@@ -397,10 +401,14 @@ impl Answers {
         stdin.map(File::from).map_err(AnswersError::Stdin)
     }
 
-    /// Windows's case: refused, by name.
+    /// Windows's case: the same, through a handle of this process's
+    /// own.
     #[cfg(windows)]
     pub(crate) fn stdin() -> Result<File, AnswersError> {
-        Err(A_WAIT.into())
+        use std::os::windows::io::AsHandle;
+
+        let stdin = io::stdin().as_handle().try_clone_to_owned();
+        stdin.map(File::from).map_err(AnswersError::Stdin)
     }
 
     /// Read the front ends until something ends the wait. `asked` is the
@@ -561,20 +569,114 @@ impl Answers {
         }
     }
 
-    /// Windows's case: refused, by name.
+    /// Windows's case. No call there waits on two pipes at once, so
+    /// this looks at each in turn, with no read, and sleeps
+    /// [`BETWEEN_LOOKS`] between two looks.
+    ///
+    /// With no front end to read and no limit, the one thing left to
+    /// wait on is `wake`, and the caller's own read of it is that wait:
+    /// this returns at once, as woken.
     #[cfg(windows)]
-    fn wait(&self, _wake: &PipeReader, _limit: Option<Duration>) -> io::Result<bool> {
-        Err(io::Error::from(A_WAIT))
+    fn wait(&self, wake: &PipeReader, limit: Option<Duration>) -> io::Result<bool> {
+        let Some(stdin) = self.stdin.as_ref() else {
+            if limit.is_none() {
+                return Ok(true);
+            }
+            return Ok(waited(wake, None, limit)? == Waited::Woken);
+        };
+        Ok(waited(wake, Some(&stdin.file), limit)? == Waited::Woken)
     }
 }
 
-/// What a build for Windows refuses the run's wait on its front ends with:
-/// the wait is poll(2)'s, over the worker's stdin, the road and the pipe
-/// that wakes it.
+/// How long Windows's wait sleeps between two looks at its pipes
+/// ([`Answers::wait`]): what an answer, a cancel and the run's own look
+/// for one each wait at most, where whoever started the run answers on
+/// its stdin.
 #[cfg(windows)]
-const A_WAIT: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
-    piece: "a run's wait on whoever answers it",
-};
+const BETWEEN_LOOKS: Duration = Duration::from_millis(10);
+
+/// What ended Windows's wait.
+#[cfg(windows)]
+#[derive(Debug, PartialEq, Eq)]
+enum Waited {
+    /// The wake pipe is readable, or closed.
+    Woken,
+
+    /// The front end has written something, or has left, or the limit
+    /// has passed.
+    Look,
+}
+
+/// Wait until `wake` is readable or closed, or `front` is, or `limit`
+/// has passed, where there is one. Nothing is read from either.
+#[cfg(windows)]
+fn waited(wake: &PipeReader, front: Option<&File>, limit: Option<Duration>) -> io::Result<Waited> {
+    use std::os::windows::io::AsRawHandle;
+
+    let began = Instant::now();
+    loop {
+        if !matches!(pipe_holds(wake.as_raw_handle())?, Some(0)) {
+            return Ok(Waited::Woken);
+        }
+        if let Some(front) = front
+            && !matches!(pipe_holds(front.as_raw_handle())?, Some(0))
+        {
+            return Ok(Waited::Look);
+        }
+        let left = match limit {
+            Some(limit) => match limit.checked_sub(began.elapsed()) {
+                Some(left) if !left.is_zero() => left,
+                _ => return Ok(Waited::Look),
+            },
+            None => BETWEEN_LOOKS,
+        };
+        std::thread::sleep(left.min(BETWEEN_LOOKS));
+    }
+}
+
+/// How many bytes the pipe `pipe` holds to read now, with nothing read
+/// and no wait, and `None` for one that holds none and whose every
+/// writer has closed it (`PeekNamedPipe`, which reads an anonymous pipe
+/// too). Anything that is no pipe is an error.
+///
+/// Read on Windows 11 26H2 on 2026-12-23: an empty pipe gave 0, one
+/// with three bytes written gave 3, with its writer closed too, and one
+/// read to its end whose writer had closed failed with the system's
+/// error 109. The device `NUL` and a file on a disk each failed with 1.
+///
+/// The call waits behind a read of the same pipe that another thread
+/// has out, as any call on a handle that is not overlapped does
+/// (`PeekNamedPipe`'s page, Remarks). So the listener is the one reader
+/// of each pipe it looks at, and reads one only once it holds something.
+#[cfg(windows)]
+fn pipe_holds(pipe: std::os::windows::io::RawHandle) -> io::Result<Option<u32>> {
+    use windows_sys::Win32::{Foundation::ERROR_BROKEN_PIPE, System::Pipes::PeekNamedPipe};
+
+    let mut holds = 0;
+    // SAFETY: the handle is open for as long as its owner is borrowed
+    // by the caller. With no buffer the call reads nothing, and writes
+    // the count of bytes into `holds`. The pointers that are not asked
+    // for are null, as the call allows.
+    let peeked = unsafe {
+        PeekNamedPipe(
+            pipe as windows_sys::Win32::Foundation::HANDLE,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+            &mut holds,
+            std::ptr::null_mut(),
+        )
+    };
+    if peeked != 0 {
+        return Ok(Some(holds));
+    }
+    let refused = io::Error::last_os_error();
+    if refused.raw_os_error() == Some(ERROR_BROKEN_PIPE as i32) {
+        Ok(None)
+    } else {
+        Err(refused)
+    }
+}
 
 /// What `poll` is given to wait `limit` at most, and with no limit where
 /// there is none. It is rounded up to the next millisecond, so a wait
@@ -676,12 +778,21 @@ impl Front {
     /// file nobody holds open to write, or `None` where nothing is there
     /// to read now and someone does.
     ///
-    /// Windows: a front end that is waited for is refused, by name, since
-    /// lusid has no wait there. No other is ever made there.
+    /// Windows: a front end that is waited for is read only where it
+    /// is a pipe, which says with no read what it holds
+    /// (`pipe_holds`). Anything else, as a console or a file, is an
+    /// error, which [`Front::take`] reads as nobody there: never as a
+    /// yes.
     fn read_now(&mut self, chunk: &mut [u8]) -> io::Result<Option<usize>> {
         #[cfg(windows)]
         if self.waits {
-            return Err(io::Error::from(A_WAIT));
+            use std::os::windows::io::AsRawHandle;
+
+            match pipe_holds(self.file.as_raw_handle())? {
+                Some(0) => return Ok(None),
+                Some(_) => {}
+                None => return Ok(Some(0)),
+            }
         }
         #[cfg(unix)]
         if self.waits {
@@ -895,6 +1006,12 @@ impl Road {
         Self::open_on(OsKind::BUILT_FOR, dir, run)
     }
 
+    /// The road of the run `run`, which every apply and every preview on
+    /// Linux and on a Mac has: [`Road::open`].
+    pub(crate) fn of_a_run(dir: Held, run: &RunName) -> Result<Option<Self>, AnswersError> {
+        Self::open(dir, run).map(Some)
+    }
+
     /// As [`Road::open`], with the FIFO made as the system `os` makes it
     /// ([`make_fifo`]).
     fn open_on(os: OsKind, dir: Held, run: &RunName) -> Result<Self, AnswersError> {
@@ -982,13 +1099,14 @@ impl Drop for Road {
     }
 }
 
-/// Windows's case of a run's road: lusid makes none there yet. The one
-/// way to make one refuses by name, so no value of this is ever made.
+/// Windows's case of a run's road: lusid makes none there yet, so no
+/// value of this is ever made, and a run there has no road
+/// ([`Road::of_a_run`]).
 #[cfg(windows)]
 pub(crate) enum Road {}
 
-/// What a build for Windows refuses a run's road with: a road is a FIFO,
-/// which Windows has none of.
+/// What a build for Windows refuses a cancel and an attach with: a road
+/// is a FIFO, which Windows has none of.
 #[cfg(windows)]
 const NO_ROAD: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
     piece: "the road a run is answered and canceled by",
@@ -996,9 +1114,11 @@ const NO_ROAD: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
 
 #[cfg(windows)]
 impl Road {
-    /// Refused, by name.
-    pub(crate) fn open(_dir: Held, _run: &RunName) -> Result<Self, AnswersError> {
-        Err(NO_ROAD.into())
+    /// A run on Windows has no road: it hears whoever started it, on its
+    /// stdin, and nobody else. A cancel that names the run and a front
+    /// end that attaches to answer are each refused by name ([`attach`]).
+    pub(crate) fn of_a_run(_dir: Held, _run: &RunName) -> Result<Option<Self>, AnswersError> {
+        Ok(None)
     }
 
     fn path(&self) -> PathBuf {
@@ -1014,6 +1134,21 @@ impl Road {
 /// to.
 #[cfg(windows)]
 pub(crate) fn attach(_dir: &Held, _run: &RunName) -> io::Result<Option<File>> {
+    Err(NO_ROAD.into())
+}
+
+/// Whether a front end can attach to a run on this system to answer it:
+/// it can wherever a run has a road, so on Linux and on a Mac.
+#[cfg(unix)]
+pub(crate) fn takes_a_front_end() -> io::Result<()> {
+    Ok(())
+}
+
+/// Windows's case: refused, by name. A start that would attach asks
+/// before it follows the run, so it never stays as a front end that can
+/// answer nothing.
+#[cfg(windows)]
+pub(crate) fn takes_a_front_end() -> io::Result<()> {
     Err(NO_ROAD.into())
 }
 
@@ -1714,9 +1849,154 @@ mod tests {
     }
 }
 
+/// The door every system's run has: the stdin of whoever started it,
+/// heard through the listener, with no road. On Windows it is the one
+/// door, and the wait on it is Windows's own ([`Answers::wait`]).
+#[cfg(test)]
+mod starter_tests {
+    use super::tests::{YES, no, token};
+    use super::*;
+
+    /// How long a test waits on the listener. Each ask is answered at
+    /// once, so only one that hangs meets it.
+    const BUDGET: Duration = Duration::from_secs(300);
+
+    /// A stand-in for the worker's stdin: what the test writes into the
+    /// writer, the run reads as whoever started it.
+    fn starter() -> (File, PipeWriter) {
+        let (read, write) = io::pipe().unwrap();
+        #[cfg(unix)]
+        let read = File::from(std::os::fd::OwnedFd::from(read));
+        #[cfg(windows)]
+        let read = File::from(std::os::windows::io::OwnedHandle::from(read));
+        (read, write)
+    }
+
+    /// A listener over a run with no road, whose starter answers, with
+    /// the starter's end.
+    fn heard_by_its_starter() -> (Listener, PipeWriter) {
+        let (stdin, starter) = starter();
+        let answers = Answers::of(Some(stdin), None, Monotonic::start());
+        let listener = Listener::start(answers, watch::channel(false).0).unwrap();
+        (listener, starter)
+    }
+
+    async fn within_budget(asked: impl Future<Output = ()>) {
+        tokio::time::timeout(BUDGET, asked)
+            .await
+            .unwrap_or_else(|_| panic!("the listener had not said after {BUDGET:?}"));
+    }
+
+    /// Each ask waits on the starter while it is there and silent, and
+    /// takes the answer that holds its token once that is written. A
+    /// cancel written between asks is seen by the run's next look, and
+    /// stands.
+    #[tokio::test]
+    async fn a_run_with_no_road_takes_each_answer_and_a_cancel_from_its_starter_s_stdin() {
+        let (listener, mut starter) = heard_by_its_starter();
+        let asks = async {
+            assert!(!listener.canceled().await);
+
+            listener.stand().await;
+            starter.write_all(YES.as_bytes()).unwrap();
+            assert_eq!(
+                listener.ask(token(1), Wants::Approval).await,
+                Asked::Answered(Answered::Yes)
+            );
+
+            // Written once the ask is made, whether or not the listener
+            // waits on it yet.
+            listener.stand().await;
+            let (answered, ()) = tokio::join!(listener.ask(token(2), Wants::Approval), async {
+                starter.write_all(no(2).as_bytes()).unwrap();
+            });
+            assert_eq!(answered, Asked::Answered(Answered::No));
+
+            assert!(!listener.canceled().await);
+            starter.write_all(CancelRun::LINE.as_bytes()).unwrap();
+            assert!(listener.canceled().await);
+            listener.stand().await;
+            assert_eq!(listener.ask(token(3), Wants::Approval).await, Asked::Cancel);
+        };
+        within_budget(asks).await;
+    }
+
+    /// A starter that leaves with no answer leaves nobody there, at once
+    /// and for every later ask: a run with no road has no other door.
+    /// So has a run nobody answers from its start.
+    #[tokio::test]
+    async fn a_run_with_no_road_whose_starter_left_or_never_answered_finds_nobody_at_each_ask() {
+        let (listener, starter) = heard_by_its_starter();
+        let nobody = Asked::Answered(Answered::Nobody);
+        let asks = async {
+            listener.stand().await;
+            drop(starter);
+            assert_eq!(listener.ask(token(1), Wants::Approval).await, nobody);
+            assert!(!listener.canceled().await);
+            listener.stand().await;
+            // The password's ask waits for a front end to come by the
+            // road, and this run has none.
+            assert_eq!(listener.ask(token(2), Wants::Password).await, nobody);
+        };
+        within_budget(asks).await;
+
+        let no_door = Answers::of(None, None, Monotonic::start());
+        let listener = Listener::start(no_door, watch::channel(false).0).unwrap();
+        let asks = async {
+            assert!(!listener.canceled().await);
+            listener.stand().await;
+            assert_eq!(listener.ask(token(1), Wants::Approval).await, nobody);
+            assert!(!listener.canceled().await);
+        };
+        within_budget(asks).await;
+    }
+
+    /// A stdin that is no pipe, as a file on a disk, is nobody there:
+    /// the yes it holds is never read as an answer.
+    // Rests on Windows's look at a pipe, which nothing but a pipe
+    // answers: Unix's wait takes a file.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_starter_s_stdin_that_is_no_pipe_is_nobody_there_and_what_it_holds_is_never_a_yes() {
+        use std::io::{Seek as _, SeekFrom};
+
+        let mut stdin = tempfile::tempfile().unwrap();
+        stdin.write_all(YES.as_bytes()).unwrap();
+        stdin.seek(SeekFrom::Start(0)).unwrap();
+        let answers = Answers::of(Some(stdin), None, Monotonic::start());
+        let listener = Listener::start(answers, watch::channel(false).0).unwrap();
+
+        let asks = async {
+            listener.stand().await;
+            assert_eq!(
+                listener.ask(token(1), Wants::Approval).await,
+                Asked::Answered(Answered::Nobody)
+            );
+            assert!(!listener.canceled().await);
+        };
+        within_budget(asks).await;
+    }
+
+    /// A listener whose run waits on an ask no more is ended with the
+    /// run: dropping it returns, though the starter is there and silent.
+    #[tokio::test]
+    async fn a_listener_at_an_ask_its_starter_never_answers_ends_with_its_run() {
+        let (listener, _silent) = heard_by_its_starter();
+        listener.stand().await;
+        let (reply, _unread) = oneshot::channel();
+        assert!(listener.tell(Told::Ask(token(1), Wants::Approval, reply)));
+
+        let ended = tokio::task::spawn_blocking(move || drop(listener));
+        tokio::time::timeout(BUDGET, ended)
+            .await
+            .expect("the listener ended with its run")
+            .unwrap();
+    }
+}
+
 // Rests on a run's road and its wait on whoever answers, each test here,
-// which Unix alone has. A test that needs neither goes in `tests`, which
-// every system builds.
+// which Unix alone has. A test that needs neither goes in `tests` or in
+// `starter_tests`, which every system builds.
 #[cfg(all(test, unix))]
 mod unix_tests {
     use std::{

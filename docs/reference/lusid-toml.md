@@ -104,6 +104,7 @@ The name of the managed set a run of the entry keeps on its machine: what lusid 
 - The name is one or more of the letters `a` to `z`, digits and `-`, starting with a letter or a digit, as an item's `id` is. A file with any other name does not load, naming the entry and the name.
 - Every way in hands it to the worker, as [`lusid-apply --set`](../../lusid-apply/README.md#cli). An apply keeps the set as a file on the machine, `/var/lib/lusid/sets/<name>.json`, which says the name, the plan file that last wrote it, and each thing an apply has applied, with [what lusid did first](./resources.md#what-lusid-did-first) to it, and for a file that it is a link, that it is a secret's, or the SHA-256 of what lusid last wrote. It is root's, and every user can read it. The SHA-256 of a secret's file is in a file beside it, `<name>.secrets`, which root alone reads. A run [says](./cli.md#output) what the set holds that the description has stopped naming, and an apply forgets what lusid only found or changed, and what another set of the machine still holds. An apply that asks removes a file lusid made that the description stopped naming, where it is still what lusid wrote, behind an ask that shows the removal: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 - **On a Mac** the machine's sets lie in `/Library/Application Support/lusid/sets`, and every `/var/lib/lusid/sets` on this page reads so there.
+- **On Windows** the machine's sets lie in `lusid\sets` under the directory `%ProgramData%` names, `C:\ProgramData` on most machines. A standard user's run keeps [the user's own set](#side) and reads the machine's, and nothing writes the machine's there yet. No run there needs `sudo`, and none writes a file of secrets.
 - **An apply as a user who is not root needs `sudo`, unless the entry says its runs are the user's side.** [`side`](#side) says that. An entry with no `remote` is applied by whoever runs lusid, and in its dev VM by the VM's login. Such a worker reads the set itself and keeps it as root, under `sudo`, whatever the plan holds: the run authenticates to `sudo` as it starts, and asks for the password where `sudo` wants one, as [A step that needs root](./cli.md#a-step-that-needs-root) says. On a terminal the TUI asks for it in a box. Outside the TUI `lusid` gives none, so on a machine whose `sudo` asks, such an apply waits there ten minutes for a person to attach on a terminal, and then ends with nothing changed, as one that needs approval. Where `sudo` grants the user nothing, the apply ends before anything is probed, by a message that names `/var/lib/lusid/sets` where the set is all the run wanted root for. A preview needs no `sudo` for the set, and runs. It needs `sudo` for one thing beside it: where the description stopped naming a secret's file lusid made, it reads what lusid wrote of the secret, which is in a file only root reads.
 
 ### `side`
@@ -129,6 +130,11 @@ A side is for a machine with two accounts, an administrator and a user with no a
 - **Each set removes its own.** A thing the description stops naming is removed by a run that keeps the set that recorded it. The machine's side records in the machine's set and the user's in the user's, so neither side's run removes what the other's run recorded. A thing a run with no `side` recorded stays in the machine's set, and a run that keeps that set removes it once the description drops it.
 - **A side wins over `--select`.** A selection picks among the atoms of the run's side: an atom of the other side is left though a name names it, or a named atom requires it. The one exception is the refusal of a user's run above.
 - **A change set holds its side.** An apply held to the change set of another side's preview, or of a preview with no side, is refused as of another plan, and lusid exits `3`.
+- **On Windows the rights lusid is started with say the side**, and an entry needs no `side`. Lusid starts no `sudo` on Windows and has no helper there, so no run takes an administrator's rights in the middle, and none applies both sides.
+  - **Started as a standard user**, a run applies the user's side. It keeps the user's own set, `sets\<name>.json` under `%LOCALAPPDATA%\lusid\state`, and reads the machine's sets.
+  - **Started as an administrator**, a run would apply the machine's side, which is not built yet: it is refused by name, before the plan is read.
+  - An account in the administrators' group whose program is not elevated is a standard user's here, as Windows itself holds it.
+  - An entry's `side` is held to the rights. `side = "machine"` started as a standard user, and `side = "user"` started as an administrator, are each refused by name before anything is probed, and the message says how to start lusid.
 - **It is of this machine alone.** Lusid refuses an entry with a `side` by name with a `remote`, under `--dev` and under `--root`, and a worker that is root refuses the user's side: root's run is the machine's. [`preview --write-lock`](./cli.md#--write-lock) of a `side = "user"` entry is refused by name too, before anything is asked: a machine's lock is read as root. A `side = "machine"` entry writes its lock, which is read of the whole description.
 
 ### `lock`
@@ -181,7 +187,7 @@ os = { type = "windows", windows = 11 }
 
 | Key | Values | Notes |
 | --- | --- | --- |
-| `type` | `"linux"`, `"macos"`, `"windows"` | A Windows entry is declared and checked, and is not applied yet: see below. |
+| `type` | `"linux"`, `"macos"`, `"windows"` | A Windows entry is declared and checked, and `lusid` applies it nowhere yet: see below. |
 | `linux` | `"debian"`, `"ubuntu"`, `"arch"` | The distro. Required when `type = "linux"`. |
 | `debian` | integer | Major version (e.g. 12, 13). Required when `linux = "debian"`. |
 | `ubuntu` | string `"YY.MM"` | e.g. `"22.04"`, `"24.04"`. Required when `linux = "ubuntu"`. |
@@ -197,7 +203,7 @@ A macOS entry is one with no `remote`, run on the Mac it declares:
 - Its plan names only the resource types that are [for macOS](./resources.md#systems). An item of any other type is a mistake.
 - lusid is built on the Mac itself, with [`just build-here`](../installation.md): no release holds a build for a Mac yet.
 
-A Windows entry is one with no `remote`, as a macOS entry is. Today it is declared and checked, and no more:
+A Windows entry is one with no `remote`, as a macOS entry is. Today `lusid` declares and checks it, and a worker started by hand applies a plan that holds no item:
 
 - `lusid check` reads its plan as it reads any entry's, on any machine.
 - No resource type is [for Windows](./resources.md#systems) yet. A plan that holds an item of any type is a mistake at that item, and a plan that holds none is sound.
@@ -205,7 +211,7 @@ A Windows entry is one with no `remote`, as a macOS entry is. Today it is declar
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
 - [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
-- A build of lusid for Windows reads the entry and [starts no worker yet](./cli.md#a-build-for-windows), so nothing applies it.
+- A build of lusid for Windows reads the entry and [starts no worker yet](./cli.md#a-build-for-windows), so `lusid` applies it nowhere. The worker itself runs on Windows: started by hand as a standard user, it previews and applies a plan that holds no item, and keeps [the user's own set](#side).
 - `windows` is the release alone, which a worker on the machine reads from the build the machine says: 11 from build 22000 on, and 10 before it. A release of Windows Server has no number of this kind: an entry declares none, and the worker's reading of such a machine refuses it by name.
 
 ### `user`

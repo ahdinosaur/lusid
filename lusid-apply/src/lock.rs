@@ -32,7 +32,7 @@ use lusid_resource::{
     Resource,
     apt::{AptResource, AptStateError, Held, Installed, installed},
 };
-use lusid_system::Arch;
+use lusid_system::{Arch, NoWindowsCase, OsKind};
 
 use crate::sources::{Source, SourcesError};
 
@@ -479,6 +479,20 @@ fn written(sources: &[Source], would: &pin::WouldHold) -> Result<WrittenLock, Lo
     })
 }
 
+/// Whether a worker built for `os` reads a machine's lock off its
+/// machine. A lock holds apt's packages and sources, and the read
+/// fetches apt's lists under `sudo`, so a worker built for Windows is
+/// refused it by name, before it reads its rights or the plan: no run
+/// there starts `sudo`.
+pub(crate) fn is_read_off_a_machine_by_a_worker_for(os: OsKind) -> Result<(), NoWindowsCase> {
+    match os {
+        OsKind::Linux | OsKind::Macos => Ok(()),
+        OsKind::Windows => Err(NoWindowsCase {
+            piece: "a machine's lock read off the machine",
+        }),
+    }
+}
+
 /// Read the machine's lock off the machine, for a plan that wants
 /// `wanted` installed: every source of apt's the machine holds, and
 /// every package it would have once each installed package is brought
@@ -590,6 +604,18 @@ pub(crate) fn hold(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_worker_built_for_windows_is_refused_a_lock_read_off_its_machine_by_name() {
+        for os in [OsKind::Linux, OsKind::Macos] {
+            assert_eq!(is_read_off_a_machine_by_a_worker_for(os), Ok(()), "{os}");
+        }
+        let refused = is_read_off_a_machine_by_a_worker_for(OsKind::Windows).unwrap_err();
+        assert_eq!(
+            refused.to_string(),
+            "lusid has no Windows case of a machine's lock read off the machine yet"
+        );
+    }
 
     const DIGEST: &str = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08";
 

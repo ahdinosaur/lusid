@@ -202,10 +202,10 @@ Each has a Windows form in the `justfile`, under `[windows]`, beside the form fo
 - **`just test`** runs the tests of the whole workspace but `lusid-ssh` and `lusid-vm`, which no build for Windows holds, then the doctests. Extra arguments go to `cargo nextest run`, as on every system.
 - Every other recipe of the `justfile` is written for `sh`, and is for Linux or for a Mac.
 
-A `lusid` built for Windows holds the local mode alone, and starts no worker yet. `lusid check` reads a project's plans there, and `preview`, `apply` and `runs` are refused by name. [The CLI reference](./reference/cli.md#a-build-for-windows) says what it does with each command. A worker started by hand reads a plan, as `--parse-only`, keeps the run's record under `%LOCALAPPDATA%\lusid\state\runs`, and lists and shows its records, as `--list-runs` and `--show-run`. A preview or an apply ends with a refusal that names the first piece with no Windows case, and exits non-zero:
+A `lusid` built for Windows holds the local mode alone, and starts no worker yet. `lusid check` reads a project's plans there, and `preview`, `apply` and `runs` are refused by name. [The CLI reference](./reference/cli.md#a-build-for-windows) says what it does with each command. A worker started by hand as a standard user previews and applies a plan that holds no item, keeps the run's record under `%LOCALAPPDATA%\lusid\state\runs` and the user's set under `%LOCALAPPDATA%\lusid\state\sets`, and lists and shows its records, as `--list-runs` and `--show-run`. No resource type is for Windows yet, so a plan that holds an item is a mistake at that item. A run that reaches a piece with no Windows case ends with a refusal that names it, and exits non-zero. A worker started as an administrator ends so:
 
 ```
-ERROR lusid_apply: the worker cannot take the signals that stop a run: lusid has no Windows case of a signal that stops a run yet
+ERROR lusid_apply: refused on the rights its worker holds: this worker holds an administrator's rights, which apply the machine's side: lusid has no Windows case of an administrator's run yet
 ```
 
 Each piece that rests on Unix is left out of the build, and refuses by name where a run would reach it. [`AGENTS.md`](../AGENTS.md), "Reaching a machine", says how such a piece is written.
@@ -217,7 +217,7 @@ A Windows machine needs, before the first build:
 - `just`, and `cargo-nextest`, as the [README's prerequisites](../README.md#development) say.
 - `git`, which the tests of the `git` type run.
 
-A test that rests on what Unix alone has, such as a link, a mode, an owner or `sh`, is not built on Windows: it carries `#[cfg(unix)]`, under a comment that says what it rests on. The `lusid` binary's suite, `lusid/tests/main`, is marked once: its harness has no Windows case of lusid's directories yet. In the worker's, `lusid-apply/tests/main`, each module whose every test runs a preview or an apply is marked, `read` and `system` mark each such test, and `parse` holds what a worker does on every system: a run that only parses, the reading mode, and a run held in flight. `git grep -n -B6 -e 'cfg(unix)' -e 'cfg(all(test, unix))'` lists each. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
+A test that rests on what Unix alone has, such as a link, a mode, an owner or `sh`, is not built on Windows: it carries `#[cfg(unix)]`, under a comment that says what it rests on. The `lusid` binary's suite, `lusid/tests/main`, is marked once: its harness has no Windows case of lusid's directories yet. In the worker's, `lusid-apply/tests/main`, each module whose every test runs a plan that holds an item is marked, `read` and `system` mark each such test, and `parse` and `users_run` hold what a worker does on every system: a run that only parses, the reading mode, a run held in flight, and a preview and an apply of the user's side over a plan with no item. `git grep -n -B6 -e 'cfg(unix)' -e 'cfg(all(test, unix))'` lists each. No test is skipped at run time. [`AGENTS.md`](../AGENTS.md), "Testing", has the rule.
 
 No push runs anything on Windows. A change is proven there by the two recipes run on a Windows machine, reached over SSH from the machine the work is done on. The commands below are for a machine whose SSH server starts PowerShell, which joins commands with `;`. Windows's own default there is `cmd.exe`, which does not take them as written:
 
@@ -233,7 +233,7 @@ ssh <windows> 'cd <scratch>\lusid; $env:RUSTFLAGS = "-Dwarnings"; just build-her
 - Windows ends no command at a time limit of its own, and ending the SSH client ends nothing on the machine. A machine that others share runs each command under a limit of its own making.
 - `just test --no-fail-fast` runs every test past the first that fails.
 
-A green run proves that `lusid` and its worker build for Windows with no warning of the compiler's, and that every test built there passes on that machine. It applies no plan, and the tests leave nothing of lusid's under the user's profile: the worker's suite hands each worker a `%LOCALAPPDATA%` inside the test's scratch directory.
+A green run proves that `lusid` and its worker build for Windows with no warning of the compiler's, and that every test built there passes on that machine. The one plan it applies holds no item, so it changes nothing on the machine, and the tests leave nothing of lusid's under the user's profile or under `%ProgramData%`: the worker's suite hands each worker a `%LOCALAPPDATA%` and a directory for the machine's sets inside the test's scratch directory. A worker run by hand writes under the user's own `%LOCALAPPDATA%\lusid`.
 
 ### The macos example
 

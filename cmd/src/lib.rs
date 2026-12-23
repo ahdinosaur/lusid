@@ -9,7 +9,8 @@
 //!   command is wrapped, and wraps nothing once the process is
 //!   [told it is offline](told_offline). `sudo` is named the process's
 //!   [askpass helper](sudo_asks_through), which it runs only where it wants a
-//!   password.
+//!   password. On Windows such a command is never started: lusid starts no
+//!   `sudo` there, and the start is refused by name.
 //! - Uniform `CommandError` variants for the common failure modes.
 //! - [`Command::handle`] for commands where success and failure both produce the
 //!   same value type (e.g. apt's `dpkg-query` check classifying a package as
@@ -42,6 +43,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as BaseCommand};
 
 use thiserror::Error;
+
+use lusid_system::{NoWindowsCase, OsKind};
 
 /// Whether this process was told that its machine is not booted.
 static OFFLINE: AtomicBool = AtomicBool::new(false);
@@ -182,6 +185,17 @@ pub enum CommandError {
     #[error("no such program under sudo: {command}")]
     NotThereUnderSudo { command: String },
 
+    /// The command is one under `sudo`, built by a lusid for Windows,
+    /// which starts no `sudo`: nothing was started. A run there takes
+    /// the side its rights give, and no run of the user's side reaches
+    /// a command that needs root.
+    #[error("the command was not started: {command}: {refused}")]
+    NoWindowsCase {
+        command: String,
+        #[source]
+        refused: NoWindowsCase,
+    },
+
     #[error("unable to capture stdout")]
     NoStdout,
 
@@ -224,7 +238,18 @@ pub struct Command {
     cmd: BaseCommand,
     stdout: bool,
     stderr: bool,
+
+    /// Why this command is never started, for one that its system has
+    /// no way to start: a command under `sudo` on Windows.
+    never: Option<NoWindowsCase>,
 }
+
+/// What a command under `sudo` is refused with on Windows. Windows 11 has
+/// a program named `sudo` of its own, which asks a person at the screen
+/// for consent: lusid never starts it.
+const UNDER_SUDO: NoWindowsCase = NoWindowsCase {
+    piece: "a command under sudo",
+};
 
 impl Display for Command {
     // Note(cc): `to_str().unwrap()` here will panic on non-UTF-8 program/args (rare on
@@ -247,6 +272,7 @@ impl Command {
             cmd: BaseCommand::new(program),
             stdout: false,
             stderr: false,
+            never: None,
         }
     }
 
@@ -343,12 +369,32 @@ impl Command {
     /// In a process that was [told it is offline](told_offline) the
     /// command is returned as it is: the process is root in a root, where
     /// `sudo` has nothing to raise and may not be installed.
+    ///
+    /// A build for Windows starts no `sudo`: the command this returns
+    /// there is never started, and its start is refused by name
+    /// ([`CommandError::NoWindowsCase`]).
     pub fn sudo(self) -> Self {
-        self.wrapped_in_sudo(
-            is_told_offline(),
-            ASKPASS.get().map(PathBuf::as_path),
-            &helper_s_mark(),
-        )
+        let mark = helper_s_mark();
+        self.under_sudo_on(OsKind::BUILT_FOR, |command| {
+            command.wrapped_in_sudo(
+                is_told_offline(),
+                ASKPASS.get().map(PathBuf::as_path),
+                &mark,
+            )
+        })
+    }
+
+    /// This command as `wrapped` gives it under `sudo`. On Windows it
+    /// reads the same, so an error names what was asked for, and is
+    /// marked as one that is never started. Every command that starts
+    /// `sudo`, or names lusid's helper to one, is built through this.
+    fn under_sudo_on(self, os: OsKind, wrapped: impl FnOnce(Self) -> Self) -> Self {
+        let mut wrapped = wrapped(self);
+        match os {
+            OsKind::Linux | OsKind::Macos => {}
+            OsKind::Windows => wrapped.never = Some(UNDER_SUDO),
+        }
+        wrapped
     }
 
     /// For a program that starts `sudo` itself, as an AUR helper does to
@@ -365,11 +411,14 @@ impl Command {
     /// anything in it can ask as its `sudo` does: use it for a program
     /// that is trusted with root as that `sudo` is.
     pub fn starts_sudo_itself(self) -> Self {
-        self.naming_the_helper(
-            is_told_offline(),
-            ASKPASS.get().map(PathBuf::as_path),
-            &helper_s_mark(),
-        )
+        let mark = helper_s_mark();
+        self.under_sudo_on(OsKind::BUILT_FOR, |command| {
+            command.naming_the_helper(
+                is_told_offline(),
+                ASKPASS.get().map(PathBuf::as_path),
+                &mark,
+            )
+        })
     }
 
     /// [`starts_sudo_itself`](Self::starts_sudo_itself), with what it
@@ -402,11 +451,13 @@ impl Command {
     /// The command itself must read no stdin: where `sudo` wants no
     /// password it runs no helper, and the command is handed the stdin.
     pub fn sudo_given_its_password(self) -> Self {
-        self.wrapped_in_sudo(
-            is_told_offline(),
-            ASKPASS.get().map(PathBuf::as_path),
-            ASKPASS_ON_STDIN,
-        )
+        self.under_sudo_on(OsKind::BUILT_FOR, |command| {
+            command.wrapped_in_sudo(
+                is_told_offline(),
+                ASKPASS.get().map(PathBuf::as_path),
+                ASKPASS_ON_STDIN,
+            )
+        })
     }
 
     /// [`sudo`](Self::sudo), with what it reads of the process handed in,
@@ -457,6 +508,12 @@ impl Command {
     }
 
     pub fn spawn(&mut self) -> Result<Child, CommandError> {
+        if let Some(refused) = self.never {
+            return Err(CommandError::NoWindowsCase {
+                command: self.to_string(),
+                refused,
+            });
+        }
         self.cmd
             .stdin(Stdio::piped())
             .stdout(if self.stdout {
@@ -862,6 +919,39 @@ mod tests {
     }
 
     const SUDO_A: &str = "sudo -A 'LC_ALL=C' install -m 0644";
+
+    /// Windows has a `sudo` of its own, which asks at the screen. A
+    /// build for Windows starts none: the command reads as on every
+    /// system, and its start is refused before anything is started.
+    #[test]
+    fn a_command_under_sudo_on_windows_is_never_started_and_its_start_is_refused_by_name() {
+        let wrap = |command: Command| command.wrapped_in_sudo(false, None, ASKPASS_NOTHING);
+
+        for os in [OsKind::Linux, OsKind::Macos] {
+            let wrapped = asked_to_run().under_sudo_on(os, wrap);
+            assert_eq!(wrapped.to_string(), SUDO_A, "{os}");
+            assert!(wrapped.never.is_none(), "{os}");
+        }
+
+        let mut never = asked_to_run().under_sudo_on(OsKind::Windows, wrap);
+        assert_eq!(never.to_string(), SUDO_A);
+        let refused = never.spawn().expect_err("nothing is started");
+        assert!(
+            matches!(&refused, CommandError::NoWindowsCase { command, .. } if command == SUDO_A),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.to_string(),
+            format!(
+                "the command was not started: {SUDO_A}: lusid has no Windows case of a command under sudo yet"
+            )
+        );
+        assert!(!refused.program_not_found());
+
+        // This build's own `sudo` is its system's case.
+        let built = asked_to_run().sudo();
+        assert_eq!(built.never.is_some(), OsKind::BUILT_FOR == OsKind::Windows);
+    }
 
     #[test]
     fn a_command_under_sudo_is_sudo_a_with_the_helper_named_and_is_itself_in_a_process_told_it_is_offline()

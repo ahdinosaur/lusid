@@ -1,10 +1,10 @@
 //! The worker's binary, run over a scratch plan file.
 
-// Most of this harness is for the modules that run a preview or an
-// apply, which a build for Windows leaves out until a worker there runs
-// one (`main.rs`). What only they call is unused in that build, and is
-// kept as it is: each slice that brings a module back calls it again,
-// and the one that brings the last back takes this line out.
+// Most of this harness is for the modules that run a plan that holds an
+// item, which a build for Windows leaves out until a resource type is
+// for Windows (`main.rs`). What only they call is unused in that build,
+// and is kept as it is: each slice that brings a module back calls it
+// again, and the one that brings the last back takes this line out.
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::{

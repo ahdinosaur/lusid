@@ -14,7 +14,9 @@ use std::{fmt, str::FromStr};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-/// A side of a description. A run told none applies both.
+/// A side of a description. A run told none applies both, on Linux and
+/// on a Mac. On Windows a run is told none, and applies the side the
+/// rights of its worker give.
 ///
 /// On the wire, and in a machine's entry and the worker's `--side`:
 /// `"machine"` or `"user"`.

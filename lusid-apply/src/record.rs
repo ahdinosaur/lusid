@@ -885,7 +885,7 @@ fn not_a_directory(dir: &Path, refused: &io::Error) -> Option<RecordError> {
 /// `FILE_FLAG_OPEN_REPARSE_POINT`, which opens a link itself and never
 /// what it leads to (`CreateFileW`'s page).
 #[cfg(windows)]
-const OPENS_THE_DIRECTORY_ITSELF: u32 = {
+pub(crate) const OPENS_THE_DIRECTORY_ITSELF: u32 = {
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     };
@@ -895,7 +895,7 @@ const OPENS_THE_DIRECTORY_ITSELF: u32 = {
 /// The sharing a held directory is opened with: reading and writing, and
 /// no delete. [`Held`] says what that holds.
 #[cfg(windows)]
-const SHARES_NO_DELETE: u32 = {
+pub(crate) const SHARES_NO_DELETE: u32 = {
     use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
     FILE_SHARE_READ | FILE_SHARE_WRITE
 };

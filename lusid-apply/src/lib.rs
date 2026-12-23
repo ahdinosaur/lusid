@@ -20,7 +20,9 @@
 //! looks for one before each thing the run would start, and at each ask,
 //! so a cancel cuts nothing in the middle: the probes or the operation
 //! that is out run to their end, and nothing more is started. The run ends
-//! as aborted, with its final event.
+//! as aborted, with its final event. A worker built for Windows has
+//! neither way yet: its run has no road and takes no signal, and is
+//! canceled only by a cancel on its own stdin, from whoever started it.
 //!
 //! An apply and a preview may be given a selection, a list of names, and
 //! then cover the atoms it names and every atom those require, and probe
@@ -84,7 +86,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
-pub use crate::alone::NotAlone;
+pub use crate::alone::{NotAlone, NotKept};
 pub use crate::answers::AnswersError;
 use crate::answers::{
     Answered, Answers, Asked, Listener, Monotonic, Password, Road, Wants, ask_token,
@@ -113,12 +115,14 @@ use crate::pinned::format_not_pinned;
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
 pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
+pub use crate::rights::{Rights, RightsError, RightsWordError};
 pub use crate::run::{DroppedMade, KeptBy, TakenKept};
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};
 pub use crate::session::{OwnSessionError, never_wait_on, own_session};
 pub use crate::set::{
-    Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SETS_DIR, SecretsWrote, Set, SetError,
-    SetName, SetNameError, Sets, keep_until_let_go, say_secrets_wrote, starts_as_root_for_a_worker,
+    Entry, Keeper, Kept, KeptAsRoot, Others, SET_VERSION, SecretsWrote, Set, SetError, SetName,
+    SetNameError, Sets, keep_until_let_go, machines_sets_dir, say_secrets_wrote,
+    starts_as_root_for_a_worker,
 };
 pub use crate::side::{NeedsRoot, NeverAsRoot, Side, SideError};
 use crate::side::{
@@ -144,6 +148,7 @@ mod owed;
 mod pinned;
 mod read;
 mod record;
+mod rights;
 mod run;
 mod session;
 mod set;
@@ -226,12 +231,21 @@ pub struct ApplyOptions {
     /// The directory a test handed the worker for the machine's sets, as
     /// `--sets`, which the worker reads and writes as itself. `None` for
     /// every run a way in starts: the machine's sets are then its own,
-    /// in [`SETS_DIR`], which is root's.
+    /// where [`machines_sets_dir`] says, which are root's, and on
+    /// Windows the administrators'.
     pub sets: Option<PathBuf>,
+    /// The rights a test handed the worker to read itself as holding,
+    /// as `--rights`, in place of the reading of its own process. `None`
+    /// for every run a way in starts. Only a worker built for Windows
+    /// reads its rights, which say its side there
+    /// ([`RightsError`]): any other is refused them, by name.
+    pub rights: Option<Rights>,
     /// The side of the description the worker was told to apply, as
     /// `--side`, which the local way hands on from the machine's entry.
     /// `None` for a run that applies both, and keeps its set among the
-    /// machine's sets. A run told a side leaves each atom of the other.
+    /// machine's sets: on Windows, for a run that applies the side its
+    /// worker's rights give, which an entry's side is held to
+    /// ([`RightsError`]). A run told a side leaves each atom of the other.
     /// The machine's keeps its set among the machine's sets too. A
     /// user's keeps a set of the user's own, under the worker's state
     /// directory, starts no `sudo`, and is refused what it was asked for
@@ -514,6 +528,11 @@ pub enum ApplyError {
     /// The run reached a piece that no build for Windows holds yet.
     #[error(transparent)]
     NoWindowsCase(#[from] lusid_system::NoWindowsCase),
+
+    /// The rights the worker holds give the run no side it can apply,
+    /// or cannot be read. Nothing of the plan was read.
+    #[error("refused on the rights its worker holds: {0}")]
+    Rights(#[from] RightsError),
 
     /// This machine's OS could not be read, from `/etc/os-release` on
     /// Linux or from `sw_vers` on a Mac, or is one lusid does not know,
@@ -1180,7 +1199,9 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// to stop, by a signal or a cancel, as it is told
 /// ([`AppUpdate::RunToldToStop`]). So this is called once in a process, by
 /// the worker's binary, and never by a program that has its own use for
-/// those signals. A run that only parses takes neither.
+/// those signals. A run that only parses takes neither, and nor does any
+/// run of a worker built for Windows, which has no `SIGTERM`: a Ctrl-C
+/// ends that worker as the system does, with no final event.
 ///
 /// The run's record is begun first, so that it holds every line. A run
 /// whose record cannot be begun writes its version and its final event to
@@ -1511,6 +1532,7 @@ fn error_ending(
         }
         ApplyError::Context(_)
         | ApplyError::NoWindowsCase(_)
+        | ApplyError::Rights(_)
         | ApplyError::GetOs(_)
         | ApplyError::OtherOs { .. }
         | ApplyError::JsonParameters(_)
@@ -1992,6 +2014,7 @@ async fn run(
         mode,
         set,
         sets,
+        rights,
         side,
         lock,
         listed,
@@ -2025,15 +2048,27 @@ async fn run(
     // than this machine's is probed nowhere. A run that only parses
     // probes nothing: like a check, it reads nothing of this machine, so
     // it holds the declared OS against none.
-    if !matches!(mode, Mode::ParseOnly) {
-        let machine = Os::get().await?;
-        if machine != system.os {
-            return Err(ApplyError::OtherOs {
-                declared: system.os,
-                machine,
-            });
+    //
+    // The rights the worker holds are read here too, where its system's
+    // worker reads them, and say the run's side there: a run they give
+    // no side is refused before anything of the plan is read.
+    let (rights, side) = match mode {
+        Mode::ParseOnly => (None, side),
+        Mode::Apply { .. } | Mode::Preview { .. } | Mode::WriteLock => {
+            let machine = Os::get().await?;
+            if machine != system.os {
+                return Err(ApplyError::OtherOs {
+                    declared: system.os,
+                    machine,
+                });
+            }
+            if matches!(mode, Mode::WriteLock) {
+                lock::is_read_off_a_machine_by_a_worker_for(lusid_system::OsKind::BUILT_FOR)?;
+            }
+            let held = rights::held_on(lusid_system::OsKind::BUILT_FOR, rights, rights::read)?;
+            (held, rights::side_by(side, held)?)
         }
-    }
+    };
 
     // A locked machine runs only against its lock: a file that is not
     // there, or is no lock, ends the run before anything of the plan is
@@ -2078,18 +2113,21 @@ async fn run(
     // in every run that may ask: an apply's asks about a change, and the
     // password's ask of an apply and of a preview, which `--yes` answers
     // not.
-    let road = || Road::open(records, &name);
+    //
+    // A run on Windows has no road yet: it hears whoever started it, on
+    // its stdin, and nobody else.
+    let road = || Road::of_a_run(records, &name);
     let stdin = || answers.then(Answers::stdin).transpose();
     let heard = match &mode {
         Mode::ParseOnly => None,
         Mode::Apply {
             approval: Approval::Yes { .. },
-        } => Some(Answers::yes(stdin()?, Some(road()?))),
+        } => Some(Answers::yes(stdin()?, road()?)),
         Mode::Preview { .. }
         | Mode::WriteLock
         | Mode::Apply {
             approval: Approval::Asked { .. } | Approval::ChangeSet { .. },
-        } => Some(Answers::of(stdin()?, Some(road()?), Monotonic::start())),
+        } => Some(Answers::of(stdin()?, road()?, Monotonic::start())),
     };
     let listener = heard
         .map(|heard| Listener::start(heard, cancel_read))
@@ -2247,8 +2285,14 @@ async fn run(
     // root, before any probe and before its set is read. On a machine
     // that is not booted the worker is root by design, and such an atom
     // is refused there as what cannot be applied offline.
-    let euid = lusid_fs::effective_uid()?;
-    let refused = never_as_root(!offline && euid == 0, &run);
+    //
+    // Root is uid 0 where a worker reads no rights. Where it reads
+    // them it has no uid, and an administrator's rights stand for root.
+    let is_root = match rights {
+        Some(held) => held == Rights::Administrator,
+        None => lusid_fs::effective_uid()? == 0,
+    };
+    let refused = never_as_root(!offline && is_root, &run);
     if !refused.is_empty() {
         return Err(ApplyError::NeverAsRoot { refused });
     }
@@ -2273,7 +2317,7 @@ async fn run(
         .any(|effect| matches!(effect, Effect::End(Ending::RefusedOffline { .. })));
     // A run told it is a user's own keeps a set of that user's, under
     // the worker's state directory, and one told nothing the machine's.
-    let sets = Sets::of_a_run(side, sets, ctx.paths().state_dir(), euid, offline)?;
+    let sets = Sets::of_a_run(side, sets, ctx.paths().state_dir(), is_root, offline)?;
     // A user's run starts no `sudo`: the core refuses one that was asked
     // for what needs root, before its lock, its list and its set are
     // read.
@@ -3178,12 +3222,14 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
     Ok(signalled)
 }
 
-/// Windows's case: refused, by name. No signal stops a run there.
+/// Windows's case: no signal is taken, so what this returns never says
+/// that one came. Windows has no `SIGTERM`, and a Ctrl-C or a closed
+/// console ends the worker as the system does, with no final event: its
+/// record then reads as a run that did not end.
 #[cfg(windows)]
 fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
-    Err(std::io::Error::from(lusid_system::NoWindowsCase {
-        piece: "a signal that stops a run",
-    }))
+    let (_never_says, signalled) = watch::channel(false);
+    Ok(signalled)
 }
 
 /// Authenticate the run to `sudo`, once, before its first effect: start

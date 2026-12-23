@@ -1,11 +1,12 @@
 //! The side of a description a run applies: the machine's, a user's, or
 //! both.
 //!
-//! A worker is told, by `--side`, and reads it off nothing: as `sudo`
-//! is built, a machine does not say without a password whether its
-//! `sudo` grants a user anything. A run told nothing applies the whole
-//! description as the machine's, and keeps the machine's set, which is
-//! root's.
+//! A worker for Linux or for a Mac is told, by `--side`, and reads it
+//! off nothing: as `sudo` is built, a machine does not say without a
+//! password whether its `sudo` grants a user anything. A run told
+//! nothing applies the whole description as the machine's, and keeps
+//! the machine's set, which is root's. A worker built for Windows reads
+//! the rights it was started with, which say its side (`rights.rs`).
 //!
 //! A run told a side applies the atoms of that side and leaves each atom
 //! of the other, with no probe and no operation ([`Sided`]). An atom is

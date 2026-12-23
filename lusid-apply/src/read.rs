@@ -159,6 +159,17 @@ pub enum ReadError {
         source: io::Error,
     },
 
+    /// This start was to follow a run as a front end that answers, and a
+    /// run on this system takes none: it has no road. Nothing of the
+    /// record was written. Follow the run without `--answers`.
+    #[error("the run {run} takes no front end that answers it: {source}")]
+    Attach {
+        /// The run that was asked for.
+        run: RunName,
+        #[source]
+        source: io::Error,
+    },
+
     /// The listing could not be written as JSON.
     #[error("the listing of the runs cannot be written as JSON: {0}")]
     Json(#[source] serde_json::Error),
@@ -204,6 +215,14 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
                 within.is_none() || !follow,
                 "a read of a part of a record follows no run"
             );
+            // Before a line is written: a start that can never attach
+            // is refused, and does not follow on as one that answers.
+            if answers {
+                crate::answers::takes_a_front_end().map_err(|source| ReadError::Attach {
+                    run: run.clone(),
+                    source,
+                })?;
+            }
             // `None` until the first try, then whether this start is
             // attached. Why it is not is said once, at the first try.
             let mut attached = None;

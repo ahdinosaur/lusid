@@ -918,6 +918,9 @@ impl RunRequest {
             offline: false,
             set: self.set,
             sets,
+            // A test's door of a worker built for Windows, which takes
+            // no session.
+            rights: None,
             // A session's worker is root, whose run is the machine's.
             side: None,
             lock: self.lock.map(|place| root_path.join(place)),
