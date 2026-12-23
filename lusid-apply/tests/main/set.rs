@@ -1,18 +1,30 @@
 //! A run is told the name of the managed set it keeps on its machine, as
 //! `--set`, and takes no other name for it. An apply keeps the set as a
 //! file in the sets' directory, which every run here is handed inside its
-//! scratch directory.
+//! scratch directory. On Windows that is the machine's, and a run here
+//! is a standard user's, whose set lies under its state directory: a
+//! test reads the set at [`sets_of_a_run`].
+//!
+//! A test's plan is of a `directory` under its scratch target, written
+//! into the plan as the machine spells it ([`probing_plan`]), so every
+//! system the worker is built for runs it. A test of a mode or of a link
+//! is Unix's: what holds a sets' directory on Windows has its tests in
+//! `windows_tests` of the worker's own `set` module. A test of a worker
+//! that is not root and keeps the machine's set is Linux's.
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
     fs,
-    os::unix::fs::{MetadataExt, PermissionsExt},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Run, SET, Scratch, declared, read_with, run_handed, run_keeping_sets_in, sets_dir,
+    Run, SET, Scratch, declared, in_a_plan, read_with, run_handed, run_keeping_sets_in, sets_dir,
+    sets_in, sets_of_a_run,
 };
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
@@ -22,7 +34,7 @@ use crate::harness::{ScratchVarLib, Who, grants_root};
 pub(crate) const A_PROBE_STARTS: &str = "ResourceStatesNodeStart";
 
 /// The file the set every run here is handed keeps, in `sets`.
-pub(crate) fn set_file(sets: &Path) -> std::path::PathBuf {
+pub(crate) fn set_file(sets: &Path) -> PathBuf {
     sets.join(format!("{SET}.json"))
 }
 
@@ -43,6 +55,8 @@ fn said_beside_its_entries(mut set: Value) -> Value {
 
 /// The files of `dir`, each by its name with its bytes, in the names'
 /// order.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
     let read = |name: String| {
         let holds = fs::read(dir.join(&name)).expect("read the file");
@@ -52,6 +66,8 @@ pub(crate) fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
 }
 
 /// The names of what `dir` holds, in order.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(dir)
         .expect("read the directory")
@@ -68,6 +84,8 @@ pub(crate) fn names_in(dir: &Path) -> Vec<String> {
 }
 
 /// The permission bits of what stands at `path`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn mode_of(path: &Path) -> u32 {
     fs::metadata(path).expect("look at the path").mode() & 0o7777
 }
@@ -88,7 +106,7 @@ pub(crate) fn assert_refused_before_any_probe(run: &Run, scratch: &Scratch, name
 }
 
 /// A plan that probes one directory under `target`.
-pub(crate) fn probing_plan(target: &std::path::Path) -> String {
+pub(crate) fn probing_plan(target: &Path) -> String {
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -98,9 +116,9 @@ setup: (params, system) =>
     id: "made"
     params:
       state: "present"
-      path: "{}/made"
+      path: {}
 "#,
-        target.display()
+        in_a_plan(&target.join("made"))
     )
 }
 
@@ -170,41 +188,55 @@ fn a_read_of_the_records_takes_no_set() {
 }
 
 /// The harness hands every run it starts a directory inside its scratch
-/// directory for its sets, so no test reads or writes the machine's own
-/// `/var/lib/lusid/sets`: an apply's set is there.
+/// directory for the machine's sets, and its state directory there too,
+/// so no test reads or writes this machine's own, `/var/lib/lusid/sets`
+/// on Linux: an apply's set is inside the scratch directory, whichever
+/// of the two its side keeps it in.
 #[test]
 fn a_run_this_harness_starts_is_handed_a_scratch_directory_for_its_sets() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     assert!(!sets.exists());
 
     scratch.apply(&probing_plan(&scratch.target()));
 
-    assert_eq!(names_in(&sets), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&sets), [format!("{SET}.json")]);
 }
 
 /// A set opens with its version, says the name the run asked by and the
-/// plan file that wrote it, and names no machine. The worker makes the
-/// directory for its user to write and everyone to read, and the set so
-/// too, whatever the umask.
+/// plan file that wrote it, and names no machine.
 #[test]
 fn after_an_apply_the_set_says_its_version_the_name_it_was_asked_by_and_the_plan_file_s_name() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
 
-    let run = scratch.run_under_umask(&probing_plan(&scratch.target()), &["--yes"], "000");
+    scratch.apply(&probing_plan(&scratch.target()));
 
-    assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
         said_beside_its_entries(set_in(&sets)),
         json!({"version": 7, "name": SET, "plan": "plan.lusid"})
     );
     let text = fs::read_to_string(set_file(&sets)).expect("read the set");
     assert!(text.starts_with(r#"{"version":7,"#), "{text}");
+    // The file the writer wrote the set into is gone.
+    assert_eq!(sets_in(&sets), [format!("{SET}.json")]);
+}
+
+/// The worker makes the sets' directory for its user to write and
+/// everyone to read, and the set so too, whatever the umask.
+// Rests on a mode and a umask, which Unix alone has.
+#[cfg(unix)]
+#[test]
+fn whatever_the_umask_an_apply_leaves_the_set_and_its_directory_for_their_owner_alone_to_write() {
+    let scratch = Scratch::new();
+    let sets = sets_of_a_run(scratch.dir.path());
+
+    let run = scratch.run_under_umask(&probing_plan(&scratch.target()), &["--yes"], "000");
+
+    assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(mode_of(&sets), 0o755);
     assert_eq!(mode_of(&set_file(&sets)), 0o644);
-    // The file the writer wrote the set into is gone, and it left no lock.
-    assert_eq!(names_in(&sets), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&sets), [format!("{SET}.json")]);
 }
 
 /// The plan file a set names is the one that last wrote it: an apply of
@@ -214,12 +246,12 @@ fn an_apply_of_a_second_plan_file_under_the_same_name_leaves_the_set_holding_the
  {
     let scratch = Scratch::new();
     let dir = scratch.dir.path();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let plan = probing_plan(&scratch.target());
     scratch.apply(&plan);
     assert_eq!(set_in(&sets)["plan"], "plan.lusid");
 
-    let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--yes"]);
+    let run = run_keeping_sets_in(dir, &sets_dir(dir), "other.lusid", &plan, &["--yes"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(set_in(&sets)["plan"], "other.lusid");
@@ -231,7 +263,7 @@ fn an_apply_of_a_second_plan_file_under_the_same_name_leaves_the_set_holding_the
 fn a_preview_writes_no_set_and_makes_no_directory() {
     let scratch = Scratch::new();
     let dir = scratch.dir.path();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let plan = probing_plan(&scratch.target());
 
     scratch.preview(&plan);
@@ -239,10 +271,10 @@ fn a_preview_writes_no_set_and_makes_no_directory() {
 
     // Of another plan file than the one the set names: the set stays.
     scratch.apply(&plan);
-    let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--preview"]);
+    let run = run_keeping_sets_in(dir, &sets_dir(dir), "other.lusid", &plan, &["--preview"]);
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(set_in(&sets)["plan"], "plan.lusid");
-    assert_eq!(names_in(&sets), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&sets), [format!("{SET}.json")]);
 }
 
 /// The event by which a run says that its set names another plan file
@@ -268,13 +300,13 @@ fn a_preview_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_with_b
  {
     let scratch = Scratch::new();
     let dir = scratch.dir.path();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let plan = probing_plan(&scratch.target());
     scratch.apply(&plan);
     let before = fs::read_to_string(set_file(&sets)).expect("read the set");
     fs::remove_dir(scratch.target().join("made")).expect("remove what the apply made");
 
-    let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--preview"]);
+    let run = run_keeping_sets_in(dir, &sets_dir(dir), "other.lusid", &plan, &["--preview"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -294,7 +326,7 @@ fn a_preview_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_with_b
         fs::read_to_string(set_file(&sets)).expect("read the set"),
         before
     );
-    assert_eq!(names_in(&sets), [format!("{SET}.json")]);
+    assert_eq!(sets_in(&sets), [format!("{SET}.json")]);
     assert_eq!(scratch.target_holds(), [] as [&str; 0]);
 }
 
@@ -305,11 +337,11 @@ fn a_preview_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_with_b
 fn an_apply_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_and_goes_on() {
     let scratch = Scratch::new();
     let dir = scratch.dir.path();
-    let sets = sets_dir(dir);
+    let sets = sets_of_a_run(dir);
     let plan = probing_plan(&scratch.target());
     scratch.apply(&plan);
 
-    let run = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--yes"]);
+    let run = run_keeping_sets_in(dir, &sets_dir(dir), "other.lusid", &plan, &["--yes"]);
 
     assert_eq!(run.code, Some(0), "{run}");
     assert_eq!(
@@ -323,7 +355,7 @@ fn an_apply_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_and_goe
     );
     assert_eq!(set_in(&sets)["plan"], "other.lusid");
 
-    let again = run_keeping_sets_in(dir, &sets, "other.lusid", &plan, &["--yes"]);
+    let again = run_keeping_sets_in(dir, &sets_dir(dir), "other.lusid", &plan, &["--yes"]);
     assert_eq!(again.code, Some(0), "{again}");
     assert!(again.events_named(ANOTHER_PLAN).is_empty(), "{again}");
 }
@@ -334,7 +366,7 @@ fn an_apply_of_a_second_plan_file_under_the_first_one_s_set_name_says_so_and_goe
 #[test]
 fn a_run_with_no_set_and_a_run_whose_set_names_its_own_plan_file_each_say_nothing_of_another() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = probing_plan(&scratch.target());
 
     // No set: the preview makes none, so the apply after it has none too.
@@ -370,12 +402,16 @@ fn a_set_that_cannot_be_read_and_one_that_says_another_name_each_refuse_the_run_
     for (text, why) in cases {
         for args in [&["--yes"][..], &["--preview"][..]] {
             let scratch = Scratch::new();
-            let sets = sets_dir(scratch.dir.path());
-            fs::create_dir(&sets).expect("make the sets' directory");
-            fs::set_permissions(&sets, fs::Permissions::from_mode(0o755)).expect("set its mode");
+            let sets = sets_of_a_run(scratch.dir.path());
+            fs::create_dir_all(&sets).expect("make the sets' directory");
             fs::write(set_file(&sets), text).expect("write the set");
-            fs::set_permissions(set_file(&sets), fs::Permissions::from_mode(0o644))
-                .expect("set its mode");
+            // Whatever the umask: what another user can write is refused
+            // for that. On Windows each takes its list from the scratch
+            // directory, which is the user's own.
+            #[cfg(unix)]
+            for (path, mode) in [(sets.clone(), 0o755), (set_file(&sets), 0o644)] {
+                fs::set_permissions(path, fs::Permissions::from_mode(mode)).expect("set its mode");
+            }
 
             let run = scratch.run(&probing_plan(&scratch.target()), args);
 
@@ -383,7 +419,7 @@ fn a_set_that_cannot_be_read_and_one_that_says_another_name_each_refuse_the_run_
             let named = [path.to_str().expect("a scratch path is UTF-8"), why];
             assert_refused_before_any_probe(&run, &scratch, &named);
             assert_eq!(fs::read_to_string(&path).expect("read the set"), text);
-            assert_eq!(names_in(&sets), [format!("{SET}.json")], "{args:?}");
+            assert_eq!(sets_in(&sets), [format!("{SET}.json")], "{args:?}");
         }
     }
 }
@@ -391,6 +427,8 @@ fn a_set_that_cannot_be_read_and_one_that_says_another_name_each_refuse_the_run_
 /// A set says what a removal may delete, so a sets' directory that
 /// another user can write is refused by name, and so is a set's file that
 /// one can: whoever could write it could have written the set.
+// Rests on a mode, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_sets_directory_that_another_user_can_write_is_refused_by_name() {
     for (dir_mode, set_mode, why) in [
@@ -423,6 +461,8 @@ fn a_sets_directory_that_another_user_can_write_is_refused_by_name() {
 /// A link where the sets' directory would stand leads where whoever made
 /// it chose, and is refused as no real directory, with nothing made
 /// behind it.
+// Rests on a link, which the worker's tests make on Unix alone.
+#[cfg(unix)]
 #[test]
 fn a_link_in_the_place_of_the_sets_directory_is_refused_by_name() {
     let scratch = Scratch::new();
@@ -447,7 +487,7 @@ fn a_link_in_the_place_of_the_sets_directory_is_refused_by_name() {
 #[test]
 fn a_run_that_ends_as_a_plan_error_makes_no_set() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
 
     let run = scratch.run(
         "name: \"scratch\"\nversion: \"0.1.0\"\nsetup: 1\n",

@@ -10,8 +10,9 @@
 //! out of a build for Windows, and so is one that calls its helpers.
 //! `read` and `system` mark each such test.
 //!
-//! Every system builds `files`, `parse`, `preview`, `record`, `road`,
-//! `staged` and `users_run`, with the harness and its own two tests.
+//! Every system builds `entries`, `files`, `parse`, `preview`, `record`,
+//! `road`, `set`, `staged`, `unnamed` and `users_run`, with the harness
+//! and its own two tests.
 //! Their plans are of a `file` and a `directory`, at scratch paths
 //! spelled the machine's way ([`harness::in_a_plan`]), or hold no item.
 //! A module's `on_windows` holds what only a worker built for Windows
@@ -27,6 +28,13 @@
 //!   Each marks its tests that rest on Unix: a handler, a `command`,
 //!   a file's mode.
 //! - `road` holds an answer and a cancel by a run's road.
+//! - `set` holds the file a run keeps its managed set in and what a run
+//!   says of one it cannot take, `entries` what an apply records in it,
+//!   and `unnamed` what a run says of a key its plan stopped naming, and
+//!   what it forgets. Each marks its tests that rest on Unix or on Linux
+//!   alone: a mode, a link, a `command`, a systemd unit, a user
+//!   namespace. `offline`, whose every test rests on a type or a
+//!   handler that is not for Windows, is left out.
 //! - `staged` holds the command lines about a staged directory that a
 //!   worker refuses before it looks for one. A worker built for Windows
 //!   refuses a staged directory by name, so each test there whose
@@ -60,11 +68,6 @@ mod certificates;
 // module that holds such plans.
 #[cfg(unix)]
 mod command;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod entries;
 // Rests on a plan written for a Unix machine, which is a mistake for a
 // Windows one: it names a type that is not for Windows, or takes a
@@ -100,10 +103,8 @@ mod held;
 // `/etc`, which Linux alone has.
 #[cfg(target_os = "linux")]
 mod list;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
+// Rests on a type or a handler that is not for Windows: every plan here
+// holds one.
 #[cfg(unix)]
 mod offline;
 // Rests on a plan written for a Unix machine, which is a mistake for a
@@ -151,11 +152,6 @@ mod removal;
 // by its owner and mode, which Unix alone has.
 #[cfg(unix)]
 mod session;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod set;
 // Rests on a plan written for a Unix machine, which is a mistake for a
 // Windows one: it names a type that is not for Windows, or takes a
@@ -173,10 +169,5 @@ mod staged;
 #[cfg(unix)]
 mod sudo;
 mod system;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod unnamed;
 mod users_run;

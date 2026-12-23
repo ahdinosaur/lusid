@@ -3,12 +3,21 @@
 //! are recorded once the epoch is approved and before its first operation
 //! starts, so a run that fails leaves what it did, and the atom whose
 //! operation failed among it.
+//!
+//! Every plan here is of a `file` and a `directory`, at paths under the
+//! test's scratch target written into the plan as the machine spells
+//! them ([`in_a_plan`]), so every system the worker is built for runs
+//! it. A test of a systemd unit, and one of a worker that is not root,
+//! are Linux's.
 
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use serde_json::{Value, json};
 
-use crate::harness::{Say, Scratch, sets_dir};
+use crate::harness::{Say, Scratch, in_a_plan, key_of, sets_of_a_run};
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
 use crate::harness::{SET, ScratchVarLib, Who, grants_root};
@@ -38,7 +47,7 @@ pub(crate) fn readings(sets: &Path) -> Vec<(String, Value)> {
 /// The key of the file `name` under the target of `scratch`, with a
 /// reading.
 pub(crate) fn file(scratch: &Scratch, name: &str, first: &str) -> (String, Value) {
-    let key = format!("file:{}/{name}", scratch.target().display());
+    let key = key_of("file", &scratch.target().join(name));
     (key, json!({ "thing": first }))
 }
 
@@ -60,9 +69,9 @@ pub(crate) fn three_files(scratch: &Scratch) -> String {
     params:
       state: "sourced"
       source: "./files/motd"
-      path: "{}/{name}"
+      path: {}
 "#,
-            target.display()
+            in_a_plan(&target.join(name))
         )
     };
     format!(
@@ -77,7 +86,7 @@ pub(crate) fn three_files(scratch: &Scratch) -> String {
 fn after_an_apply_the_set_holds_an_entry_for_each_atom_a_file_that_was_not_there_as_made_one_that_differed_as_changed_and_one_already_as_wanted_as_found()
  {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
 
     scratch.apply(&three_files(&scratch));
 
@@ -117,7 +126,7 @@ fn after_an_apply_the_set_holds_an_entry_for_each_atom_a_file_that_was_not_there
 #[test]
 fn a_second_apply_leaves_each_entry_s_first_reading_as_it_was() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     scratch.apply(&plan);
     let first = readings(&sets);
@@ -133,9 +142,20 @@ fn a_second_apply_leaves_each_entry_s_first_reading_as_it_was() {
     assert_eq!(first[0], file(&scratch, "made", "made"));
 }
 
-/// A plan of two epochs: a file under the target of `scratch`, and a
-/// command that requires it, whose one operation fails.
+/// The path of the file whose write fails in
+/// [`fails_in_its_second_epoch`]: in `no-dir` under the target of
+/// `scratch`, a directory that is not there and that no item makes.
+fn in_no_directory(scratch: &Scratch) -> PathBuf {
+    scratch.target().join("no-dir").join("file")
+}
+
+/// A plan of two epochs: the file `made` under the target of `scratch`,
+/// and the file `fails`, which requires it and whose one operation
+/// fails on every system: its probe finds nothing at its path, and its
+/// write finds no directory to write in ([`in_no_directory`]).
 fn fails_in_its_second_epoch(scratch: &Scratch) -> String {
+    let made = in_a_plan(&scratch.target().join("made"));
+    let fails = in_a_plan(&in_no_directory(scratch));
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -145,23 +165,21 @@ setup: (params, system) =>
     id: "made"
     params:
       state: "present"
-      path: "{}/made"
-  - module: "@resource/command"
-    id: "tool"
+      path: {made}
+  - module: "@resource/file"
+    id: "fails"
     requires: ["made"]
     params:
-      status: "install"
-      is_installed: "false"
-      install: "false"
-"#,
-        scratch.target().display()
+      state: "present"
+      path: {fails}
+"#
     )
 }
 
 #[test]
 fn a_run_that_fails_in_its_second_epoch_leaves_the_first_epoch_s_entries_in_the_set() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
 
     let run = scratch.run(&fails_in_its_second_epoch(&scratch), &["--yes"]);
 
@@ -172,13 +190,14 @@ fn a_run_that_fails_in_its_second_epoch_leaves_the_first_epoch_s_entries_in_the_
 
 /// An atom is recorded before its epoch's first operation starts. So an
 /// atom whose operation fails is in the set, with the reading of the
-/// probe before that operation, here as made: the set may name a thing
-/// that was never made, and never misses one that was half made.
+/// probe before that operation, here as made, and with the bytes that
+/// operation was to write, here none: the set may name a thing that was
+/// never made, and never misses one that was half made.
 #[test]
 fn an_atom_whose_operation_fails_is_in_the_set_with_the_reading_of_its_probe_before_the_operation()
 {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
 
     let run = scratch.run(&fails_in_its_second_epoch(&scratch), &["--yes"]);
 
@@ -189,11 +208,15 @@ fn an_atom_whose_operation_fails_is_in_the_set_with_the_reading_of_its_probe_bef
     assert_eq!(
         set["entries"][1],
         json!({
-            "key": "command:tool",
-            "paths": ["tool"],
+            "key": key_of("file", &in_no_directory(&scratch)),
+            "paths": ["fails"],
             "requires": [file(&scratch, "made", "made").0],
             "sudo": false,
             "first": { "thing": "made" },
+            "wrote": { "bytes": {
+                "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                "len": 0,
+            } },
         }),
         "{run}"
     );
@@ -202,7 +225,7 @@ fn an_atom_whose_operation_fails_is_in_the_set_with_the_reading_of_its_probe_bef
 #[test]
 fn a_preview_writes_no_entry_and_a_run_of_a_part_writes_only_what_it_covers() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
 
     let part = scratch.run(&plan, &["--yes", "--select", "changed"]);
@@ -235,7 +258,7 @@ fn an_apply_held_to_a_change_set_and_one_that_asks_each_record_the_epochs_they_a
 
     assert_eq!(held.code, Some(0), "{held}");
     assert_eq!(
-        readings(&sets_dir(scratch.dir.path())),
+        readings(&sets_of_a_run(scratch.dir.path())),
         [
             file(&scratch, "made", "made"),
             file(&scratch, "changed", "changed"),
@@ -248,9 +271,9 @@ fn an_apply_held_to_a_change_set_and_one_that_asks_each_record_the_epochs_they_a
     let asked = scratch.run_answering(&plan, &["--answers"], &[Say::Yes, Say::No]);
 
     assert_eq!(asked.code, Some(130), "{asked}");
-    let dir = format!("directory:{}/dir", scratch.target().display());
+    let dir = key_of("directory", &scratch.target().join("dir"));
     assert_eq!(
-        readings(&sets_dir(scratch.dir.path())),
+        readings(&sets_of_a_run(scratch.dir.path())),
         [(dir, json!({ "thing": "made" }))],
         "{asked}"
     );
@@ -283,7 +306,7 @@ fn a_unit_disabled_and_stopped_before_the_run_has_both_aspects_recorded_as_made_
         let (run, _) = run_with_a_unit(&scratch, args);
 
         assert_eq!(run.code, Some(0), "{args:?}: {run}");
-        let recorded = readings(&sets_dir(scratch.dir.path()));
+        let recorded = readings(&sets_of_a_run(scratch.dir.path()));
         let unit = recorded.iter().find(|(key, _)| key == UNIT);
         assert_eq!(unit, Some(&(UNIT.to_owned(), first)), "{args:?}: {run}");
     }

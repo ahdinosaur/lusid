@@ -3,13 +3,20 @@
 //! changed is forgotten: an apply drops its entry, and the thing stays as
 //! lusid last left it. Nothing is done to the thing of a forgotten key.
 //! What becomes of a dropped key lusid made is in `removal.rs`.
+//!
+//! Every plan here is of files under the test's scratch target, written
+//! into the plan as the machine spells them ([`in_a_plan`]), so every
+//! system the worker is built for runs it. The test of a `command` is
+//! Unix's, and the one of a worker that is not root is Linux's.
 
 use std::fs;
 
 use serde_json::{Value, json};
 
 use crate::entries::{file, readings, three_files};
-use crate::harness::{Run, SET, Scratch, sets_dir};
+use crate::harness::{
+    Run, SET, Scratch, in_a_plan, key_of, sets_in, sets_of_a_run, text_in_a_plan,
+};
 use crate::preview::change_set;
 use crate::set::{A_PROBE_STARTS, set_file};
 // Used by tests that rest on Linux alone.
@@ -70,9 +77,9 @@ pub(crate) fn and_stays(scratch: &Scratch, plan: &str) -> String {
     id: "stays"
     params:
       state: "present"
-      path: "{}/stays"
+      path: {}
 "#,
-        scratch.target().display()
+        in_a_plan(&scratch.target().join("stays"))
     )
 }
 
@@ -85,7 +92,7 @@ fn holds(scratch: &Scratch, name: &str) -> String {
 fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_changed_is_left_as_lusid_last_wrote_it()
  {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     scratch.apply(&plan);
 
@@ -123,7 +130,7 @@ fn a_dropped_file_lusid_found_is_left_reported_and_forgotten_and_one_lusid_chang
 #[test]
 fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes_the_set_after() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     let no_set = json!({
         "no_set": true,
@@ -157,7 +164,7 @@ fn a_machine_with_no_set_has_no_candidate_and_the_run_says_so_and_an_apply_makes
 #[test]
 fn a_run_of_a_part_reports_and_forgets_no_key_recorded_outside_the_selection() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     scratch.apply(&plan);
     let before = fs::read_to_string(set_file(&sets)).expect("read the set");
@@ -193,7 +200,7 @@ fn a_run_of_a_part_reports_and_forgets_no_key_recorded_outside_the_selection() {
 #[test]
 fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte_as_it_was() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     scratch.apply(&plan);
     let before = fs::read(set_file(&sets)).expect("read the set");
@@ -212,17 +219,11 @@ fn a_preview_reports_what_an_apply_would_forget_and_leaves_the_set_byte_for_byte
     });
     assert_eq!(*unnamed(&preview), would, "{preview}");
     assert_eq!(fs::read(set_file(&sets)).expect("read the set"), before);
-    let held: Vec<String> = fs::read_dir(&sets)
-        .expect("list the sets")
-        .map(|entry| {
-            entry
-                .expect("an entry")
-                .file_name()
-                .into_string()
-                .expect("a name")
-        })
-        .collect();
-    assert_eq!(held, [format!("{SET}.json")], "nothing beside the set");
+    assert_eq!(
+        sets_in(&sets),
+        [format!("{SET}.json")],
+        "nothing beside the set"
+    );
 
     let approved = scratch.dir.path().join("change-set.json");
     fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
@@ -329,6 +330,8 @@ fn a_worker_that_is_not_root_forgets_an_entry_through_the_start_that_keeps_its_s
 
 /// A plan of a file lusid makes, `stays`, and, with `tool`, a command
 /// whose `install` writes `installed` under the target of `scratch`.
+// Used by a test that rests on Unix alone.
+#[cfg(unix)]
 fn stays_and_a_command(scratch: &Scratch, tool: bool) -> String {
     let target = scratch.target();
     let target = target.display();
@@ -363,11 +366,13 @@ setup: (params, system) =>
 /// says so and leaves the set byte for byte as it was, an apply says so,
 /// starts no probe and no operation for it and drops its entry, and
 /// what the command installed stands. The next run says nothing of it.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn a_dropped_command_lusid_made_is_left_on_the_machine_said_as_left_and_dropped_from_the_set_by_an_apply_and_a_preview_drops_nothing()
  {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     scratch.apply(&stays_and_a_command(&scratch, true));
     let made = json!({ "thing": "made" });
     let stays = file(&scratch, "stays", "made");
@@ -415,9 +420,17 @@ fn a_dropped_command_lusid_made_is_left_on_the_machine_said_as_left_and_dropped_
     assert!(again.events_named(UNNAMED).is_empty(), "{again}");
 }
 
+/// `text` as a string of JSON holds it, which writes a Windows path's `\`
+/// as `\\`.
+fn in_json(text: &str) -> String {
+    let quoted = Value::from(text).to_string();
+    quoted[1..quoted.len() - 1].to_owned()
+}
+
 /// `plan` with a `forget` that names each of `keys`, after its items.
 fn forgetting(plan: &str, keys: &[&str]) -> String {
-    let keys: String = keys.iter().map(|key| format!("  - \"{key}\"\n")).collect();
+    let entry = |key: &&str| format!("  - {}\n", text_in_a_plan(key));
+    let keys: String = keys.iter().map(entry).collect();
     format!("{plan}\nforget:\n{keys}")
 }
 
@@ -433,13 +446,13 @@ fn forgetting(plan: &str, keys: &[&str]) -> String {
 fn after_an_apply_of_a_plan_that_names_a_made_file_s_key_to_forget_the_file_is_there_as_it_was_and_the_set_holds_no_entry_for_it()
  {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     scratch.apply(&plan);
     let made = file(&scratch, "made", "made");
     assert_eq!(readings(&sets)[0], made);
     let before = fs::read(set_file(&sets)).expect("read the set");
-    let never_held = format!("file:{}/never-held", scratch.target().display());
+    let never_held = key_of("file", &scratch.target().join("never-held"));
     let forgets = forgetting(&less(&plan, &["changed", "found"]), &[&made.0, &never_held]);
     let named = json!({
         "no_set": false,
@@ -473,7 +486,8 @@ fn after_an_apply_of_a_plan_that_names_a_made_file_s_key_to_forget_the_file_is_t
     );
     assert!(run.events_named("OperationApplyStart").is_empty(), "{run}");
     assert!(run.events_named("Removal").is_empty(), "{run}");
-    let names_the_file = |event: &&Value| event.to_string().contains(&made.0);
+    let key = in_json(&made.0);
+    let names_the_file = |event: &&Value| event.to_string().contains(&key);
     assert_eq!(
         run.events.iter().filter(names_the_file).count(),
         1,
@@ -495,7 +509,7 @@ fn after_an_apply_of_a_plan_that_names_a_made_file_s_key_to_forget_the_file_is_t
 #[test]
 fn a_plan_whose_forget_is_written_forgot_is_refused_by_the_key_s_name_and_removes_nothing() {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = and_stays(&scratch, &three_files(&scratch));
     scratch.apply(&plan);
     let before = fs::read(set_file(&sets)).expect("read the set");
@@ -534,7 +548,7 @@ fn a_plan_whose_forget_is_written_forgot_is_refused_by_the_key_s_name_and_remove
 fn a_plan_that_names_a_key_to_forget_which_an_item_of_it_declares_is_refused_at_the_entry_before_any_probe()
  {
     let scratch = Scratch::new();
-    let sets = sets_dir(scratch.dir.path());
+    let sets = sets_of_a_run(scratch.dir.path());
     let plan = three_files(&scratch);
     scratch.apply(&plan);
     let before = fs::read(set_file(&sets)).expect("read the set");

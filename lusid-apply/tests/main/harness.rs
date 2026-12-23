@@ -224,8 +224,13 @@ impl Scratch {
 /// between its parts, which a plan's string reads as the start of an
 /// escape.
 pub(crate) fn in_a_plan(path: &Path) -> String {
-    let path = path.to_str().expect("a scratch path is UTF-8");
-    format!("\"{}\"", path.replace('\\', r"\\").replace('"', "\\\""))
+    text_in_a_plan(path.to_str().expect("a scratch path is UTF-8"))
+}
+
+/// `text` as a plan's source writes a string, as [`in_a_plan`] has a
+/// path: for one that holds a path, as an atom's key does.
+pub(crate) fn text_in_a_plan(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
 }
 
 /// The key of the `kind`, `file` or `directory`, at `path`: the path as
@@ -478,15 +483,16 @@ pub(crate) fn sets_of_a_run(dir: &Path) -> PathBuf {
     }
 }
 
-/// The name of everything in the sets' directory `sets`, in order, but
-/// the file a writer on Windows holds its lock on, which it makes
-/// beside the sets and leaves.
+/// The name of everything in the sets' directory `sets`, in order. On
+/// Windows it leaves out the file a writer holds its lock on, which it
+/// makes beside the sets and leaves. On Linux and on a Mac a writer
+/// locks the directory and makes no such file, so one there is named.
 pub(crate) fn sets_in(sets: &Path) -> Vec<String> {
     let mut names: Vec<String> = fs::read_dir(sets)
         .expect("read the sets' directory")
         .map(|entry| entry.expect("read an entry").file_name())
         .map(|name| name.to_string_lossy().into_owned())
-        .filter(|name| name != "write.lock")
+        .filter(|name| OsKind::BUILT_FOR != OsKind::Windows || name != "write.lock")
         .collect();
     names.sort();
     names
