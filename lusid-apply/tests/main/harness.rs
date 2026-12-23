@@ -1,14 +1,13 @@
 //! The worker's binary, run over a scratch plan file.
-
-// Some of this harness is for the tests that a build for Windows leaves
-// out (`main.rs`). What only they call is unused in that build, and is
-// kept as it is.
-#![cfg_attr(windows, allow(dead_code))]
+//!
+//! Built on every system. A build for Windows leaves out some modules that
+//! use this, and tests of others (`main.rs`), and with them the helpers
+//! only they call, each under a mark of its own.
 
 use std::{
     env::VarError,
     fmt, fs,
-    io::{PipeReader, PipeWriter, Read, Write},
+    io::{PipeWriter, Read, Write},
     path::{Path, PathBuf},
     process::{Output, Stdio},
     sync::{Arc, Condvar, Mutex, OnceLock, mpsc},
@@ -17,7 +16,7 @@ use std::{
 };
 
 #[cfg(unix)]
-use std::os::fd::AsFd;
+use std::{io::PipeReader, os::fd::AsFd};
 
 #[cfg(unix)]
 use nix::{
@@ -88,20 +87,28 @@ pub(crate) enum Say {
     YesToAsk(usize),
 
     /// This line as it stands, whatever the ask's token is.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     Line(String),
 
     /// This text, with each [`TOKEN`] in it replaced by the token of the
     /// ask it is said at: one line or several, as a front end that read
     /// the ask could write them.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     Holding(String),
 }
 
 /// What [`Say::Holding`] replaces with the token of the ask it is said
 /// at.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) const TOKEN: &str = "<token>";
 
 /// The line that gives `password` to the ask whose token is `token`, as a
 /// front end writes one.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn password_line(token: &str, password: &str) -> String {
     format!(
         "{}\n",
@@ -111,6 +118,8 @@ pub(crate) fn password_line(token: &str, password: &str) -> String {
 
 /// What a front end says to give `password` to the password's ask it is
 /// said at.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn password(password: &str) -> Say {
     Say::Holding(password_line(TOKEN, password))
 }
@@ -124,6 +133,8 @@ pub(crate) fn answer_line(token: &Value, action: &str) -> String {
 /// A yes that is whole and holds a token its writer made up: one that no
 /// ask holds, since a run takes each of its own from the system's
 /// randomness.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn guessed_yes() -> String {
     answer_line(&json!("00000000000000000000000000000000"), "apply")
 }
@@ -191,6 +202,8 @@ impl Scratch {
     /// Run the worker over `plan` as [`run`](Self::run) does, under the
     /// umask `umask`. A test of what a write leaves on disk gives one, so
     /// that the machine's own umask decides nothing.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn run_under_umask(&self, plan: &str, args: &[&str], umask: &str) -> Run {
         let dir = self.dir.path();
         let root = dir.join("project");
@@ -1399,6 +1412,8 @@ impl Machine {
 
     /// This machine as `user` stages on it: the one worker, and that
     /// user's own part of the stage.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn staged_on_by(&self, user: &str) -> Self {
         let machine = Self {
             dir: self.dir.clone(),
@@ -1429,6 +1444,8 @@ impl Machine {
     /// The worker of this machine, over the project staged for the run
     /// `start` and told that the directory `told` names was staged for it,
     /// then `args`.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn worker_told(&self, start: &str, told: &str, args: &[&str]) -> Command {
         let mut command = self.worker_over(start);
         command
@@ -1468,6 +1485,8 @@ impl Machine {
     /// that mounts the project: a secret and a change set's file in the
     /// run's own directory, and nothing of a project. Returns the run's
     /// directory.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn stage_beside_a_mount(&self, start: &str) -> PathBuf {
         let staged = self.runs().join(start);
         fs::create_dir_all(staged.join("secrets")).expect("stage the secrets");
@@ -1480,6 +1499,8 @@ impl Machine {
     /// project: over the project at `mount`, where it stands, and told
     /// that the run's directory is the one `start` names, then `args`. To
     /// its end, with its stdin closed. Panics as [`run_worker`] does.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn run_over_a_mount(&self, start: &str, mount: &Path, args: &[&str]) -> Run {
         let mut command = self.worker_at(mount);
         command
@@ -1491,6 +1512,8 @@ impl Machine {
     /// The worker of this machine, over the project staged for the run
     /// `start` and told that run's directory was staged for it, by its
     /// name, then `args`.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn worker_of(&self, start: &str, args: &[&str]) -> Command {
         self.worker_told(start, start, args)
     }
@@ -1498,12 +1521,16 @@ impl Machine {
     /// Run the worker over what was staged for the run `start`, with
     /// `args` after it and its stdin closed, to its end. Panics as
     /// [`run_worker`] does.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn run(&self, start: &str, args: &[&str]) -> Run {
         read_run(wait_on(self.worker_of(start, args), &[]))
     }
 
     /// Start the worker as [`run`](Self::run) does, with `env` added to
     /// its environment, and do not wait on it.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn start(&self, start: &str, args: &[&str], env: &[(&str, String)]) -> Worker {
         let mut command = self.worker_of(start, args).into_std();
         command.envs(env.iter().map(|(name, value)| (name, value)));
@@ -1513,6 +1540,8 @@ impl Machine {
     /// Run this machine's worker over the plan file of the run `start`,
     /// told that the directory `told` names was staged for it, a name it
     /// refuses: its exit code and what it wrote to stdout and to stderr.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn run_told(&self, start: &str, told: &str) -> (Option<i32>, String, String) {
         let output = wait_on(self.worker_told(start, told, &["--yes"]), &[]);
         (
@@ -1543,6 +1572,8 @@ impl Machine {
 
     /// This machine's worker as what holds a run's directory for a start,
     /// told the name `start`.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn holder_of(&self, start: &str) -> Command {
         let mut command = Command::new(Self::worker_file(&self.dir));
         in_scratch(&mut command, &self.dir, Stdio::piped());
@@ -1557,6 +1588,8 @@ impl Machine {
     /// as a way in does through its session: this returns once the holder
     /// has said that the directory is made. A test then stages into it
     /// ([`stage`](Self::stage)).
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn hold(&self, start: &str) -> StartHold {
         let holder = Worker::start(self.holder_of(start).into_std());
         let stdout = holder.stdout();
@@ -1576,6 +1609,8 @@ impl Machine {
     /// Run this machine's worker as what holds the directory `told` names,
     /// a name it refuses, with its stdin closed: its exit code and what it
     /// wrote to stdout and to stderr.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn hold_refused(&self, told: &str) -> (Option<i32>, String, String) {
         let output = wait_on(self.holder_of(told), &[]);
         (
@@ -1589,10 +1624,13 @@ impl Machine {
 /// What holds a run's directory for a start, on a [`Machine`]: the worker
 /// in its holding mode, whose stdin the test holds as a start's session
 /// does. Dropping it ends that stdin.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) struct StartHold {
     holder: Worker,
 }
 
+#[cfg(unix)]
 impl StartHold {
     /// End the holder's stdin, as a start that lets go does and as a
     /// session that closes does, and wait for the holder's end: its exit
@@ -1913,6 +1951,8 @@ pub(crate) fn within_budget<T: Send + 'static>(
 /// Wait until the run whose record is at `record` is over, with no wait on
 /// a clock: a worker holds the lock on its record to the end of its
 /// process, so a lock on the record is given once the worker has gone.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn wait_until_over(record: &Path) {
     let record = fs::File::open(record).expect("open the run's record");
     within_budget("a run to be over", move || {
@@ -1977,18 +2017,12 @@ impl Written {
     }
 
     /// Windows's case: read `stream` on a thread of its own, to its end.
-    /// Windows has no wait on two pipes at once, so `staying` is only
-    /// held to the thread's end and nothing ends the reading sooner:
-    /// [`Worker::leave`] is Unix's.
+    /// Windows has no wait on two pipes at once, so nothing ends the
+    /// reading sooner: [`Worker::leave`] is Unix's.
     #[cfg(windows)]
-    fn read(
-        &self,
-        mut stream: impl Read + Send + 'static,
-        staying: PipeReader,
-    ) -> thread::JoinHandle<()> {
+    fn read(&self, mut stream: impl Read + Send + 'static) {
         let written = self.clone();
         thread::spawn(move || {
-            let _staying = staying;
             let mut chunk = [0; 8192];
             let read = loop {
                 match stream.read(&mut chunk) {
@@ -2000,7 +2034,7 @@ impl Written {
             drop(stream);
             written.with(|stream| stream.over = true);
             read.expect("read a started process's stream");
-        })
+        });
     }
 
     /// Change what is held, and wake everything that waits on it.
@@ -2086,7 +2120,11 @@ pub(crate) struct Worker {
     stdout: Written,
     stderr: Written,
     /// The two reading threads stay for as long as this is open.
+    // Used by `leave`, which is Unix's.
+    #[cfg(unix)]
     staying: Option<PipeWriter>,
+    // Used by `leave`, which is Unix's.
+    #[cfg(unix)]
     readers: Vec<thread::JoinHandle<()>>,
 }
 
@@ -2094,24 +2132,32 @@ impl Worker {
     /// Start `command`, whose three streams are pipes.
     fn start(mut command: std::process::Command) -> Self {
         let mut child = command.spawn().expect("start the lusid-apply binary");
-        let (left, staying) = std::io::pipe().expect("make a pipe");
         let stdin = child.stdin.take();
+        let out = child.stdout.take().expect("the stdout is a pipe");
+        let err = child.stderr.take().expect("the stderr is a pipe");
         let stdout = Written::default();
         let stderr = Written::default();
-        let readers = vec![
-            stdout.read(
-                child.stdout.take().expect("the stdout is a pipe"),
-                left.try_clone().expect("clone a pipe's end"),
-            ),
-            stderr.read(child.stderr.take().expect("the stderr is a pipe"), left),
-        ];
+        #[cfg(unix)]
+        let (staying, readers) = {
+            let (left, staying) = std::io::pipe().expect("make a pipe");
+            let for_stdout = left.try_clone().expect("clone a pipe's end");
+            let readers = vec![stdout.read(out, for_stdout), stderr.read(err, left)];
+            (Some(staying), readers)
+        };
+        #[cfg(windows)]
+        {
+            stdout.read(out);
+            stderr.read(err);
+        }
         Self {
             id: child.id(),
             child: Arc::new(Mutex::new(child)),
             stdin,
             stdout,
             stderr,
-            staying: Some(staying),
+            #[cfg(unix)]
+            staying,
+            #[cfg(unix)]
             readers,
         }
     }
@@ -2132,6 +2178,8 @@ impl Worker {
         self.child().wait()
     }
 
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub(crate) fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
         self.child().try_wait()
     }
@@ -2359,7 +2407,9 @@ fn wait_on(mut command: Command, answers: &[Say]) -> Output {
                             Say::Yes => answer_line(asked, "apply"),
                             Say::No => answer_line(asked, "abort"),
                             Say::YesToAsk(nth) => answer_line(&tokens[*nth], "apply"),
+                            #[cfg(unix)]
                             Say::Line(line) => line.clone(),
+                            #[cfg(unix)]
                             Say::Holding(text) => {
                                 text.replace(TOKEN, asked.as_str().expect("a token is a string"))
                             }
@@ -2429,6 +2479,8 @@ pub(crate) fn run_worker_with_podman(dir: &Path, plan: &str, args: &[&str], podm
 /// stdin closed, to its end. The scripts stand first on the worker's
 /// `PATH`, in a directory of their own inside `dir`, so `dir` must be one a
 /// program can be run from. Panics as [`run_worker`] does.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn run_worker_with_programs(
     dir: &Path,
     plan: &str,
@@ -2440,6 +2492,8 @@ pub(crate) fn run_worker_with_programs(
 
 /// As [`run_worker_with_programs`], answered with `answers`, one at each
 /// ask, as [`run_worker`] is. With none its stdin is closed at once.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn run_worker_with_programs_answering(
     dir: &Path,
     plan: &str,
@@ -2459,6 +2513,8 @@ pub(crate) fn run_worker_with_programs_answering(
 /// Put each of `programs` in a directory of their own inside `dir`, and
 /// return the `PATH` of a worker that finds them first, ahead of this
 /// machine's own.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn path_with_programs(dir: &Path, programs: &[(&str, &str)]) -> std::ffi::OsString {
     let bin = dir.join("bin");
     fs::create_dir_all(&bin).expect("create the stubs' directory");
@@ -2486,6 +2542,8 @@ pub(crate) fn path_with_programs(dir: &Path, programs: &[(&str, &str)]) -> std::
 
 /// Read the stream `worker` writes on its stdout as far as its first event
 /// named `event`: the rest of the stream, what was read, and that event.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn read_as_far_as(
     worker: &Worker,
     event: &'static str,
@@ -2600,8 +2658,11 @@ impl Run {
 /// A session's opening, as a sender writes it on the stdin of a worker
 /// started with `--session`: the version, the request, each file behind
 /// its header, and the line that begins.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) struct Opening(Vec<u8>);
 
+#[cfg(unix)]
 impl Opening {
     /// An opening that says its sender speaks `version` of the stream.
     pub(crate) fn of_version(version: u32) -> Self {
@@ -2647,6 +2708,8 @@ impl Opening {
 /// A request for a run of the plan file `plan.lusid`, with the facts and
 /// the set every worker here is handed: `request` is what the run is, and
 /// `more` each key beside those.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn asks_for(request: &str, more: Value) -> Value {
     let system: Value = serde_json::from_str(&declared()).expect("the declared facts are JSON");
     let mut asked = json!({
@@ -2663,11 +2726,15 @@ pub(crate) fn asks_for(request: &str, more: Value) -> Value {
 
 /// The directory a session in `dir` is handed for its files, in place of
 /// `/run/lusid`: inside `dir`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn sessions_dir(dir: &Path) -> PathBuf {
     dir.join("run-lusid")
 }
 
 /// The directory of each session in `dir` that is there now, by its path.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn sessions_in(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = fs::read_dir(sessions_dir(dir).join("sessions")) else {
         return Vec::new();
@@ -2716,6 +2783,8 @@ pub(crate) fn start_session(dir: &Path, env: &[(&str, String)]) -> Worker {
 /// Write `bytes` on the stdin of `worker`, which stays open. A worker
 /// that has ended takes none, which is no failure of the test: a session
 /// that is refused reads nothing after what it refused.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn send(worker: &mut Worker, bytes: &[u8]) {
     let stdin = worker.stdin.as_mut().expect("the stdin is a pipe");
     match stdin.write_all(bytes).and_then(|()| stdin.flush()) {
@@ -2726,6 +2795,8 @@ pub(crate) fn send(worker: &mut Worker, bytes: &[u8]) {
 }
 
 /// How a session ended and what its worker wrote.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) struct Session {
     pub(crate) code: Option<i32>,
     /// Stdout after its first line, which is the worker's version: what
@@ -2734,6 +2805,7 @@ pub(crate) struct Session {
     pub(crate) stderr: String,
 }
 
+#[cfg(unix)]
 impl fmt::Display for Session {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -2744,6 +2816,7 @@ impl fmt::Display for Session {
     }
 }
 
+#[cfg(unix)]
 impl Session {
     /// Send `opening` to `worker`, close the session's stdin and wait for
     /// the worker's end.
@@ -2810,6 +2883,8 @@ pub(crate) fn session(dir: &Path, opening: &[u8]) -> Session {
 
 /// The one run `dir` keeps a record of, once its worker has ended with
 /// `code`: its whole stream, as its record holds it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn recorded(dir: &Path, code: Option<i32>) -> Run {
     let kept = records(dir);
     assert_eq!(kept.len(), 1, "one record: {kept:?}");

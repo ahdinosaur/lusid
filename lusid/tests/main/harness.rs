@@ -13,11 +13,7 @@
 //!
 //! Built on every system. A build for Windows leaves out some modules that
 //! use this, and tests of others (`main.rs`), and with them the helpers
-//! only they call.
-
-// One line where each helper that only a left-out test calls would carry
-// a mark: on Windows many helpers here are one.
-#![cfg_attr(windows, allow(dead_code))]
+//! only they call, each under a mark of its own.
 
 use std::{
     env::VarError,
@@ -120,6 +116,8 @@ impl ScratchProject {
     ///
     /// Panics where a program runs from neither: a test that needs one
     /// would fail there for a reason that is not the code's.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub fn where_a_program_runs() -> Self {
         let project = Self::new();
         if runs_a_program(project.dir.path()) {
@@ -250,6 +248,8 @@ set = "lusid-test"
     /// edit`, where `tee` stands in for the editor and writes what this
     /// hands it. The identity is an SSH key, so `ssh-keygen` must be on the
     /// path, and a machine with none fails the test by that name.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub fn seal_secrets(&self, secrets: &[(&str, &str)]) -> PathBuf {
         use std::io::Write;
 
@@ -829,6 +829,8 @@ set = "lusid-test"
     /// command that reads [`Gate::path`] to its end, as `cat` does, waits
     /// until the test has it [`held`](Gate::held) and lets it go. So a test
     /// keeps a run in flight for as long as it needs, past the run's hold.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub fn command_gate(&self) -> Gate {
         Gate::new(self.dir.path(), "command-gate")
     }
@@ -958,6 +960,8 @@ set = "lusid-test"
     /// does, and leaves by closing it.
     ///
     /// A run of `lusid` here has put the worker in the cache by then.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     pub fn attach_answering(&self, run: &str) -> std::process::Child {
         let mut command = std::process::Command::new(self.cached_worker());
         command
@@ -973,6 +977,8 @@ set = "lusid-test"
 
     /// The worker a local run here started: the one file named
     /// `lusid-apply` under lusid's cache.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn cached_worker(&self) -> PathBuf {
         fn find(dir: &Path, found: &mut Vec<PathBuf>) {
             for entry in fs::read_dir(dir).expect("read lusid's cache") {
@@ -1851,6 +1857,8 @@ pub fn the_holder_s_stderr(lusid: &std::process::Child) -> fs::File {
 /// One `sh` writes the program and runs it, so no other process holds it
 /// open for writing as it starts: a test thread that started a child of its
 /// own meanwhile would, and the start would fail as "text file busy".
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn runs_a_program(dir: &Path) -> bool {
     let script = r#"printf '#!/bin/sh\nexit 0\n' > "$0" && chmod 0755 "$0" && "$0" && rm "$0""#;
     let mut command = Command::new("sh");
@@ -2147,6 +2155,8 @@ pub fn key_of(kind: &str, path: &Path) -> String {
 
 /// The program that the probe of `a_command_s_probe_fails` names, which is
 /// on no machine.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub const NO_SUCH_PROGRAM: &str = "lusid-test-no-such-program";
 
 /// An item whose probe fails, and what a test reads of that failure.
@@ -2234,6 +2244,8 @@ pub fn failing_probe_plan_beside_directory(project: &ScratchProject, fails: &Pro
 /// The program of [`program_then_command_plan`], as the project's source
 /// `tool`: it exits 0 once the file `installed` stands beside it, and
 /// non-zero until then.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
 
 /// A plan that puts a program in place and then manages something through
@@ -2251,10 +2263,10 @@ pub const TOOL: &str = "#!/bin/sh\ntest -e \"$(dirname \"$0\")/installed\"\n";
 /// started until `tool` is applied. Once it is, the probe answers: not
 /// installed, until `install` has run.
 ///
-/// Note(cc): one module calls the three of them, this, [`TOOL`] and
-/// [`ScratchProject::where_a_program_runs`]: `preview`. They stand here,
-/// and not there, for the tests of the `lusid` binary that apply this
-/// plan against a change set: its unknown atom turns out to be a change.
+/// `preview` and `root_apply` each run this plan. [`TOOL`] is `preview`'s
+/// alone, and stands here beside the plan that runs it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub fn program_then_command_plan(target: &Path, is_installed: &str) -> String {
     let target = target.display();
     format!(

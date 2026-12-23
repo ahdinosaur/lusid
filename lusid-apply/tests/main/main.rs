@@ -10,8 +10,9 @@
 //! one, is such a thing. `read` and `system` mark each test with such a
 //! plan. A module whose every test rests on one thing is marked once, and
 //! says so on its `mod` line, as `command`, `git`, `output`, `pinned`,
-//! `certificates` and `side` do. `held` is the exception: it is left out
-//! whole, and some of its tests rest on nothing that Windows lacks.
+//! `session`, `sudo`, `certificates` and `side` do. `held` is the
+//! exception: it is left out whole, and some of its tests rest on nothing
+//! that Windows lacks.
 //!
 //! Every system builds `approved`, `entries`, `every_made`, `files`,
 //! `final_event`, `others`, `parse`, `plan_names`, `preview`, `record`,

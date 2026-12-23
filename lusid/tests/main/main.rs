@@ -16,7 +16,8 @@
 //! - `held` holds a run in flight. It marks its tests of a signal, a
 //!   `command`, an `on_change`, `/proc` and the plain log's watch for a
 //!   reader that has gone.
-//! - `local_apply` applies a file and a directory through `lusid`.
+//! - `local_apply` applies a file and a directory through `lusid`. It
+//!   marks its test of a `command` and its one of a lock.
 //! - `preview` previews the two, and a probe that fails. It marks its
 //!   tests of a `command`.
 //! - `verbs` previews and applies a directory by the verb and the
@@ -50,6 +51,12 @@
 //!   on every system. It marks its test of a link, and two for Linux.
 //! - `write_lock` marks its tests over an entry with a `lock`, which a
 //!   Windows entry takes none of, and those over a root.
+//! - `machines_list` lists a project's machines, and marks its one test of
+//!   a link. `record` holds that a run leaves its record in the scratch
+//!   project.
+//! - `examples` holds the example projects for a Mac and for Windows, and
+//!   marks its tests of the macos example's `sh` script. `skill` holds the
+//!   skill's page to the `lusid` it ships beside.
 //! - `check` reads a plan for the system its entry declares, on any
 //!   machine, so a plan it holds names each type and each path as that
 //!   system has them. It marks for Linux its tests of a way to another
