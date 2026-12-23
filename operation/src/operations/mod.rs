@@ -13,6 +13,7 @@ pub mod launchd;
 pub mod pacman;
 pub mod podman;
 pub mod registry;
+pub mod scheduled_task;
 pub mod systemd;
 pub mod user;
 pub mod windows_service;

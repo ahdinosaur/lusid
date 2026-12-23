@@ -66,6 +66,10 @@ use crate::resources::podman::{Podman, PodmanChange, PodmanParams, PodmanResourc
 use crate::resources::registry::{
     Registry, RegistryChange, RegistryParams, RegistryResource, RegistryState,
 };
+use crate::resources::scheduled_task::{
+    ScheduledTask, ScheduledTaskChange, ScheduledTaskParams, ScheduledTaskResource,
+    ScheduledTaskState,
+};
 use crate::resources::secret::{Secret, SecretParams};
 use crate::resources::systemd::{
     Systemd, SystemdChange, SystemdParams, SystemdResource, SystemdState,
@@ -284,6 +288,7 @@ pub enum ResourceParams {
     Registry(RegistryParams),
     Winget(WingetParams),
     WindowsService(WindowsServiceParams),
+    ScheduledTask(ScheduledTaskParams),
     Launchd(LaunchdParams),
     Flatpak(FlatpakParams),
     FlatpakRemote(FlatpakRemoteParams),
@@ -311,6 +316,7 @@ impl Display for ResourceParams {
             Registry(params) => params.fmt(f),
             Winget(params) => params.fmt(f),
             WindowsService(params) => params.fmt(f),
+            ScheduledTask(params) => params.fmt(f),
             Launchd(params) => params.fmt(f),
             Flatpak(params) => params.fmt(f),
             FlatpakRemote(params) => params.fmt(f),
@@ -349,6 +355,7 @@ pub enum Resource {
     Registry(RegistryResource),
     Winget(WingetResource),
     WindowsService(WindowsServiceResource),
+    ScheduledTask(ScheduledTaskResource),
     Launchd(LaunchdResource),
     Flatpak(FlatpakResource),
     FlatpakRemote(FlatpakRemoteResource),
@@ -375,6 +382,7 @@ impl Display for Resource {
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
             WindowsService(windows_service) => windows_service.fmt(f),
+            ScheduledTask(scheduled_task) => scheduled_task.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
@@ -415,6 +423,7 @@ pub enum ResourceState {
     Registry(RegistryState),
     Winget(WingetState),
     WindowsService(WindowsServiceState),
+    ScheduledTask(ScheduledTaskState),
     Launchd(LaunchdState),
     Flatpak(FlatpakState),
     FlatpakRemote(FlatpakRemoteState),
@@ -441,6 +450,7 @@ impl Display for ResourceState {
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
             WindowsService(windows_service) => windows_service.fmt(f),
+            ScheduledTask(scheduled_task) => scheduled_task.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
@@ -489,6 +499,9 @@ pub enum ResourceStateError {
     #[error("windows-service state error: {0}")]
     WindowsService(#[from] <WindowsService as ResourceType>::StateError),
 
+    #[error("scheduled-task state error: {0}")]
+    ScheduledTask(#[from] <ScheduledTask as ResourceType>::StateError),
+
     #[error("launchd state error: {0}")]
     Launchd(#[from] <Launchd as ResourceType>::StateError),
 
@@ -536,6 +549,7 @@ impl ResourceStateError {
             ResourceStateError::Registry(error) => Registry::cannot_probe_yet(error),
             ResourceStateError::Winget(error) => Winget::cannot_probe_yet(error),
             ResourceStateError::WindowsService(error) => WindowsService::cannot_probe_yet(error),
+            ResourceStateError::ScheduledTask(error) => ScheduledTask::cannot_probe_yet(error),
             ResourceStateError::Launchd(error) => Launchd::cannot_probe_yet(error),
             ResourceStateError::Flatpak(error) => Flatpak::cannot_probe_yet(error),
             ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
@@ -562,6 +576,7 @@ pub enum ResourceChange {
     Registry(RegistryChange),
     Winget(WingetChange),
     WindowsService(WindowsServiceChange),
+    ScheduledTask(ScheduledTaskChange),
     Launchd(LaunchdChange),
     Flatpak(FlatpakChange),
     FlatpakRemote(FlatpakRemoteChange),
@@ -588,6 +603,7 @@ impl Display for ResourceChange {
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
             WindowsService(windows_service) => windows_service.fmt(f),
+            ScheduledTask(scheduled_task) => scheduled_task.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
@@ -616,6 +632,7 @@ impl ResourceChangeTrait for ResourceChange {
             Registry(c) => c.kind(),
             Winget(c) => c.kind(),
             WindowsService(c) => c.kind(),
+            ScheduledTask(c) => c.kind(),
             Launchd(c) => c.kind(),
             Flatpak(c) => c.kind(),
             FlatpakRemote(c) => c.kind(),
@@ -665,6 +682,9 @@ impl ResourceParams {
             ResourceParams::Winget(params) => typed::<Winget>(params, Resource::Winget),
             ResourceParams::WindowsService(params) => {
                 typed::<WindowsService>(params, Resource::WindowsService)
+            }
+            ResourceParams::ScheduledTask(params) => {
+                typed::<ScheduledTask>(params, Resource::ScheduledTask)
             }
             ResourceParams::Launchd(params) => typed::<Launchd>(params, Resource::Launchd),
             ResourceParams::Flatpak(params) => typed::<Flatpak>(params, Resource::Flatpak),
@@ -819,6 +839,15 @@ impl Resource {
                 )
                 .await
             }
+            Resource::ScheduledTask(resource) => {
+                typed::<ScheduledTask>(
+                    ctx,
+                    resource,
+                    ResourceState::ScheduledTask,
+                    ResourceStateError::ScheduledTask,
+                )
+                .await
+            }
             Resource::Launchd(resource) => {
                 typed::<Launchd>(
                     ctx,
@@ -944,6 +973,9 @@ impl Resource {
             (Resource::WindowsService(resource), ResourceState::WindowsService(state)) => {
                 typed::<WindowsService>(resource, state, ResourceChange::WindowsService)
             }
+            (Resource::ScheduledTask(resource), ResourceState::ScheduledTask(state)) => {
+                typed::<ScheduledTask>(resource, state, ResourceChange::ScheduledTask)
+            }
             (Resource::Launchd(resource), ResourceState::Launchd(state)) => {
                 typed::<Launchd>(resource, state, ResourceChange::Launchd)
             }
@@ -992,6 +1024,7 @@ impl Resource {
             Resource::Registry(resource) => Registry::offline(resource),
             Resource::Winget(resource) => Winget::offline(resource),
             Resource::WindowsService(resource) => WindowsService::offline(resource),
+            Resource::ScheduledTask(resource) => ScheduledTask::offline(resource),
             Resource::Launchd(resource) => Launchd::offline(resource),
             Resource::Flatpak(resource) => Flatpak::offline(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
@@ -1020,6 +1053,7 @@ impl Resource {
             Resource::Registry(resource) => Registry::fetch(resource),
             Resource::Winget(resource) => Winget::fetch(resource),
             Resource::WindowsService(resource) => WindowsService::fetch(resource),
+            Resource::ScheduledTask(resource) => ScheduledTask::fetch(resource),
             Resource::Launchd(resource) => Launchd::fetch(resource),
             Resource::Flatpak(resource) => Flatpak::fetch(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::fetch(resource),
@@ -1062,6 +1096,9 @@ impl Resource {
             }
             (Resource::WindowsService(resource), ResourceState::WindowsService(state)) => {
                 WindowsService::first(resource, state)
+            }
+            (Resource::ScheduledTask(resource), ResourceState::ScheduledTask(state)) => {
+                ScheduledTask::first(resource, state)
             }
             (Resource::Launchd(resource), ResourceState::Launchd(state)) => {
                 Launchd::first(resource, state)
@@ -1108,6 +1145,7 @@ impl Resource {
             Registry::ID => Registry::undo(made).map(Resource::Registry),
             Winget::ID => Winget::undo(made).map(Resource::Winget),
             WindowsService::ID => WindowsService::undo(made).map(Resource::WindowsService),
+            ScheduledTask::ID => ScheduledTask::undo(made).map(Resource::ScheduledTask),
             Launchd::ID => Launchd::undo(made).map(Resource::Launchd),
             Flatpak::ID => Flatpak::undo(made).map(Resource::Flatpak),
             FlatpakRemote::ID => FlatpakRemote::undo(made).map(Resource::FlatpakRemote),
@@ -1144,6 +1182,9 @@ impl Resource {
             (R::Winget(resource), S::Winget(state)) => Winget::wrote(resource, state),
             (R::WindowsService(resource), S::WindowsService(state)) => {
                 WindowsService::wrote(resource, state)
+            }
+            (R::ScheduledTask(resource), S::ScheduledTask(state)) => {
+                ScheduledTask::wrote(resource, state)
             }
             (R::Launchd(resource), S::Launchd(state)) => Launchd::wrote(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::wrote(resource, state),
@@ -1283,6 +1324,9 @@ impl Resource {
             (R::WindowsService(resource), S::WindowsService(state)) => {
                 WindowsService::left(resource, state)
             }
+            (R::ScheduledTask(resource), S::ScheduledTask(state)) => {
+                ScheduledTask::left(resource, state)
+            }
             (R::Launchd(resource), S::Launchd(state)) => Launchd::left(resource, state),
             (R::Flatpak(resource), S::Flatpak(state)) => Flatpak::left(resource, state),
             (R::FlatpakRemote(resource), S::FlatpakRemote(state)) => {
@@ -1374,7 +1418,9 @@ impl Resource {
     /// under `HKLM` is the machine's side's, for its probe and its
     /// change, though an administrator's worker on Windows starts no
     /// `sudo` for either, and so is a `winget` package of the machine's
-    /// scope. A `windows-service` is the machine's side's, always.
+    /// scope. A `windows-service` is the machine's side's, always. A
+    /// `scheduled-task` at the machine's start is the machine's side's,
+    /// and one at its user's sign-in the user's.
     pub fn under_sudo(&self) -> UnderSudo {
         let both = |sudo: bool| UnderSudo {
             probe: sudo,
@@ -1408,6 +1454,7 @@ impl Resource {
             Resource::Registry(resource) => both(resource.sudo()),
             Resource::Winget(resource) => both(resource.sudo()),
             Resource::WindowsService(resource) => both(resource.sudo()),
+            Resource::ScheduledTask(resource) => both(resource.sudo()),
             Resource::Launchd(resource) => change(!resource.job().user),
             Resource::Podman(resource) => both(resource.sudo()),
             Resource::Command(resource) => both(resource.sudo),
@@ -1438,6 +1485,7 @@ impl Resource {
             Resource::Registry(resource) => Registry::key(resource, path),
             Resource::Winget(resource) => Winget::key(resource, path),
             Resource::WindowsService(resource) => WindowsService::key(resource, path),
+            Resource::ScheduledTask(resource) => ScheduledTask::key(resource, path),
             Resource::Launchd(resource) => Launchd::key(resource, path),
             Resource::Flatpak(resource) => Flatpak::key(resource, path),
             Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
@@ -1878,6 +1926,7 @@ pub fn is_key_type(found: &str) -> bool {
         Registry::ID,
         Winget::ID,
         WindowsService::ID,
+        ScheduledTask::ID,
         Launchd::ID,
         Flatpak::ID,
         FlatpakRemote::ID,
@@ -1934,6 +1983,7 @@ impl ResourceChange {
             Change::Registry(_) => Registry::undo_reach(),
             Change::Winget(_) => Winget::undo_reach(),
             Change::WindowsService(_) => WindowsService::undo_reach(),
+            Change::ScheduledTask(_) => ScheduledTask::undo_reach(),
             Change::Launchd(_) => Launchd::undo_reach(),
             Change::Flatpak(_) => Flatpak::undo_reach(),
             Change::FlatpakRemote(_) => FlatpakRemote::undo_reach(),
@@ -1957,10 +2007,9 @@ impl ResourceChange {
         match self {
             File(change) => File(change.less_what_it_replaces()),
             Apt(_) | AptRepo(_) | Aur(_) | Brew(_) | Defaults(_) | Registry(_) | Winget(_)
-            | WindowsService(_) | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_)
-            | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => {
-                self.clone()
-            }
+            | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
+            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
+            | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -1978,6 +2027,7 @@ impl ResourceChange {
             ResourceChange::Registry(change) => Registry::operations(change),
             ResourceChange::Winget(change) => Winget::operations(change),
             ResourceChange::WindowsService(change) => WindowsService::operations(change),
+            ResourceChange::ScheduledTask(change) => ScheduledTask::operations(change),
             ResourceChange::Launchd(change) => Launchd::operations(change),
             ResourceChange::Flatpak(change) => Flatpak::operations(change),
             ResourceChange::FlatpakRemote(change) => FlatpakRemote::operations(change),
@@ -2550,6 +2600,7 @@ mod tests {
                 made,
             ),
             (AtomKey::new("winget", "jqlang.jq"), made),
+            (AtomKey::new("scheduled-task", "lusid-test"), made),
             (AtomKey::new("windows-service", "lusid-test"), made),
             (AtomKey::new("windows-service", "lusid-test"), unit),
         ] {
@@ -2640,6 +2691,8 @@ mod dispatch_tests {
             json!({ "Registry": { "Absent": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
             json!({ "Winget": { "Absent": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
             json!({ "WindowsService": { "Absent": { "name": "lusid-test" } } }),
+            json!({ "ScheduledTask": { "Absent": { "name": "lusid-test", "sudo": true } } }),
+            json!({ "ScheduledTask": { "Present": { "name": "lusid-test", "task": { "program": "x.exe", "arguments": "", "runs": { "AtBoot": { "account": "LocalService" } } } } } }),
         ] {
             assert_eq!(under_sudo(written.clone()), (true, true), "{written}");
         }
@@ -2655,6 +2708,8 @@ mod dispatch_tests {
             json!({ "Defaults": { "Present": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
             json!({ "Registry": { "Present": { "place": { "hive": "User", "key": "Software\\Example", "name": "level" }, "data": { "Dword": 2 } } } }),
             json!({ "Winget": { "Present": { "package": { "id": "jqlang.jq", "scope": "User" } } } }),
+            json!({ "ScheduledTask": { "Absent": { "name": "lusid-test", "sudo": false } } }),
+            json!({ "ScheduledTask": { "Present": { "name": "lusid-test", "task": { "program": "x.exe", "arguments": "", "runs": "AtSignIn" } } } }),
             json!({ "Launchd": { "NotLoaded": { "job": { "name": "com.example.sync", "user": true } } } }),
             json!({ "Systemd": { "name": "syncthing.service", "enabled": true, "active": true, "user": true } }),
             json!({ "Flatpak": { "Absent": { "name": "org.gimp.GIMP", "user": true, "delete_data": false } } }),

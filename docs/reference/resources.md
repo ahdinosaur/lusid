@@ -36,6 +36,7 @@ A preview and an apply end with the same error, before any probe.
 | `pacman` | linux |
 | `podman` | linux |
 | `registry` | windows |
+| `scheduled-task` | windows |
 | `secret` | linux, macos |
 | `systemd` | linux |
 | `user` | linux, macos, windows |
@@ -44,7 +45,7 @@ A preview and an apply end with the same error, before any probe.
 
 - A system is the `type` of an entry's `os`: `linux`, `macos` or `windows`. Its distribution and its version are no part of it, so `apt` is for an Arch entry as it is for a Debian one, and an Arch machine with no `dpkg-query` then fails the item's probe.
 - No type is for every system. A system lusid learns later is refused by each type until the type names it.
-- `file`, `directory`, `registry`, `user`, `windows-service` and `winget` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
+- `file`, `directory`, `registry`, `scheduled-task`, `user`, `windows-service` and `winget` are for `windows`, and no other type is yet. A plan for a Windows entry that holds an item of another type has a mistake at that item, which names the type and `windows`.
 - A type that is for a system may still refuse a param there, at the param and by its name: a [`file`](#on-windows) and a `directory` take no `mode`, no `user`, no `group` and no `state: "linked"` for `windows`, and a [`user`](#resourceuser) takes no `system` for `macos`, and [seven params less](#a-user-on-windows) for `windows`.
 - No [operation](./operations.md) is for `windows` yet, so an `on_change` in a Windows entry's plan is a mistake at the hook, which names the operation.
 - One plan for several systems picks its items by [`system.os`](./system.md#branching-on-os), so that each machine's plan names only types for its system.
@@ -120,6 +121,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `pacman` | `pacman:<package>`, one for each package. |
 | `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
 | `registry` | `registry:<key>\\<name>`: the key as the plan writes it, from its hive, then two `\` and the value's name, as `registry:HKCU\Software\Example\\greeting`. A key holds no two `\` together, so the name reads one way, whatever the value's name holds. One value name under two keys is two keys, and so is one key in the two hives. |
+| `scheduled-task` | `scheduled-task:<name>`, for a task of the run's user and for one of the machine's alike. The name is the task's own, as the item writes it. The Task Scheduler has one tree of names for the machine and every user of it, so one name is one task there, and no scope tells two apart. |
 | `secret` | A file's keys: `file:<path>` and `file.mode:<path>`, then `file.user:<path>` and `file.group:<path>` where the item sets them. |
 | `systemd` | `systemd:<name>`, or `systemd@user:<name>` with `user: true`. The name is the unit's whole name, as `nginx.service`, so one unit has one key. |
 | `user` | `user:<name>`. |
@@ -144,6 +146,7 @@ A key goes by the plan's text and its type, so it does not tell that two keys ar
 - Two Windows paths that differ only in the case of a letter, which Windows reads as one.
 - Two names of a [user on Windows](#a-user-on-windows) that differ only in the case of a letter, which Windows reads as one account.
 - Two keys or two value names of the [registry](#resourceregistry) that differ only in the case of a letter, which Windows reads as one value.
+- Two names of a [scheduled task](#resourcescheduled-task) that differ only in the case of a letter, which Windows reads as one task.
 - Two names of a [Windows service](#resourcewindows-service) that differ only in the case of a letter. Windows reads a service's name in any case, so both are one service.
 - Two ids of a [winget](#resourcewinget) package that differ only in the case of a letter. winget finds a package by one spelling of its id alone, so the other names nothing it can install.
 
@@ -181,6 +184,7 @@ What the atoms of each type compare:
 | `launchd` | `loaded`, and `plist` where the job is to be loaded. |
 | `podman` | `state`, then every field of a present container. |
 | `registry` | `state`, then `type` and `data`. One number as a `REG_DWORD` and as a `REG_QWORD` does not agree, nor one string as a `REG_SZ` and as a `REG_EXPAND_SZ`. |
+| `scheduled-task` | `state`, then `program`, `arguments`, `sudo` and `account`. A task of the user's and one of the machine's by one name do not agree. |
 | `secret` | As a `file`, with the secret's `name` where a file has its `source`. A secret and a `file` item at one path never agree on `file:<path>`. |
 | `systemd` | `enabled` and `active`. |
 | `user` | `state`, then every field of a present account, or `remove_home` where absent. |
@@ -228,6 +232,7 @@ What each type's probe does where what it rests on is not there:
 | `launchd` | Runs `launchctl print` for the job in its domain, as the run's user, with no `sudo`: `gui/<uid>/<name>` for a user's job, and `system/<name>` for the machine's. A job that is not loaded is an answer. Where that print fails for a user's job, a second one asks for the domain `gui/<uid>` itself. A domain that is not there is an answer for a job wanted not loaded, and fails the probe by name for a job wanted loaded. Any other failure of `launchctl` fails the probe. | `launchctl` is not on the machine. |
 | `podman` | Runs `podman container exists`, and inspects what is there. An exit of 1 is an answer: absent. Any other failure of `podman` fails the probe. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | `podman` is not on the machine, or `sudo` under `sudo: true`. |
 | `registry` | Asks Windows for the value, by the registry's own calls, and starts no program: the key is opened, never made, and the value's type, size and bytes are read. A key that is not there is an answer, and so is a value that is not set. Any other refusal of either call fails the probe, as a key the run may not read. | Never. |
+| `scheduled-task` | Asks the Task Scheduler for the task, by its own interface, and starts no program: the task is opened, never registered, and its definition is read. A name no task has is an answer. Any other refusal fails the probe, as a task the run may not read. | Never. |
 | `systemd` | Runs `systemctl`. A unit that is not there is an answer: disabled and inactive. | `systemctl` is not on the machine. |
 | `user` | Asks the C library for the account and its primary group, and runs `id` for an account that is there, on Linux and on macOS alike. For an account an item wants gone it reads the machine's processes too, for whether the account runs one: `/proc` on Linux, and `ps` on macOS. An account that is not there is an answer. A lookup that failed is not, as for `group`. On Windows it asks the system for the account and for its local groups, starts no program and reads no process: an account that is not there is an answer, and a read that failed is not. | `id` is not on the machine, on Linux and on macOS. |
 | `windows-service` | Asks the service manager for the service, by its own calls, and starts no program: the service is opened, never made, and its configuration and its status are read. A name no service has is an answer for an item that makes the service from a `program`, and for one that wants it gone. Any other refusal fails the probe, as a service the run may not read, and so does a driver, and a service that is there from another program or as another account than the item's. | The item names no `program`, and no service of the name is there: something the item requires may install it. |
@@ -245,7 +250,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `windows-service`, `winget` | A plan error. |
+| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -262,7 +267,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 
 | Resource | What it fetches |
 | --- | --- |
-| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `registry`, `secret`, `systemd`, `user`, `windows-service` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
+| `command`, `defaults`, `directory`, `file`, `group`, `launchd`, `registry`, `scheduled-task`, `secret`, `systemd`, `user`, `windows-service` | Nothing. What a `command` runs is the plan's own words, and lusid does not read them for a fetch. |
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
@@ -302,6 +307,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | `launchd` | The job is not loaded, or the user's login domain is not there. | The item has `loaded: false`, and the job is loaded. |
 | `podman` | No container has the name. | The container has another configuration, or is not running as wanted. |
 | `registry` | The value is not set, in a key that is there or in one that is not. | The value holds other data, another type, or what lusid does not read as data. The item has `state: "absent"`, and the value is set. |
+| `scheduled-task` | No task has the name. | A task of the name is registered as anything but what the item says: with another program or other arguments, for the other side, as another account, or as a task that is none lusid registers. The item has `state: "absent"`, and a task has the name. |
 | `systemd` | For its enabling, the unit is disabled. For its starting, the unit is stopped. | The unit is wanted disabled and was enabled, or wanted stopped and ran. |
 | `user` | No user has the name. | The user differs in a field the item names. |
 | `windows-service` | No service has the name, for an item that makes one from a `program`. For a service that is there, as for a unit: for its enabling, the service is disabled, and for its starting, it is stopped. | The service starts another way than wanted and was not disabled, as one set from `demand` to `auto`. It ran, or was starting, stopping or paused, and is wanted otherwise. The item has `state: "absent"`, and the service is there. |
@@ -340,6 +346,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `flatpak-remote` | The remote is deleted from its installation, once nothing installed comes from it. One that an application or a runtime still comes from stays, on the machine and in the set, until an apply finds nothing does. A system remote a package ships is left. |
 | `podman` | The container is removed, among root's containers or the user's as its item had them. Its volumes stay. |
 | `registry` | The value is deleted, whatever it holds by then. Its key stays, and so does each key lusid made above it: lusid removes no key. A value that held data before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the data of before. |
+| `scheduled-task` | The task is removed from the Task Scheduler, on the side its item was. lusid stops nothing it started. A task lusid found registered, or registered over another, is left as it is and forgotten: what it was is not kept. |
 | `windows-service` | A service lusid made is stopped and removed. One lusid found is never removed: it is disabled again where lusid found it disabled, and stopped again where lusid found it stopped and started it. An aspect lusid found or changed is left as it is. |
 | `winget` | The package is uninstalled with `winget uninstall`, in the scope its item had, and nothing with it: what its install brought stays, since winget names a package's dependencies in text alone and the set does not hold them. A package lusid found installed is left and forgotten. |
 | `user`, `group` | Left. The user or the group stays as it is, and its entry is dropped. An item with `state: "absent"` is what removes one. |
@@ -402,7 +409,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 - **A flatpak remote lusid added is deleted once nothing comes from it.** The delete is `flatpak remote-delete` with no `--force`, which flatpak refuses while an application or a runtime installed from the remote is there. So the removal first reads what flatpak lists as installed from the remote (`flatpak list --all --columns=ref,origin`). Where anything is, the remote stays as it is, with no ask and no operation, and stays in the set: the run says `[removal] kept ...`, and each apply after reads it again.
   - **An application's uninstall mostly leaves its runtime**, so a remote dropped with the applications installed from it is kept while their runtimes are there. `flatpak uninstall --unused` takes a runtime that no application needs, and the next apply then deletes the remote.
   - **A system remote a package ships is left**, and dropped from the set: a file of a `remotes.d` that names it says it may be the package's, as [below](#resourceflatpak-remote-experimental). An earlier lusid read such a remote as made where its first probe came before the installation was set up, so the removal reads those files again as it removes the remote.
-- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a Windows service, a winget package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
+- **Offline, a thing whose undo cannot be made there waits**, with its entry, for a run on a live machine: a pacman and an aur package, a Homebrew package, a setting of macOS, a launchd job, a value of the Windows registry, a scheduled task, a Windows service, a winget package, a flatpak, a flatpak remote, a container and a unit of a user's own instance, each of which is a plan error offline. A run on the booted machine removes it.
 - **Nothing at the path is nothing to do.** The run says so and drops the thing from the set, with nothing asked.
 - The undo is a pure function, `ResourceType::undo`.
 
@@ -1149,6 +1156,73 @@ Keep one value of the Windows registry: one named value of one key, at one type 
 - **The 64-bit view.** Lusid is a 64-bit program, and reads and writes the registry's 64-bit view. It asks for no other.
 - **A run over SSH writes the user's own hive.** Read on Windows 11: `HKCU` in a standard user's session over OpenSSH's server is that user's hive, with the profile loaded. Not read: what `HKCU` is to a run that goes on after its session has ended.
 - Not held: a key's unnamed value, its "(Default)"; a key's access list; and a whole key removed with what it holds.
+
+---
+
+## `@resource/scheduled-task`
+
+Keep one task of a Windows machine's Task Scheduler: registered or not. A task starts one program, at the sign-in of the user it is for, or as the machine starts. Lusid reads and registers it by the Task Scheduler's own interface, and starts no program.
+
+```yaml
+# a task of the run's user, which starts at that user's sign-in
+- module: "@resource/scheduled-task"
+  id: "sync-at-sign-in"
+  params:
+    name: "example-sync"
+    program: "C:\\Program Files\\Example\\sync.exe"
+    arguments: "--quiet"
+# a task of the machine's, which starts as the machine does
+- module: "@resource/scheduled-task"
+  id: "agent-at-boot"
+  params:
+    name: "example-agent"
+    program: "C:\\Program Files\\Example\\agent.exe"
+    account: "LocalService"
+    sudo: true
+# or, to have a task not registered
+- module: "@resource/scheduled-task"
+  id: "no-sync"
+  params:
+    name: "example-sync"
+    state: "absent"
+```
+
+| Field | Type | Required | What |
+| --- | --- | --- | --- |
+| `name` | string | yes | The task's name, in the root folder of the Task Scheduler's tree. |
+| `state` | `"present"` or `"absent"` | optional | Default `"present"`. With `"absent"` the task is removed, and the item holds its `name`, and `sudo: true` for a task of the machine's. |
+| `program` | string | where the task is to be registered | The program the task starts: its path, or a name Windows finds. It holds no control character, as a line break or a tab. |
+| `arguments` | string | optional | What follows the program on its command line, as one string, with no control character. Default: nothing. |
+| `sudo` | boolean | optional | `true` for a task of the machine's. Default `false`: a task of the run's user. |
+| `account` | `"LocalSystem"`, `"LocalService"` or `"NetworkService"` | with `sudo: true` | The account a task of the machine's runs as. |
+
+- **The item's mark says whose the task is, and so when it starts.** No item writes a trigger.
+  - With no `sudo`, the task is the run's user's. It starts at that user's sign-in and runs as that user, in the session the sign-in made, with the least of that user's rights. It is of the user's [side](./lusid-toml.md#side): a standard user's run applies it, and one started as an administrator leaves it and says so.
+  - With `sudo: true`, the task is the machine's. It starts as the machine does, before anyone signs in, and runs as the `account` the item names. It is of the machine's side: a run started as an administrator applies it, and a standard user's run leaves it.
+- **No password is stored.** A task of the user's runs only in a session that user has signed in to, so Windows asks no password for it. A task of the machine's runs as one of three accounts of Windows's own that have none: `LocalSystem`, which holds every right on the machine, and `LocalService` and `NetworkService`, which hold a user's. Any other account is refused as the plan is read, at the `account`: a task that runs as an account whether or not its user is signed in needs that account's password stored, and no item takes a `password`. An `account` on a task of the user's is refused too. A task of the machine's names its account, and none is the default.
+- **The account has to be able to read the program**, as a [service's](#resourcewindows-service) has to: `LocalService` and `NetworkService` read no file in a user's own folder.
+- **The task is made from the item's own fields, and from no file.** A [`launchd`](#resourcelaunchd) job is its property list, which a `file` item writes. A task is not its definition's file: Windows rewrites a definition as it registers it, so a file could not be held against what is registered, and what a file asks for, a password among it, could not be refused as the plan is read.
+- **Three settings are written with it**, each another than Windows's own default, so that a task that starts at a sign-in stays, on a laptop too: the task is never stopped for the time it has run, where Windows stops one after 72 hours; it starts on batteries; and it is not stopped where the machine goes on batteries.
+- **lusid starts nothing.** A task that is registered starts at the next sign-in, or at the next start of the machine. lusid does not put the program's file there either: a [`file`](#resourcefile) item or a [`winget`](#resourcewinget) package can.
+- **What is compared.** A task of the name that is registered is as wanted where it reads as lusid would have registered it:
+  - it is enabled;
+  - it has one action, which starts the item's `program` with its `arguments`, each compared as text, in the case it is written;
+  - it has one trigger, enabled: at the sign-in of the run's user, or at the machine's start;
+  - it runs as the run's user, in that user's own session and with the least of its rights, or as the item's `account`. An account is compared by its SID, since Windows reads one back by a name;
+  - the three settings are lusid's.
+
+  A task of the machine's is held to no rights: Microsoft's page says Windows ignores a task's rights for `LocalSystem` and `LocalService`, and what Windows reads back for a task as `LocalSystem` was not read on a machine. So a task as `NetworkService` with its account's highest rights reads as wanted too.
+
+  A task that differs in any of these is registered over, and a preview shows that as `ScheduledTask::RegisterOver`, with what tells the task apart in the probe's state. A task that reads as one lusid registers is shown with its program and its arguments, which are then another program's where that program registered it. That holds for a task another program registered, where Windows lets the run read it and change it: Microsoft's page says a standard user reads, changes and removes only the tasks that user made, so a standard user's run may be refused another account's task, at its probe or at its change. Not read on a machine. Nothing else of a task is read, so one that differs only in its description, its dates, a delay or another setting is left as it is.
+- **A changed definition takes hold at once.** Where an item's `program`, `arguments` or `account` changes, the next apply registers the task over itself, in one call, and the Task Scheduler holds the new definition from then: the task's next start is the new one. lusid starts nothing and stops nothing. What Windows does with a program that still runs as its task is registered over was not read on a machine, and no page of Microsoft's that was read says.
+- **One tree of names.** The Task Scheduler keeps one tree of task names for the machine and every user of it, and lusid keeps each task in its root folder. So one name is one task: its [key](#keys) is `scheduled-task:<name>` whoever the task is for, and a description that names a task of the user's and one of the machine's by one name ends as a key conflict. Two users of one machine who apply one description name one task too, so give each user's task a name of its own: programs of Windows's own put the user's SID in the name, as `OneDrive Startup Task-<SID>`. To move a task from one side to the other, give it a new name, or first apply it with `state: "absent"` on the side that has it. An item that only gains or loses its `sudo: true` keeps its key, so no run removes the task of the side it left: the user's run then meets a task of the machine's, which Windows most likely refuses it, and the machine's run registers over a task of the user's, which then has no undo. Not read on a machine.
+- **A name** is 1 to 238 characters. It holds no `\`, which would put the task in a folder of the tree, and it starts with no space. Windows keeps a task as a file of its name, so a name is one Windows takes for a file: it holds none of `/ : * ? " < > |` and no control character, ends with no space and no `.`, and is no device's name, as `CON`. Windows reads a name in any case, and the key is the name as the item writes it.
+- **`state: "absent"` removes the task**, whoever registered it, where Windows lets the run.
+- **The undo.** A task lusid registered where none was is removed once the description stops naming it, on the side its item was. One lusid found registered, or registered over another, is left as it is and forgotten: what it was is not kept. The removal takes the task of the name as it then is: one that another program has registered over lusid's since is removed with it, as a description with `state: "absent"` removes it.
+- **lusid stops nothing as it removes a task.** It ends no program, and Microsoft's page of `schtasks /delete` says that a removal does not "interrupt a running program". Whether a program the task started goes on was not read on a machine.
+- **The probe asks the Task Scheduler, and starts no program**: the task is opened, never registered, and its definition is read. A name no task has is an answer. Any other refusal fails the probe, as a task the run may not read. So does a lookup of an account's name that Windows fails for another reason than that no account has the name.
+- **Read on two machines of Windows 11, over SSH.** In a standard user's session, one apply registered a task of the user's, and a second found nothing to change. An apply of the item with other `arguments` registered the task over itself, and the next found nothing to change. An apply of a description that no longer named the task removed it, and the next found nothing to change. In an administrator's session the same held for a task of the machine's as `LocalService`, but for the other `arguments`, which were not tried there. Windows read each account back by a name, where lusid had handed its SID: the user's bare name for the account a task runs as, the machine's name and the user's for the sign-in a task starts at, and `LOCAL SERVICE`. No task was started, since nobody signed in and no machine was started again. Not read on a machine: a task as it starts, a registration over a task whose program runs, a removal of one, a task another user registered, a standard user's removal of a task of the machine's, a `program` or `arguments` that start or end with a space, a machine where User Account Control is off, where Microsoft's page says Windows ignores a task's rights, and a machine where Administrator protection is on.
+- Not held: a schedule of days and hours, a delay, a second trigger or a second action, a working directory, a task in a folder of the tree, a task that runs whether or not its user is signed in, a task with its account's highest rights, an account with a password, and a priority. Windows starts a task's program at a priority below the normal one where its definition names none, and lusid names none.
 
 ---
 

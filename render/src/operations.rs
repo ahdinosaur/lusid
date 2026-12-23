@@ -11,8 +11,9 @@ use lusid_operation::{
         command::CommandOperation, defaults::DefaultsOperation, directory::DirectoryOperation,
         file::FileOperation, flatpak::FlatpakOperation, git::GitOperation, group::GroupOperation,
         launchd::LaunchdOperation, pacman::PacmanOperation, podman::PodmanOperation,
-        registry::RegistryOperation, systemd::SystemdOperation, user::UserOperation,
-        windows_service::WindowsServiceOperation, winget::WingetOperation,
+        registry::RegistryOperation, scheduled_task::ScheduledTaskOperation,
+        systemd::SystemdOperation, user::UserOperation, windows_service::WindowsServiceOperation,
+        winget::WingetOperation,
     },
 };
 
@@ -27,6 +28,7 @@ display_render!(DefaultsOperation);
 display_render!(RegistryOperation);
 display_render!(WingetOperation);
 display_render!(WindowsServiceOperation);
+display_render!(ScheduledTaskOperation);
 display_render!(LaunchdOperation);
 display_render!(FlatpakOperation);
 display_render!(GitOperation);

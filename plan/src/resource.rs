@@ -7,8 +7,8 @@ use lusid_resource::{
     ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew,
     command::Command, defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
     flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
-    podman::Podman, registry::Registry, secret::Secret, systemd::Systemd, user::User,
-    windows_service::WindowsService, winget::Winget,
+    podman::Podman, registry::Registry, scheduled_task::ScheduledTask, secret::Secret,
+    systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -65,6 +65,8 @@ pub fn resource_module(
             .map(ResourceParams::Podman),
         Registry::ID => resource_module_for_resource::<Registry>(params, &span, ctx, os)
             .map(ResourceParams::Registry),
+        ScheduledTask::ID => resource_module_for_resource::<ScheduledTask>(params, &span, ctx, os)
+            .map(ResourceParams::ScheduledTask),
         WindowsService::ID => {
             resource_module_for_resource::<WindowsService>(params, &span, ctx, os)
                 .map(ResourceParams::WindowsService)

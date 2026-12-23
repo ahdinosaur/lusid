@@ -351,7 +351,8 @@ fn a_second_apply_is_refused_while_an_apply_is_held_and_a_second_writer_is_refus
 
 /// What only a worker built for Windows does: read the rights it was
 /// started with, leave a `user` item and a `windows-service` item to
-/// the side that holds an administrator's, hold a sets' directory by its access list, and leave
+/// the side that holds an administrator's, read a `scheduled-task` of
+/// each side, hold a sets' directory by its access list, and leave
 /// its console and wait on no reader where it was told to carry on.
 // Rests on a worker built for Windows, which reads the rights it was
 // started with: a worker for Linux or for a Mac is told its side.
@@ -603,6 +604,94 @@ setup: (params, system) =>
             .output()
             .unwrap();
         assert_eq!(query.status.code(), Some(1060), "{query:?}");
+    }
+
+    /// A `scheduled-task` of an item with no mark is the user's side's,
+    /// and one of an item marked `sudo: true` the machine's. A standard
+    /// user's preview asks this machine's Task Scheduler for the first,
+    /// finds no task of a name lusid never registers, and shows it as
+    /// one to register at the user's sign-in, and leaves the second. An
+    /// administrator's preview does the reverse, for a task at the
+    /// machine's start. Neither registers a task: no test of the suite
+    /// does.
+    #[test]
+    fn a_standard_user_s_preview_reads_a_scheduled_task_of_the_user_s_as_one_to_register_and_an_administrator_s_the_machine_s_and_neither_registers_one()
+     {
+        let scratch = Scratch::new();
+        // As a plan's source writes a path: `\\` is one `\` there.
+        let plan = r#"name: "scratch"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/scheduled-task"
+    id: "own"
+    params:
+      name: "lusid-no-such-task"
+      program: "C:\\lusid-no-such-directory\\job.exe"
+      arguments: "--quiet"
+  - module: "@resource/scheduled-task"
+    id: "machine"
+    params:
+      name: "lusid-no-such-machine-task"
+      program: "C:\\lusid-no-such-directory\\job.exe"
+      account: "LocalService"
+      sudo: true
+"#;
+        let own = "scheduled-task:lusid-no-such-task";
+        let machine = "scheduled-task:lusid-no-such-machine-task";
+
+        for (rights, side, reads, registers, leaves) in [
+            (
+                "standard",
+                "user",
+                own,
+                json!({
+                    "name": "lusid-no-such-task",
+                    "task": {
+                        "program": "C:\\lusid-no-such-directory\\job.exe",
+                        "arguments": "--quiet",
+                        "runs": "AtSignIn",
+                    },
+                }),
+                machine,
+            ),
+            (
+                "administrator",
+                "machine",
+                machine,
+                json!({
+                    "name": "lusid-no-such-machine-task",
+                    "task": {
+                        "program": "C:\\lusid-no-such-directory\\job.exe",
+                        "arguments": "",
+                        "runs": { "AtBoot": { "account": "LocalService" } },
+                    },
+                }),
+                own,
+            ),
+        ] {
+            let preview = scratch.run(plan, &["--rights", rights, "--preview"]);
+            assert_eq!(preview.code, Some(0), "{preview}");
+            let left = the_event(&preview, "RunLeaves");
+            assert_eq!(left["side"], side, "{preview}");
+            assert_eq!(left["atoms"], json!([leaves]), "{preview}");
+            let change = the_event(&preview, "ResourceChangesNode");
+            assert_eq!(change["atom"], reads, "{preview}");
+            assert_eq!(
+                change["change"]["ScheduledTask"]["Register"], registers,
+                "{preview}"
+            );
+            assert!(preview.events_named("OperationApplyStart").is_empty());
+        }
+
+        // `schtasks` fails for a name no task has.
+        for name in ["lusid-no-such-task", "lusid-no-such-machine-task"] {
+            let query = Command::new("schtasks")
+                .args(["/query", "/tn", name])
+                .output()
+                .unwrap();
+            assert!(!query.status.success(), "{name} is registered: {query:?}");
+        }
     }
 
     /// The test's door, `--rights`, hands a worker the rights it is to

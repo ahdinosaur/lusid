@@ -25,6 +25,9 @@ use lusid_resource::{
     pacman::{PacmanChange, PacmanParams, PacmanResource, PacmanState},
     podman::{PodmanChange, PodmanParams, PodmanResource, PodmanState},
     registry::{RegistryChange, RegistryParams, RegistryResource, RegistryState},
+    scheduled_task::{
+        ScheduledTaskChange, ScheduledTaskParams, ScheduledTaskResource, ScheduledTaskState,
+    },
     secret::SecretParams,
     systemd::{SystemdChange, SystemdParams, SystemdResource, SystemdState},
     user::{UserChange, UserParams, UserResource, UserState},
@@ -77,18 +80,22 @@ display_render!(DefaultsParams);
 display_render!(RegistryParams);
 display_render!(WingetParams);
 display_render!(WindowsServiceParams);
+display_render!(ScheduledTaskParams);
 display_render!(DefaultsResource);
 display_render!(RegistryResource);
 display_render!(WingetResource);
 display_render!(WindowsServiceResource);
+display_render!(ScheduledTaskResource);
 display_render!(DefaultsState);
 display_render!(RegistryState);
 display_render!(WingetState);
 display_render!(WindowsServiceState);
+display_render!(ScheduledTaskState);
 display_render!(DefaultsChange);
 display_render!(RegistryChange);
 display_render!(WingetChange);
 display_render!(WindowsServiceChange);
+display_render!(ScheduledTaskChange);
 
 display_render!(LaunchdParams);
 display_render!(LaunchdResource);

@@ -2,7 +2,7 @@
 //! file here is a module of it.
 //!
 //! A worker built for Windows applies a `file` and a `directory`, at
-//! paths written the Windows way, a `registry` value, a `user`, a
+//! paths written the Windows way, a `registry` value, a `scheduled-task`, a `user`, a
 //! `windows-service` and a `winget` package, and no other resource type. Most modules here were
 //! written for a Unix machine: their plans name a type that is not for
 //! Windows, or take a scratch path into the plan's text as Unix spells

@@ -270,7 +270,10 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 74 on an atom, a state, a change and an operation may each be a
 /// `WindowsService`: one service of a Windows machine.
-pub const STREAM_VERSION: u32 = 74;
+///
+/// From 75 on an atom, a state, a change and an operation may each be a
+/// `ScheduledTask`: one task of a Windows machine's Task Scheduler.
+pub const STREAM_VERSION: u32 = 75;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

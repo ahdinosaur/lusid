@@ -40,6 +40,7 @@ use crate::operations::{
     pacman::{Pacman, PacmanOperation},
     podman::{Podman, PodmanOperation},
     registry::{Registry, RegistryOperation},
+    scheduled_task::{ScheduledTask, ScheduledTaskOperation},
     systemd::{Systemd, SystemdOperation},
     user::{User, UserOperation},
     windows_service::{WindowsService, WindowsServiceOperation},
@@ -100,6 +101,7 @@ pub enum Operation {
     Registry(RegistryOperation),
     Winget(WingetOperation),
     WindowsService(WindowsServiceOperation),
+    ScheduledTask(ScheduledTaskOperation),
     Launchd(LaunchdOperation),
     Flatpak(FlatpakOperation),
     File(FileOperation),
@@ -126,6 +128,7 @@ impl Operation {
             Operation::Registry(operation) => Registry::offline(operation),
             Operation::Winget(operation) => Winget::offline(operation),
             Operation::WindowsService(operation) => WindowsService::offline(operation),
+            Operation::ScheduledTask(operation) => ScheduledTask::offline(operation),
             Operation::Launchd(operation) => Launchd::offline(operation),
             Operation::Flatpak(operation) => Flatpak::offline(operation),
             Operation::File(operation) => File::offline(operation),
@@ -157,6 +160,7 @@ impl Operation {
             Operation::Registry(operation) => operation.under_sudo(),
             Operation::Winget(operation) => operation.under_sudo(),
             Operation::WindowsService(operation) => operation.under_sudo(),
+            Operation::ScheduledTask(operation) => operation.under_sudo(),
             Operation::Launchd(operation) => operation.under_sudo(),
             Operation::Podman(operation) => operation.under_sudo(),
             Operation::Flatpak(operation) => operation.under_sudo(),
@@ -183,6 +187,7 @@ impl Operation {
             registry,
             winget,
             windows_service,
+            scheduled_task,
             launchd,
             flatpak,
             file,
@@ -216,6 +221,11 @@ impl Operation {
                 WindowsService::merge(windows_service)
                     .into_iter()
                     .map(Operation::WindowsService),
+            )
+            .chain(
+                ScheduledTask::merge(scheduled_task)
+                    .into_iter()
+                    .map(Operation::ScheduledTask),
             )
             .chain(Launchd::merge(launchd).into_iter().map(Operation::Launchd))
             .chain(Flatpak::merge(flatpak).into_iter().map(Operation::Flatpak))
@@ -267,6 +277,9 @@ pub enum OperationApplyError {
     #[error("windows-service operation failed: {0}")]
     WindowsService(<WindowsService as OperationType>::ApplyError),
 
+    #[error("scheduled-task operation failed: {0}")]
+    ScheduledTask(<ScheduledTask as OperationType>::ApplyError),
+
     #[error("launchd operation failed: {0}")]
     Launchd(<Launchd as OperationType>::ApplyError),
 
@@ -309,6 +322,7 @@ pub enum OperationApplyOutput {
     Registry(#[pin] <Registry as OperationType>::ApplyOutput),
     Winget(#[pin] <Winget as OperationType>::ApplyOutput),
     WindowsService(#[pin] <WindowsService as OperationType>::ApplyOutput),
+    ScheduledTask(#[pin] <ScheduledTask as OperationType>::ApplyOutput),
     Launchd(#[pin] <Launchd as OperationType>::ApplyOutput),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyOutput),
     File(#[pin] <File as OperationType>::ApplyOutput),
@@ -336,6 +350,7 @@ impl Future for OperationApplyOutput {
             Registry(fut) => fut.poll(cx).map_err(OperationApplyError::Registry),
             Winget(fut) => fut.poll(cx).map_err(OperationApplyError::Winget),
             WindowsService(fut) => fut.poll(cx).map_err(OperationApplyError::WindowsService),
+            ScheduledTask(fut) => fut.poll(cx).map_err(OperationApplyError::ScheduledTask),
             Launchd(fut) => fut.poll(cx).map_err(OperationApplyError::Launchd),
             Flatpak(fut) => fut.poll(cx).map_err(OperationApplyError::Flatpak),
             File(fut) => fut.poll(cx).map_err(OperationApplyError::File),
@@ -363,6 +378,7 @@ pub enum OperationApplyStdout {
     Registry(#[pin] <Registry as OperationType>::ApplyStdout),
     Winget(#[pin] <Winget as OperationType>::ApplyStdout),
     WindowsService(#[pin] <WindowsService as OperationType>::ApplyStdout),
+    ScheduledTask(#[pin] <ScheduledTask as OperationType>::ApplyStdout),
     Launchd(#[pin] <Launchd as OperationType>::ApplyStdout),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStdout),
     File(#[pin] <File as OperationType>::ApplyStdout),
@@ -392,6 +408,7 @@ impl AsyncRead for OperationApplyStdout {
             Registry(stream) => stream.poll_read(cx, buf),
             Winget(stream) => stream.poll_read(cx, buf),
             WindowsService(stream) => stream.poll_read(cx, buf),
+            ScheduledTask(stream) => stream.poll_read(cx, buf),
             Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
@@ -419,6 +436,7 @@ pub enum OperationApplyStderr {
     Registry(#[pin] <Registry as OperationType>::ApplyStderr),
     Winget(#[pin] <Winget as OperationType>::ApplyStderr),
     WindowsService(#[pin] <WindowsService as OperationType>::ApplyStderr),
+    ScheduledTask(#[pin] <ScheduledTask as OperationType>::ApplyStderr),
     Launchd(#[pin] <Launchd as OperationType>::ApplyStderr),
     Flatpak(#[pin] <Flatpak as OperationType>::ApplyStderr),
     File(#[pin] <File as OperationType>::ApplyStderr),
@@ -448,6 +466,7 @@ impl AsyncRead for OperationApplyStderr {
             Registry(stream) => stream.poll_read(cx, buf),
             Winget(stream) => stream.poll_read(cx, buf),
             WindowsService(stream) => stream.poll_read(cx, buf),
+            ScheduledTask(stream) => stream.poll_read(cx, buf),
             Launchd(stream) => stream.poll_read(cx, buf),
             Flatpak(stream) => stream.poll_read(cx, buf),
             File(stream) => stream.poll_read(cx, buf),
@@ -577,6 +596,16 @@ impl Operation {
                     OperationApplyStderr::WindowsService(stderr),
                 ))
             }
+            Operation::ScheduledTask(op) => {
+                let (output, stdout, stderr) = ScheduledTask::apply(ctx, op)
+                    .await
+                    .map_err(OperationApplyError::ScheduledTask)?;
+                Ok((
+                    OperationApplyOutput::ScheduledTask(output),
+                    OperationApplyStdout::ScheduledTask(stdout),
+                    OperationApplyStderr::ScheduledTask(stderr),
+                ))
+            }
             Operation::Launchd(op) => {
                 let (output, stdout, stderr) = Launchd::apply(ctx, op)
                     .await
@@ -685,6 +714,7 @@ impl Display for Operation {
             Registry(op) => Display::fmt(op, f),
             Winget(op) => Display::fmt(op, f),
             WindowsService(op) => Display::fmt(op, f),
+            ScheduledTask(op) => Display::fmt(op, f),
             Launchd(op) => Display::fmt(op, f),
             Flatpak(op) => Display::fmt(op, f),
             File(op) => Display::fmt(op, f),
@@ -711,6 +741,7 @@ pub struct OperationsByType {
     registry: Vec<RegistryOperation>,
     winget: Vec<WingetOperation>,
     windows_service: Vec<WindowsServiceOperation>,
+    scheduled_task: Vec<ScheduledTaskOperation>,
     launchd: Vec<LaunchdOperation>,
     flatpak: Vec<FlatpakOperation>,
     file: Vec<FileOperation>,
@@ -734,6 +765,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
     let mut registry: Vec<RegistryOperation> = Vec::new();
     let mut winget: Vec<WingetOperation> = Vec::new();
     let mut windows_service: Vec<WindowsServiceOperation> = Vec::new();
+    let mut scheduled_task: Vec<ScheduledTaskOperation> = Vec::new();
     let mut launchd: Vec<LaunchdOperation> = Vec::new();
     let mut flatpak: Vec<FlatpakOperation> = Vec::new();
     let mut file: Vec<FileOperation> = Vec::new();
@@ -755,6 +787,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
             Operation::Registry(op) => registry.push(op),
             Operation::Winget(op) => winget.push(op),
             Operation::WindowsService(op) => windows_service.push(op),
+            Operation::ScheduledTask(op) => scheduled_task.push(op),
             Operation::Launchd(op) => launchd.push(op),
             Operation::Flatpak(op) => flatpak.push(op),
             Operation::File(op) => file.push(op),
@@ -777,6 +810,7 @@ fn partition_by_type(operations: impl IntoIterator<Item = Operation>) -> Operati
         registry,
         winget,
         windows_service,
+        scheduled_task,
         launchd,
         flatpak,
         file,
@@ -822,6 +856,7 @@ mod tests {
             json!({ "Registry": { "Delete": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
             json!({ "Winget": { "Uninstall": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
             json!({ "WindowsService": { "Stop": { "name": "lusid-test" } } }),
+            json!({ "ScheduledTask": { "Delete": { "name": "lusid-test", "sudo": true } } }),
             json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.backup", "user": false } } } }),
         ];
         for written in under_sudo {
@@ -833,6 +868,7 @@ mod tests {
             json!({ "Command": { "command": "true", "executor": "shell" } }),
             json!({ "Podman": { "Start": { "name": "redis" } } }),
             json!({ "Flatpak": { "RemoveRemote": { "name": "flathub", "user": true } } }),
+            json!({ "ScheduledTask": { "Delete": { "name": "lusid-test", "sudo": false } } }),
             json!({ "File": { "Remove": { "path": "/home/me/.profile" } } }),
             json!({ "Directory": { "Remove": { "path": "/home/me/app" } } }),
             json!({ "Systemd": { "Restart": { "name": "syncthing.service", "user": true } } }),

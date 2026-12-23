@@ -891,15 +891,15 @@ setup: (params, system) =>
         }
     }
 
-    /// A `file`, a `directory`, a `registry` value, a `user`, a
-    /// `windows-service` and a `winget` package are for Windows, and no
-    /// other type is yet. So a
+    /// A `file`, a `directory`, a `registry` value, a `scheduled-task`, a
+    /// `user`, a `windows-service` and a `winget` package are for Windows,
+    /// and no other type is yet. So a
     /// plan for a Windows entry that holds an item of any other type is
     /// refused at that item, by the type's name and `windows`, before its
     /// params are read. The types are the catalog's, so a new one is held
     /// here too until it says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_user_a_windows_service_and_a_winget_package_are_for_it()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_scheduled_task_a_user_a_windows_service_and_a_winget_package_are_for_it()
      {
         let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
@@ -941,6 +941,7 @@ setup: (params, system) =>
                 "directory",
                 "file",
                 "registry",
+                "scheduled-task",
                 "user",
                 "windows-service",
                 "winget"
@@ -1825,6 +1826,147 @@ setup: (params, system) =>
             ),
         ] {
             let plan = windows_service_plan(params);
+            let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .expect_err(at);
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{params:?}: {error}");
+            };
+            let (error, span) = error.take();
+            assert_eq!(&plan[span.start()..span.end()], at, "{params:?}");
+            // The words of a refusal at a param are the error's inside.
+            let said = match error {
+                lusid_params::ParseError::Field { error, .. } => error.into_inner().to_string(),
+                error => error.to_string(),
+            };
+            assert!(said.contains(says), "{params:?}: {said}");
+        }
+    }
+
+    fn scheduled_task_plan(params: &[&str]) -> String {
+        one_item_plan("@resource/scheduled-task", params)
+    }
+
+    /// A plan that names `@resource/scheduled-task` for a Linux entry or
+    /// a Mac's is refused by name, at the item's `module`, though its
+    /// params are a task's. For a Windows entry the same plan reads, a
+    /// task of the user's, and so do one of the machine's and one that is
+    /// to be gone.
+    #[tokio::test]
+    async fn a_plan_that_names_scheduled_task_for_a_linux_entry_is_refused_by_the_resource_and_its_system_and_a_windows_entry_s_plan_reads_a_task_of_the_user_s_of_the_machine_s_and_one_gone()
+     {
+        // As a plan's source writes a path: `\\` is one `\` there.
+        let program = r#"program: "C:\\Program Files\\lusid test\\job.exe""#;
+        let own = scheduled_task_plan(&[r#"name: "lusid-test-task""#, program]);
+        let files = [("plan.lusid", own.as_str())];
+        for (system, os) in [(scratch_system(), "linux"), (a_mac(), "macos")] {
+            let error = planned_on(&files, None, &system)
+                .await
+                .expect_err("a scheduled-task item is for Windows alone");
+            let PlanError::PlanItemToResource(error) = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                error.to_string(),
+                format!("`@resource/scheduled-task` is not for {os}: it is for windows")
+            );
+            let PlanItemToResourceError::NotForSystem { span, .. } = error else {
+                panic!("{error}");
+            };
+            assert_eq!(
+                &own[span.start()..span.end()],
+                "\"@resource/scheduled-task\""
+            );
+        }
+
+        for (params, reads) in [
+            (
+                &[r#"name: "lusid-test-task""#, program][..],
+                "ScheduledTask(lusid-test-task, program = C:\\Program Files\\lusid test\\job.exe, at the user's sign-in)",
+            ),
+            (
+                &[
+                    r#"name: "lusid-test-task""#,
+                    program,
+                    r#"arguments: "--quiet \"a b\"""#,
+                    "sudo: true",
+                    r#"account: "LocalService""#,
+                ],
+                "ScheduledTask(lusid-test-task, program = C:\\Program Files\\lusid test\\job.exe, arguments = --quiet \"a b\", at the machine's start, as LocalService)",
+            ),
+            (
+                &[r#"name: "lusid-test-task""#, r#"state: "absent""#],
+                "ScheduledTask(lusid-test-task, state = absent)",
+            ),
+            (
+                &[
+                    r#"name: "lusid-test-task""#,
+                    r#"state: "absent""#,
+                    "sudo: true",
+                ],
+                "ScheduledTask(lusid-test-task, state = absent, the machine's)",
+            ),
+        ] {
+            let plan = scheduled_task_plan(params);
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .unwrap_or_else(|error| panic!("{params:?}: {error}"));
+            let PlanTree::Branch { children, .. } = read else {
+                panic!("a plan is a branch");
+            };
+            let [PlanTree::Leaf { node, .. }] = &children[..] else {
+                panic!("one item: {children:?}");
+            };
+            assert_eq!(node.to_string(), reads, "{params:?}");
+        }
+    }
+
+    /// No password is stored for a task. One of the machine's runs as an
+    /// account of Windows's own that has none, and an item that names
+    /// any other account, which a task could only run as with that
+    /// account's password stored, is refused as the plan is read, at the
+    /// account. So is an item that writes a `password`, an `account` for
+    /// a task of the user's, and a name that is none of the root folder.
+    #[tokio::test]
+    async fn a_scheduled_task_item_that_needs_a_stored_password_is_refused_as_the_plan_is_read_at_the_account()
+     {
+        let name = r#"name: "lusid-test-task""#;
+        let program = r#"program: "C:\\lusid\\job.exe""#;
+        let no_password = "needs that account's password stored, and lusid stores none";
+        for (params, at, says) in [
+            (
+                &[name, program, "sudo: true", r#"account: ".\\deploy""#][..],
+                r#"".\\deploy""#,
+                no_password,
+            ),
+            (
+                &[name, program, "sudo: true", r#"account: "Administrator""#],
+                r#""Administrator""#,
+                no_password,
+            ),
+            (
+                &[
+                    name,
+                    program,
+                    "sudo: true",
+                    r#"account: "LocalService""#,
+                    r#"password: "hunter2""#,
+                ],
+                r#""hunter2""#,
+                "Unknown field \"password\"",
+            ),
+            (
+                &[name, program, r#"account: "LocalService""#],
+                r#""LocalService""#,
+                "a task of the user's runs as the user whose run registers it, and takes no `account`",
+            ),
+            (
+                &[r#"name: "lusid\\test-task""#, program],
+                r#""lusid\\test-task""#,
+                "lusid keeps a task in the root folder",
+            ),
+        ] {
+            let plan = scheduled_task_plan(params);
             let error = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
                 .await
                 .expect_err(at);
