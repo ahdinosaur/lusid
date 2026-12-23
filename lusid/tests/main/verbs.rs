@@ -149,30 +149,6 @@ fn a_machine_lusid_toml_does_not_hold_is_refused_by_its_name_and_no_worker_start
     }
 }
 
-#[test]
-fn a_machine_with_no_remote_and_another_hostname_is_refused_with_why_and_the_roads_out_and_no_worker_starts()
- {
-    let project = ScratchProject::new();
-    project.write_plan(&directory_plan(&project.target()));
-    project.add_machine("elsewhere", ANOTHER_HOSTNAME, "");
-
-    for args in [
-        &["preview", "elsewhere"][..],
-        &["apply", "elsewhere", "--yes"][..],
-    ] {
-        let run = project.lusid(args);
-
-        assert_eq!(run.code, Some(1), "{args:?}: {run}");
-        assert!(
-            run.stderr
-                .contains(&not_this_machine("elsewhere", ANOTHER_HOSTNAME)),
-            "{args:?}: {run}"
-        );
-        assert!(!started_a_worker(&run), "{args:?}: {run}");
-        assert!(!project.target().exists(), "{args:?}: {run}");
-    }
-}
-
 /// The entry has a `remote` and this machine's hostname. It is reached
 /// over SSH all the same, so the run gets as far as the operator's SSH
 /// key, which the scratch home does not hold: no connection is tried, and

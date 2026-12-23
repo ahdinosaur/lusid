@@ -97,6 +97,7 @@ use lusid_resource::{AtomKey, CatalogEntry, ChangeKind};
 pub use self::rehearse::NoDevVm;
 use self::rehearse::{Boots, DevVms, NotUp};
 use crate::config::{Config, ConfigError};
+use crate::holds::Starts;
 use crate::leave;
 use crate::reach::{Approval, Mode, WayIn};
 use crate::tui::{PassedTo, kind_word, owed_handlers, placed};
@@ -834,7 +835,7 @@ impl<V: DevVms> Server<V> {
         let mut events = Vec::new();
         let renderer = Renderer::<tokio::io::Sink>::Events(&mut events);
         let identity_path = self.identity_path.clone();
-        let result = match way_in_to(&config, &machine_id, dev) {
+        let result = match way_in_to(&config, &machine_id, dev, Starts::ARun) {
             Ok(way) => {
                 let mode = Mode::Parse;
                 let worker = self.worker(way, config, machine_id, identity_path, mode, renderer);
@@ -881,7 +882,7 @@ impl<V: DevVms> Server<V> {
             selection,
             answers: false,
         };
-        let into = match way_in_to(&config, &machine_id, dev) {
+        let into = match way_in_to(&config, &machine_id, dev, Starts::ARun) {
             Ok(way) => self.way_into(way, &config, &machine_id, &mode).await,
             Err(error) => Err(error.into()),
         };
@@ -960,7 +961,7 @@ impl<V: DevVms> Server<V> {
     where
         Out: PassedTo + Send,
     {
-        let way = way_in_to(&config, &machine_id, dev)?;
+        let way = way_in_to(&config, &machine_id, dev, Starts::ARead)?;
         let mode = Mode::Runs(read);
         self.worker(way, config, machine_id, None, mode, renderer)
             .await
@@ -1377,16 +1378,17 @@ impl From<Unreached> for NoCancel {
 
 impl<V: DevVms> Server<V> {
     /// The project as it stands, the way in to `machine`, or to its dev VM
-    /// where `dev` is set, and where that is, as an ask says it
-    /// ([`reached`]). The machine is looked up before anything is asked or
-    /// answered.
+    /// where `dev` is set, for a worker started for `starts`, and where
+    /// that is, as an ask says it ([`reached`]). The machine is looked up
+    /// before anything is asked or answered.
     async fn where_it_would_run(
         &self,
         machine: &str,
         dev: bool,
+        starts: Starts,
     ) -> Result<(Config, WayIn, String), Unreached> {
         let config = self.project().await?;
-        let way = way_in_to(&config, machine, dev)?;
+        let way = way_in_to(&config, machine, dev, starts)?;
         let remote = config.get_machine(machine)?.machine.remote;
         let reached =
             reached(way, remote.as_ref()).ok_or_else(|| Unreached::NoRemote(machine.to_owned()))?;
@@ -1411,7 +1413,7 @@ impl<V: DevVms> Server<V> {
             dev,
             change_set: digest,
         } = call;
-        let (config, way, reached) = self.where_it_would_run(machine, *dev).await?;
+        let (config, way, reached) = self.where_it_would_run(machine, *dev, Starts::ARun).await?;
         can_be_asked(revision, capabilities)?;
         // A digest the server does not keep is refused before any wait.
         self.previewed().named(machine, *dev, digest).map(drop)?;
@@ -1456,7 +1458,7 @@ impl<V: DevVms> Server<V> {
         // First of all, before anything that may fail: an answer closes
         // its ask whatever becomes of the call.
         let closed = self.previewed().close(machine, *dev, digest, state);
-        let (config, way, reached) = self.where_it_would_run(machine, *dev).await?;
+        let (config, way, reached) = self.where_it_would_run(machine, *dev, Starts::ARun).await?;
         let change_set = closed?.still_reached(&reached)?;
         apply::said_yes(responses, apply::APPLY).map_err(apply::Refused::NotApproved)?;
         let started = self.start_apply(way, config, machine.clone(), change_set, canceled);
@@ -1778,7 +1780,9 @@ impl<V: DevVms> Server<V> {
     ) -> Result<InputRequiredResult, NoCancel> {
         let CancelArgs { machine, run } = call;
         run_named(run)?;
-        let (_, _, reached) = self.where_it_would_run(machine, false).await?;
+        let (_, _, reached) = self
+            .where_it_would_run(machine, false, Starts::ARead)
+            .await?;
         let revision = context.protocol_version();
         let capabilities = context.client_capabilities();
         can_be_asked(revision.as_ref(), capabilities.as_ref())?;
@@ -1803,7 +1807,9 @@ impl<V: DevVms> Server<V> {
         let CancelArgs { machine, run } = call;
         // First of all, before anything that may fail.
         let closed = self.cancels().close(machine, run, state);
-        let (config, way, reached) = self.where_it_would_run(machine, false).await?;
+        let (config, way, reached) = self
+            .where_it_would_run(machine, false, Starts::ARead)
+            .await?;
         let yes = closed?.yes(&reached, responses)?;
         let run = run_named(run)?;
         self.tell_to_stop(way, config, machine, run, Some(yes))
@@ -1816,7 +1822,7 @@ impl<V: DevVms> Server<V> {
     async fn cancel_in_the_dev_vm(&self, call: &CancelArgs) -> Result<Canceled, NoCancel> {
         let run = run_named(&call.run)?;
         let config = self.project().await?;
-        let way = way_in_to(&config, &call.machine, true)?;
+        let way = way_in_to(&config, &call.machine, true, Starts::ARead)?;
         self.tell_to_stop(way, config, &call.machine, run, None)
             .await
     }

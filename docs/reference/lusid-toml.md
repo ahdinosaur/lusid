@@ -48,7 +48,7 @@ vm = { cpu_count = 4, memory_size = 4294967296, graphics = true }
 
 | Key | Type | Required | What |
 | --- | --- | --- | --- |
-| `hostname` | string | yes | The target's `hostname`, which a plan reads as `system.hostname`. The machine of an entry with no `remote` is reached only where this is the hostname of the machine lusid runs on. It never picks the machine: a command names it by its `<id>`. |
+| `hostname` | string | yes | The target's `hostname`, which a plan reads as `system.hostname`. The machine of an entry with no `remote` is reached only where this is the hostname of the machine lusid runs on, letter for letter. On Windows that is the name the machine's own `hostname` prints, and not `%COMPUTERNAME%`, which may hold it in capitals. It never picks the machine: a command names it by its `<id>`. |
 | `arch` | string | yes | `"x86-64"` or `"aarch64"`. A plan reads it as `system.arch`. |
 | `os` | table | yes | The machine's OS, which a plan reads as `system.os`. A preview or an apply ends before any probe where it is not the OS of the machine its worker runs on. See [`os`](#os) below. |
 | `user` | table | optional | The user a plan reads as `system.user`. See [`user`](#user) below. |
@@ -211,7 +211,7 @@ A Windows entry is one with no `remote`, as a macOS entry is. Today `lusid` decl
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
 - [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
-- A build of lusid for Windows reads the entry and [starts no worker yet](./cli.md#a-build-for-windows), so `lusid` applies it nowhere. The worker itself runs on Windows: started by hand as a standard user, it previews and applies a plan that holds no item, and keeps [the user's own set](#side).
+- A build of lusid for Windows reads the entry and [starts no run yet](./cli.md#a-build-for-windows), so `lusid` applies it nowhere. `lusid runs` there lists and shows the records a worker kept. The worker itself runs on Windows: started by hand as a standard user, it previews and applies a plan that holds no item, and keeps [the user's own set](#side).
 - `windows` is the release alone, which a worker on the machine reads from the build the machine says: 11 from build 22000 on, and 10 before it. A release of Windows Server has no number of this kind: an entry declares none, and the worker's reading of such a machine refuses it by name.
 
 ### `user`

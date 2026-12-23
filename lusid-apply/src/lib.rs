@@ -86,6 +86,8 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex, watch};
 use tracing::{debug, info, warn};
 
+#[cfg(windows)]
+pub use crate::alone::{HeldAlone, NotHeld, Shares};
 pub use crate::alone::{NotAlone, NotKept};
 pub use crate::answers::AnswersError;
 use crate::answers::{
@@ -114,7 +116,7 @@ pub use crate::pinned::Unpinned;
 use crate::pinned::format_not_pinned;
 pub use crate::read::{Read, ReadError, read_records};
 use crate::record::{Held, Record};
-pub use crate::record::{RECORDS_KEPT, RecordError, make_private_dir};
+pub use crate::record::{RECORDS_KEPT, RecordError, hold_as_its_run, make_private_dir};
 pub use crate::rights::{Rights, RightsError, RightsWordError};
 pub use crate::run::{DroppedMade, KeptBy, TakenKept};
 use crate::run::{Effect, Ending, Input, Planned, Probe, Run, Writes};

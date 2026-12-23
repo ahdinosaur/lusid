@@ -35,6 +35,7 @@ use lusid_ssh::{Ssh, SshVolume};
 use lusid_system::{Hostname, OsKind, System, User};
 
 use crate::config::{ConfigError, OtherWay};
+use crate::holds::Starts;
 use crate::leave::Watched;
 use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -77,8 +78,9 @@ pub(crate) enum WayIn {
 ///   `lusid` was built for. It is refused first, as each road that picks
 ///   a way refuses it, so a build says one thing of a way whatever the
 ///   entry declares.
-/// - The last way is a worker `lusid` starts on this machine. A build for
-///   `os` that starts none refuses it
+/// - The last way is a worker `lusid` starts on this machine, for
+///   `starts`: a run, or a read of the records. A build for `os` that
+///   starts none for it refuses the way
 ///   ([`holds::refuses_the_local_way`](crate::holds::refuses_the_local_way)),
 ///   once the entry is known to be this machine's.
 pub(crate) fn way_in(
@@ -87,6 +89,7 @@ pub(crate) fn way_in(
     machine: &Machine,
     dev: bool,
     this_hostname: &Hostname,
+    starts: Starts,
 ) -> Result<WayIn, ConfigError> {
     if dev {
         crate::holds::refuses(os, machine_id, OtherWay::DevVm)?;
@@ -108,7 +111,7 @@ pub(crate) fn way_in(
             this_hostname: this_hostname.clone(),
         });
     }
-    crate::holds::refuses_the_local_way(os, machine_id)?;
+    crate::holds::refuses_the_local_way(os, machine_id, starts)?;
     Ok(WayIn::Local)
 }
 
@@ -1247,6 +1250,11 @@ where
 /// instant before that ([`leave`](crate::leave)). A read of the records
 /// stays in the group, so a terminal's Ctrl-C reaches it as it reaches
 /// `lusid`, but for a cancel ([`start_reader_here`]).
+///
+/// Windows has no such group and no session to make. A worker there is
+/// started at `lusid`'s console, where a Ctrl-C reaches both, and
+/// `in_a_group_of_its_own` does nothing yet. What is taken out of the
+/// worker's environment is taken out on every system.
 pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args);
@@ -1867,10 +1875,22 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         way_of_a_build_for(OsKind::Linux, machine, dev)
     }
 
-    /// As [`way`], for a `lusid` built for `os`.
+    /// As [`way`], for a `lusid` built for `os`: the way of a run, the
+    /// stricter of the two things a worker is started for.
     fn way_of_a_build_for(os: OsKind, machine: &Machine, dev: bool) -> Result<WayIn, ConfigError> {
+        way_to_start(os, machine, dev, Starts::ARun)
+    }
+
+    /// The way in a worker of a `lusid` built for `os` takes to `machine`
+    /// on the machine `THIS_HOSTNAME`, where it is started for `starts`.
+    fn way_to_start(
+        os: OsKind,
+        machine: &Machine,
+        dev: bool,
+        starts: Starts,
+    ) -> Result<WayIn, ConfigError> {
         let this = Hostname::from(THIS_HOSTNAME.to_owned());
-        way_in(os, "web", machine, dev, &this)
+        way_in(os, "web", machine, dev, &this, starts)
     }
 
     #[test]
@@ -1908,8 +1928,9 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     /// and an entry that declares Windows has the local way alone in
     /// every build: a build for Linux refuses the entry by the entry's
     /// system, and a build that holds no other way refuses the way first.
-    /// The local way is a worker's, which a build for Windows does not
-    /// start yet: it refuses that way too, by the worker's name.
+    /// The local way is a worker's. A build for Windows starts the one
+    /// that reads the records, and no run yet: it refuses the way of a
+    /// run, by the run's name.
     #[test]
     fn a_windows_entry_has_the_local_way_alone_and_a_build_for_windows_takes_no_other() {
         let windows_entry = |hostname: &str, remote: bool| Machine {
@@ -1926,26 +1947,39 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         for machine in [&here, &entry(THIS_HOSTNAME, false)] {
             let refused = way_of_a_build_for(windows, machine, false).unwrap_err();
             assert!(
-                matches!(&refused, ConfigError::NoWorkerInThisBuild { machine_id, .. }
+                matches!(&refused, ConfigError::NoRunInThisBuild { machine_id, .. }
                     if machine_id == "web"),
                 "{refused:?}"
             );
             assert_eq!(
                 refused.to_string(),
-                "machine \"web\" would be reached on this machine, by a worker lusid starts \
-                 here, which this build of lusid does not hold: lusid has no Windows case of a \
-                 worker started on the machine lusid runs on yet. `lusid check` reads its plan \
-                 with no worker"
+                "machine \"web\" would be run on this machine, by a worker lusid starts here, \
+                 which this build of lusid does not hold: lusid has no Windows case of a run \
+                 lusid starts on the machine it runs on yet. `lusid check` reads its plan with \
+                 no worker"
             );
+            // A read of the records is started there, as in every build.
+            for os in OsKind::all() {
+                let read = way_to_start(*os, machine, false, Starts::ARead);
+                assert_eq!(read.unwrap(), WayIn::Local, "{os}");
+            }
         }
-        // An entry of another machine is refused as that in every build.
-        let elsewhere = windows_entry("desk-b", false);
+        // An entry of another machine is refused as that in every build,
+        // whatever would be started, before a worker is: a build for
+        // Windows names the hostname and not the run it does not start.
+        // The entry's hostname is in the form a Windows 11 machine gave
+        // its own, small letters and a hyphen, with the name changed.
+        let elsewhere = windows_entry("windy-harbor", false);
         for os in OsKind::all() {
-            let refused = way_of_a_build_for(*os, &elsewhere, false).unwrap_err();
-            assert!(
-                matches!(refused, ConfigError::NotThisMachine { .. }),
-                "{os}: {refused:?}"
-            );
+            for starts in [Starts::ARun, Starts::ARead] {
+                let refused = way_to_start(*os, &elsewhere, false, starts).unwrap_err();
+                assert!(
+                    matches!(&refused, ConfigError::NotThisMachine { hostname, this_hostname, .. }
+                        if hostname.as_ref() == "windy-harbor"
+                            && this_hostname.as_ref() == THIS_HOSTNAME),
+                    "{os}: {refused:?}"
+                );
+            }
         }
         for (machine, dev, refused) in [
             (&here, true, OtherWay::DevVm),

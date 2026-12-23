@@ -804,10 +804,9 @@ pub(crate) fn left_in_flight(why: &str) -> Vec<LeftRun> {
 /// something to say as it goes, and its caller ends the process once the
 /// wait resolves.
 #[cfg(unix)]
-pub(crate) fn a_signal_that_ends_lusid() -> Result<impl Future<Output = &'static str>, NoWindowsCase>
-{
+pub(crate) fn a_signal_that_ends_lusid() -> impl Future<Output = &'static str> {
     let listeners = listeners();
-    Ok(async move {
+    async move {
         let Some((mut interrupt, mut hangup, mut terminate)) = listeners else {
             return std::future::pending().await;
         };
@@ -817,14 +816,34 @@ pub(crate) fn a_signal_that_ends_lusid() -> Result<impl Future<Output = &'static
             _ = hangup.recv() => "SIGHUP",
             _ = terminate.recv() => "SIGTERM",
         }
-    })
+    }
 }
 
-/// Windows's case: refused, by name.
+/// Windows's case: a Ctrl-C at `lusid`'s console, which is all that
+/// Windows has of the three. The listener is made at the call, and for
+/// as long as the wait lives this process takes each Ctrl-C, and none
+/// ends it as the system would. Once the wait is dropped with no other
+/// listener left, a Ctrl-C ends `lusid` as the system does again
+/// (`tokio` 1.52.3, `src/signal/windows/sys.rs`, `handler`). A Ctrl-Break
+/// and the console's close are not taken, and end `lusid` as they end
+/// any program.
+///
+/// Where the listener cannot be made the wait never resolves, with a
+/// warning, as on Unix.
 #[cfg(windows)]
-pub(crate) fn a_signal_that_ends_lusid() -> Result<impl Future<Output = &'static str>, NoWindowsCase>
-{
-    Err::<std::future::Pending<_>, _>(NO_SIGNALS)
+pub(crate) fn a_signal_that_ends_lusid() -> impl Future<Output = &'static str> {
+    let listener = tokio::signal::windows::ctrl_c()
+        .inspect_err(|error| {
+            tracing::warn!(%error, "lusid cannot listen for a Ctrl-C: one ends it with no word of the run it leaves");
+        })
+        .ok();
+    async move {
+        let Some(mut listener) = listener else {
+            return std::future::pending().await;
+        };
+        listener.recv().await;
+        "Ctrl-C"
+    }
 }
 
 /// A worker's stdout, read through to whoever renders it, with the run's

@@ -7,10 +7,11 @@
 //! nor `lusid-vm`.
 //!
 //! A run is a worker's, which `lusid` starts on the machine it runs on,
-//! and so is every read of a run's record. A build for Windows starts no
-//! worker yet ([`starts_a_worker`]), so of the local mode it holds what
-//! starts none. `docs/reference/cli.md`, "A build for Windows", lists
-//! what it does with each command.
+//! and so is every read of a run's record ([`Starts`]). A build for
+//! Windows starts the worker that reads, and no run yet
+//! ([`starts_a_worker`]), so of the local mode it holds what runs no
+//! plan. `docs/reference/cli.md`, "A build for Windows", lists what it
+//! does with each command.
 //!
 //! Each choice here is a plain function of the system, built on every
 //! system and tested for each, and [`OsKind::BUILT_FOR`] is the one a
@@ -54,36 +55,64 @@ const BY_ANOTHER_WAY: &[(&str, &[OtherWay])] = &[
     ("--root", &[OtherWay::Root]),
 ];
 
-/// Each command of `lusid` that starts a worker whatever else it is
-/// given, as a person types it. A build that starts no worker holds none
-/// of them. `mcp` is not among them: its server starts, and each of its
-/// tools that reaches a machine is refused as these commands are.
-const BY_A_WORKER: &[&str] = &["preview", "apply", "runs"];
+/// Each command of `lusid` that starts a run whatever else it is given,
+/// as a person types it. A build that starts no run holds none of them.
+/// `mcp` is not among them: its server starts, and each of its tools
+/// that starts a run is refused as these commands are.
+const BY_A_RUN: &[&str] = &["preview", "apply"];
+
+/// What a worker `lusid` starts on the machine it runs on is started
+/// for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Starts {
+    /// A run of a plan: a preview, an apply, or a run that only parses.
+    ARun,
+
+    /// A read of the machine's records, which runs no plan: a listing, a
+    /// record shown or followed, and a cancel written to a run.
+    ARead,
+}
 
 /// Whether a build for `os` holds `way`.
 fn holds(os: OsKind, way: OtherWay) -> bool {
     other_ways(os).contains(&way)
 }
 
-/// Whether a build for `os` starts a worker on the machine it runs on,
-/// which every run there and every read of a run's record is made by. A
-/// build for Windows starts none until its slices build what a worker
-/// rests on, and refuses by that piece's name.
-pub(crate) fn starts_a_worker(os: OsKind) -> Result<(), NoWindowsCase> {
-    match os {
-        OsKind::Linux | OsKind::Macos => Ok(()),
-        OsKind::Windows => Err(NoWindowsCase {
-            piece: "a worker started on the machine lusid runs on",
+/// Whether a build for `os` starts a worker for `starts` on the machine
+/// it runs on. A build for Windows starts the worker that reads the
+/// records. It starts no run until its slices build what a run that
+/// `lusid` starts rests on, and refuses one by that piece's name.
+pub(crate) fn starts_a_worker(os: OsKind, starts: Starts) -> Result<(), NoWindowsCase> {
+    match (os, starts) {
+        (OsKind::Linux | OsKind::Macos, _) | (OsKind::Windows, Starts::ARead) => Ok(()),
+        (OsKind::Windows, Starts::ARun) => Err(NoWindowsCase {
+            piece: "a run lusid starts on the machine it runs on",
         }),
     }
 }
 
+/// Whether a front end of a build for `os` that follows a run from its
+/// record attaches to the run to answer it. It does wherever a run has
+/// a road, so on Linux and on a Mac. A run on Windows has none yet, and
+/// a worker asked to attach there refuses before it shows a line, so a
+/// follower on Windows shows the run and answers nothing.
+pub(crate) fn a_follower_answers(os: OsKind) -> bool {
+    match os {
+        OsKind::Linux | OsKind::Macos => true,
+        OsKind::Windows => false,
+    }
+}
+
 /// Refuse the local way for the machine `machine_id` names where a build
-/// for `os` starts no worker, before anything is started. Called where
-/// the way is picked, as [`refuses`] is: `way_in`, for every command and
-/// every MCP tool that names a machine.
-pub(crate) fn refuses_the_local_way(os: OsKind, machine_id: &str) -> Result<(), ConfigError> {
-    starts_a_worker(os).map_err(|refused| ConfigError::NoWorkerInThisBuild {
+/// for `os` starts no worker for `starts`, before anything is started.
+/// Called where the way is picked, as [`refuses`] is: `way_in`, for
+/// every command and every MCP tool that names a machine.
+pub(crate) fn refuses_the_local_way(
+    os: OsKind,
+    machine_id: &str,
+    starts: Starts,
+) -> Result<(), ConfigError> {
+    starts_a_worker(os, starts).map_err(|refused| ConfigError::NoRunInThisBuild {
         machine_id: machine_id.to_owned(),
         refused,
     })
@@ -173,7 +202,7 @@ pub(crate) fn command_line(os: OsKind) -> clap::Command {
     let command = Cli::command();
     let last: Vec<String> = [
         says_of_its_ways(os),
-        says_of_its_worker(os),
+        says_of_a_run(os),
         says_of_secrets_edit(os),
     ]
     .into_iter()
@@ -207,13 +236,14 @@ fn says_of_its_ways(os: OsKind) -> Option<String> {
 }
 
 /// What the help of a build for `os` says of the commands that start a
-/// worker, and `None` for a build that starts one.
-fn says_of_its_worker(os: OsKind) -> Option<String> {
-    let refused = starts_a_worker(os).err()?;
+/// run, and `None` for a build that starts one.
+fn says_of_a_run(os: OsKind) -> Option<String> {
+    let refused = starts_a_worker(os, Starts::ARun).err()?;
     Some(format!(
-        "This build of lusid starts no worker yet, so it refuses {} and each tool of `mcp` that \
-         reaches a machine, by name: {refused}. `check` reads a plan with no worker.",
-        in_backticks(BY_A_WORKER)
+        "This build of lusid starts no run yet, so it refuses {} and each tool of `mcp` that \
+         starts one, by name: {refused}. `check` reads a plan with no worker, and `runs` reads \
+         the records a worker kept.",
+        in_backticks(BY_A_RUN)
     ))
 }
 
@@ -273,12 +303,12 @@ mod tests {
 
     /// The commands and the flags of `lusid` a build for `os` does not
     /// hold whatever they are given, each as a person types it: those of
-    /// a way it does not hold, then those that start a worker where it
+    /// a way it does not hold, then those that start a run where it
     /// starts none.
     fn not_held(os: OsKind) -> Vec<&'static str> {
         let mut not_held = not_held_for_its_way(os);
-        if starts_a_worker(os).is_err() {
-            not_held.extend(BY_A_WORKER);
+        if starts_a_worker(os, Starts::ARun).is_err() {
+            not_held.extend(BY_A_RUN);
         }
         not_held
     }
@@ -374,45 +404,56 @@ mod tests {
     }
 
     /// A build for Windows holds no other way in, as a Mac's, and says
-    /// so in its own name. It starts no worker yet either, so of the
-    /// local mode it holds what starts none, and its help says both.
+    /// so in its own name. It starts the worker that reads the records
+    /// and no run yet, so of the local mode it holds what runs no plan,
+    /// and its help says both.
     #[test]
-    fn a_build_for_windows_holds_no_other_way_in_and_starts_no_worker_and_refuses_by_name_each_command_it_does_not_hold()
+    fn a_build_for_windows_holds_no_other_way_in_and_starts_a_read_and_no_run_and_refuses_by_name_each_command_it_does_not_hold()
      {
         let windows = OsKind::Windows;
         assert_eq!(other_ways(windows), []);
+        // A run there has no road, so a follower shows it and attaches
+        // to nothing.
+        assert!(!a_follower_answers(windows));
+        assert!(a_follower_answers(OsKind::Linux) && a_follower_answers(OsKind::Macos));
         assert_eq!(
             not_held(windows),
-            ["ssh", "--dev", "--root", "preview", "apply", "runs"]
+            ["ssh", "--dev", "--root", "preview", "apply"]
         );
         // What it holds is what a Mac's build holds, less each command
-        // that starts a worker.
+        // that starts a run.
         let less: Vec<String> = held(OsKind::Macos)
             .into_iter()
             .filter(|named| !held(windows).contains(named))
             .collect();
-        assert_eq!(less, ["apply", "preview", "runs"]);
-        for named in ["check", "machines", "secrets", "mcp"] {
+        assert_eq!(less, ["apply", "preview"]);
+        for named in ["check", "machines", "secrets", "mcp", "runs"] {
             assert!(held(windows).contains(&named.to_owned()), "{named}");
         }
 
-        // A worker is refused by its piece's name where the local way is
-        // picked, and a build for Linux or macOS starts one.
+        // A run is refused by its piece's name where the local way is
+        // picked, and a read of the records is started. A build for
+        // Linux or macOS starts both.
         for os in [OsKind::Linux, OsKind::Macos] {
-            assert_eq!(starts_a_worker(os), Ok(()), "{os}");
-            assert!(refuses_the_local_way(os, "desk").is_ok(), "{os}");
-            assert_eq!(says_of_its_worker(os), None, "{os}");
+            for starts in [Starts::ARun, Starts::ARead] {
+                assert_eq!(starts_a_worker(os, starts), Ok(()), "{os}");
+                assert!(refuses_the_local_way(os, "desk", starts).is_ok(), "{os}");
+            }
+            assert_eq!(says_of_a_run(os), None, "{os}");
         }
-        let no_worker = "lusid has no Windows case of a worker started on the machine lusid runs \
+        assert_eq!(starts_a_worker(windows, Starts::ARead), Ok(()));
+        assert!(refuses_the_local_way(windows, "desk", Starts::ARead).is_ok());
+        let no_run = "lusid has no Windows case of a run lusid starts on the machine it runs \
                          on yet";
-        assert_eq!(starts_a_worker(windows).unwrap_err().to_string(), no_worker);
-        let refused = refuses_the_local_way(windows, "desk").unwrap_err();
+        let refused = starts_a_worker(windows, Starts::ARun).unwrap_err();
+        assert_eq!(refused.to_string(), no_run);
+        let refused = refuses_the_local_way(windows, "desk", Starts::ARun).unwrap_err();
         assert!(
-            matches!(&refused, ConfigError::NoWorkerInThisBuild { machine_id, .. }
+            matches!(&refused, ConfigError::NoRunInThisBuild { machine_id, .. }
                 if machine_id == "desk"),
             "{refused:?}"
         );
-        assert!(refused.to_string().contains(no_worker), "{refused}");
+        assert!(refused.to_string().contains(no_run), "{refused}");
 
         for (way, by) in [
             (OtherWay::Remote, "over SSH, as an entry with a `remote` is"),
@@ -460,12 +501,12 @@ mod tests {
             ),
             "{last}"
         );
-        let of_its_worker = format!(
-            "This build of lusid starts no worker yet, so it refuses `preview`, `apply`, `runs` \
-             and each tool of `mcp` that reaches a machine, by name: {no_worker}. `check` reads \
-             a plan with no worker."
+        let of_a_run = format!(
+            "This build of lusid starts no run yet, so it refuses `preview`, `apply` and each \
+             tool of `mcp` that starts one, by name: {no_run}. `check` reads a plan with no \
+             worker, and `runs` reads the records a worker kept."
         );
-        assert!(last.contains(&of_its_worker), "{last}");
+        assert!(last.contains(&of_a_run), "{last}");
         assert!(
             last.ends_with(
                 "It refuses `secrets edit` by name too: lusid has no Windows case of a \
@@ -476,7 +517,7 @@ mod tests {
         for os in [OsKind::Linux, OsKind::Macos] {
             assert_eq!(says_of_secrets_edit(os), None, "{os}");
         }
-        // A build that starts a worker says nothing of one.
+        // A build that starts a run says nothing of one.
         let mac_s = command_line(OsKind::Macos)
             .get_after_help()
             .unwrap()

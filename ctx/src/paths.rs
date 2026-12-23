@@ -19,7 +19,7 @@ use std::{
 
 use thiserror::Error;
 
-use lusid_system::{NoWindowsCase, OsKind, is_absolute, is_one_spelling};
+use lusid_system::{OsKind, is_absolute, is_one_spelling};
 
 const PROJECT_NAME: &str = "lusid";
 
@@ -93,10 +93,6 @@ pub enum PathsError {
         /// What it holds.
         value: String,
     },
-
-    /// The directory has no Windows case yet.
-    #[error(transparent)]
-    NoWindowsCase(#[from] NoWindowsCase),
 }
 
 /// The variable a Windows user's directories are read from.
@@ -325,15 +321,23 @@ impl Paths {
         Ok(Paths::new(support, caches.clone(), caches, state_dir))
     }
 
-    /// Windows's case of the cache directory alone: refused, by name.
-    /// Whoever can write there writes the worker `lusid` starts, and
-    /// `lusid` does not hold that directory to its user on Windows yet.
+    /// As the Linux one, for a build for Windows.
     #[cfg(target_os = "windows")]
     pub fn create_cache_dir() -> Result<PathBuf, PathsError> {
-        Err(NoWindowsCase {
-            piece: "the cache directory lusid unpacks its worker into",
-        }
-        .into())
+        Self::windows_cache_dir(|name| env::var(name))
+    }
+
+    /// The Windows cache directory, from the environment `var` reads:
+    /// `lusid\cache` in the directory `LOCALAPPDATA` names, as
+    /// [`Paths::windows`] has it, and refused as that refuses.
+    ///
+    /// Nothing here makes the directory or says who may write it.
+    /// Whoever can write there writes the worker `lusid` starts, so
+    /// `lusid` holds the directory it unpacks into to its account first.
+    pub fn windows_cache_dir(
+        var: impl Fn(&str) -> Result<String, VarError>,
+    ) -> Result<PathBuf, PathsError> {
+        Ok(Self::windows(var)?.cache_dir)
     }
 
     #[cfg(target_os = "windows")]
@@ -718,6 +722,30 @@ mod tests {
         assert_eq!(paths.cache_dir(), Path::new(&format!(r"{lusid}\cache")));
         assert_eq!(paths.runtime_dir(), paths.cache_dir());
         assert_eq!(paths.state_dir(), Path::new(&format!(r"{lusid}\state")));
+    }
+
+    #[test]
+    fn windows_gives_the_cache_directory_alone_from_the_same_variable_and_refuses_it_by_its_name() {
+        let cache = Paths::windows_cache_dir(|name| match name {
+            "LOCALAPPDATA" => Ok(LOCAL_APP_DATA_OF_A_USER.to_owned()),
+            other => panic!("{other} is read, and LOCALAPPDATA alone gives the cache"),
+        })
+        .unwrap();
+        assert_eq!(
+            cache,
+            Path::new(r"C:\Users\alice\AppData\Local\lusid\cache")
+        );
+
+        let refused = Paths::windows_cache_dir(env(&[])).unwrap_err();
+        assert!(
+            matches!(
+                refused,
+                PathsError::NotSet {
+                    name: "LOCALAPPDATA"
+                }
+            ),
+            "{refused:?}"
+        );
     }
 
     #[test]

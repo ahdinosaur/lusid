@@ -2679,6 +2679,7 @@ dependencies = [
  "tracing-subscriber",
  "tui-term",
  "vt100",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

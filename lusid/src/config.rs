@@ -179,14 +179,14 @@ pub enum ConfigError {
     },
 
     /// The machine is the one `lusid` runs on, and this build starts no
-    /// worker there. Refused where the way is picked, as a way a build
-    /// does not hold is, so nothing was started.
+    /// run there. Refused where the way is picked, as a way a build does
+    /// not hold is, so nothing was started.
     #[error(
-        "machine {machine_id:?} would be reached on this machine, by a worker lusid starts \
-         here, which this build of lusid does not hold: {refused}. `lusid check` reads its \
-         plan with no worker"
+        "machine {machine_id:?} would be run on this machine, by a worker lusid starts here, \
+         which this build of lusid does not hold: {refused}. `lusid check` reads its plan with \
+         no worker"
     )]
-    NoWorkerInThisBuild {
+    NoRunInThisBuild {
         machine_id: String,
         #[source]
         refused: NoWindowsCase,

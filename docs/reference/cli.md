@@ -50,7 +50,7 @@ A build for macOS holds the whole local mode: each command but `ssh` runs, on th
 
 ### A build for Windows
 
-A build for Windows starts no worker yet. A run is a worker's, and so is every read of a run's record, so of the local mode this build holds the commands that start none:
+A build for Windows starts the worker that reads a machine's records, and no run yet. So of the local mode this build holds the commands that run no plan:
 
 | Command | What a build for Windows does |
 | --- | --- |
@@ -58,18 +58,21 @@ A build for Windows starts no worker yet. A run is a worker's, and so is every r
 | [`machines list`](#machines-list) | Lists the machines. |
 | [`secrets ls`, `check`, `cat` and `rekey`](#secrets-subcommand) | Each as on every system. `cat` and `rekey` look for the default identity under `HOME`, which a session over OpenSSH there has: in a session with none, name the identity with `--identity`. |
 | `secrets edit` | Refused: it has no temporary file that its user alone reads. lusid exits `1`. |
-| [`preview`, `apply`](#preview-machine-and-apply-machine) and [`runs`](#runs-machine) | Refused where the machine's way is picked, as a worker lusid starts on this machine. lusid exits `1`. |
-| [`mcp`](#mcp) | The server starts and lists every tool. `machines_list` and `resource_types` answer. Each tool that reaches a machine is a tool error that holds the refusal of its way: a worker lusid starts on this machine, or with `dev`, and for `plan_rehearse` and `dev_run_cancel`, the dev VM. |
+| [`runs`](#runs-machine) | Lists the runs the machine keeps a record of, and shows or follows one, as on every system, but that the terminal UI answers no ask of a run it follows: a run there has no road yet. `--cancel` is refused by name for the same cause. |
+| [`preview` and `apply`](#preview-machine-and-apply-machine) | Refused where the machine's way is picked, as a run lusid starts on this machine. lusid exits `1`. |
+| [`mcp`](#mcp) | The server starts and lists every tool. `machines_list` and `resource_types` answer, and a tool that reads a machine's records starts the worker that reads. `run_cancel` asks, and its cancel is then refused by name as `--cancel` is. Each tool that starts a run is a tool error that holds the refusal of its way: a run lusid starts on this machine. So is any tool called with `dev`, and `plan_rehearse` and `dev_run_cancel`: the dev VM. |
 | `ssh`, `--dev`, `--root` and an entry with a `remote` | Refused as the table above has it. |
 
 - The refusal of a run names the machine and the piece that is not built, and no flag:
 
   ```
-  machine "desk" would be reached on this machine, by a worker lusid starts here, which this build of lusid does not hold: lusid has no Windows case of a worker started on the machine lusid runs on yet. `lusid check` reads its plan with no worker
+  machine "desk" would be run on this machine, by a worker lusid starts here, which this build of lusid does not hold: lusid has no Windows case of a run lusid starts on the machine it runs on yet. `lusid check` reads its plan with no worker
   ```
 
 - An entry whose `hostname` is another machine's is refused as that first, as on every system.
-- `--help` goes on after that line, and names `preview`, `apply`, `runs` and the MCP tools that reach a machine, then `secrets edit`.
+- `--help` goes on after that line, and names `preview`, `apply` and the MCP tools that start a run, then `secrets edit`.
+- The worker `runs` starts is unpacked into `%LOCALAPPDATA%\lusid\cache\lusid-apply\<version>\<arch>\`, as `lusid-apply-<digest>.exe`, a name that holds a digest of its bytes. Whoever can write that file runs as the person who starts lusid. So lusid holds the directory and the file to the account it runs as, by each one's owner and access list, and starts no worker from one that an account other than that one, the system and the administrators holds any right to: it names the directory or the file and the account, and exits `1`. Removing the directory mends it, and lusid makes it again.
+- A worker that is running is never written over. A second lusid finds the file there, holds it to its account and to the bytes it embeds, and starts it.
 - A plan file and a source are named with `/` between their parts, as on every system: `plans/web.lusid`, whichever separator the machine writes a path with.
 
 ## `machines list`
@@ -2172,7 +2175,7 @@ For a program that reads it:
 | `130` | The run was aborted. At an ask, a per-epoch one, the one about a change the preview could not know or the one for the password `sudo` wants, the operator said no. Or the run was [canceled](#canceling-a-run), by [Ctrl-C](#a-run-goes-on-without-lusid) on the `apply` or the `preview` that started it, by `runs <machine> <run> --cancel`, by `x` in [the TUI of that command](#a-run-on-a-terminal), or by `SIGTERM` or `SIGINT` to its worker, and stopped before the next thing it would have started. The final event says which, and where the run stood. Epochs applied before it stay applied. lusid exits `130` itself where an apply [on a terminal](#on-a-terminal) got no yes to a preview it showed: no apply of that preview was started. So it does where a [`preview --write-lock`](#--write-lock) got a no at its ask: nothing was started. |
 | `5` | The machine holds a [list](./list.md) of the kinds of change it takes, and the run holds what the list does not allow. The whole run was refused before its first operation, or an apply stopped before the first operation of an epoch it found with a change off the list: epochs applied before it stay applied. The message names each thing. A fresh preview mends nothing: change the description or the machine's list. See [A listed machine](#a-listed-machine). |
 | `6` | lusid left a run before the run had ended, by any way in but [the one into a root](#--root-dir): a signal ended lusid, which the first Ctrl-C of an `apply` or a `preview` [does not](#a-run-goes-on-without-lusid), the TUI was left, the program that read `--json` or the plain log went away, the SSH session to the run's machine closed with neither an exit status nor a signal of the worker, or lusid could not go on watching for any other reason, as over a stream it refuses. Its line says which. The run [goes on without lusid](#a-run-goes-on-without-lusid), and how it ends is in its record. Or lusid followed a run with [`runs <machine> <run>`](#runs-machine), and stopped watching before it had shown how that run ended, in flight or over. No worker exits `6`, and no run ends with it. |
-| `128 + n` | Signal `n` ended the worker, on this machine, in a dev VM or over SSH, e.g. `137` for `SIGKILL`. The worker of an apply or a preview takes `SIGTERM` and `SIGINT` as a cancel, and exits `130` with its final event written. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. |
+| `128 + n` | Signal `n` ended the worker, on this machine, in a dev VM or over SSH, e.g. `137` for `SIGKILL`. The worker of an apply or a preview takes `SIGTERM` and `SIGINT` as a cancel, and exits `130` with its final event written. Once lusid has started a worker on this machine, a signal that ends lusid itself with no run in flight gives this too, and so does one in a run's first instant that ended the run with lusid. Windows has no signal: [On Windows](#on-windows) has what stands for this there. |
 | any other | The worker's own code, passed on as it is, e.g. `101` when the worker panicked. |
 
 A run told [a side](./lusid-toml.md#side) adds three causes to these. A run of the user's side that was asked for what needs root exits `1`. A run of the machine's side that `sudo` grants nothing exits `2`. An apply held to the change set of another side's preview exits `3`.
@@ -2209,3 +2212,15 @@ After a dev or a remote worker fails, lusid still closes its SSH session, and th
 One case exits `0` over a run that did not succeed: leaving the TUI, with `q` or Ctrl-C, after a run's final event was read, or its worker was seen to end, and before lusid has read both.
 
 Leaving it before a run has ended exits `6`, as above.
+
+### On Windows
+
+Windows has no signal. What it has of one is a Ctrl-C at the console, and a build for Windows reads it so:
+
+| Code | When |
+| --- | --- |
+| `6` | lusid followed a run with [`runs <machine> <run>`](#runs-machine) and a Ctrl-C came. It ends the worker that read the record, says which run it stopped following, and exits `6`, as on every system. |
+| `130` | A worker that lusid followed no run through was ended from its console, as by a Ctrl-C, and lusid was not. It is `128 + 2`, the number Linux, macOS and Windows's own C runtime each give the interrupt, so a script reads one code for a Ctrl-C on every system. This is what stands on Windows where the table above says `128 + n`. |
+| `-1073741510` | A Ctrl-C came where lusid takes none: during a listing, a `check`, an `mcp` session, and before lusid has started the worker that reads a record. Windows then ends lusid as it ends any program, with its own code, `0xC000013A`. lusid chooses no code there. |
+
+A worker that was ended any other way holds the code it was ended with, and lusid exits with that code where it is `1` to `255`, and with `1` for any other.

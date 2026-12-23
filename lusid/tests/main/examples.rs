@@ -6,13 +6,7 @@
 //! the Mac it is applied on. `docs/contributing.md`, "The macos example",
 //! says how it is applied on one and taken back.
 
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::{Command, Output},
-};
-
-use tempfile::TempDir;
+use std::path::{Path, PathBuf};
 
 use crate::harness::ScratchProject;
 
@@ -49,17 +43,23 @@ fn check_of_the_macos_example_finds_its_plan_and_its_take_back_sound_for_each_si
 /// `lusid --no-tui apply mac-user --yes` wrote it there, with the user's
 /// name as `me`: of a first apply, which made each thing, of a second,
 /// which found each, and of a second that wrote the setting again.
+// Rests on `sh`, which runs the example's script.
+#[cfg(unix)]
 const FIRST_APPLY: &str = "\
 [epoch] #2 (resource 4 phase change): 1 operation(s)
 [op] 2.0 start
 [ok] op 2.0
 run succeeded: 6 change(s)
 ";
+// Rests on `sh`, which runs the example's script.
+#[cfg(unix)]
 const SECOND_APPLY: &str = "\
 [probed] launchd@user:lusid.example.agent Launchd(lusid.example.agent, user, plist = /Users/me/lusid-example/lusid.example.agent.plist): Launchd::Loaded(not running)
 [ok] launchd@user:lusid.example.agent Launchd(lusid.example.agent, user, plist = /Users/me/lusid-example/lusid.example.agent.plist): no change
 run succeeded: no changes
 ";
+// Rests on `sh`, which runs the example's script.
+#[cfg(unix)]
 const SECOND_APPLY_THAT_CHANGED: &str = "\
 [probed] launchd@user:lusid.example.agent Launchd(lusid.example.agent, user, plist = /Users/me/lusid-example/lusid.example.agent.plist): Launchd::Loaded(not running)
 [ok] launchd@user:lusid.example.agent Launchd(lusid.example.agent, user, plist = /Users/me/lusid-example/lusid.example.agent.plist): no change
@@ -67,17 +67,21 @@ run succeeded: 1 change(s)
 ";
 
 /// `ended-unchanged.sh` over a log that holds `log`.
-fn ended_unchanged(log: &str) -> Output {
-    let dir = TempDir::new().expect("create a temp dir for the log");
+// Rests on `sh`, which runs the example's script.
+#[cfg(unix)]
+fn ended_unchanged(log: &str) -> std::process::Output {
+    let dir = tempfile::TempDir::new().expect("create a temp dir for the log");
     let path = dir.path().join("apply.log");
-    fs::write(&path, log).expect("write the log");
-    Command::new("sh")
+    std::fs::write(&path, log).expect("write the log");
+    std::process::Command::new("sh")
         .arg(example().join("ended-unchanged.sh"))
         .arg(&path)
         .output()
         .expect("start sh")
 }
 
+// Rests on `sh`, which runs the example's script.
+#[cfg(unix)]
 #[test]
 fn the_macos_example_s_script_passes_a_log_that_ends_with_no_changes() {
     let output = ended_unchanged(SECOND_APPLY);
@@ -85,6 +89,8 @@ fn the_macos_example_s_script_passes_a_log_that_ends_with_no_changes() {
     assert_eq!(output.status.code(), Some(0), "{output:?}");
 }
 
+// Rests on `sh`, which runs the example's script.
+#[cfg(unix)]
 #[test]
 fn the_macos_example_s_script_fails_a_log_that_ends_any_other_way_and_says_the_line_it_ended_on() {
     let failed = "run failed (secrets): Missing /Users/me/project/secrets/lusid-secrets.toml\n";

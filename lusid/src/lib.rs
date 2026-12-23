@@ -118,6 +118,7 @@ use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig, OtherWay};
 use crate::embedded::EmbeddedError;
+use crate::holds::Starts;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
@@ -339,7 +340,7 @@ impl Reached {
                 reach::refuses_a_side(id, entry.side, OtherWay::Root)?;
                 Ok(Reached::InRoot(root))
             }
-            None => machine.way_in(config).map(Reached::By),
+            None => machine.way_in(config, Starts::ARun).map(Reached::By),
         }
     }
 
@@ -398,19 +399,26 @@ impl Reached {
 }
 
 impl MachineArgs {
-    /// The way in to the machine these name ([`way_in_to`]).
-    fn way_in(&self, config: &Config) -> Result<WayIn, ConfigError> {
-        way_in_to(config, &self.machine_id, self.dev)
+    /// The way in to the machine these name, for a worker started for
+    /// `starts` ([`way_in_to`]).
+    fn way_in(&self, config: &Config, starts: Starts) -> Result<WayIn, ConfigError> {
+        way_in_to(config, &self.machine_id, self.dev, starts)
     }
 }
 
 /// The way in to the machine `machine_id` names, or to its dev VM where
-/// `dev` is set, by its entry in `config` ([`way_in`]). Reaches no
+/// `dev` is set, by its entry in `config`, for a worker started for
+/// `starts` ([`way_in`]). Reaches no
 /// machine: it reads `config` and this machine's hostname. Every command
 /// and every MCP tool that names a machine picks its way there by this,
 /// so a way this build does not hold is refused here, as [`way_in`] has
 /// it of the system this `lusid` was built for.
-fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, ConfigError> {
+fn way_in_to(
+    config: &Config,
+    machine_id: &str,
+    dev: bool,
+    starts: Starts,
+) -> Result<WayIn, ConfigError> {
     let entry = config.get_machine(machine_id)?;
     let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
     way_in(
@@ -419,6 +427,7 @@ fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, Conf
         &entry.machine,
         dev,
         &this_hostname,
+        starts,
     )
 }
 
@@ -1375,7 +1384,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             from,
             cancel,
         } => {
-            let way = machine.way_in(&config)?;
+            let way = machine.way_in(&config, Starts::ARead)?;
             if way == WayIn::Dev {
                 // A read is handed no identity, and its dev VM mounts the
                 // project all the same: the identity a run would read
@@ -1409,7 +1418,9 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         }
         Cmd::Ssh { machine } => {
             holds::refuses_command(OsKind::BUILT_FOR, "ssh")?;
-            let way = machine.way_in(&config)?;
+            // A shell is no worker: the way is read as that of a read,
+            // which every build that holds this command starts.
+            let way = machine.way_in(&config, Starts::ARead)?;
             cmd_ssh(way, config, machine.machine_id, identity_path).await
         }
         Cmd::Machines { command } => match command {
@@ -1813,7 +1824,7 @@ async fn cmd_runs(
                 from,
                 within: None,
                 follow: true,
-                answers: renderer.answers(),
+                answers: renderer.answers() && holds::a_follower_answers(OsKind::BUILT_FOR),
             });
             let id = machine_id.clone();
             let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
@@ -2111,6 +2122,7 @@ where
         identity_path: identity_path.as_deref(),
         watched: watched.clone(),
         watching: None,
+        unpacked: None,
     };
     if reads {
         return read_by(way, &label, renderer, follows, &watched).await;
@@ -2168,7 +2180,7 @@ where
     Following: Future<Output = Result<(), AppError>>,
     GivingBack: Future<Output = ()>,
 {
-    let signal = leave::a_signal_that_ends_lusid()?;
+    let signal = leave::a_signal_that_ends_lusid();
     tokio::pin!(signal);
     // unbiased: a follow that ends as a signal comes is left either way.
     let (ended, signaled) = tokio::select! {
@@ -2183,11 +2195,11 @@ where
             // The task that waits on the worker tells `followed` of its
             // end once it has reaped it. So a worker not seen to end is a
             // child of this process still, but for the instant between
-            // the two, in which the signal goes to a number the system
+            // the two, in which the ending goes to a number the system
             // has just freed. The worker holds nothing of the run, so it
-            // is ended with `SIGKILL`, which no process holds off.
+            // is ended at once, in a way no process holds off.
             if let Err(error) = end_at_once(reader) {
-                tracing::warn!(%error, reader, "the worker that read the run could not be sent a signal: lusid waits for it to end");
+                tracing::warn!(%error, reader, "the worker that read the run could not be ended: lusid waits for it to end");
             }
             followed.its_worker_seen_to_end().await;
         }
@@ -2196,7 +2208,7 @@ where
     if signaled {
         // The wait on the first signal is over, and `lusid` still holds
         // the signals: a second one ends the wait below.
-        signal.set(leave::a_signal_that_ends_lusid()?);
+        signal.set(leave::a_signal_that_ends_lusid());
     }
     // unbiased: the reading worker is waited on and the way gives back,
     // whatever came of the follow, and only a signal ends that wait, as on
@@ -2236,6 +2248,11 @@ fn left_following(ended: Result<(), AppError>, followed: &Watched) -> Result<(),
         }
         Err(AppError::Tui(TuiError::Worker(WorkerFailure::SignaledUnknown { name }))) => {
             format!("the worker that read it was ended by a signal its server names {name:?}")
+        }
+        // On Windows a Ctrl-C at the console ends the reading worker with
+        // `lusid`, and either end may be seen first.
+        Err(AppError::Tui(TuiError::Worker(WorkerFailure::EndedFromItsConsole))) => {
+            "the worker that read it was ended from its console, as by a Ctrl-C".to_owned()
         }
         _ => return ended,
     };
@@ -2296,6 +2313,12 @@ struct LocalWay<'a> {
     /// The run is watched from its worker's start until this way is
     /// dropped. `None` before the start, and for a read of the records.
     watching: Option<Watching>,
+
+    /// The worker as it was unpacked, kept from the start until this way
+    /// is dropped: on Windows it holds the worker's file and its
+    /// directory where they were checked, for each worker this way
+    /// starts from there and for the change set staged beside it.
+    unpacked: Option<embedded::Unpacked>,
 }
 
 /// End the process `process`, a child of this one, with `SIGKILL`, which
@@ -2306,13 +2329,39 @@ fn end_at_once(process: u32) -> std::io::Result<()> {
     Ok(kill(Pid::from_raw(process), Signal::SIGKILL)?)
 }
 
-/// Windows's case: refused, by name.
+/// Windows's case: the process is ended through a handle opened by its
+/// id, with the exit code 1, as Rust's own `Child::kill` ends one.
+/// Windows keeps a process's id for as long as a handle to it is open,
+/// and the task that waits on the worker holds one until it has seen
+/// the end.
+///
+/// A worker that has ended already is no failure: a Ctrl-C at the
+/// console ends the reading worker with `lusid`, often first. The
+/// handle here was granted the right to end the process, so a refusal
+/// with the system's error 5 after that is the one `TerminateProcess`
+/// gives for a process that has ended (its page, "Remarks").
 #[cfg(windows)]
-fn end_at_once(_process: u32) -> std::io::Result<()> {
-    Err(NoWindowsCase {
-        piece: "a worker ended at once",
+fn end_at_once(process: u32) -> std::io::Result<()> {
+    use windows_sys::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_TERMINATE, TerminateProcess},
+    };
+
+    // SAFETY: the call takes numbers alone, and what it returns is
+    // checked before it is used.
+    let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, process) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
     }
-    .into())
+    // SAFETY: `handle` is the open handle the call above returned.
+    let ended = unsafe { TerminateProcess(handle, 1) };
+    let refused = std::io::Error::last_os_error();
+    // SAFETY: `handle` is open, and is closed here once.
+    unsafe { CloseHandle(handle) };
+    match ended {
+        0 if refused.kind() != std::io::ErrorKind::PermissionDenied => Err(refused),
+        _ => Ok(()),
+    }
 }
 
 /// Write `bytes` as the file at `path`, which only this user can read.
@@ -2329,19 +2378,28 @@ async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.flush().await
 }
 
-/// Windows's case: refused, by name. A file there has no mode to keep
-/// other users from it.
+/// Windows's case. A file there has no mode: it takes the access list
+/// of the directory it is made in, and `path` lies in the worker's
+/// directory in lusid's cache, which the unpacking held to this account
+/// alone and the way holds open still (`embedded::Unpacked`). So the
+/// file is made new, and refused where one stands at `path`, which
+/// would keep the list it was made with.
 #[cfg(windows)]
-async fn write_private(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
-    Err(NoWindowsCase {
-        piece: "a file only its user can read",
-    }
-    .into())
+async fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .await?;
+    file.write_all(bytes).await?;
+    file.flush().await
 }
 
 impl Way for LocalWay<'_> {
     async fn start(&mut self) -> Result<Worker, AppError> {
-        let worker = embedded::resolve_or_extract_here().await?;
+        let unpacked = embedded::resolve_or_extract_here().await?;
+        let worker = unpacked.path.clone();
+        self.unpacked = Some(unpacked);
         let reads = self.job.mode.reads_the_records();
 
         let mut secrets = Vec::new();
@@ -2362,8 +2420,11 @@ impl Way for LocalWay<'_> {
                 let path = worker.with_file_name(format!("{}.{CHANGE_SET_FILE}", start_tag()));
                 if let Err(source) = write_private(&path, &bytes).await {
                     // A write that failed part way leaves a file no run
-                    // reads or removes.
-                    remove_change_set(&path).await;
+                    // reads or removes. A file that stood there before
+                    // the write is not this start's, and is left.
+                    if source.kind() != std::io::ErrorKind::AlreadyExists {
+                        remove_change_set(&path).await;
+                    }
                     return Err(AppError::StageChangeSet { path, source });
                 }
                 let staged = path.to_string_lossy().into_owned();
@@ -7889,9 +7950,28 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         );
     }
 
+    // Rests on a build for Windows, whose case of the staged file this
+    // is.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_change_set_is_staged_as_a_new_file_on_windows_and_never_over_one_that_stands_there()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("4242-1-0.change-set.json");
+
+        write_private(&path, b"{}").await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+
+        // A file that stands there keeps the list it was made with, so it
+        // is refused and left as it was.
+        let refused = write_private(&path, b"other").await.unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}");
+    }
+
     /// What stops a follower's watching, with the record still there to
     /// read, each as the follow's error.
-    fn stops_the_watching() -> [AppError; 6] {
+    fn stops_the_watching() -> [AppError; 7] {
         let broken = || std::io::Error::from(std::io::ErrorKind::BrokenPipe);
         [
             AppError::Tui(TuiError::Left),
@@ -7902,6 +7982,8 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
             AppError::Tui(TuiError::Worker(WorkerFailure::SignaledUnknown {
                 name: "SIG@openssh.com".to_owned(),
             })),
+            // Windows's own: a Ctrl-C that ended the reading worker.
+            AppError::Tui(TuiError::Worker(WorkerFailure::EndedFromItsConsole)),
         ]
     }
 

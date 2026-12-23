@@ -73,7 +73,7 @@ cargo build -p lusid --release   # builds the CLI; picks up ./embed/ by default
 
 You get one binary at `./target/release/lusid`.
 
-The `lusid-apply` worker is **embedded** in the CLI binary at build time. On the first run on this machine it's extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/`, and on a Mac to `~/Library/Caches/lusid/lusid-apply/<version>/<arch>/`. For a run in a dev VM or over SSH it's streamed to the target over SFTP. No path to configure at runtime.
+The `lusid-apply` worker is **embedded** in the CLI binary at build time. On the first run on this machine it's extracted to `~/.cache/lusid/lusid-apply/<version>/<arch>/`, on a Mac to `~/Library/Caches/lusid/lusid-apply/<version>/<arch>/`, and on Windows to `%LOCALAPPDATA%\lusid\cache\lusid-apply\<version>\<arch>\`. On Windows lusid starts a worker only from a directory and a file that no account but the one it runs as, the system and the administrators holds a right to, and [refuses by name](./reference/cli.md#a-build-for-windows) any other. For a run in a dev VM or over SSH it's streamed to the target over SFTP. No path to configure at runtime.
 
 The example recipes (e.g. `just nginx-cluster-apply-a`) chain both steps for you.
 

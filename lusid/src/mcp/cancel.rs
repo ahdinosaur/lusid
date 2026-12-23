@@ -197,17 +197,19 @@ mod tests {
     #[test]
     fn a_cancel_in_the_dev_vm_asks_nobody_and_takes_the_dev_way_and_one_on_the_machine_asks() {
         let this: Hostname = "laptop".parse().expect("a hostname");
+        // A cancel is written by a worker that reads, in a build for
+        // Linux, which holds every way.
+        let (linux, starts) = (lusid_system::OsKind::Linux, crate::holds::Starts::ARead);
         let entries = [entry(""), entry(r#"remote = { host = "web-a.lan" }"#)];
         for entry in &entries {
             // The dev tool's way, whatever the entry holds: the dev VM,
             // and nobody is asked.
-            let in_the_vm =
-                way_in(lusid_system::OsKind::Linux, "web", entry, true, &this).expect("a way in");
+            let in_the_vm = way_in(linux, "web", entry, true, &this, starts).expect("a way in");
             assert_eq!(in_the_vm, WayIn::Dev);
             assert!(!asks(in_the_vm));
             // The other tool's way is never the dev VM's, and asks.
             let on_the_machine =
-                way_in(lusid_system::OsKind::Linux, "web", entry, false, &this).expect("a way in");
+                way_in(linux, "web", entry, false, &this, starts).expect("a way in");
             assert_ne!(on_the_machine, WayIn::Dev);
             assert!(asks(on_the_machine), "{on_the_machine:?}");
         }

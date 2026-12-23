@@ -40,6 +40,8 @@ use tokio::{fs::File, io::AsyncWriteExt};
 use tracing::{debug, info};
 
 use crate::alone::NotAlone;
+#[cfg(windows)]
+use crate::alone::{HeldAlone, NotHeld};
 
 /// How many records of each kind are kept: of the applies, of the previews
 /// and of the parses. A run that begins drops the oldest records of its own
@@ -595,10 +597,12 @@ fn try_run_lock(record: &std::fs::File, whole: bool) -> Result<(), TryLockError>
 }
 
 /// Hold `record` as its run does, for a test that stands in for a run in
-/// flight. The record is opened to read or to write: Windows locks no
-/// file opened to append alone.
-#[cfg(test)]
-pub(crate) fn hold_as_its_run(record: &std::fs::File) {
+/// flight, this crate's and `lusid`'s: nothing else calls it. The lock
+/// goes as `record` closes. The record is opened to read or to write:
+/// Windows locks no file opened to append alone. Panics where the lock
+/// is not taken.
+#[doc(hidden)]
+pub fn hold_as_its_run(record: &std::fs::File) {
     try_run_lock(record, true).expect("take the run's lock on its record");
 }
 
@@ -922,51 +926,22 @@ impl Held {
 
     /// Open `dir`, and hold that what was opened is a directory of this
     /// account's alone, by its owner and its access list
-    /// ([`alone`](crate::alone::alone)): a record written into any other
-    /// could be read, or replaced, by another account, and a record
-    /// read out of one may be no record of a run.
+    /// ([`HeldAlone::open`]): a record written into any other could be
+    /// read, or replaced, by another account, and a record read out of
+    /// one may be no record of a run.
     ///
-    /// A link at `dir`, a junction or a symbolic link, is opened itself
-    /// and refused: any account can make a junction, and whoever made
-    /// it says where it leads. So is a file. A `dir` that is not there
-    /// is refused as one that cannot be read.
-    ///
-    /// It is opened to write as well as to read, which a sync of it
-    /// needs: read on Windows 11 26H2, a directory opened to read alone
-    /// refused the sync with the system's error 5.
+    /// A link at `dir` and a file are each refused by name. A `dir` that
+    /// is not there is refused as one that cannot be read.
     pub(crate) fn open(dir: &Path) -> Result<Self, RecordError> {
-        use std::os::windows::fs::OpenOptionsExt;
-
-        let unread = |source| RecordError::ReadDir {
-            dir: dir.to_owned(),
-            source,
-        };
-        let not_alone = |why| RecordError::NotAlone {
-            dir: dir.to_owned(),
-            why,
-        };
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .share_mode(SHARES_NO_DELETE)
-            .custom_flags(OPENS_THE_DIRECTORY_ITSELF)
-            .open(dir)
-            .map_err(unread)?;
-        // Each of the open handle, not of the path.
-        let found = held.metadata().map_err(unread)?;
-        if found.file_type().is_symlink() {
-            return Err(not_alone(NotAlone::ALink));
-        }
-        if !found.is_dir() {
-            return Err(not_alone(NotAlone::NotADirectory));
-        }
-        let security = crate::alone::security_of(&held).map_err(unread)?;
-        let account = crate::alone::this_account().map_err(|source| RecordError::Account {
-            dir: dir.to_owned(),
-            source,
+        let held = HeldAlone::open(dir).map_err(|refused| {
+            let dir = dir.to_owned();
+            match refused {
+                NotHeld::Unread(source) => RecordError::ReadDir { dir, source },
+                NotHeld::Account(source) => RecordError::Account { dir, source },
+                NotHeld::NotAlone(why) => RecordError::NotAlone { dir, why },
+            }
         })?;
-        crate::alone::alone(&security, &account).map_err(not_alone)?;
-        let lies_at = crate::alone::lies_at(&held).map_err(unread)?;
+        let (held, lies_at) = held.into_parts();
         Ok(Self {
             dir: held,
             path: dir.to_owned(),

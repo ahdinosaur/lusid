@@ -4,9 +4,10 @@
 //! one, so its records are in the project's temp dir.
 //!
 //! Every run here is over when it is shown. The tests of a run that is
-//! followed while it is in flight hold one, and are in `held.rs`.
-
-use std::fs;
+//! followed while it is in flight hold one, and are in `held.rs`. What
+//! the command does over a record with no `lusid` in its making, a
+//! refusal and a record with no final event among it, is in
+//! `runs_read.rs`, which every system builds.
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind, RunKind, Runs, STREAM_VERSION};
 
@@ -228,36 +229,6 @@ fn runs_of_one_run_ends_with_the_line_the_live_run_s_plain_log_ended_with() {
     );
 }
 
-#[test]
-fn a_run_name_with_no_record_is_refused_by_that_name() {
-    let project = ScratchProject::new();
-    project.write_plan(&directory_plan(&project.target()));
-    let apply = project.lusid(&["apply", MACHINE, "--yes"]);
-    assert_eq!(apply.code, Some(0), "{apply}");
-    let none = "20200101-000000-000-apply";
-
-    for args in [
-        vec!["runs", MACHINE, none],
-        vec!["runs", MACHINE, none, "--json"],
-    ] {
-        let shown = project.lusid(&args);
-
-        assert_eq!(shown.code, Some(1), "{shown}");
-        assert_eq!(shown.stdout, "", "{shown}");
-        assert!(
-            shown.stderr.contains(&format!(
-                "machine \"{MACHINE}\" keeps no record of the run {none}"
-            )),
-            "{shown}"
-        );
-        // Nothing was shown, so no line says how a run ended.
-        assert!(
-            !shown.stderr.lines().any(|line| line.starts_with("run ")),
-            "{shown}"
-        );
-    }
-}
-
 /// A refusal is no follower that leaves: coming back gets the same
 /// refusal, so each keeps its own code, and no line names a run that
 /// `lusid` stopped following.
@@ -299,77 +270,6 @@ fn a_refusal_keeps_its_code_and_prints_no_line_of_a_run_that_lusid_stopped_follo
         assert!(refused.stderr.contains(words), "{refused}");
         assert!(!refused.stderr.contains("stopped following"), "{refused}");
     }
-}
-
-#[test]
-fn a_text_that_is_no_run_s_name_is_refused_before_any_worker_starts() {
-    let project = ScratchProject::new();
-    project.write_plan(&directory_plan(&project.target()));
-
-    for text in ["../x", "/etc/passwd", "20200101-000000-000-apply/../x"] {
-        let shown = project.lusid(&["runs", MACHINE, text]);
-
-        assert_eq!(shown.code, Some(2), "{shown}");
-        assert_eq!(shown.stdout, "", "{shown}");
-        assert!(shown.stderr.contains("is no run's name"), "{shown}");
-    }
-    // No worker was staged: the cache a local start writes it to is empty.
-    let staged = fs::read_dir(project.cache())
-        .expect("read the cache")
-        .count();
-    assert_eq!(staged, 0, "a worker was staged");
-}
-
-#[test]
-fn following_a_record_with_no_final_event_whose_run_is_not_going_returns_and_says_the_run_did_not_end()
- {
-    let project = ScratchProject::new();
-    project.write_plan(&directory_plan(&project.target()));
-    let apply = project.lusid(&["apply", MACHINE, "--yes", "--json"]);
-    assert_eq!(apply.code, Some(0), "{apply}");
-    let applied = only_run(&project);
-    // The record of a run that was killed before its final event: the
-    // apply's, with its last line torn part way.
-    let killed = "20991231-235959-000-apply";
-    let (whole, last) = apply
-        .stdout
-        .trim_end()
-        .rsplit_once('\n')
-        .expect("the stream has lines");
-    let torn = &last[..last.len() / 2];
-    project.write_record(killed, &format!("{whole}\n{torn}"));
-
-    let listing = project.lusid(&["runs", MACHINE]);
-
-    assert_eq!(listing.code, Some(0), "{listing}");
-    // No worker holds the record, so its run is not in flight: it did not
-    // end.
-    assert!(row(&listing, killed).contains("did not end"), "{listing}");
-    assert!(
-        row(&listing, &applied).contains("succeeded: changes applied"),
-        "{listing}"
-    );
-
-    // Following it returns, since no worker holds the record: it is shown
-    // as far as its last whole line, and is said not to have ended, by the
-    // plain log and by lusid as it exits.
-    let did_not_end = format!(
-        "the run {killed} of machine \"{MACHINE}\" did not end: its record holds no final \
-         event, and no worker holds it"
-    );
-    let shown = project.lusid(&["runs", MACHINE, killed]);
-
-    assert_eq!(shown.code, Some(1), "{shown}");
-    assert_eq!(
-        final_line(&shown),
-        "run did not end: its record holds no final event",
-        "{shown}"
-    );
-    assert!(shown.stderr.contains(&did_not_end), "{shown}");
-    let shown = project.lusid(&["runs", MACHINE, killed, "--json"]);
-    assert_eq!(shown.code, Some(1), "{shown}");
-    assert_eq!(shown.stdout, format!("{whole}\n"), "{shown}");
-    assert!(shown.stderr.contains(&did_not_end), "{shown}");
 }
 
 #[test]

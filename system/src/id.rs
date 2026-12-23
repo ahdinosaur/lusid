@@ -23,6 +23,13 @@ impl Display for Hostname {
 }
 
 impl Hostname {
+    /// This machine's hostname, as the system gives it.
+    ///
+    /// On Windows it is the machine's DNS host name, in the case it was
+    /// set in, which its own `hostname` program prints. It is not the
+    /// name `%COMPUTERNAME%` holds. Read on Windows 11 26H2 on
+    /// 2026-12-23: `hostname` printed the machine's name in small
+    /// letters, as it was set, and `%COMPUTERNAME%` held it in capitals.
     pub fn get() -> io::Result<Self> {
         hostname::get().map(Into::into)
     }
@@ -51,5 +58,35 @@ impl FromStr for Hostname {
 impl AsRef<str> for Hostname {
     fn as_ref(&self) -> &str {
         &self.0
+    }
+}
+
+// Rests on a Windows machine's own `hostname` program, whose answer the
+// reading is held to.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn this_machine_s_hostname_is_the_one_its_own_hostname_program_prints() {
+        // On a thread, so that a `hostname` that hangs fails the test.
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let printed = std::process::Command::new("hostname")
+                .stdin(std::process::Stdio::null())
+                .output();
+            let _ = done.send(printed);
+        });
+        let printed = waited
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("`hostname` printed within a minute")
+            .expect("start hostname");
+        assert!(printed.status.success(), "{printed:?}");
+        let printed = String::from_utf8(printed.stdout).expect("a hostname is text");
+
+        let read = Hostname::get().expect("read this machine's hostname");
+
+        assert_eq!(read.as_ref(), printed.trim_end());
+        assert!(!read.as_ref().is_empty());
     }
 }

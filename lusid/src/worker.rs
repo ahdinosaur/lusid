@@ -8,7 +8,20 @@ use thiserror::Error;
 
 #[cfg(target_os = "linux")]
 use lusid_ssh::ChannelExit;
-use lusid_system::NoWindowsCase;
+use lusid_system::OsKind;
+
+/// The exit code Windows gives a program that a Ctrl-C at its console
+/// ended and that took no word of it itself. It is
+/// `STATUS_CONTROL_C_EXIT`, `0xC000013A`, as a child's status holds it.
+/// Read on Windows 11 26H2 on 2026-12-23: a reading worker that a
+/// Ctrl-C ended, in a session over SSH with a terminal, ended with it.
+/// A Ctrl-Break and the console's close were not read.
+const ENDED_FROM_ITS_CONSOLE: i32 = 0xC000_013A_u32.cast_signed();
+
+/// The number of the interrupt, which a Ctrl-C raises: `SIGINT` on Linux
+/// and on macOS, and in Windows's own C runtime, which is all that
+/// numbers one there.
+const INTERRUPT: i32 = 2;
 
 /// A worker that ended any way but cleanly: what a path that starts a worker
 /// returns for the worker's exit, so that `lusid` exits non-zero over it.
@@ -40,10 +53,10 @@ pub enum WorkerFailure {
     #[error("lusid-apply ended with no exit status")]
     NoStatus,
 
-    /// How the worker ended is not read: the build is for Windows, which
-    /// holds no reading of a child's end yet.
-    #[error(transparent)]
-    NoWindowsCase(#[from] NoWindowsCase),
+    /// The worker's console ended it, on Windows, where no signal does:
+    /// a Ctrl-C, to a worker that took none itself.
+    #[error("lusid-apply was ended from its console, as by a Ctrl-C")]
+    EndedFromItsConsole,
 }
 
 /// How a worker ended, as the machine it ran on reports it.
@@ -119,25 +132,33 @@ impl WorkerFailure {
         }
     }
 
-    /// `Ok` for a worker that exited 0, and the failure for any other end.
-    #[cfg(unix)]
+    /// `Ok` for a worker that exited 0, and the failure for any other end,
+    /// by the rule of the system this `lusid` was built for
+    /// ([`from_exit`](Self::from_exit)).
     pub fn from_status(status: ExitStatus) -> Result<(), Self> {
-        match (status.code(), status.signal()) {
-            (Some(0), _) => Ok(()),
-            (Some(code), _) => Err(Self::Exited { code }),
-            (None, Some(signal)) => Err(Self::Signaled { signal }),
-            (None, None) => Err(Self::NoStatus),
-        }
+        Self::from_exit(OsKind::BUILT_FOR, status.code(), signal_of(status))
     }
 
-    /// Windows's case: refused, by name. A child there ends by no signal,
-    /// and what its status says of a worker that was ended is not read.
-    #[cfg(windows)]
-    pub fn from_status(_status: ExitStatus) -> Result<(), Self> {
-        Err(NoWindowsCase {
-            piece: "how a worker on this machine ended",
+    /// What a child of a `lusid` built for `os` ended as, where its status
+    /// holds the exit code `code` or the signal `signal` that ended it.
+    ///
+    /// On Linux and on macOS a signal ends a child with no code. Windows
+    /// has no signal: every child ends with a code, and one its console
+    /// ended holds the system's own code for that
+    /// ([`ENDED_FROM_ITS_CONSOLE`]). The same number is a worker's own
+    /// code on the other two, which exits with nothing above 255.
+    pub(crate) fn from_exit(
+        os: OsKind,
+        code: Option<i32>,
+        signal: Option<i32>,
+    ) -> Result<(), Self> {
+        match (os, code, signal) {
+            (_, Some(0), _) => Ok(()),
+            (OsKind::Windows, Some(ENDED_FROM_ITS_CONSOLE), _) => Err(Self::EndedFromItsConsole),
+            (_, Some(code), _) => Err(Self::Exited { code }),
+            (_, None, Some(signal)) => Err(Self::Signaled { signal }),
+            (_, None, None) => Err(Self::NoStatus),
         }
-        .into())
     }
 
     /// `Ok` for a worker whose SSH channel reported the exit status 0, and
@@ -157,7 +178,9 @@ impl WorkerFailure {
     /// The code `lusid` exits with: the worker's own code, so a caller can
     /// tell the worker's failures apart (`lusid-apply/src/main.rs`), or 128
     /// plus the signal's number, as a shell reports a death by signal. A
-    /// signal with no number known gives 1.
+    /// signal with no number known gives 1. A worker its console ended, on
+    /// Windows, gives 128 plus the interrupt's number, 130: one code for a
+    /// Ctrl-C on every system, where the system's own is past 255.
     ///
     /// Never 0. A process that failed exits with 1 to 255, and a shell
     /// reads only the low eight bits of what `lusid` exits with. So a code
@@ -168,14 +191,78 @@ impl WorkerFailure {
             Self::Exited { code } if (1..=255).contains(code) => *code,
             Self::Exited { .. } => 1,
             Self::Signaled { signal } => 128 + signal,
-            Self::SignaledUnknown { .. } | Self::NoStatus | Self::NoWindowsCase(_) => 1,
+            Self::EndedFromItsConsole => 128 + INTERRUPT,
+            Self::SignaledUnknown { .. } | Self::NoStatus => 1,
         }
     }
+}
+
+/// The signal that ended a child whose status is `status`, where one did.
+#[cfg(unix)]
+fn signal_of(status: ExitStatus) -> Option<i32> {
+    status.signal()
+}
+
+/// Windows's case: none. A child there ends by no signal.
+#[cfg(windows)]
+fn signal_of(_status: ExitStatus) -> Option<i32> {
+    None
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_child_s_end_is_read_by_its_system_and_a_worker_its_console_ended_on_windows_exits_130() {
+        for os in OsKind::all() {
+            let os = *os;
+            assert_eq!(WorkerFailure::from_exit(os, Some(0), None), Ok(()), "{os}");
+            assert_eq!(
+                WorkerFailure::from_exit(os, Some(3), None),
+                Err(WorkerFailure::Exited { code: 3 }),
+                "{os}"
+            );
+            assert_eq!(
+                WorkerFailure::from_exit(os, None, None),
+                Err(WorkerFailure::NoStatus),
+                "{os}"
+            );
+        }
+        // A signal ends a child of Linux's and of a Mac's with no code,
+        // and `lusid` exits 128 plus its number.
+        for os in [OsKind::Linux, OsKind::Macos] {
+            let ended = WorkerFailure::from_exit(os, None, Some(15)).unwrap_err();
+            assert_eq!(ended, WorkerFailure::Signaled { signal: 15 }, "{os}");
+            assert_eq!(ended.exit_code(), 128 + 15, "{os}");
+            // There the console's code is a code like any other, past
+            // what a process exits with.
+            let ended = WorkerFailure::from_exit(os, Some(ENDED_FROM_ITS_CONSOLE), None);
+            let code = ENDED_FROM_ITS_CONSOLE;
+            assert_eq!(ended, Err(WorkerFailure::Exited { code }), "{os}");
+        }
+
+        // Windows: the status a Ctrl-C leaves, as the desk's reading
+        // worker held it, `-1073741510` as a signed number.
+        assert_eq!(ENDED_FROM_ITS_CONSOLE, -1_073_741_510);
+        let ended = WorkerFailure::from_exit(OsKind::Windows, Some(-1_073_741_510), None);
+        let ended = ended.unwrap_err();
+        assert_eq!(ended, WorkerFailure::EndedFromItsConsole);
+        // What stands where Unix gives 128 + n: 128 plus the interrupt's
+        // number.
+        assert_eq!(ended.exit_code(), 130);
+        assert_eq!(
+            ended.exit_code(),
+            WorkerFailure::Signaled { signal: INTERRUPT }.exit_code()
+        );
+        // A worker that was ended at once there holds the code it was
+        // ended with, and any other of the system's codes past 255 gives
+        // 1, as on every system.
+        let killed = WorkerFailure::from_exit(OsKind::Windows, Some(1), None).unwrap_err();
+        assert_eq!(killed.exit_code(), 1);
+        let overflowed = WorkerFailure::from_exit(OsKind::Windows, Some(-1_073_741_571), None);
+        assert_eq!(overflowed.unwrap_err().exit_code(), 1);
+    }
 
     /// The numbers are Linux's on the two architectures a worker is built
     /// for, so this machine's own are the ones to hold them to where it is

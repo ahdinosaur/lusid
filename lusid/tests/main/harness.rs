@@ -10,6 +10,15 @@
 //! The `lusid` under test must embed the worker `just test` builds first,
 //! from the code as it stands. Any other build fails every test here by
 //! name, see [`ScratchProject::new`].
+//!
+//! Built on every system. A build for Windows starts no run yet, so most
+//! modules that use this are left out there (`main.rs`), and with them
+//! the helpers only they call.
+
+// One line where each helper that only a left-out module calls would
+// carry a mark: on Windows nearly every helper here is one. The slice
+// that brings the last module back takes this out.
+#![cfg_attr(windows, allow(dead_code))]
 
 use std::{
     env::VarError,
@@ -104,8 +113,9 @@ impl ScratchProject {
     }
 
     fn in_temp_dir(dir: TempDir) -> Self {
-        for name in ["project", "home", "cache", "data", "runtime", "state"] {
-            fs::create_dir(dir.path().join(name)).expect("create a scratch directory");
+        fs::create_dir(dir.path().join("project")).expect("create the project's directory");
+        for (_, scratch) in directories_in(dir.path()) {
+            fs::create_dir(scratch).expect("create a scratch directory");
         }
         let hostname = Hostname::get().expect("read this machine's hostname");
         // The worker of a run here holds the declared OS against this
@@ -445,17 +455,9 @@ set = "lusid-test"
     }
 
     /// The variables of the directories a `lusid` here is handed, each
-    /// inside the temp dir: the home, and the four a build for Linux
-    /// reads beside it. A build for macOS reads the home alone.
-    fn directories(&self) -> [(&'static str, PathBuf); 5] {
-        let dir = self.dir.path();
-        [
-            ("HOME", dir.join("home")),
-            ("XDG_CACHE_HOME", dir.join("cache")),
-            ("XDG_DATA_HOME", dir.join("data")),
-            ("XDG_RUNTIME_DIR", dir.join("runtime")),
-            ("XDG_STATE_HOME", dir.join("state")),
-        ]
+    /// inside the temp dir ([`directories_in`]).
+    fn directories(&self) -> Vec<(&'static str, PathBuf)> {
+        directories_in(self.dir.path())
     }
 
     /// lusid's own directories, as a `lusid` here and its worker name them
@@ -469,15 +471,78 @@ set = "lusid-test"
                 .map(|(_, dir)| path_text(dir))
                 .ok_or(VarError::NotPresent)
         };
-        let uid = nix::unistd::getuid().as_raw();
         let paths = match OsKind::BUILT_FOR {
-            OsKind::Macos => Paths::macos(var, uid),
-            OsKind::Linux => Paths::linux(var, uid),
-            OsKind::Windows => {
-                panic!("this harness has no Windows case of lusid's directories yet")
-            }
+            OsKind::Macos => Paths::macos(var, uid()),
+            OsKind::Linux => Paths::linux(var, uid()),
+            OsKind::Windows => Paths::windows(var),
         };
         paths.expect("name lusid's directories")
+    }
+
+    /// Run the worker built for these tests over this project's plan as
+    /// a run that only parses, by hand, with the directories a `lusid`
+    /// here hands its worker, and return the run's name: a record a
+    /// worker wrote, made with no `lusid`. Panics unless the run ends as
+    /// succeeded.
+    pub fn parse_by_hand(&self) -> String {
+        // The first worker to run here makes the records' directory.
+        let before = match self.has_records_dir() {
+            true => self.records(),
+            false => Vec::new(),
+        };
+        let system = json!({
+            "hostname": Hostname::get().expect("read this machine's hostname"),
+            "arch": Arch::get(),
+            "os": this_os(),
+        });
+        let mut command = std::process::Command::new(built_worker());
+        command
+            .arg("--root")
+            .arg(self.root())
+            .arg("--plan")
+            .arg(self.plan_file())
+            .args(["--system", &system.to_string()])
+            .args(["--set", "lusid-test", "--log", "warn", "--parse-only"])
+            .arg("--sets")
+            .arg(self.sets_dir())
+            .env_clear()
+            .envs(self.directories())
+            .stdin(Stdio::null());
+        for name in ["PATH", "USER"] {
+            if let Some(value) = std::env::var_os(name) {
+                command.env(name, value);
+            }
+        }
+        let output = within_budget("the worker's parse to end", move || {
+            command.output().expect("start the built worker")
+        });
+        assert!(
+            output.status.success(),
+            "the worker's parse: {}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut new = self.records();
+        new.retain(|record| !before.contains(record));
+        assert_eq!(new.len(), 1, "one parse leaves one record: {new:?}");
+        new.remove(0).0
+    }
+
+    /// The file a worker here keeps the record of the run `run` in,
+    /// whether or not it is there.
+    pub fn record_path(&self, run: &str) -> PathBuf {
+        self.records_dir().join(format!("{run}.jsonl"))
+    }
+
+    /// The directory a `lusid` here unpacks its worker into and stages
+    /// lusid's own files in, under lusid's cache. A run of `lusid` that
+    /// starts a worker makes it.
+    pub fn workers_dir(&self) -> PathBuf {
+        self.paths()
+            .cache_dir()
+            .join("lusid-apply")
+            .join(env!("CARGO_PKG_VERSION"))
+            .join(Arch::get().cfg_suffix())
     }
 
     /// Run the `lusid` binary over this project with `args`, to its end.
@@ -731,16 +796,18 @@ set = "lusid-test"
     /// leads a process group of its own, as a command a shell starts on a
     /// terminal does, so that a test can send that group what a terminal
     /// would. The environment is [`lusid`](Self::lusid)'s otherwise.
+    ///
+    /// On Windows it stays in the test's own group: no test there sends
+    /// a group anything.
     pub fn start(&self, args: &[&str], env: &[(&str, String)]) -> std::process::Child {
-        use std::os::unix::process::CommandExt;
-
         let mut command = self.command(args).into_std();
         command
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         command.spawn().expect("start the lusid binary")
     }
 
@@ -891,14 +958,50 @@ set = "lusid-test"
     }
 }
 
+/// The variables of the directories a `lusid` in the scratch directory
+/// `dir` is handed, each a directory inside `dir`, which a `lusid` and a
+/// worker built for this system read their own directories from: the
+/// home and the four XDG ones on Linux, of which a Mac reads the home
+/// alone, and `LOCALAPPDATA` on Windows. A build for Windows is handed
+/// the home too, which `lusid` looks for an identity under. So no test
+/// writes under the directories of the user who runs the suite.
+fn directories_in(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+    match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => vec![
+            ("HOME", dir.join("home")),
+            ("XDG_CACHE_HOME", dir.join("cache")),
+            ("XDG_DATA_HOME", dir.join("data")),
+            ("XDG_RUNTIME_DIR", dir.join("runtime")),
+            ("XDG_STATE_HOME", dir.join("state")),
+        ],
+        OsKind::Windows => vec![
+            ("HOME", dir.join("home")),
+            ("LOCALAPPDATA", dir.join("local-app-data")),
+        ],
+    }
+}
+
+/// The uid of this process, which Linux's and a Mac's directories are
+/// read with.
+#[cfg(unix)]
+fn uid() -> u32 {
+    nix::unistd::getuid().as_raw()
+}
+
+/// Windows's case: never asked, since Windows's directories are read
+/// with no uid.
+#[cfg(windows)]
+fn uid() -> u32 {
+    unreachable!("Windows's directories are read with no uid")
+}
+
 /// The worker built for these tests, which `just test` builds first and
 /// the `lusid` under test embeds: the file beside that `lusid`.
-// Used by tests that rest on Linux alone.
-#[cfg(target_os = "linux")]
 pub fn built_worker() -> PathBuf {
     let lusid = std::env::var_os("CARGO_BIN_EXE_lusid")
         .expect("CARGO_BIN_EXE_lusid is set: cargo and nextest name the binary to a test");
-    let worker = Path::new(&lusid).with_file_name("lusid-apply");
+    let name = format!("lusid-apply{}", std::env::consts::EXE_SUFFIX);
+    let worker = Path::new(&lusid).with_file_name(name);
     assert!(
         worker.is_file(),
         "the worker `just test` builds is at {}",

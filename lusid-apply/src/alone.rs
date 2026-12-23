@@ -288,6 +288,143 @@ pub(crate) fn written_by(found: &Security, writers: Writers<'_>) -> Result<(), N
 #[cfg(windows)]
 pub(crate) use reads::{lies_at, security_of, this_account};
 
+/// A directory on Windows that is this process's account's alone
+/// ([`alone`]), held open so that it stays where it was checked.
+///
+/// The handle shares no delete, so while this lives the system refuses
+/// to rename or remove the directory and each directory above it. What
+/// is in it is opened under [`lies_at`](Self::lies_at), the path the
+/// system gives for the handle, and never under the path it was opened
+/// by: a link above the directory that comes to lead elsewhere then
+/// changes nothing of what is read and written.
+#[cfg(windows)]
+#[derive(Debug)]
+pub struct HeldAlone {
+    dir: std::fs::File,
+    lies_at: std::path::PathBuf,
+}
+
+/// What a file opened in a held directory shares with every other
+/// handle on it ([`HeldAlone::open_file`]). None shares a delete: while
+/// the handle is open the file is not removed or renamed.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Shares {
+    /// Reads alone: nothing writes the file while the handle is open.
+    Reads,
+
+    /// Reads and writes: for a file each process opens to take a lock
+    /// on.
+    ReadsAndWrites,
+}
+
+/// Why a directory, or a file in one, was not held ([`HeldAlone::open`],
+/// [`HeldAlone::open_file`]). It holds no words
+/// of its own: whoever holds one says what it is for.
+#[cfg(windows)]
+#[derive(Debug)]
+pub enum NotHeld {
+    /// It could not be opened or read, as one that is not there.
+    Unread(std::io::Error),
+
+    /// The account of this process could not be read from its token.
+    Account(std::io::Error),
+
+    /// What was opened is not this account's alone.
+    NotAlone(NotAlone),
+}
+
+#[cfg(windows)]
+impl HeldAlone {
+    /// Open `dir`, and hold that what was opened is a directory of this
+    /// account's alone, by its owner and its access list.
+    ///
+    /// A link at `dir`, a junction or a symbolic link, is opened itself
+    /// and refused: any account can make a junction, and whoever made
+    /// it says where it leads. So is a file.
+    ///
+    /// It is opened to write as well as to read, which a sync of it
+    /// needs: read on Windows 11 26H2, a directory opened to read alone
+    /// refused the sync with the system's error 5.
+    pub fn open(dir: &std::path::Path) -> Result<Self, NotHeld> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(crate::record::SHARES_NO_DELETE)
+            .custom_flags(crate::record::OPENS_THE_DIRECTORY_ITSELF)
+            .open(dir)
+            .map_err(NotHeld::Unread)?;
+        if !Self::opened_alone(&held)?.is_dir() {
+            return Err(NotHeld::NotAlone(NotAlone::NotADirectory));
+        }
+        let lies_at = lies_at(&held).map_err(NotHeld::Unread)?;
+        Ok(Self { dir: held, lies_at })
+    }
+
+    /// Where the directory lies, as the system names it from the open
+    /// handle, with every link on the way to it followed.
+    pub fn lies_at(&self) -> &std::path::Path {
+        &self.lies_at
+    }
+
+    /// Open the file `name` in this directory with `options`, sharing
+    /// what `shares` says, and hold that what was opened is this
+    /// account's alone, as the directory is: by its own owner and its
+    /// own access list. A file in the directory may have been made
+    /// while another account could write there, and keeps the list it
+    /// was made with.
+    ///
+    /// A link at the name is opened itself and refused, never what it
+    /// leads to. A name nothing stands at is refused as one that cannot
+    /// be read, with the system's own kind of error, unless `options`
+    /// make the file.
+    pub fn open_file(
+        &self,
+        name: &str,
+        options: &mut std::fs::OpenOptions,
+        shares: Shares,
+    ) -> Result<std::fs::File, NotHeld> {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        };
+
+        let shared = match shares {
+            Shares::Reads => FILE_SHARE_READ,
+            Shares::ReadsAndWrites => FILE_SHARE_READ | FILE_SHARE_WRITE,
+        };
+        let file = options
+            .share_mode(shared)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(self.lies_at.join(name))
+            .map_err(NotHeld::Unread)?;
+        Self::opened_alone(&file)?;
+        Ok(file)
+    }
+
+    /// Hold that `opened`, a directory or a file that was opened itself,
+    /// is no link and is this account's alone, and return what was
+    /// read of it. Each is read of the open handle, not of a path.
+    fn opened_alone(opened: &std::fs::File) -> Result<std::fs::Metadata, NotHeld> {
+        let found = opened.metadata().map_err(NotHeld::Unread)?;
+        if found.file_type().is_symlink() {
+            return Err(NotHeld::NotAlone(NotAlone::ALink));
+        }
+        let security = security_of(opened).map_err(NotHeld::Unread)?;
+        let account = this_account().map_err(NotHeld::Account)?;
+        alone(&security, &account).map_err(NotHeld::NotAlone)?;
+        Ok(found)
+    }
+
+    /// The open handle, and where the directory lies.
+    pub(crate) fn into_parts(self) -> (std::fs::File, std::path::PathBuf) {
+        (self.dir, self.lies_at)
+    }
+}
+
 /// The reads of a Windows machine. Each call is thin: what is decided
 /// from a reading is [`alone`] or [`written_by`].
 #[cfg(windows)]
