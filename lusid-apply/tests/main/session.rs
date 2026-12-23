@@ -487,15 +487,25 @@ fn an_answer_and_a_cancel_reach_a_run_through_the_session_on_the_starter_s_after
     // run, and answers on the session that started it.
     let mut follower = start_session(dir, &[]);
     send(&mut follower, &follows(&run, json!({})));
-    let (followed, _, ask) = read_as_far_as(&follower, "EpochReady");
+    let (_, _, ask) = read_as_far_as(&follower, "EpochReady");
     assert_eq!(ask["resource_epoch"], 0);
     send(&mut starter, answer_line(&ask["token"], "apply").as_bytes());
 
     // A front end that came later follows the run by a session that
     // answers: each line after its opening is passed onto the run's
     // road. It reads the second ask, and cancels the run there.
+    //
+    // The ask is read on its own session, never on the starter's
+    // follow. The run made its road before its first ask, so the road
+    // is there as this session starts, and a session that answers
+    // opens the road before it reads the record: this one is attached
+    // by the time it has written the second ask. The starter's session
+    // closes below, and a run at an ask whose starter has gone, with
+    // no other front end attached yet, ends as one that needs
+    // approval.
     let mut later = start_session(dir, &[]);
     send(&mut later, &follows(&run, json!({ "answers": true })));
+    let (followed, _, _) = read_as_far_as(&later, "EpochReady");
     let second_ask = {
         use std::io::BufRead as _;
         let mut followed = followed;
