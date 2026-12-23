@@ -122,6 +122,7 @@ mod podman;
 #[cfg(unix)]
 mod preview;
 mod read;
+mod road;
 // Rests on a plan written for a Unix machine, which is a mistake for a
 // Windows one: it names a type that is not for Windows, or takes a
 // scratch path into its text as Unix spells one. Or on the helpers of a

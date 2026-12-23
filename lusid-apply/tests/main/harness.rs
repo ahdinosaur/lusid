@@ -2637,3 +2637,67 @@ pub(crate) fn recorded(dir: &Path, code: Option<i32>) -> Run {
     assert_eq!(kept.len(), 1, "one record: {kept:?}");
     Run::of(code, kept[0].1.clone(), String::new())
 }
+
+/// The event a run asks with. A run held there has written its ask, and
+/// has not yet looked who is there to answer it.
+pub(crate) const AT_THE_ASK: &str = "EpochReady";
+
+/// A front end attached to the run `run` through the worker's reading
+/// mode, with `flags` after `--show-run <run> --follow`, which has read the
+/// run as far as its ask: so it is attached, where it attaches at all. It
+/// stands in for the terminal UI, which no test has a terminal for. With
+/// it comes the token of the ask it read, which its answer holds.
+pub(crate) fn attached_at_the_ask(
+    scratch: &Scratch,
+    run: &str,
+    flags: &[&str],
+) -> (Worker, std::io::BufReader<Reading>, Value) {
+    let (front_end, followed, ask) = attached_as_far_as(scratch, run, flags, AT_THE_ASK);
+    (front_end, followed, ask["token"].clone())
+}
+
+/// As [`attached_at_the_ask`], for a front end that has read the run as
+/// far as its first event named `event`, which comes with it.
+pub(crate) fn attached_as_far_as(
+    scratch: &Scratch,
+    run: &str,
+    flags: &[&str],
+    event: &'static str,
+) -> (Worker, std::io::BufReader<Reading>, Value) {
+    let args = [&["--show-run", run, "--follow"], flags].concat();
+    let front_end = start_read(scratch.dir.path(), &args);
+    let followed = std::io::BufReader::new(front_end.stdout());
+    let (followed, read) = within_budget("a front end to read the event", move || {
+        let mut followed = followed;
+        loop {
+            let mut line = String::new();
+            let read =
+                std::io::BufRead::read_line(&mut followed, &mut line).expect("read the follow");
+            assert_ne!(read, 0, "the follow ended before it wrote {event}");
+            if let Some(read) = events_of(&line)[0].get(event) {
+                return (followed, read.clone());
+            }
+        }
+    });
+    (front_end, followed, read)
+}
+
+/// Write `answer` on the stdin of `front_end`, as the terminal UI writes
+/// its answer on the stdin of the worker it started.
+pub(crate) fn answer(front_end: &mut Worker, answer: &str) {
+    let stdin = front_end
+        .stdin
+        .as_mut()
+        .expect("the front end's stdin is a pipe");
+    stdin
+        .write_all(answer.as_bytes())
+        .expect("write the answer");
+    stdin.flush().expect("flush the answer");
+}
+
+/// The name of the one run `scratch` keeps a record of.
+pub(crate) fn only_run(scratch: &Scratch) -> String {
+    let kept = records(scratch.dir.path());
+    assert_eq!(kept.len(), 1, "one record: {kept:?}");
+    kept[0].0.clone()
+}

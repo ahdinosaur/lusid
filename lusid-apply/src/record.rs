@@ -949,6 +949,13 @@ impl Held {
         })
     }
 
+    /// Where this directory lies, as the system names it from the open
+    /// handle: one text for one directory, by whatever path it was
+    /// opened, which a run's road is named for.
+    pub(crate) fn lies_at(&self) -> &Path {
+        &self.lies_at
+    }
+
     /// The names of the records kept in this directory, oldest first. A
     /// file that is not named as a record is not one, and is left as it
     /// is.

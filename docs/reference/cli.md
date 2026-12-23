@@ -50,7 +50,7 @@ A build for macOS holds the whole local mode: each command but `ssh` runs, on th
 
 ### A build for Windows
 
-A build for Windows starts a run on the machine it is on, and reads the machine's records. Of the local mode it holds each command but `secrets edit`, and a run there takes neither a cancel nor an answer from a lusid that came back to it:
+A build for Windows starts a run on the machine it is on, and reads the machine's records. Of the local mode it holds each command but `secrets edit`:
 
 | Command | What a build for Windows does |
 | --- | --- |
@@ -59,8 +59,8 @@ A build for Windows starts a run on the machine it is on, and reads the machine'
 | [`secrets ls`, `check`, `cat` and `rekey`](#secrets-subcommand) | Each as on every system. `cat` and `rekey` look for the default identity under `HOME`, which a session over OpenSSH there has: in a session with none, name the identity with `--identity`. |
 | `secrets edit` | Refused: it has no temporary file that its user alone reads. lusid exits `1`. |
 | [`preview` and `apply`](#preview-machine-and-apply-machine) | Each starts a run on this machine, which [goes on without lusid](#a-run-goes-on-without-lusid). A standard user's run is of [the user's side](./lusid-toml.md#side), and one started as an administrator of the machine's: neither asks for a password. A [`file` and a `directory`](./resources.md#on-windows) and a [`user`](./resources.md#a-user-on-windows) are for Windows, and an item of another type is a mistake at that item. |
-| [`runs`](#runs-machine) | Lists the runs the machine keeps a record of, and shows or follows one, as on every system, but that the terminal UI answers no ask of a run it follows: a run there has no road yet. `--cancel` is refused by name for the same cause. |
-| [`mcp`](#mcp) | The server starts and lists every tool. A tool that starts a run starts it as `preview` and `apply` do, and a tool that reads a machine's records starts the worker that reads. `run_cancel` asks, and its cancel is then refused by name as `--cancel` is. Any tool called with `dev` is a tool error that holds the refusal of its way, and so are `plan_rehearse` and `dev_run_cancel`: the dev VM. |
+| [`runs`](#runs-machine) | Lists the runs the machine keeps a record of, and shows or follows one, as on every system. The terminal UI answers the asks of a run it follows, and `--cancel` [stops a run](#canceling-a-run). |
+| [`mcp`](#mcp) | The server starts and lists every tool. A tool that starts a run starts it as `preview` and `apply` do, and a tool that reads a machine's records starts the worker that reads. `run_cancel` asks, and then tells the run to stop as `--cancel` does. Any tool called with `dev` is a tool error that holds the refusal of its way, and so are `plan_rehearse` and `dev_run_cancel`: the dev VM. |
 | `ssh`, `--dev`, `--root` and an entry with a `remote` | Refused as the table above has it. |
 
 - An entry whose `hostname` is another machine's is refused as that first, as on every system.
@@ -285,7 +285,8 @@ A run belongs to its worker, on this machine, in a dev VM and over SSH, and lusi
     ```
 
   - **The run holds nothing lusid was started with.** So a program that reads lusid's output to its end, and an SSH session, each wait for lusid alone.
-  - **Ctrl-C leaves the run**, and stops nothing: a run there takes no cancel yet. lusid says which run it left and exits `6`, and the line it leaves on names no `--cancel`. The TUI's Ctrl-C leaves as its `q` does.
+  - **Ctrl-C stops the run**, as above: the first one tells the run to stop and lusid stays to its end, and a second leaves it. No signal reaches a run that has left its console, so the stop is the cancel that [`runs <machine> <run> --cancel`](#canceling-a-run) writes. A Ctrl-Break and a console that closes end lusid as they end any program, and the run goes on.
+  - **A run that is ended from outside did not end.** Windows ends a process with no word to it, as the Task Manager does. A run ended so writes no final event, and [`runs <machine>`](#runs-machine) lists it as one that did not end. Stop a run with Ctrl-C or with `--cancel`.
   - **A reader that goes away is met at the next line.** lusid leaves the run as it writes a line nobody takes, and not before: Windows does not say that a pipe's other end has closed.
 - **lusid says which run it leaves.** Where it goes before the run has ended, it prints one line on stderr, with the run's name, and for a run on this machine the worker's process, and exits `6`. Where a signal ended lusid the line is as below, and else it is a line of lusid's log, with the log's time and level before it:
 
@@ -718,7 +719,7 @@ run aborted at epoch 2, before its operation 3.1: it was canceled
 - **The run says that it was told, as it is told.** Its record holds one event for it, `RunToldToStop`, written while what the run has out still runs. The plain log has a `[told to stop]` line for it, the TUI's header reads `stopping`, and `run_events` has an entry.
 - **A run that ends first ends as it would have.** A cancel that comes after the run's last operation has started changes nothing, and the command shows that ending and exits by it. The `[told to stop]` line above another ending than aborted is how to read that the cancel came too late.
 - **At an ask** the cancel ends a run whose front end is there and never answers, which nothing else does.
-- **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is.
+- **Nobody is asked.** Whoever runs lusid can already apply to the machine. On the machine, who may cancel a run is who may answer it: the user the run is as, and root. Over SSH the worker that writes the cancel is started under `sudo`, as every worker there is. On Windows it is the account the run is as, and no other.
 - **A run that is over is refused by its name**, with exit code `1`, and nothing changes: it ended, its worker was killed, or its machine went down while it ran. So is a run the machine keeps no record of.
 - **A preview takes a cancel too**, and then sends no change set. A run that only parses takes none: it is over in a moment.
 - `--cancel` takes a run, and goes with `--json` and `--from`. lusid's line that the run was told to stop is on stderr.
@@ -1846,7 +1847,7 @@ Each of these is a tool error, and no run is told to stop. Such an error ends wi
 
 Two tool errors do not end so: the one that says the run was told to stop and that the read of how it stands failed, and the one that says the run was told, has ended and that the read of what it leaves owed failed.
 
-What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel beside the run's record and once to read the machine's listing of its runs, and a third time for a run that has ended, to read its record for what it leaves owed. `dev_run_cancel` waits on its VM before each of those starts, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says. A VM that is not ready by then is a tool error that says so, and to call again: it is the one that says the run was told, where the cancel was written first. A VM made for the call holds no run.
+What reaching the run stages is lusid's worker, and nothing else: no plan and no secrets. The worker is started twice, once to write the cancel on the run's road and once to read the machine's listing of its runs, and a third time for a run that has ended, to read its record for what it leaves owed. `dev_run_cancel` waits on its VM before each of those starts, as [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm) says. A VM that is not ready by then is a tool error that says so, and to call again: it is the one that says the run was told, where the cancel was written first. A VM made for the call holds no run.
 
 **`run_cancel` asks a person on every call**, and no run is told to stop without their yes. The run may be one the operator started at their own terminal. The two asks are those of [`change_set_apply`](#change_set_apply): the client's, by `_meta["anthropic/requiresUserInteraction"]`, and the server's own form, by the protocol's `input_required`. The form says what the yes is to:
 
@@ -2225,8 +2226,8 @@ Windows has no signal. What it has of one is a Ctrl-C at the console, and a buil
 
 | Code | When |
 | --- | --- |
-| `6` | A Ctrl-C came while lusid watched a run: one `preview` or `apply` started, which it leaves, or one it followed with [`runs <machine> <run>`](#runs-machine). It says which run it left or stopped following, and exits `6`. A lusid that followed a run ends the worker that read the record first. One that started the run ends nothing: the worker that read the record for it ends at the run's next line, or at the run's end. A run takes no cancel there yet, so the first Ctrl-C stops no run, where on Linux and on a Mac it does. An `mcp` session that has started a run takes a Ctrl-C from then on, and leaves its runs as on every system. |
-| `130` | A Ctrl-C came while lusid watched for a run and none was in flight: its worker was not started yet, or had ended. Or a worker that lusid followed no run through was ended from its console, as by a Ctrl-C, and lusid was not. It is `128 + 2`, the number Linux, macOS and Windows's own C runtime each give the interrupt, so a script reads one code for a Ctrl-C on every system. This is what stands on Windows where the table above says `128 + n`. |
+| `6` | A Ctrl-C came while lusid watched a run and left it: the second one on a `preview` or an `apply`, whose first [stops the run](#a-run-goes-on-without-lusid) as on every system, or any one on a run it followed with [`runs <machine> <run>`](#runs-machine). It says which run it left or stopped following, and exits `6`. A lusid that followed a run ends the worker that read the record first. One that started the run ends nothing: the worker that read the record for it ends at the run's next line, or at the run's end. An `mcp` session that has started a run takes a Ctrl-C from then on, and leaves its runs as on every system. |
+| `130` | The first Ctrl-C stopped the run a `preview` or an `apply` started, and the run ended as aborted. Or a Ctrl-C came while lusid watched for a run and none was in flight: its worker was not started yet, or had ended. Or a worker that lusid followed no run through was ended from its console, as by a Ctrl-C, and lusid was not. It is `128 + 2`, the number Linux, macOS and Windows's own C runtime each give the interrupt, so a script reads one code for a Ctrl-C on every system. This is what stands on Windows where the table above says `128 + n`. |
 | `-1073741510` | A Ctrl-C came where lusid takes none: during a listing, a `check`, an `mcp` session that has started no run, and before lusid has started the worker that reads a record. Windows then ends lusid as it ends any program, with its own code, `0xC000013A`. lusid chooses no code there. So does a Ctrl-Break, and a console that closes, at any time: a run lusid started goes on. |
 
 A worker that was ended any other way holds the code it was ended with, and lusid exits with that code where it is `1` to `255`, and with `1` for any other.

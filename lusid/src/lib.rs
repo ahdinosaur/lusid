@@ -367,23 +367,19 @@ impl Reached {
         match self {
             Reached::By(way) => {
                 // A person gave this command, so their Ctrl-C stops the
-                // run it starts, by the one function that cancels: where
-                // a run takes a cancel. Where it takes none, a Ctrl-C
-                // leaves the run.
+                // run it starts, by the one function that cancels.
                 let way = *way;
-                if holds::a_run_has_a_road(OsKind::BUILT_FOR) {
-                    let (project, id, secrets) =
-                        (config.clone(), machine_id.clone(), secrets_dir.clone());
-                    leave::a_person_stops_a_run_by(move |run| {
-                        Box::pin(cancel_run(
-                            way,
-                            project.clone(),
-                            id.clone(),
-                            secrets.clone(),
-                            run,
-                        ))
-                    });
-                }
+                let (project, id, secrets) =
+                    (config.clone(), machine_id.clone(), secrets_dir.clone());
+                leave::a_person_stops_a_run_by(move |run| {
+                    Box::pin(cancel_run(
+                        way,
+                        project.clone(),
+                        id.clone(),
+                        secrets.clone(),
+                        run,
+                    ))
+                });
                 cmd_run(
                     way,
                     config,
@@ -1834,7 +1830,7 @@ async fn cmd_runs(
                 from,
                 within: None,
                 follow: true,
-                answers: renderer.answers() && holds::a_run_has_a_road(OsKind::BUILT_FOR),
+                answers: renderer.answers(),
             });
             let id = machine_id.clone();
             let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;

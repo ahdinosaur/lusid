@@ -9,11 +9,12 @@
 //! - **The run's own stdin**, where the worker was started with
 //!   `--answers`: whoever started the run reads its stream from the first
 //!   line and can show an ask. It is there until that stdin closes.
-//! - **The run's road**, a FIFO beside the run's record, where it was
-//!   started later: a worker in its reading mode, started with `--answers`
-//!   to follow the run from its start, opens the road to write and passes
-//!   each line of its own stdin on ([`attach`]). It is there until that
-//!   worker's stdin closes, or the worker ends.
+//! - **The run's road**, where it was started later: a FIFO beside the
+//!   run's record on Linux and on a Mac, and a named pipe on Windows. A
+//!   worker in its reading mode, started with `--answers` to follow the
+//!   run from its start, opens the road to write and passes each line of
+//!   its own stdin on ([`attach`]). It is there until that worker's stdin
+//!   closes, or the worker ends.
 //!
 //! An answer is one line, an [`AskAnswer`], which names the ask it answers
 //! by that ask's token: what the run made up at random as it asked
@@ -51,12 +52,14 @@
 //! of the run's user that writes the road by hand can write a part of a
 //! line, and that part joins what is written next.
 //!
-//! A run on Windows has the first door alone. Windows has no FIFO, and
-//! the road's case there is not built, so [`Road::of_a_run`] gives none,
-//! and a reading worker that would attach or cancel is refused by name
-//! ([`takes_a_front_end`], [`cancel`]). The run reads its starter's stdin
-//! where that is a pipe, which is what a program that starts the worker
-//! hands it, and reads any other stdin as nobody there.
+//! Windows has no FIFO, so a run's road there is a named pipe, named for
+//! the records' directory and the run ([`pipe_name`]). Each front end
+//! opens an instance of its own, so the lines of two never mix, and the
+//! run makes the next instance as one is taken. A pipe is no file: it
+//! goes with the handles on it, so a run that ended or was killed leaves
+//! no road to clear. The run reads its starter's stdin where that is a
+//! pipe, which is what a program that starts the worker hands it, and
+//! reads any other stdin as nobody there.
 //!
 //! An open door says that a process holds it, and nothing of whether a
 //! person is behind it: over SSH the holder is the server's session, and a
@@ -72,7 +75,13 @@
 //! Whoever can write on the road can approve a change to this machine, and
 //! can stop a run. The road is a FIFO of mode `0600` in the records'
 //! directory, which is the worker's user's alone, so the user the run is
-//! as, and root, can open it and nobody else.
+//! as, and root, can open it and nobody else. On Windows the pipe is
+//! made with an access list of one entry, which allows the account the
+//! run is as and no other ([`alone_text`]), and refuses a client on
+//! another machine. A standard user's process can make a pipe under a
+//! road's name, so a reading worker holds the pipe it opened to that
+//! account's alone, by its owner and its list, before it writes a byte
+//! ([`attach`]), and opens it so that the pipe's maker cannot act as it.
 //!
 //! The run reads only the road it made, in the directory it checked. It
 //! holds that directory open ([`Held`]), and opens and removes the road
@@ -116,6 +125,8 @@ use secrecy::{
     ExposeSecret,
     zeroize::{Zeroize, Zeroizing},
 };
+#[cfg(any(windows, test))]
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, info, warn};
@@ -151,6 +162,50 @@ const _: () = assert!(LINE_MAX == nix::libc::PIPE_BUF);
 #[cfg(unix)]
 fn road_name(run: &RunName) -> String {
     format!("{run}{ROAD_SUFFIX}")
+}
+
+/// The name of the pipe that is the road of the run `run` on Windows,
+/// whose records' directory lies at `dir`, as the system names it from
+/// the open directory: `\\.\pipe\lusid-road-`, then 32 hex digits of the
+/// SHA-256 of `dir`, a `-` and the run's name.
+///
+/// Every pipe of a machine has its name in one place, whoever made it.
+/// A run's name is unique in its records' directory alone, so the name
+/// holds the directory too: two accounts' runs that begin in one
+/// millisecond have two roads, and so have two runs under two state
+/// directories, as a suite's are. The run and the worker that reads its
+/// records each open that directory itself and are given the same path
+/// for it, with every link on the way followed.
+///
+/// The name is no secret and is not held to be unguessable: what closes
+/// the road is its access list, and what a reader of the name is held
+/// to is the owner and the list of the pipe it opened.
+#[cfg(any(windows, test))]
+fn pipe_name(dir: &str, run: &RunName) -> String {
+    let of_the_directory: String = Sha256::digest(dir.as_bytes())
+        .iter()
+        .take(16)
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    format!(r"\\.\pipe\lusid-road-{of_the_directory}-{run}")
+}
+
+/// The security a run's road is made with on Windows, as the text the
+/// system reads one from: a list of one entry, which allows `account`,
+/// a SID as text, every right to the pipe, and takes nothing from
+/// anywhere else. So no other account opens either end. The pipe's
+/// owner is whoever the system gives a thing this process makes.
+///
+/// Every right holds the right to make an instance of the pipe, and so
+/// to serve its name (`FILE_CREATE_PIPE_INSTANCE`, which is the bit of
+/// `FILE_APPEND_DATA` in `winnt.h`, and so in `FILE_GENERIC_WRITE`). The
+/// run and its front ends are one account, so the entry allows it every
+/// right. Microsoft's page of a pipe's rights says to give the single
+/// rights in place of the generic one for that cause, and nothing is
+/// narrowed here.
+#[cfg(any(windows, test))]
+fn alone_text(account: &str) -> String {
+    format!("D:P(A;;GA;;;{account})")
 }
 
 /// Why a run cannot be answered: its road could not be made or cannot be
@@ -197,6 +252,11 @@ pub enum AnswersError {
     /// system the records are kept on takes no FIFO, is full or is
     /// read-only, or a file stands at `path`. Free the path, or keep the
     /// state directory on a file system that takes one.
+    ///
+    /// On Windows `path` is the pipe's name. A pipe of that name that
+    /// another process made first refuses the making with the system's
+    /// error 5: the run takes no pipe it did not make. Run again, which
+    /// names another pipe.
     #[error("the road an answer to this run travels, {}, cannot be made: {source}", path.display())]
     Make {
         /// The road's own path.
@@ -537,7 +597,7 @@ impl Answers {
                 // A road that cannot be waited on again is read no
                 // more: a wait on it would return at once, for good.
                 Err(error) => {
-                    warn!(road = %road.path().display(), %error, "the road cannot be opened again, so no front end answers by it from here on, and no cancel comes by it");
+                    warn!(road = %road.path().display(), %error, "the road cannot take its next front end, so no front end answers by it from here on, and no cancel comes by it");
                     self.road = None;
                 }
             }
@@ -569,29 +629,37 @@ impl Answers {
         }
     }
 
-    /// Windows's case. No call there waits on two pipes at once, so
-    /// this looks at each in turn, with no read, and sleeps
-    /// [`BETWEEN_LOOKS`] between two looks.
+    /// Windows's case. No call there waits on two pipes that are not
+    /// overlapped, so this looks at each in turn, with no read, and
+    /// sleeps [`BETWEEN_LOOKS`] between two looks: at `wake`, at the
+    /// starter's stdin, at each instance of the road a front end holds,
+    /// and at the one no front end has opened yet.
     ///
-    /// With no front end to read and no limit, the one thing left to
-    /// wait on is `wake`, and the caller's own read of it is that wait:
-    /// this returns at once, as woken.
+    /// With no front end to read, no road and no limit, the one thing
+    /// left to wait on is `wake`, and the caller's own read of it is
+    /// that wait: this returns at once, as woken.
     #[cfg(windows)]
     fn wait(&self, wake: &PipeReader, limit: Option<Duration>) -> io::Result<bool> {
-        let Some(stdin) = self.stdin.as_ref() else {
-            if limit.is_none() {
-                return Ok(true);
-            }
-            return Ok(waited(wake, None, limit)? == Waited::Woken);
-        };
-        Ok(waited(wake, Some(&stdin.file), limit)? == Waited::Woken)
+        let stdin = self.stdin.as_ref().map(|stdin| &stdin.file);
+        let road = self.road.as_ref();
+        if stdin.is_none() && road.is_none() && limit.is_none() {
+            return Ok(true);
+        }
+        let held = road.into_iter().flat_map(|road| &road.fronts);
+        let fronts: Vec<&File> = stdin
+            .into_iter()
+            .chain(held.map(|front| &front.file))
+            .collect();
+        let free = road.map(|road| &road.free);
+        Ok(waited(wake, &fronts, free, limit)? == Waited::Woken)
     }
 }
 
 /// How long Windows's wait sleeps between two looks at its pipes
 /// ([`Answers::wait`]): what an answer, a cancel and the run's own look
-/// for one each wait at most, where whoever started the run answers on
-/// its stdin.
+/// for one each wait at most while the listener waits, and how long a
+/// road then stands with no instance for the next front end once one
+/// is taken.
 #[cfg(windows)]
 const BETWEEN_LOOKS: Duration = Duration::from_millis(10);
 
@@ -602,15 +670,22 @@ enum Waited {
     /// The wake pipe is readable, or closed.
     Woken,
 
-    /// The front end has written something, or has left, or the limit
-    /// has passed.
+    /// A front end has written something, has left or has come, or the
+    /// limit has passed.
     Look,
 }
 
-/// Wait until `wake` is readable or closed, or `front` is, or `limit`
-/// has passed, where there is one. Nothing is read from either.
+/// Wait until `wake` is readable or closed, or one of `fronts` is, or a
+/// front end has opened `free`, the instance of a road that none had,
+/// or `limit` has passed, where there is one. Nothing is read from any
+/// of them.
 #[cfg(windows)]
-fn waited(wake: &PipeReader, front: Option<&File>, limit: Option<Duration>) -> io::Result<Waited> {
+fn waited(
+    wake: &PipeReader,
+    fronts: &[&File],
+    free: Option<&File>,
+    limit: Option<Duration>,
+) -> io::Result<Waited> {
     use std::os::windows::io::AsRawHandle;
 
     let began = Instant::now();
@@ -618,8 +693,13 @@ fn waited(wake: &PipeReader, front: Option<&File>, limit: Option<Duration>) -> i
         if !matches!(pipe_holds(wake.as_raw_handle())?, Some(0)) {
             return Ok(Waited::Woken);
         }
-        if let Some(front) = front
-            && !matches!(pipe_holds(front.as_raw_handle())?, Some(0))
+        for front in fronts {
+            if !matches!(pipe_holds(front.as_raw_handle())?, Some(0)) {
+                return Ok(Waited::Look);
+            }
+        }
+        if let Some(free) = free
+            && is_taken(free)?
         {
             return Ok(Waited::Look);
         }
@@ -678,6 +758,28 @@ fn pipe_holds(pipe: std::os::windows::io::RawHandle) -> io::Result<Option<u32>> 
     }
 }
 
+/// Whether a front end has opened `instance`, an instance of a road's
+/// pipe that the run made and no front end had: it holds one, or held
+/// one that has left.
+///
+/// Read on Windows 11 26H2 on 2026-12-23: `PeekNamedPipe` on an
+/// instance nobody had opened failed with the system's error 230, "the
+/// pipe state is invalid". Once a client had opened it the call gave
+/// the bytes it held, 0 at first, and once that client had closed it
+/// and its bytes were read, error 109.
+#[cfg(windows)]
+fn is_taken(instance: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Foundation::ERROR_BAD_PIPE;
+
+    match pipe_holds(instance.as_raw_handle()) {
+        Ok(_) => Ok(true),
+        Err(nobody) if nobody.raw_os_error() == Some(ERROR_BAD_PIPE as i32) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// What `poll` is given to wait `limit` at most, and with no limit where
 /// there is none. It is rounded up to the next millisecond, so a wait
 /// that ends by it ends past the limit, and the run does not spin through
@@ -726,7 +828,8 @@ struct Front {
     overlong: bool,
 
     /// Whether a read of `file` waits where nothing is there to read: the
-    /// worker's stdin does, and a road's read end does not.
+    /// worker's stdin does, and so does an instance of a road's pipe on
+    /// Windows. A FIFO's read end does not.
     waits: bool,
 }
 
@@ -1006,12 +1109,6 @@ impl Road {
         Self::open_on(OsKind::BUILT_FOR, dir, run)
     }
 
-    /// The road of the run `run`, which every apply and every preview on
-    /// Linux and on a Mac has: [`Road::open`].
-    pub(crate) fn of_a_run(dir: Held, run: &RunName) -> Result<Option<Self>, AnswersError> {
-        Self::open(dir, run).map(Some)
-    }
-
     /// As [`Road::open`], with the FIFO made as the system `os` makes it
     /// ([`make_fifo`]).
     fn open_on(os: OsKind, dir: Held, run: &RunName) -> Result<Self, AnswersError> {
@@ -1099,57 +1196,237 @@ impl Drop for Road {
     }
 }
 
-/// Windows's case of a run's road: lusid makes none there yet, so no
-/// value of this is ever made, and a run there has no road
-/// ([`Road::of_a_run`]).
+/// Windows's case of a run's road: a named pipe, named for the records'
+/// directory and the run ([`pipe_name`]), which only the account the
+/// run is as may open ([`alone_text`]).
+///
+/// A front end that attaches opens an instance of the pipe, and holds it
+/// for as long as it is there. The run holds one instance that no front
+/// end has opened, makes the next as that one is taken, and reads each
+/// taken one for its own lines. So two front ends' lines never mix.
+///
+/// The pipe is no file. It is there while a handle on it is open, and
+/// goes with the run's process, whether that ends or is killed: read on
+/// Windows 11 26H2 on 2026-12-23, an open of a pipe whose every server's
+/// handle was closed failed with the system's error 2, while a client
+/// still held its end. So a run finds no road that a killed run left,
+/// and clears none.
 #[cfg(windows)]
-pub(crate) enum Road {}
+pub(crate) struct Road {
+    /// The records' directory the road is named for, held open for as
+    /// long as the run reads its road, so that it stays where its name
+    /// was read. Nothing is opened through it.
+    _dir: Held,
 
-/// What a build for Windows refuses a cancel and an attach with: a road
-/// is a FIFO, which Windows has none of.
-#[cfg(windows)]
-const NO_ROAD: lusid_system::NoWindowsCase = lusid_system::NoWindowsCase {
-    piece: "the road a run is answered and canceled by",
-};
+    /// The pipe's name.
+    name: String,
+
+    /// The account the pipe's list allows: the one this run is as.
+    account: String,
+
+    /// The instance no front end has opened yet.
+    free: File,
+
+    /// The instances front ends opened, in the order they came, each
+    /// with what was read of its lines. One whose front end has left is
+    /// dropped at the next look.
+    fronts: Vec<Front>,
+}
 
 #[cfg(windows)]
 impl Road {
-    /// A run on Windows has no road: it hears whoever started it, on its
-    /// stdin, and nobody else. A cancel that names the run and a front
-    /// end that attaches to answer are each refused by name ([`attach`]).
-    pub(crate) fn of_a_run(_dir: Held, _run: &RunName) -> Result<Option<Self>, AnswersError> {
-        Ok(None)
+    /// Make the road of the run `run`, whose records' directory is
+    /// `dir`: the first instance of its pipe, which is refused where a
+    /// pipe of that name is there already.
+    pub(crate) fn open(dir: Held, run: &RunName) -> Result<Self, AnswersError> {
+        let name = pipe_name(&dir.lies_at().to_string_lossy(), run);
+        let made = crate::alone::this_account().and_then(|account| {
+            let free = pipes::make(&name, &alone_text(&account), true)?;
+            Ok((account, free))
+        });
+        match made {
+            Ok((account, free)) => Ok(Self {
+                _dir: dir,
+                name,
+                account,
+                free,
+                fronts: Vec::new(),
+            }),
+            Err(source) => Err(AnswersError::Make {
+                path: PathBuf::from(name),
+                source,
+            }),
+        }
     }
 
+    /// The pipe's name, to name the road in a message.
     fn path(&self) -> PathBuf {
-        match *self {}
+        PathBuf::from(&self.name)
     }
 
-    fn take(&mut self, _asked: Option<Standing<'_>>) -> io::Result<Took> {
-        match *self {}
+    /// As [`Front::take`], over every front end on the road: what the
+    /// first of them that says something said. A front end that has
+    /// opened the free instance since the last look is one more that is
+    /// there, and the next gets an instance of its own. `Err` is a road
+    /// whose next instance could not be made, which no front end could
+    /// come by again.
+    fn take(&mut self, asked: Option<Standing<'_>>) -> io::Result<Took> {
+        while is_taken(&self.free)? {
+            let next = pipes::make(&self.name, &alone_text(&self.account), false)?;
+            let taken = std::mem::replace(&mut self.free, next);
+            self.fronts.push(Front::waited_for(taken));
+        }
+        let mut there = false;
+        let mut index = 0;
+        while index < self.fronts.len() {
+            match self.fronts[index].take(asked) {
+                Took::Open => {
+                    there = true;
+                    index += 1;
+                }
+                // What it wrote with no newline goes with it.
+                Took::Closed => drop(self.fronts.remove(index)),
+                said => return Ok(said),
+            }
+        }
+        Ok(if there { Took::Open } else { Took::Closed })
     }
 }
 
-/// Windows's case: refused, by name. No run has a road there to attach
-/// to.
+/// The makings and the opens of a road's pipe on Windows. Each call is
+/// thin: what a pipe is named and what its list says are [`pipe_name`]
+/// and [`alone_text`], and what is read of one is held by
+/// [`alone`](crate::alone::alone).
 #[cfg(windows)]
-pub(crate) fn attach(_dir: &Held, _run: &RunName) -> io::Result<Option<File>> {
-    Err(NO_ROAD.into())
+mod pipes {
+    use std::{
+        fs::{File, OpenOptions},
+        io,
+        os::windows::{fs::OpenOptionsExt, io::FromRawHandle},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY, INVALID_HANDLE_VALUE},
+        Storage::FileSystem::{
+            FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND, SECURITY_IDENTIFICATION,
+        },
+        System::Pipes::{
+            CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+            PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+        },
+    };
+
+    use super::LINE_MAX;
+    use crate::alone::{attributes_of, descriptor_of};
+
+    /// How many bytes an instance is asked to hold unread before a
+    /// front end's write waits on the run: sixteen lines of the longest,
+    /// which is what a FIFO holds on Linux (pipe(7), "Pipe capacity").
+    /// The system takes the number as advice (`CreateNamedPipeW`'s
+    /// page), and what it then holds was not read.
+    const HOLDS_UNREAD: u32 = 16 * LINE_MAX as u32;
+
+    /// Make an instance of the pipe `name` with the security `security`
+    /// says, for this process to read: the pipe's first where `first`,
+    /// which is refused where the name is taken, and else one more of a
+    /// pipe this process made.
+    ///
+    /// The pipe carries bytes one way, to the run. A client on another
+    /// machine is refused, which is not the system's default for a
+    /// named pipe (`CreateNamedPipeW`'s page). The count of instances
+    /// has no bound of the pipe's own: each is held by a process of the
+    /// run's account, as a FIFO's writers are.
+    pub(super) fn make(name: &str, security: &str, first: bool) -> io::Result<File> {
+        let descriptor = descriptor_of(security)?;
+        let attributes = attributes_of(&descriptor);
+        let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let first = match first {
+            true => FILE_FLAG_FIRST_PIPE_INSTANCE,
+            false => 0,
+        };
+        // SAFETY: `name` ends in a zero, and `attributes` points to a
+        // descriptor that lives to the end of this function. The other
+        // arguments are numbers.
+        let made = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                PIPE_ACCESS_INBOUND | first,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+                PIPE_UNLIMITED_INSTANCES,
+                0,
+                HOLDS_UNREAD,
+                0,
+                &attributes,
+            )
+        };
+        if made == INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the call succeeded, so `made` is an open handle that
+        // nothing else owns.
+        Ok(unsafe { File::from_raw_handle(made) })
+    }
+
+    /// Open the pipe `name` to write, as a front end does, and `None`
+    /// where no instance of it is free: no pipe of that name is there,
+    /// or each instance of it is taken.
+    ///
+    /// The pipe's maker is given this process's identity to read and
+    /// never to act with (`SECURITY_IDENTIFICATION`): any account can
+    /// make a pipe of this name, and a pipe's server may otherwise take
+    /// its client's place (`ImpersonateNamedPipeClient`'s page).
+    pub(super) fn open(name: &str) -> io::Result<Option<File>> {
+        let opened = OpenOptions::new()
+            .write(true)
+            .security_qos_flags(SECURITY_IDENTIFICATION)
+            .open(name);
+        match opened {
+            Ok(road) => Ok(Some(road)),
+            Err(error)
+                if [ERROR_FILE_NOT_FOUND, ERROR_PIPE_BUSY]
+                    .map(|code| Some(code as i32))
+                    .contains(&error.raw_os_error()) =>
+            {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
 }
 
-/// Whether a front end can attach to a run on this system to answer it:
-/// it can wherever a run has a road, so on Linux and on a Mac.
-#[cfg(unix)]
-pub(crate) fn takes_a_front_end() -> io::Result<()> {
-    Ok(())
-}
-
-/// Windows's case: refused, by name. A start that would attach asks
-/// before it follows the run, so it never stays as a front end that can
-/// answer nothing.
+/// Windows's case: open an instance of the run's pipe to write, and hold
+/// that what was opened is this account's alone, by its owner and its
+/// access list, before anything is written into it. `None` where the
+/// run has no road, as [`cancel`] says, or where another front end took
+/// the road's free instance an instant ago and the run has not made the
+/// next: the caller tries again while the run is in flight.
+///
+/// The name of a pipe says nothing of who made it: a standard user's
+/// process makes one under a road's name, as a test does. The pipe a
+/// run made is its account's, with a list that allows that account
+/// alone. One whose owner is another account, or whose list lets
+/// another account in, is refused by name, and so is one this account
+/// may not open to write, as a pipe another account made with the
+/// system's default security. A person's answer goes nowhere another
+/// account could read it.
 #[cfg(windows)]
-pub(crate) fn takes_a_front_end() -> io::Result<()> {
-    Err(NO_ROAD.into())
+pub(crate) fn attach(dir: &Held, run: &RunName) -> io::Result<Option<File>> {
+    let name = pipe_name(&dir.lies_at().to_string_lossy(), run);
+    let opened = pipes::open(&name).map_err(|error| {
+        let refused = format!("the pipe {name} cannot be opened to write: {error}");
+        io::Error::new(error.kind(), refused)
+    })?;
+    let Some(road) = opened else {
+        return Ok(None);
+    };
+    let found = crate::alone::security_of_a_pipe(&road)?;
+    let account = crate::alone::this_account()?;
+    crate::alone::alone(&found, &account).map_err(|why| {
+        io::Error::other(format!(
+            "the pipe {name} is no run's road, which is its account's alone: {why}"
+        ))
+    })?;
+    Ok(Some(road))
 }
 
 /// The mode a road is made with: its owner reads and writes it, and
@@ -1162,8 +1439,8 @@ const ROAD_MODE: Mode = Mode::S_IRUSR.union(Mode::S_IWUSR);
 /// call, so at no moment can another user write it, and a name that is
 /// taken is refused: nothing that was there is taken for a road.
 ///
-/// A worker built for Windows makes none yet, and is refused by name: it
-/// takes neither of the other cases.
+/// A worker built for Windows makes no FIFO, and is refused by name: its
+/// road is a named pipe ([`Road`]), and it takes neither case here.
 #[cfg(unix)]
 fn make_fifo(os: OsKind, dir: &Held, name: &str) -> io::Result<()> {
     match os {
@@ -1171,7 +1448,7 @@ fn make_fifo(os: OsKind, dir: &Held, name: &str) -> io::Result<()> {
         OsKind::Macos => fifo_by_path(dir, name),
         OsKind::Windows => Err(io::Error::new(
             io::ErrorKind::Unsupported,
-            "lusid has no Windows case of a run's road yet",
+            "a run's road on Windows is a named pipe, and no FIFO",
         )),
     }
 }
@@ -1252,6 +1529,9 @@ fn held_as_a_road(road: &File, dir: &Held, name: &str) -> io::Result<Metadata> {
 /// makes its road to the end of its process ([`Held::in_flight`]), so the
 /// road of a run in flight, which a preview beside an apply may be, is
 /// never taken from under it.
+///
+/// It has no Windows case: a pipe goes with its run's process, so none
+/// is left to remove ([`Road`]).
 ///
 /// The directory is listed, each record's lock is read and each road is
 /// removed through `dir` as it is held.
@@ -1639,6 +1919,17 @@ mod tests {
         AskToken::of([ask; AskToken::BYTES])
     }
 
+    /// A stand-in for the worker's stdin: what the test writes into the
+    /// writer, the run reads as whoever started it.
+    pub(super) fn starter() -> (File, PipeWriter) {
+        let (read, write) = io::pipe().unwrap();
+        #[cfg(unix)]
+        let read = File::from(std::os::fd::OwnedFd::from(read));
+        #[cfg(windows)]
+        let read = File::from(std::os::windows::io::OwnedHandle::from(read));
+        (read, write)
+    }
+
     /// A yes to the ask `ask`, as a front end that read it writes one.
     pub(super) fn yes(ask: u8) -> String {
         answer(ask, AckAction::Apply)
@@ -1850,27 +2141,16 @@ mod tests {
 }
 
 /// The door every system's run has: the stdin of whoever started it,
-/// heard through the listener, with no road. On Windows it is the one
-/// door, and the wait on it is Windows's own ([`Answers::wait`]).
+/// heard through the listener, with no road. The wait on it is each
+/// system's own ([`Answers::wait`]).
 #[cfg(test)]
 mod starter_tests {
-    use super::tests::{YES, no, token};
+    use super::tests::{YES, no, starter, token};
     use super::*;
 
     /// How long a test waits on the listener. Each ask is answered at
     /// once, so only one that hangs meets it.
     const BUDGET: Duration = Duration::from_secs(300);
-
-    /// A stand-in for the worker's stdin: what the test writes into the
-    /// writer, the run reads as whoever started it.
-    fn starter() -> (File, PipeWriter) {
-        let (read, write) = io::pipe().unwrap();
-        #[cfg(unix)]
-        let read = File::from(std::os::fd::OwnedFd::from(read));
-        #[cfg(windows)]
-        let read = File::from(std::os::windows::io::OwnedHandle::from(read));
-        (read, write)
-    }
 
     /// A listener over a run with no road, whose starter answers, with
     /// the starter's end.
@@ -1994,25 +2274,25 @@ mod starter_tests {
     }
 }
 
-// Rests on a run's road and its wait on whoever answers, each test here,
-// which Unix alone has. A test that needs neither goes in `tests` or in
-// `starter_tests`, which every system builds.
-#[cfg(all(test, unix))]
-mod unix_tests {
+/// A run's two doors, its starter's stdin and its road, on every system:
+/// the road is a FIFO on Linux and on a Mac, and a named pipe on Windows.
+/// A test that rests on the FIFO, a file beside the run's record, is
+/// marked for Unix, and `windows_tests` holds what the pipe alone shows.
+#[cfg(test)]
+mod door_tests {
+    #[cfg(unix)]
     use std::{
         fs::{DirBuilder, OpenOptions},
-        io::PipeWriter,
         os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
-        path::Path,
-        time::Duration,
     };
+    use std::{io::PipeWriter, path::Path, time::Duration};
 
     use jiff::Timestamp;
     use tempfile::TempDir;
 
     use lusid_apply_stdio::RunKind;
 
-    use super::tests::{YES, no, password_for, token, yes};
+    use super::tests::{YES, no, password_for, starter, token, yes};
     use super::*;
     use crate::record::RecordError;
 
@@ -2117,6 +2397,8 @@ mod unix_tests {
         /// One look at what the front ends have written for the ask
         /// `ask`, with no wait: what the run does each time its wait at
         /// that ask ends.
+        // Used by tests that rest on Unix alone.
+        #[cfg(unix)]
         fn looks_at(&mut self, ask: u8) -> Took {
             let answers = self
                 .answers
@@ -2147,6 +2429,8 @@ mod unix_tests {
         }
 
         /// Whether the run still reads its road.
+        // Used by tests that rest on Unix alone.
+        #[cfg(unix)]
         fn reads_its_road(&self) -> bool {
             let answers = self
                 .answers
@@ -2189,20 +2473,48 @@ mod unix_tests {
 
     /// Where the road of the run `run` stands in the records' directory
     /// `dir`, for a test to look at it or to put something in its place.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn road_path(dir: &Path, run: &RunName) -> PathBuf {
         dir.join(road_name(run))
     }
 
-    fn run_name() -> RunName {
+    pub(super) fn run_name() -> RunName {
         let began: Timestamp = "2026-12-06T02:36:43.123Z".parse().unwrap();
         RunName::after(None, began, RunKind::Apply).unwrap()
     }
 
-    /// A stand-in for the worker's stdin: what the test writes into the
-    /// writer, the run reads as whoever started it.
-    fn starter() -> (File, PipeWriter) {
-        let (read, write) = io::pipe().unwrap();
-        (File::from(std::os::fd::OwnedFd::from(read)), write)
+    /// The pipe's name is what a run and each worker that reads its
+    /// records work out apart, a build of one version and of the next,
+    /// so its form is held here: a change to it leaves a run in flight
+    /// with a road no newer worker finds.
+    #[test]
+    fn a_road_s_pipe_on_windows_is_named_for_its_records_directory_and_its_run_so_one_run_s_name_in_two_directories_is_two_pipes()
+     {
+        let run = run_name();
+        let users = pipe_name(r"C:\Users\ada\AppData\Local\lusid\state\runs", &run);
+        assert_eq!(
+            users,
+            r"\\.\pipe\lusid-road-f5b5d7e261c70338cabceab44d878543-20261206-023643-123-apply"
+        );
+        let others = pipe_name(r"D:\state\runs", &run);
+        assert_eq!(
+            others,
+            r"\\.\pipe\lusid-road-2aeee94546401a3c91a8062d4770db90-20261206-023643-123-apply"
+        );
+        let later = run.later(RunKind::Preview).unwrap();
+        assert_ne!(pipe_name(r"D:\state\runs", &later), others);
+    }
+
+    /// The list a road's pipe is made with holds one entry, for the
+    /// run's account, and is marked to take none from anywhere else.
+    #[test]
+    fn the_list_of_a_road_s_pipe_on_windows_allows_the_one_account_it_is_handed_and_takes_no_entry_from_elsewhere()
+     {
+        assert_eq!(
+            alone_text("S-1-5-21-1-2-3-1001"),
+            "D:P(A;;GA;;;S-1-5-21-1-2-3-1001)"
+        );
     }
 
     /// The answers of a run whose starter answers, and that has no road.
@@ -2296,9 +2608,13 @@ mod unix_tests {
         let padded = format!("{:<width$}\n", YES.trim_end(), width = LINE_MAX);
         assert_eq!(padded.len(), LINE_MAX + 1);
 
+        // Written beside the run's read: the pipe a test's starter
+        // writes holds no more than a line on Windows.
         let (mut answers, mut starter) = answered_by_its_starter();
-        starter.write_all(padded.as_bytes()).unwrap();
+        let line = padded.clone();
+        let writing = std::thread::spawn(move || starter.write_all(line.as_bytes()).unwrap());
         assert_eq!(answers.next(1), Answered::NotAnAnswer);
+        writing.join().unwrap();
 
         let mut overlong = false;
         let mut buffered = padded.as_bytes()[..100].to_vec();
@@ -2361,20 +2677,23 @@ mod unix_tests {
     /// A records' directory as a run finds it, this user's alone, in a
     /// scratch directory of the test's: what stands above it is the test's
     /// to write, so a test can play a user who can write there.
-    struct Records {
+    pub(super) struct Records {
+        // Read by tests that rest on Unix alone, and held by every test:
+        // the directory goes as this is dropped.
+        #[cfg_attr(windows, expect(dead_code))]
         scratch: TempDir,
         dir: PathBuf,
     }
 
     impl Records {
-        fn new() -> Self {
+        pub(super) fn new() -> Self {
             let scratch = TempDir::new().unwrap();
             let dir = scratch.path().join("runs");
             private_dir(&dir);
             Self { scratch, dir }
         }
 
-        fn path(&self) -> &Path {
+        pub(super) fn path(&self) -> &Path {
             &self.dir
         }
     }
@@ -2382,7 +2701,7 @@ mod unix_tests {
     /// Attach to the run `run` as a reading worker does whose records'
     /// directory is at `dir`: it opens the directory once, and attaches
     /// through what it opened. No directory is no road.
-    fn attach_at(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
+    pub(super) fn attach_at(dir: &Path, run: &RunName) -> io::Result<Option<File>> {
         match Held::open(dir) {
             Ok(dir) => attach(&dir, run),
             Err(RecordError::ReadDir { source, .. })
@@ -2401,8 +2720,31 @@ mod unix_tests {
     }
 
     /// Make `dir`, with no bit for group or other.
+    #[cfg(unix)]
     fn private_dir(dir: &Path) {
         DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+
+    /// Windows's case: a directory under the test's scratch directory
+    /// takes that one's list, which is this account's alone, as a user's
+    /// own temporary directory hands it on.
+    #[cfg(windows)]
+    fn private_dir(dir: &Path) {
+        std::fs::create_dir(dir).unwrap();
+    }
+
+    /// Attach to the run `run` as [`attach_at`] does, trying until its
+    /// road takes a front end: on Windows a road has no instance free
+    /// from when a front end takes one until the run next looks.
+    fn attached_once_free(dir: &Path, run: &RunName) -> File {
+        let began = Instant::now();
+        loop {
+            if let Some(road) = attach_at(dir, run).unwrap() {
+                return road;
+            }
+            assert!(began.elapsed() < BUDGET, "no road to attach to");
+            std::thread::yield_now();
+        }
     }
 
     /// A run with a road and nobody on it: no front end has attached.
@@ -2503,6 +2845,9 @@ mod unix_tests {
 
     /// What a test that runs as one user can read of how the road is
     /// closed: a FIFO of this user's, that only its owner may open.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_road_is_a_fifo_of_this_user_s_that_only_its_owner_may_open_and_is_removed_with_its_run() {
         let (dir, run, road) = a_road();
@@ -2522,6 +2867,9 @@ mod unix_tests {
     /// the calls for too. The road is what Linux's is: a FIFO of this
     /// user's that only its owner may open, which a front end attaches to
     /// through the directory, and which is removed with its run.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_road_a_worker_for_macos_makes_by_its_path_is_a_fifo_only_its_owner_may_write_which_a_front_end_answers_by()
      {
@@ -2551,6 +2899,8 @@ mod unix_tests {
     /// that leads to a FIFO or to nothing. What stood there is left as it
     /// was. [`Road::open`] clears what a killed run left first, so this is
     /// what is put there after that.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn a_name_that_is_taken_is_refused_on(os: OsKind) {
         type Plant = fn(&Path);
         let plant: [(&str, Plant); 4] = [
@@ -2587,6 +2937,9 @@ mod unix_tests {
         }
     }
 
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_worker_for_macos_refuses_a_path_already_there_as_its_road_and_leaves_it() {
         a_name_that_is_taken_is_refused_on(OsKind::Macos);
@@ -2612,6 +2965,9 @@ mod unix_tests {
     /// the FIFO in the directory that stands at the path. The run finds
     /// none in the one it holds and is refused: it reads no road there.
     /// The stray FIFO is this user's, and only its owner may write it.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_worker_for_macos_whose_records_directory_is_swapped_before_its_road_is_made_is_refused_and_has_no_road()
      {
@@ -2643,6 +2999,9 @@ mod unix_tests {
 
     /// A run that ends removes the road it made, and nothing else that
     /// stands under the road's name by then.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_that_ends_leaves_what_stands_under_its_road_s_name_and_is_not_the_road_it_made() {
         let (dir, run, road) = a_road();
@@ -2656,6 +3015,9 @@ mod unix_tests {
 
     /// A road a killed run left has no reader, so nobody attaches to it,
     /// and the next apply's road takes its place.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_road_left_by_a_killed_run_takes_no_front_end_and_is_removed_as_the_next_road_is_made() {
         let dir = Records::new();
@@ -2745,10 +3107,13 @@ mod unix_tests {
     fn what_a_stdin_ends_on_unended_and_too_long_is_a_no_by_either_door() {
         let unended = format!("{:<width$}", YES.trim_end(), width = LINE_MAX + 1);
 
+        // Written beside the run's read: the pipe a test's starter
+        // writes holds no more than a line on Windows.
         let (mut answers, mut starter) = answered_by_its_starter();
-        starter.write_all(unended.as_bytes()).unwrap();
-        drop(starter);
+        let line = unended.clone();
+        let writing = std::thread::spawn(move || starter.write_all(line.as_bytes()).unwrap());
         assert_eq!(answers.next(1), Answered::NotAnAnswer);
+        writing.join().unwrap();
 
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
@@ -2775,6 +3140,9 @@ mod unix_tests {
 
     /// A road that is gone from under its run cannot be opened again, so no
     /// wait on it could end: the run reads it no more.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_road_that_cannot_be_opened_again_is_read_no_more() {
         let (dir, run, road) = a_road();
@@ -2787,6 +3155,8 @@ mod unix_tests {
     }
 
     /// What stands at the records' path once another user has swapped it.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     #[derive(Debug, Clone, Copy)]
     enum Swap {
         /// A directory of theirs.
@@ -2805,6 +3175,8 @@ mod unix_tests {
     /// one a check of it would: a test runs as one user. Returns what
     /// holds that FIFO open, so that the lines stay in it, and where the
     /// run's own directory went.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn swapped(records: &Records, run: &RunName, swap: Swap) -> (File, PathBuf) {
         let moved = records.scratch.path().join("moved");
         std::fs::rename(records.path(), &moved).unwrap();
@@ -2837,6 +3209,8 @@ mod unix_tests {
     /// look finds the road it made with nobody on it, and opens it again.
     /// No look reads the yes that waits at the road's path, and once the
     /// starter leaves the ask has nobody.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn reads_no_yes_once_its_records_directory_is_swapped_for(swap: Swap) {
         let (records, run, road) = a_road();
         let (stdin, starter) = starter();
@@ -2852,12 +3226,18 @@ mod unix_tests {
         assert!(answers.reads_its_road(), "the road it made is still read");
     }
 
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_whose_records_directory_is_renamed_away_reads_no_yes_from_a_road_in_the_directory_put_at_its_path()
      {
         reads_no_yes_once_its_records_directory_is_swapped_for(Swap::Directory);
     }
 
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_run_whose_records_directory_gives_way_to_a_link_reads_no_yes_from_a_road_in_the_directory_it_leads_to()
      {
@@ -2894,6 +3274,9 @@ mod unix_tests {
     /// again, through the directory it holds: the next ask has nobody,
     /// whatever waits at the path, and a front end that finds the road
     /// where the directory went answers the one after.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_front_end_that_attached_before_the_records_directory_was_swapped_still_answers_the_run() {
         for swap in [Swap::Directory, Swap::Link] {
@@ -2924,6 +3307,8 @@ mod unix_tests {
 
     /// A FIFO made at `path` with the permission bits `mode`, held open to
     /// read as a run holds its road.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn a_fifo_read_at(path: &Path, mode: u32) -> File {
         mkfifo(path, ROAD_MODE).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
@@ -2936,6 +3321,8 @@ mod unix_tests {
 
     /// Whether some process holds the FIFO behind `reader` open to write:
     /// a read of it finds nothing and no end.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
     fn has_a_writer(mut reader: &File) -> bool {
         match reader.read(&mut [0]) {
             Ok(0) => false,
@@ -2949,6 +3336,9 @@ mod unix_tests {
     /// directory of this user's alone. Each thing here is read by a
     /// reader, as a run reads its road, so an open of it to write is not
     /// refused for want of one.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn a_reading_worker_refuses_a_road_that_is_no_fifo_of_its_user_s_with_mode_0600_and_attaches_to_none()
      {
@@ -2997,9 +3387,11 @@ mod unix_tests {
     }
 
     /// A cancel is heard while an ask stands, by either door, ahead of
-    /// nothing that was written before it: the lines are read in order.
+    /// nothing its front end wrote before it: a front end's lines are
+    /// read in order.
     #[test]
-    fn a_cancel_ends_an_ask_by_either_door_and_an_answer_written_before_it_still_counts() {
+    fn a_cancel_ends_an_ask_by_either_door_and_an_answer_its_front_end_wrote_before_it_still_counts()
+     {
         let (mut answers, mut starter) = answered_by_its_starter();
         starter.write_all(CancelRun::LINE.as_bytes()).unwrap();
         assert_eq!(answers.heard_at(1), Heard::Cancel);
@@ -3009,6 +3401,25 @@ mod unix_tests {
         assert!(cancel_at(dir.path(), &run).unwrap(), "a road to cancel by");
         assert_eq!(answers.heard_at(1), Heard::Cancel);
 
+        let (dir, run, road) = a_road();
+        let mut answers = Bounded::of(None, Some(road));
+        let mut front_end = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        front_end.write_all(YES.as_bytes()).unwrap();
+        front_end.write_all(CancelRun::LINE.as_bytes()).unwrap();
+        assert_eq!(answers.next(1), Answered::Yes);
+        assert_eq!(answers.heard_at(2), Heard::Cancel);
+    }
+
+    /// Two front ends' lines are read in the order they were written.
+    // Rests on a FIFO, which holds what every front end wrote in the
+    // order it was written. On Windows each front end has an instance of
+    // the pipe to itself, and the run reads them in the order the front
+    // ends came.
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_one_front_end_wrote_before_another_s_cancel_still_counts() {
         let (dir, run, road) = a_road();
         let mut answers = Bounded::of(None, Some(road));
         let mut front_end = attach_at(dir.path(), &run)
@@ -3085,6 +3496,9 @@ mod unix_tests {
     /// The road of a run in flight is left as the next road is made: a
     /// preview begins beside an apply. A run holds its record's lock, so
     /// here the test holds it.
+    // Rests on a road that is a FIFO, a file beside the run's record,
+    // which Unix alone has.
+    #[cfg(unix)]
     #[test]
     fn the_road_of_a_run_in_flight_is_left_as_another_run_makes_its_own() {
         let (dir, run, _road) = a_road();
@@ -3222,14 +3636,18 @@ mod unix_tests {
     /// The answers of a run that has a road and no starter, timed by a
     /// clock the test steps: a run nobody can type into, as one under the
     /// plain log. Under `--yes` where `yes` says so.
-    fn with_nobody_there(yes: bool) -> (Bounded, Records, RunName, Driven) {
+    ///
+    /// The records' directory comes first, so a test that takes the four
+    /// apart drops it last: on Windows a directory that a road holds open
+    /// is not removed.
+    fn with_nobody_there(yes: bool) -> (Records, Bounded, RunName, Driven) {
         let (dir, run, road) = a_road();
         let clock = Driven::default();
         let answers = Answers {
             yes,
             ..Answers::of(None, Some(road), clock.clone())
         };
-        (Bounded::over(answers), dir, run, clock)
+        (dir, Bounded::over(answers), run, clock)
     }
 
     /// A closed door ends an ask about a change at once: with no starter
@@ -3241,7 +3659,7 @@ mod unix_tests {
     #[test]
     fn a_closed_door_ends_a_question_s_wait_at_once_and_the_password_s_ask_waits_its_ten_minutes_with_every_door_closed()
      {
-        let (mut answers, _dir, _run, clock) = with_nobody_there(false);
+        let (_dir, mut answers, _run, clock) = with_nobody_there(false);
         assert_eq!(
             answers.stands_at(1, clock.now()),
             Some(Heard::Answered(Answered::Nobody))
@@ -3256,7 +3674,7 @@ mod unix_tests {
         );
 
         for yes in [false, true] {
-            let (mut answers, _dir, _run, clock) = with_nobody_there(yes);
+            let (_dir, mut answers, _run, clock) = with_nobody_there(yes);
             let written = clock.now();
             assert_eq!(answers.password_stands_at(1, written), None, "{yes}");
             clock.advance_to(ASK_LIMIT - TICK);
@@ -3281,7 +3699,7 @@ mod unix_tests {
     #[test]
     fn a_front_end_that_attaches_by_the_road_while_a_run_with_nobody_there_waits_gives_the_password_with_its_line()
      {
-        let (mut answers, dir, run, clock) = with_nobody_there(true);
+        let (dir, mut answers, run, clock) = with_nobody_there(true);
         assert_eq!(answers.password_stands_at(1, clock.now()), None);
         clock.advance_to(ASK_LIMIT - TICK);
 
@@ -3303,7 +3721,7 @@ mod unix_tests {
     fn a_front_end_at_the_password_s_ask_that_gives_none_keeps_it_no_longer_and_the_run_waits_the_rest_out_once_it_has_left()
      {
         for (yes, leaves) in [(false, false), (true, false), (false, true), (true, true)] {
-            let (mut answers, dir, run, clock) = with_nobody_there(yes);
+            let (dir, mut answers, run, clock) = with_nobody_there(yes);
             let front_end = attach_at(dir.path(), &run)
                 .unwrap()
                 .expect("a road to attach to");
@@ -3326,7 +3744,7 @@ mod unix_tests {
     /// a run with nobody there.
     #[test]
     fn a_cancel_ends_the_wait_at_the_password_s_ask_of_a_run_with_nobody_there() {
-        let (mut answers, dir, run, _clock) = with_nobody_there(true);
+        let (dir, mut answers, run, _clock) = with_nobody_there(true);
         assert_eq!(answers.password_stands_at(1, Duration::ZERO), None);
         assert!(cancel_at(dir.path(), &run).unwrap());
         assert_eq!(answers.heard_for_a_password(1), Heard::Cancel);
@@ -3335,6 +3753,8 @@ mod unix_tests {
     /// The limit of the run's wait is what is left of the time, by the
     /// clock's two readings alone. Once it has run out the wait is given
     /// no time, and ends at once for the next look to end the ask.
+    // Rests on `poll`, whose timeout Unix's wait is given.
+    #[cfg(unix)]
     #[test]
     fn what_is_left_of_the_time_is_read_off_the_clock_and_the_wait_is_never_shorter_than_it() {
         let written = Duration::from_secs(7);
@@ -3384,9 +3804,13 @@ mod unix_tests {
 
         drop(listener);
         assert!(
-            !road_path(dir.path(), &run).exists(),
+            attach_at(dir.path(), &run).unwrap().is_none(),
             "the road went with it"
         );
+        // Rests on a road that is a FIFO, a file beside the run's
+        // record, which Unix alone has.
+        #[cfg(unix)]
+        assert!(!road_path(dir.path(), &run).exists());
     }
 
     /// An ask stands from before it is written. An answer the listener
@@ -3448,9 +3872,7 @@ mod unix_tests {
         drop(early);
 
         // Once it stands.
-        let mut front_end = attach_at(dir.path(), &run)
-            .unwrap()
-            .expect("a road to attach to");
+        let mut front_end = attached_once_free(dir.path(), &run);
         let asks = async {
             listener.stand().await;
             for guessed in 1..=4 {
@@ -3500,5 +3922,259 @@ mod unix_tests {
             .await
             .expect("the listener ended with its run")
             .unwrap();
+    }
+}
+
+/// What the road's pipe alone shows, on a Windows machine.
+// Rests on a named pipe, its access list and an account taken for one
+// thread, which Windows alone has.
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use std::{
+        os::windows::io::{AsRawHandle, FromRawHandle},
+        path::Path,
+        ptr::null,
+    };
+
+    use windows_sys::Win32::{
+        Foundation::INVALID_HANDLE_VALUE,
+        Security::{ImpersonateAnonymousToken, RevertToSelf},
+        Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX},
+        System::{
+            Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE},
+            Threading::GetCurrentThread,
+        },
+    };
+
+    use lusid_apply_stdio::RunKind;
+
+    use super::door_tests::{Records, attach_at, run_name};
+    use super::tests::{no, token, yes};
+    use super::*;
+    use crate::alone::{Entry, alone, security_of_a_pipe, this_account};
+
+    /// Every right to a file or a pipe, `FILE_ALL_ACCESS` in `winnt.h`:
+    /// what the system holds for an entry made as `GA`.
+    const EVERY_RIGHT: u32 = 0x001f_01ff;
+
+    /// The machine's users' group, as every Windows machine names it: a
+    /// well-known SID.
+    const USERS: &str = "S-1-5-32-545";
+
+    fn road_in(dir: &Path, run: &RunName) -> Road {
+        Road::open(Held::open(dir).unwrap(), run).unwrap()
+    }
+
+    /// One look of the run at its front ends, with no ask standing.
+    fn look(answers: &mut Answers) -> Took {
+        answers.hear(None)
+    }
+
+    /// One look of the run at the ask `ask`.
+    fn look_at(answers: &mut Answers, ask: u8) -> Took {
+        answers.hear(Some(Standing::of(&token(ask), Wants::Approval)))
+    }
+
+    /// What `tried` gives on this thread as the anonymous account,
+    /// which every Windows machine has and no password opens: another
+    /// account than the one the suite runs as.
+    fn as_the_anonymous_account<T>(tried: impl FnOnce() -> T) -> T {
+        // SAFETY: the thread's own handle needs no closing. The call
+        // changes whose rights this thread's opens are held to, until
+        // it is taken back below.
+        let taken = unsafe { ImpersonateAnonymousToken(GetCurrentThread()) };
+        let refused = io::Error::last_os_error();
+        assert_ne!(taken, 0, "take the anonymous account: {refused}");
+        let gave = tried();
+        // SAFETY: the call takes nothing, and gives this thread its
+        // process's own account back.
+        let back = unsafe { RevertToSelf() };
+        assert_ne!(back, 0, "{}", io::Error::last_os_error());
+        gave
+    }
+
+    /// A pipe `name` that carries both ways, made with the security the
+    /// system gives one that is handed none.
+    fn a_pipe_with_the_default_security(name: &str) -> File {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        // SAFETY: `wide` ends in a zero, and no security is handed.
+        let made = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE,
+                1,
+                0,
+                0,
+                0,
+                null(),
+            )
+        };
+        assert_ne!(made, INVALID_HANDLE_VALUE, "{}", io::Error::last_os_error());
+        // SAFETY: the call succeeded, so `made` is an open handle that
+        // nothing else owns.
+        unsafe { File::from_raw_handle(made) }
+    }
+
+    /// Whoever can write on the road can approve a change to the
+    /// machine. The pipe's list allows the run's account and no other,
+    /// read back off the pipe the run made, and a second account is
+    /// refused the road: the anonymous one, which this thread takes. It
+    /// opens a pipe with the system's default security to read, so the
+    /// refusal is the list's and not of every pipe to that account.
+    #[test]
+    fn a_road_s_pipe_allows_the_run_s_account_alone_by_its_list_and_another_account_is_refused_it_while_the_run_s_own_attaches()
+     {
+        let records = Records::new();
+        let dir = records.path();
+        let run = run_name();
+        let road = road_in(dir, &run);
+        let account = this_account().unwrap();
+
+        let found = security_of_a_pipe(&road.free).unwrap();
+        assert_eq!(
+            found.list,
+            Some(vec![Entry::Allows {
+                account: account.clone(),
+                rights: EVERY_RIGHT,
+            }]),
+            "{found:?}"
+        );
+        alone(&found, &account).unwrap();
+
+        let control = format!("{}-default", road.name);
+        let _default = a_pipe_with_the_default_security(&control);
+        let (to_the_road, to_the_default) = as_the_anonymous_account(|| {
+            let write = |name: &str| std::fs::OpenOptions::new().write(true).open(name);
+            let read = std::fs::OpenOptions::new().read(true).open(&control);
+            (write(&road.name), read)
+        });
+        let refused = to_the_road.expect_err("another account opened the road");
+        assert_eq!(refused.kind(), io::ErrorKind::PermissionDenied, "{refused}");
+        to_the_default.expect("the anonymous account reads a pipe of the default security");
+        // Nobody came by the road.
+        assert!(!is_taken(&road.free).unwrap());
+
+        let mut answers = Answers::of(None, Some(road), Monotonic::start());
+        let mut front_end = attach_at(dir, &run)
+            .unwrap()
+            .expect("the run's own account");
+        front_end.write_all(yes(1).as_bytes()).unwrap();
+        assert_eq!(look_at(&mut answers, 1), Took::Answer(Answered::Yes));
+    }
+
+    /// A process that is no run makes a pipe under a road's name, as a
+    /// standard user here. A reading worker passes a person's answers
+    /// on, so it holds what it opened to its account's alone and writes
+    /// nothing into any other: a pipe whose list lets every account
+    /// read, as the system's default does, and one whose list allows
+    /// another account beside this one.
+    #[test]
+    fn a_reading_worker_refuses_a_pipe_under_a_road_s_name_whose_list_lets_another_account_in_and_writes_nothing_into_it()
+     {
+        let account = this_account().unwrap();
+        let run = run_name();
+        let with_the_users = format!("D:P(A;;GA;;;{account})(A;;GA;;;{USERS})");
+        for security in [None, Some(with_the_users.as_str())] {
+            let records = Records::new();
+            let held = Held::open(records.path()).unwrap();
+            let name = pipe_name(&held.lies_at().to_string_lossy(), &run);
+            let planted = match security {
+                None => a_pipe_with_the_default_security(&name),
+                Some(security) => pipes::make(&name, security, true).unwrap(),
+            };
+
+            let refused = attach(&held, &run).expect_err("a pipe that is not this account's alone");
+
+            assert!(
+                refused.to_string().contains("is no run's road"),
+                "{security:?}: {refused}"
+            );
+            // The worker came and left, and wrote no byte.
+            assert_eq!(
+                pipe_holds(planted.as_raw_handle()).unwrap(),
+                None,
+                "{security:?}"
+            );
+            // And a run takes no pipe it did not make.
+            let Err(taken) = Road::open(held, &run) else {
+                panic!("a run took a pipe another process made");
+            };
+            assert!(matches!(taken, AnswersError::Make { .. }), "{taken}");
+        }
+    }
+
+    /// A pipe is no file: it is there while its run holds it, beside
+    /// the road of another run of the directory, and goes as its run
+    /// lets go of it, with nothing left for a later run to clear. A
+    /// front end that still holds its end keeps no road there either.
+    #[test]
+    fn the_road_of_a_run_in_flight_is_kept_as_another_run_makes_its_own_and_the_road_of_a_run_that_ended_is_gone_with_it()
+     {
+        let records = Records::new();
+        let dir = records.path();
+        let run = run_name();
+        let road = road_in(dir, &run);
+        let beside = run.later(RunKind::Preview).unwrap();
+        let preview = road_in(dir, &beside);
+
+        let held = attach_at(dir, &run)
+            .unwrap()
+            .expect("the run in flight takes a front end");
+        assert!(attach_at(dir, &beside).unwrap().is_some());
+
+        drop(preview);
+        assert!(attach_at(dir, &beside).unwrap().is_none(), "it ended");
+        let mut answers = Answers::of(None, Some(road), Monotonic::start());
+        assert_eq!(look(&mut answers), Took::Open, "the first is still read");
+        assert!(attach_at(dir, &run).unwrap().is_some());
+
+        drop(answers);
+        assert!(attach_at(dir, &run).unwrap().is_none(), "it ended");
+        // The front end learns it at its next write.
+        let gone = (&held)
+            .write_all(yes(1).as_bytes())
+            .expect_err("no run reads it");
+        assert_eq!(gone.kind(), io::ErrorKind::BrokenPipe, "{gone}");
+        // Nothing stands in the records' directory for either.
+        assert_eq!(std::fs::read_dir(dir).unwrap().count(), 0);
+    }
+
+    /// Each front end has an instance of the pipe to itself, so a line
+    /// one writes in two parts is that front end's line, whatever
+    /// another writes between them: on a FIFO the parts would join the
+    /// other's. Until the run has looked, the road has no instance for
+    /// the next front end, which finds no road and tries again.
+    #[test]
+    fn two_front_ends_lines_written_in_parts_never_mix_and_the_second_finds_a_road_once_the_run_has_looked()
+     {
+        let records = Records::new();
+        let dir = records.path();
+        let run = run_name();
+        let mut answers = Answers::of(None, Some(road_in(dir, &run)), Monotonic::start());
+        let mut first = attach_at(dir, &run).unwrap().expect("a road to attach to");
+        assert!(
+            attach_at(dir, &run).unwrap().is_none(),
+            "no instance is free yet"
+        );
+        assert_eq!(look(&mut answers), Took::Open);
+        let mut second = attach_at(dir, &run).unwrap().expect("the next instance");
+
+        let (yes, no) = (yes(1), no(2));
+        let (yes_begins, yes_ends) = yes.split_at(yes.len() / 2);
+        let (no_begins, no_ends) = no.split_at(no.len() / 2);
+        first.write_all(yes_begins.as_bytes()).unwrap();
+        second.write_all(no_begins.as_bytes()).unwrap();
+        assert_eq!(look_at(&mut answers, 1), Took::Open);
+        first.write_all(yes_ends.as_bytes()).unwrap();
+        assert_eq!(look_at(&mut answers, 1), Took::Answer(Answered::Yes));
+        second.write_all(no_ends.as_bytes()).unwrap();
+        assert_eq!(look_at(&mut answers, 2), Took::Answer(Answered::No));
+
+        // Each that leaves is one fewer there.
+        drop(first);
+        assert_eq!(look(&mut answers), Took::Open);
+        drop(second);
+        assert_eq!(look(&mut answers), Took::Closed);
     }
 }

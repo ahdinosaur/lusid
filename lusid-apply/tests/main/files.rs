@@ -17,7 +17,7 @@ use crate::harness::{Run, SET, Say, Scratch, in_a_plan, state_dir};
 use crate::users_run::as_the_user;
 
 /// A plan whose `setup` gives `items`, each as its lines.
-fn plan_of(items: &[String]) -> String {
+pub(crate) fn plan_of(items: &[String]) -> String {
     let mut plan =
         String::from("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n");
     if items.is_empty() {
@@ -64,7 +64,7 @@ fn sourced(id: &str, source: &str, path: &Path, requires: &[&str]) -> String {
 }
 
 /// A file that is there, at `path`, made empty where it is not.
-fn present(id: &str, path: &Path) -> String {
+pub(crate) fn present(id: &str, path: &Path) -> String {
     let params = [
         "state: \"present\"".to_owned(),
         format!("path: {}", in_a_plan(path)),
@@ -108,7 +108,7 @@ fn keys_in(sets: &Path) -> Vec<String> {
 }
 
 /// The key of the `kind`, `file` or `directory`, at `path`.
-fn key_of(kind: &str, path: &Path) -> String {
+pub(crate) fn key_of(kind: &str, path: &Path) -> String {
     format!("{kind}:{}", path.display())
 }
 

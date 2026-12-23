@@ -1245,7 +1245,6 @@ fn read_exit_code(error: &ReadError) -> i32 {
         | ReadError::Sync { .. }
         | ReadError::EndedBeforePoint { .. }
         | ReadError::Cancel { .. }
-        | ReadError::Attach { .. }
         | ReadError::Json(_)
         | ReadError::WriteStdout(_)
         | ReadError::ReaderGone(_) => 2,

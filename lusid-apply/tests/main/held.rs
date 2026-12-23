@@ -20,7 +20,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, Read},
     os::unix::fs::{FileTypeExt, MetadataExt},
     path::Path,
 };
@@ -35,9 +35,10 @@ use lusid_apply_stdio::{AppView, Sequenced};
 
 use crate::approved::{FIRES, ProgramThenCommand};
 use crate::harness::{
-    Gate, Machine, Reading, Run, Say, Scratch, Worker, answer_line, events_of, guessed_yes, listed,
-    next_lines, read_with, records, records_dir, start_read, start_worker, start_worker_under,
-    the_rest, wait_for, wait_until_over, within_budget,
+    AT_THE_ASK, Gate, Machine, Reading, Run, Say, Scratch, Worker, answer, answer_line,
+    attached_as_far_as, attached_at_the_ask, events_of, guessed_yes, listed, next_lines, only_run,
+    read_with, records, records_dir, start_read, start_worker, start_worker_under, the_rest,
+    wait_for, wait_until_over, within_budget,
 };
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
@@ -792,10 +793,6 @@ fn an_apply_refused_beside_one_in_flight_gives_back_what_was_staged_for_it_and_t
     assert_eq!(holds(&machine.runs()), Vec::<String>::new());
 }
 
-/// The event a run asks with. A run held there has written its ask, and
-/// has not yet looked who is there to answer it.
-const AT_THE_ASK: &str = "EpochReady";
-
 /// An apply of the fixture's plan, held to its change set and held at its
 /// ask about the change the preview could not know: the worker, what holds
 /// it, and the run's name. Nobody started it as one who answers.
@@ -820,58 +817,6 @@ fn held_at_its_ask(
         ProgramThenCommand::ASKED
     );
     (worker, held, name)
-}
-
-/// A front end attached to the run `run` through the worker's reading
-/// mode, with `flags` after `--show-run <run> --follow`, which has read the
-/// run as far as its ask: so it is attached, where it attaches at all. It
-/// stands in for the terminal UI, which no test has a terminal for. With
-/// it comes the token of the ask it read, which its answer holds.
-fn attached_at_the_ask(
-    scratch: &Scratch,
-    run: &str,
-    flags: &[&str],
-) -> (Worker, BufReader<Reading>, Value) {
-    let (front_end, followed, ask) = attached_as_far_as(scratch, run, flags, AT_THE_ASK);
-    (front_end, followed, ask["token"].clone())
-}
-
-/// As [`attached_at_the_ask`], for a front end that has read the run as
-/// far as its first event named `event`, which comes with it.
-fn attached_as_far_as(
-    scratch: &Scratch,
-    run: &str,
-    flags: &[&str],
-    event: &'static str,
-) -> (Worker, BufReader<Reading>, Value) {
-    let args = [&["--show-run", run, "--follow"], flags].concat();
-    let front_end = start_read(scratch.dir.path(), &args);
-    let followed = BufReader::new(front_end.stdout());
-    let (followed, read) = within_budget("a front end to read the event", move || {
-        let mut followed = followed;
-        loop {
-            let mut line = String::new();
-            let read = followed.read_line(&mut line).expect("read the follow");
-            assert_ne!(read, 0, "the follow ended before it wrote {event}");
-            if let Some(read) = events_of(&line)[0].get(event) {
-                return (followed, read.clone());
-            }
-        }
-    });
-    (front_end, followed, read)
-}
-
-/// Write `answer` on the stdin of `front_end`, as the terminal UI writes
-/// its answer on the stdin of the worker it started.
-fn answer(front_end: &mut Worker, answer: &str) {
-    let stdin = front_end
-        .stdin
-        .as_mut()
-        .expect("the front end's stdin is a pipe");
-    stdin
-        .write_all(answer.as_bytes())
-        .expect("write the answer");
-    stdin.flush().expect("flush the answer");
 }
 
 /// The epochs of the operations a run whose stream is `stdout` sent to be
@@ -1152,13 +1097,6 @@ const AFTER_AN_OPERATION: &str = "OperationApplyComplete";
 /// An event a run writes once its plan is read, before its first epoch's
 /// probes. A run held there has probed nothing.
 const ONCE_THE_PLAN_IS_READ: &str = "PipelineInfo";
-
-/// The name of the one run `scratch` keeps a record of.
-fn only_run(scratch: &Scratch) -> String {
-    let kept = records(scratch.dir.path());
-    assert_eq!(kept.len(), 1, "one record: {kept:?}");
-    kept[0].0.clone()
-}
 
 /// Ask the run `run` to stop, as `lusid` does: a worker in its reading
 /// mode, which returns once the cancel is written.

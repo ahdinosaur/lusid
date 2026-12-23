@@ -2777,7 +2777,7 @@ macro_rules! canceling {
         in words of the protocol's library. \
         The tool runs no command of its caller's. \
         The cancel starts lusid's worker where the run is, \
-        which writes the cancel beside the run's record and ends: \
+        which writes the cancel on the run's road and ends: \
         it runs no plan, is no run and keeps no record of its own. \
         A second start of the worker then reads the machine's listing of its runs, \
         and for a run that has ended a third reads its record. \

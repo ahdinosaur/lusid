@@ -6,8 +6,6 @@
 //! macOS or for Windows holds none of them, and links neither `lusid-ssh`
 //! nor `lusid-vm`.
 //!
-//! A run on Windows has no road yet, by which an answer and a cancel
-//! reach it from another session ([`a_run_has_a_road`]).
 //! `docs/reference/cli.md`, "A build for Windows", lists what a build
 //! for Windows does with each command.
 //!
@@ -56,23 +54,6 @@ const BY_ANOTHER_WAY: &[(&str, &[OtherWay])] = &[
 /// Whether a build for `os` holds `way`.
 fn holds(os: OsKind, way: OtherWay) -> bool {
     other_ways(os).contains(&way)
-}
-
-/// Whether a run on a machine of `os` has a road: where another session
-/// than the one that started it writes an answer or a cancel. It has on
-/// Linux and on a Mac, and none on Windows yet. Two things of a build
-/// for `os` rest on it:
-///
-/// - A front end that follows a run from its record attaches to the run
-///   to answer it. A worker asked to attach on Windows refuses before it
-///   shows a line, so a follower there shows the run and answers nothing.
-/// - A person's Ctrl-C on the `apply` or the `preview` that started a run
-///   tells the run to stop, by a cancel. On Windows it leaves the run.
-pub(crate) fn a_run_has_a_road(os: OsKind) -> bool {
-    match os {
-        OsKind::Linux | OsKind::Macos => true,
-        OsKind::Windows => false,
-    }
 }
 
 /// The commands and the flags of `lusid` that take another way than the
@@ -337,16 +318,12 @@ mod tests {
 
     /// A build for Windows holds no other way in, as a Mac's, and says
     /// so in its own name. It holds every command a Mac's build holds: a
-    /// run starts there. A run there has no road yet.
+    /// run starts there.
     #[test]
     fn a_build_for_windows_holds_no_other_way_in_and_each_command_a_mac_s_holds_and_refuses_by_name_each_it_does_not_hold()
      {
         let windows = OsKind::Windows;
         assert_eq!(other_ways(windows), []);
-        // A run there has no road, so a follower shows it and attaches
-        // to nothing, and a person's Ctrl-C leaves it.
-        assert!(!a_run_has_a_road(windows));
-        assert!(a_run_has_a_road(OsKind::Linux) && a_run_has_a_road(OsKind::Macos));
         assert_eq!(not_held_for_its_way(windows), ["ssh", "--dev", "--root"]);
         assert_eq!(held(windows), held(OsKind::Macos));
         for named in [

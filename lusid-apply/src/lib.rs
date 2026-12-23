@@ -20,9 +20,9 @@
 //! looks for one before each thing the run would start, and at each ask,
 //! so a cancel cuts nothing in the middle: the probes or the operation
 //! that is out run to their end, and nothing more is started. The run ends
-//! as aborted, with its final event. A worker built for Windows has
-//! neither way yet: its run has no road and takes no signal, and is
-//! canceled only by a cancel on its own stdin, from whoever started it.
+//! as aborted, with its final event. A worker built for Windows takes
+//! no signal: its run is canceled by its road, or by a cancel on its own
+//! stdin, from whoever started it.
 //!
 //! An apply and a preview may be given a selection, a list of names, and
 //! then cover the atoms it names and every atom those require, and probe
@@ -2122,10 +2122,7 @@ async fn run(
     // in every run that may ask: an apply's asks about a change, and the
     // password's ask of an apply and of a preview, which `--yes` answers
     // not.
-    //
-    // A run on Windows has no road yet: it hears whoever started it, on
-    // its stdin, and nobody else.
-    let road = || Road::of_a_run(records, &name);
+    let road = || Road::open(records, &name).map(Some);
     let stdin = || answers.then(Answers::stdin).transpose();
     let heard = match &mode {
         Mode::ParseOnly => None,

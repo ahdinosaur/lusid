@@ -12,8 +12,8 @@
 //! the run, an `apply` or a `preview`: it is a person's stop. The first one
 //! tells the run to stop ([`stop_watched`]) and `lusid` stays on the run to
 //! its end. A second leaves the run, as any other signal does, once every
-//! cancel on its way is written ([`on_its_way`]). On Windows a run takes no
-//! cancel yet, so the first Ctrl-C there leaves the run.
+//! cancel on its way is written ([`on_its_way`]). On Windows the stop is
+//! a Ctrl-C at `lusid`'s console, and the cancel it sends is the same.
 //!
 //! A `lusid` that follows a run through its record holds nothing of the
 //! run, and leaves it too where it stops watching before it has shown how
@@ -41,7 +41,6 @@ use tokio::{
 };
 
 use lusid_apply_stdio::RunName;
-use lusid_system::OsKind;
 
 use crate::{AppError, tui::Canceling};
 
@@ -310,22 +309,12 @@ impl fmt::Display for LeftRun {
             None => write!(f, ": it goes on with nobody watching")?,
         }
         match run {
-            Some(run) => {
-                let does = comes_back_and(OsKind::BUILT_FOR);
-                write!(f, ". `lusid runs {machine} {run}` {does}.")
-            }
+            Some(run) => write!(
+                f,
+                ". `lusid runs {machine} {run}` follows it, and with `--cancel` stops it."
+            ),
             None => write!(f, ". `lusid runs {machine}` lists it."),
         }
-    }
-}
-
-/// What the command that comes back to a run in flight does, on a
-/// machine of `os`, for the line that names the command. A run with no
-/// road takes no cancel, so the line names none there.
-fn comes_back_and(os: OsKind) -> &'static str {
-    match crate::holds::a_run_has_a_road(os) {
-        true => "follows it, and with `--cancel` stops it",
-        false => "follows it",
     }
 }
 
@@ -689,8 +678,7 @@ pub(crate) fn is_leaving() -> bool {
 /// Ctrl-C stops a run, a watched run is in flight and no cancel is on its
 /// way. `lusid` tells each such run to stop and goes on watching, so the
 /// command ends as the run does. The next signal of any kind then leaves
-/// the run. On Windows no Ctrl-C stops a run yet, since a run there takes
-/// no cancel, so the first one leaves.
+/// the run.
 ///
 /// Every signal that leaves waits first on each cancel on its way, so that
 /// it is written: one the first `SIGINT` sent, and one a screen sent, as
@@ -1094,8 +1082,8 @@ mod tests {
             named.to_string(),
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
-                 nobody watching, as process 4242. `lusid runs web {RUN}` {}.",
-                comes_back_and(OsKind::BUILT_FOR)
+                 nobody watching, as process 4242. `lusid runs web {RUN}` follows it, and with \
+                 `--cancel` stops it."
             )
         );
         assert_eq!(
@@ -1103,15 +1091,6 @@ mod tests {
             "left a run of web in flight before it said its name (lusid was ended by SIGINT): it \
              goes on with nobody watching. `lusid runs web` lists it."
         );
-    }
-
-    #[test]
-    fn the_line_of_a_run_left_in_flight_names_a_cancel_where_a_run_has_a_road_and_none_on_windows()
-    {
-        let with_a_cancel = "follows it, and with `--cancel` stops it";
-        assert_eq!(comes_back_and(OsKind::Linux), with_a_cancel);
-        assert_eq!(comes_back_and(OsKind::Macos), with_a_cancel);
-        assert_eq!(comes_back_and(OsKind::Windows), "follows it");
     }
 
     #[test]
@@ -1124,8 +1103,7 @@ mod tests {
             remote.left("the terminal UI was left").to_string(),
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
-                 nobody watching. `lusid runs web {RUN}` {}.",
-                comes_back_and(OsKind::BUILT_FOR)
+                 nobody watching. `lusid runs web {RUN}` follows it, and with `--cancel` stops it."
             )
         );
 
@@ -1137,8 +1115,8 @@ mod tests {
             dev.left("the terminal UI was left").to_string(),
             format!(
                 "left the run {RUN} of web --dev in flight (the terminal UI was left): it goes \
-                 on with nobody watching. `lusid runs web --dev {RUN}` {}.",
-                comes_back_and(OsKind::BUILT_FOR)
+                 on with nobody watching. `lusid runs web --dev {RUN}` follows it, and with \
+                 `--cancel` stops it."
             )
         );
         assert_eq!(

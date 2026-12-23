@@ -17,21 +17,21 @@
 //! test gives a held run, and then lets the run go.
 //!
 //! Every system builds the tests at the head of the file, which run a
-//! plan that holds no item, three that hold a run of one directory's
-//! plan, the two of a `stat` line's reading, and those of `on_windows`
-//! at the file's end. Each other test is marked for Unix, under what it
-//! rests on: a signal, `command`, an `on_change`, a cancel by name, the
-//! plain log's watch for a reader that has gone, or the helpers of a
-//! module a build for Windows leaves out.
+//! plan that holds no item, four that hold a run of one directory's
+//! plan, a cancel by name among them, the two of a `stat` line's
+//! reading, and those of `on_windows` at the file's end. Each other test
+//! is marked for Unix, under what it rests on: a signal, `command`, an
+//! `on_change`, the plain log's watch for a reader that has gone, or the
+//! helpers of a module a build for Windows leaves out.
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
-    process::{Child, ChildStdout},
+    process::{Child, ChildStderr, ChildStdout},
 };
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use std::{io::Write, path::Path, process::ChildStderr};
+use std::{io::Write, path::Path};
 
 // Rests on `prctl` and `waitid`, which `nix` gives on no Apple target.
 #[cfg(target_os = "linux")]
@@ -51,20 +51,17 @@ use nix::{
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
 use rmcp::model::{CallToolResponse, InputResponses};
-use serde_json::Value;
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
-use serde_json::json;
+use serde_json::{Value, json};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
-    MACHINE, ScratchProject, Unread, directory_plan, final_line, wait_for, wait_until_over,
-    within_budget,
+    Gate, MACHINE, Run, ScratchProject, Unread, directory_plan, final_line, wait_for,
+    wait_until_over, within_budget,
 };
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use crate::harness::{Gate, Person, Run, discover};
+use crate::harness::{Person, discover};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
 use crate::mcp::{plan_preview, text, value};
@@ -501,11 +498,9 @@ setup: (params, system) =>
     )
 }
 
-/// The event the tests of a waiting command hold a run at: the plan is
-/// read, and nothing is probed yet. The run has lines to write once it is
-/// let go, and then waits at its command.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
+/// An event a run writes once its plan is read, before its first probe:
+/// a run held there has probed nothing. The run has lines to write once
+/// it is let go.
 const BEFORE_THE_PROBES: &str = "ResourcesComplete";
 
 // Rests on `command`, a resource type for Linux and macOS alone.
@@ -854,8 +849,6 @@ fn sighup_sent_to_the_process_group_lusid_runs_in_leaves_a_held_run_to_finish_wi
 }
 
 /// What `lusid` says on stderr once a Ctrl-C has told its run to stop.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 const CTRL_C_TOLD: &str = "Ctrl-C told the run to stop";
 
 /// An apply of [`directory_with_a_handler_plan`] under `flags`, held as
@@ -890,8 +883,6 @@ fn sent_ctrl_c(lusid: &mut Child) -> (BufReader<ChildStderr>, String) {
 
 /// Read `log`, `lusid`'s stderr, as far as its first line that holds
 /// `words`, and return the rest of it and what was read.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn read_until(
     log: BufReader<ChildStderr>,
     words: &'static str,
@@ -940,8 +931,6 @@ fn stopped_by_ctrl_c(flags: &[&str]) -> StoppedByCtrlC {
 }
 
 /// The rest of what `lusid` wrote on `log`, and the code it exited with.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn ended(lusid: Child, log: BufReader<ChildStderr>) -> (String, Option<i32>) {
     within_budget("lusid to end", move || {
         let (mut lusid, mut log, mut said) = (lusid, log, String::new());
@@ -951,8 +940,6 @@ fn ended(lusid: Child, log: BufReader<ChildStderr>) -> (String, Option<i32>) {
 }
 
 /// The final event of the one record of `project`, as JSON.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn final_event_of(project: &ScratchProject) -> Value {
     let last = lines_of(&project.only_record_file())
         .pop()
@@ -1881,8 +1868,6 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_command_that_follows_it() {
 
 /// A run of `project` held at an event, with the `lusid` that started it
 /// under `--json`: a run in flight for a follower to attach to.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 struct HeldRun {
     project: ScratchProject,
     /// The `lusid` that started the run.
@@ -1896,8 +1881,6 @@ struct HeldRun {
     _gate: Gate,
 }
 
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn held_at(project: ScratchProject, event: &'static str) -> HeldRun {
     let gate = project.gate();
     let mut lusid = project.start(
@@ -1932,8 +1915,6 @@ fn follower_at(
 
 /// Wait until the one run of `project` is over, which the caller has let
 /// go, and return how the `lusid` that started it ended.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn over(project: &ScratchProject, watched: BufReader<ChildStdout>, lusid: Child) -> Run {
     wait_until_over(&project.only_record_file());
     drop(lines_to_the_end(watched));
@@ -2185,8 +2166,7 @@ fn final_event(lines: &[String]) -> RunEnding {
 /// the run as far as its ask, and says yes to it. The run applies the
 /// change the preview could not know, and the `lusid` that started the run
 /// under `--json` exits 0.
-// Rests on a front end that answers a run, which a build for Windows
-// refuses: a run there has no road yet.
+// Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_applies_the_unknown_s_change_and_succeeds()
@@ -2327,8 +2307,6 @@ fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someon
 /// and return it once it has told the run to stop, with the rest of its
 /// stderr. lusid says so once its worker has written the cancel: no clock
 /// says when a cancel is written.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn tell_to_stop(project: &ScratchProject, run: &str) -> (Child, BufReader<ChildStderr>) {
     let mut canceler = project.start(&["runs", MACHINE, run, "--cancel"], &[]);
     let log = BufReader::new(canceler.stderr.take().expect("lusid's stderr is a pipe"));
@@ -2353,9 +2331,6 @@ fn tell_to_stop(project: &ScratchProject, run: &str) -> (Child, BufReader<ChildS
 /// once it is let go, and ends as aborted, as the `lusid` that started it
 /// and the one that canceled it both say. A cancel of the run once it
 /// has ended is refused by its name.
-// Rests on a cancel by name, which a build for Windows refuses: a run
-// there has no road yet.
-#[cfg(unix)]
 #[test]
 fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go() {
     let held = held_at(one_directory_project(), BEFORE_THE_PROBES);
@@ -2697,9 +2672,10 @@ fn the_plain_log_of_an_apply_names_what_it_carried_in_and_fires_it_and_names_a_r
     assert!(!unread.stderr.contains("[op]"), "{unread}");
 }
 
-/// What only a build for Windows does with a run it starts: leave it on
-/// a Ctrl-C at the console, start its worker outside the job `lusid` is
-/// in, and hand that worker no handle `lusid` was started with.
+/// What only a build for Windows does with a run it starts: take a
+/// Ctrl-C at the console as a person's stop, start its worker outside
+/// the job `lusid` is in, and hand that worker no handle `lusid` was
+/// started with.
 // Rests on a console, on a job and on a handle that is inherited, which
 // Windows alone has.
 #[cfg(windows)]
@@ -2773,13 +2749,12 @@ mod on_windows {
         assert_ended_with_nothing_changed(&project);
     }
 
-    /// Send a Ctrl-C at the console the process `process` is on, as the
-    /// key does there: to every process on that console. This test
-    /// leaves the suite's console for that one, takes no Ctrl-C itself,
-    /// and sends it, as OpenSSH for Windows does for a session with a
-    /// terminal (`contrib/win32/win32compat/shell-host.c`, v10.4.0.0).
-    /// So nothing of the suite's is on the console the Ctrl-C goes to.
-    fn send_a_ctrl_c_at_the_console_of(process: u32) {
+    /// Leave the suite's console for the one the process `process` is
+    /// on, and take no Ctrl-C here, as OpenSSH for Windows does for a
+    /// session with a terminal (`contrib/win32/win32compat/shell-host.c`,
+    /// v10.4.0.0). So nothing of the suite's is on the console a Ctrl-C
+    /// then goes to.
+    fn join_the_console_of(process: u32) {
         let failed = || std::io::Error::last_os_error();
         // SAFETY: each call takes numbers alone. The test is one process
         // of its own under nextest, so the console it leaves is its own
@@ -2793,24 +2768,42 @@ mod on_windows {
                 "take no Ctrl-C here: {}",
                 failed()
             );
-            assert_ne!(
-                GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0),
-                0,
-                "send the Ctrl-C: {}",
-                failed()
-            );
         }
     }
 
-    /// Ctrl-C on a `lusid` that watches a run it started leaves the run,
-    /// since a run on Windows takes no cancel yet: `lusid` says which run
-    /// it leaves and exits 6. The run's worker has left that console,
-    /// and the worker that reads the run for `lusid` takes no Ctrl-C
-    /// there, so neither is ended by it.
-    #[test]
-    fn a_ctrl_c_at_the_console_of_a_lusid_that_watches_a_held_run_it_started_leaves_the_run_with_exit_6_and_says_which_and_the_run_goes_to_its_end()
-     {
-        let project = no_item_project();
+    /// Send a Ctrl-C at the console this test is on, as the key does
+    /// there: to every process on that console.
+    fn send_a_ctrl_c() {
+        // SAFETY: the call takes numbers alone.
+        let sent = unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) };
+        assert_ne!(
+            sent,
+            0,
+            "send the Ctrl-C: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    /// An apply of one directory's plan under `--json`, held before its
+    /// probes, whose `lusid` is on a console of its own and was sent a
+    /// Ctrl-C there, as the key sends it. `lusid` has said that it told
+    /// the run to stop, and this test is still on that console.
+    struct StoppedAtItsConsole {
+        project: ScratchProject,
+        lusid: Child,
+        /// The rest of `lusid`'s stderr, after the line that says so.
+        log: BufReader<ChildStderr>,
+        /// What `lusid` wrote on stderr as far as that line.
+        said: String,
+        /// What reads the rest of `lusid`'s stdout to its end, so that
+        /// `lusid` never waits on a pipe nobody reads.
+        watched: std::thread::JoinHandle<Vec<String>>,
+        held: crate::harness::Held,
+        _gate: Gate,
+    }
+
+    fn stopped_at_its_console() -> StoppedAtItsConsole {
+        let project = one_directory_project();
         let gate = project.gate();
         // A Ctrl-C that this test's own starter turned off would be off
         // in what it starts too: it is on from here.
@@ -2824,29 +2817,117 @@ mod on_windows {
         );
         let mut lusid = project.start_on_a_console_of_its_own(
             &["apply", MACHINE, "--yes", "--json"],
-            &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+            &[gate.hold_at(BEFORE_THE_PROBES)],
         );
         let held = gate.held();
         // `lusid` has passed the held event on, so it watches the run and
         // has started the worker that reads it.
-        let (watched, run) = read_to(&mut lusid, ONCE_THE_PLAN_IS_READ);
+        let (watched, _run) = read_to(&mut lusid, BEFORE_THE_PROBES);
+        let watched = std::thread::spawn(move || lines_to_the_end(watched));
 
-        send_a_ctrl_c_at_the_console_of(lusid.id());
+        join_the_console_of(lusid.id());
+        send_a_ctrl_c();
+        let log = BufReader::new(lusid.stderr.take().expect("lusid's stderr is a pipe"));
+        let (log, said) = read_until(log, CTRL_C_TOLD);
+        StoppedAtItsConsole {
+            project,
+            lusid,
+            log,
+            said,
+            watched,
+            held,
+            _gate: gate,
+        }
+    }
 
-        let lusid = wait_for(lusid);
-        drop(watched);
-        assert_eq!(lusid.code, Some(6), "{lusid}");
-        let left = format!("left the run {run} of {MACHINE} in flight (lusid was ended by Ctrl-C)");
-        assert!(lusid.stderr.contains(&left), "{lusid}");
-        // A run there takes no cancel, so the line names none.
-        let comes_back = format!("`lusid runs {MACHINE} {run}` follows it.");
-        assert!(lusid.stderr.contains(&comes_back), "{lusid}");
+    /// The final event of the stream `lusid --json` passed on, which
+    /// `watched` read to its end.
+    fn passed_on(watched: std::thread::JoinHandle<Vec<String>>) -> Value {
+        let lines = watched.join().expect("lusid's stdout was read");
+        let last = lines.last().expect("the stream holds a line");
+        let last: Sequenced = serde_json::from_str(last).expect("a line is an event");
+        serde_json::to_value(&last.event).expect("an event is JSON")
+    }
+
+    /// The run was held before its probes, so it made none and nothing
+    /// was changed: it ended as aborted there, by a cancel.
+    fn aborted_before_its_probes() -> Value {
+        json!({ "RunEnded": { "Aborted": {
+            "resource_epoch": 0,
+            "at": "Probes",
+            "by": "Cancel",
+        } } })
+    }
+
+    /// Ctrl-C on a `lusid` that watches a run it started is a person's
+    /// stop, as on Linux and on a Mac: the first one tells the run to
+    /// stop, by a cancel on the run's road, since no signal reaches a
+    /// worker that has left the console. `lusid` stays on the run to its
+    /// end and exits as the run ended. The worker that writes the cancel
+    /// and the one that reads the run for `lusid` take no Ctrl-C at that
+    /// console, so neither is ended by it.
+    #[test]
+    fn the_first_ctrl_c_at_the_console_of_a_lusid_that_watches_a_held_run_it_started_cancels_the_run_and_lusid_stays_to_its_end_and_exits_130()
+     {
+        let StoppedAtItsConsole {
+            project,
+            lusid,
+            log,
+            said,
+            watched,
+            held,
+            _gate,
+        } = stopped_at_its_console();
+        assert!(!said.contains("left the run"), "{said}");
         let record = project.only_record_file();
         assert!(in_flight(&record), "the run is held still");
 
         drop(held);
+        let (rest, code) = ended(lusid, log);
+
+        assert_eq!(code, Some(130), "{said}{rest}");
+        assert!(!rest.contains("left the run"), "{rest}");
         wait_until_over(&record);
-        assert_ended_with_nothing_changed(&project);
+        assert_eq!(final_event_of(&project), aborted_before_its_probes());
+        assert_eq!(passed_on(watched), aborted_before_its_probes());
+        assert!(!project.target().exists(), "the run made nothing");
+    }
+
+    /// A second Ctrl-C while the run is stopping leaves the run, as a
+    /// front end that goes away: `lusid` exits 6 and names the run and
+    /// the command that comes back to it, and the run stops all the
+    /// same once it is let go.
+    #[test]
+    fn a_second_ctrl_c_at_the_console_while_the_run_is_stopping_leaves_the_run_with_exit_6_and_the_run_still_ends_as_aborted()
+     {
+        let StoppedAtItsConsole {
+            project,
+            lusid,
+            log,
+            said: _,
+            watched,
+            held,
+            _gate,
+        } = stopped_at_its_console();
+        let record = project.only_record_file();
+        let run = run_of(&record);
+
+        send_a_ctrl_c();
+        let (rest, code) = ended(lusid, log);
+
+        assert_eq!(code, Some(6), "{rest}");
+        let left = format!("left the run {run} of {MACHINE} in flight (lusid was ended by Ctrl-C)");
+        assert!(rest.contains(&left), "{rest}");
+        let comes_back =
+            format!("`lusid runs {MACHINE} {run}` follows it, and with `--cancel` stops it.");
+        assert!(rest.contains(&comes_back), "{rest}");
+        assert!(in_flight(&record), "the run stands where it was held");
+        drop(watched);
+
+        drop(held);
+        wait_until_over(&record);
+        assert_eq!(final_event_of(&project), aborted_before_its_probes());
+        assert!(!project.target().exists(), "the run made nothing");
     }
 
     /// A job with no limit but that a process whose start asks to leave

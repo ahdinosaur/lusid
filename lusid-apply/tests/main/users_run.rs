@@ -351,9 +351,8 @@ fn a_second_apply_is_refused_while_an_apply_is_held_and_a_second_writer_is_refus
 
 /// What only a worker built for Windows does: read the rights it was
 /// started with, leave a `user` item to the side that holds an
-/// administrator's, hold a sets' directory by its access list, refuse a
-/// cancel and an attach by name, having no road, and leave its console
-/// and wait on no reader where it was told to carry on.
+/// administrator's, hold a sets' directory by its access list, and leave
+/// its console and wait on no reader where it was told to carry on.
 // Rests on a worker built for Windows, which reads the rights it was
 // started with: a worker for Linux or for a Mac is told its side.
 #[cfg(windows)]
@@ -364,7 +363,7 @@ mod on_windows {
     };
 
     use super::*;
-    use crate::harness::{read_with, start_worker_writing_to, this_os};
+    use crate::harness::{start_worker_writing_to, this_os};
 
     /// Run `program`, a tool of Windows's own, with `args`, and return
     /// what it printed. Panics unless it succeeds.
@@ -552,46 +551,6 @@ mod on_windows {
             assert!(run.events_named("SetHoldsUnnamed").is_empty(), "{run}");
             assert!(!users_sets(dir).exists(), "{mode}: a set was kept");
         }
-    }
-
-    /// A run on Windows has no road yet. A cancel that names it, and a
-    /// front end that attaches to answer it, are each refused by name,
-    /// and the run goes on to its end.
-    #[test]
-    fn a_cancel_that_names_a_run_in_flight_and_a_session_that_attaches_to_answer_it_are_each_refused_by_name()
-     {
-        let scratch = Scratch::new();
-        let dir = scratch.dir.path();
-        let gate = Gate::new(dir);
-        let worker = start_worker(
-            dir,
-            EMPTY_PLAN,
-            &["--rights", "standard", "--preview"],
-            &[gate.hold_at("PipelineInfo")],
-        );
-        let held = gate.held(&worker);
-        let (name, _) = records(dir).remove(0);
-        let no_road = "lusid has no Windows case of the road a run is answered and canceled by yet";
-
-        let (code, stdout, stderr) = read_with(dir, &["--cancel-run", &name]);
-        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
-        assert!(stderr.contains(no_road), "{stderr}");
-
-        let attach = ["--show-run", &name, "--follow", "--answers"];
-        let (code, stdout, stderr) = read_with(dir, &attach);
-        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
-        assert!(stderr.contains(no_road), "{stderr}");
-        // The same follow, as a front end that answers nothing, reads
-        // the run.
-        let follow = crate::harness::start_read(dir, &["--show-run", &name, "--follow"]);
-
-        drop(held);
-        let (code, stdout, stderr) = wait_for(worker);
-        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
-        assert_eq!(events_of(&stdout).last(), Some(&succeeded()), "{stdout}");
-        let (code, followed, stderr) = wait_for(follow);
-        assert_eq!(code, Some(0), "{stderr}");
-        assert_eq!(followed, stdout, "the follow read the run to its end");
     }
 
     /// A lock holds apt's packages, and a read of one off a machine

@@ -159,17 +159,6 @@ pub enum ReadError {
         source: io::Error,
     },
 
-    /// This start was to follow a run as a front end that answers, and a
-    /// run on this system takes none: it has no road. Nothing of the
-    /// record was written. Follow the run without `--answers`.
-    #[error("the run {run} takes no front end that answers it: {source}")]
-    Attach {
-        /// The run that was asked for.
-        run: RunName,
-        #[source]
-        source: io::Error,
-    },
-
     /// The listing could not be written as JSON.
     #[error("the listing of the runs cannot be written as JSON: {0}")]
     Json(#[source] serde_json::Error),
@@ -215,14 +204,6 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
                 within.is_none() || !follow,
                 "a read of a part of a record follows no run"
             );
-            // Before a line is written: a start that can never attach
-            // is refused, and does not follow on as one that answers.
-            if answers {
-                crate::answers::takes_a_front_end().map_err(|source| ReadError::Attach {
-                    run: run.clone(),
-                    source,
-                })?;
-            }
             // `None` until the first try, then whether this start is
             // attached. Why it is not is said once, at the first try.
             let mut attached = None;
@@ -231,7 +212,7 @@ pub async fn read_records(read: Read) -> Result<(), ReadError> {
                     let now = match attach_stdin(dir, &run) {
                         Ok(now) => {
                             if !now && attached.is_none() {
-                                info!(%run, "the run has no road to answer it by: it asks nothing, or has not made its road yet. This start tries again for as long as the run is in flight");
+                                info!(%run, "the run has no road to answer it by: it asks nothing, or has not made its road yet, or on Windows no instance of its road is free yet. This start tries again for as long as the run is in flight");
                             }
                             now
                         }
@@ -582,7 +563,8 @@ async fn show_in(
 ///
 /// A run in flight that has no road to open is tried again for as long as
 /// it is in flight: it has not made its road yet, or it only parses, which
-/// is over in a moment. Whether the run is going is first read while no run
+/// is over in a moment, or on Windows another front end took the road's
+/// free instance an instant ago. Whether the run is going is first read while no run
 /// begins, as a follow's is.
 async fn cancel(dir: &Path, run: &RunName) -> Result<(), ReadError> {
     cancel_in(&held_for(dir, run)?, run).await
@@ -620,7 +602,7 @@ async fn cancel_in(dir: &Held, run: &RunName) -> Result<(), ReadError> {
             }
             Ok(false) => {
                 if !waited {
-                    info!(%run, "the run has no road to take a cancel by: it has not made its road yet, or it only parses. This start tries again for as long as the run is in flight");
+                    info!(%run, "the run has no road to take a cancel by: it has not made its road yet, or it only parses, or on Windows no instance of its road is free yet. This start tries again for as long as the run is in flight");
                 }
                 waited = true;
             }
@@ -643,8 +625,9 @@ async fn cancel_in(dir: &Held, run: &RunName) -> Result<(), ReadError> {
 /// stdin closes. Then the road is closed, which the run reads as this
 /// front end gone, as it does where this process ends.
 ///
-/// It is not attached where the run has no road yet, or none at all: the
-/// caller tries again while the run is in flight. `Err` is a road that is
+/// It is not attached where the run has no road yet, or none at all, or
+/// on Windows no instance of it free yet: the caller tries again while
+/// the run is in flight. `Err` is a road that is
 /// there and cannot be opened.
 ///
 /// The thread is the process's own and no task of the runtime, so a stdin

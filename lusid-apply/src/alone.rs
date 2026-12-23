@@ -19,7 +19,9 @@
 //! What is the machine's own is made with its owner and its list from
 //! its first instant, and takes nothing from the directory above it:
 //! [`THE_MACHINE_S_DIRECTORY`] and [`THE_MACHINE_S_FILE`] are the two,
-//! and [`make_dir_as`] and [`make_file_as`] the calls.
+//! and [`make_dir_as`] and [`make_file_as`] the calls. A run's road, a
+//! named pipe, is made with a list of its own the same way
+//! (`answers.rs`), and read back by [`security_of_a_pipe`].
 
 use thiserror::Error;
 
@@ -64,7 +66,7 @@ pub(crate) enum Entry {
     Other { kind: u8 },
 }
 
-/// Why a directory is not one account's alone.
+/// Why a directory, or a run's pipe, is not one account's alone.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub enum NotAlone {
     /// A link stands there, a junction or a symbolic link, which is not
@@ -120,7 +122,9 @@ pub enum NotAlone {
 
 /// Hold that a directory whose security is `found` is the account
 /// `account`'s alone: a record written into any other could be read, or
-/// replaced, by another account.
+/// replaced, by another account. A run's road, a named pipe, is held to
+/// the same rule by whoever opens it to write: an answer written into
+/// any other could be read by another account.
 ///
 /// - Its owner is `account`, the system or the administrators. An owner
 ///   can always change the list.
@@ -320,9 +324,9 @@ pub(crate) const THE_MACHINE_S_DIRECTORY: &str =
 pub(crate) const THE_MACHINE_S_FILE: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)(A;;0x1200a9;;;AU)";
 
 #[cfg(windows)]
-pub(crate) use makes::{make_dir_as, make_file_as};
+pub(crate) use makes::{attributes_of, descriptor_of, make_dir_as, make_file_as};
 #[cfg(windows)]
-pub(crate) use reads::{lies_at, security_of, this_account};
+pub(crate) use reads::{lies_at, security_of, security_of_a_pipe, this_account};
 
 /// A directory on Windows that is this process's account's alone
 /// ([`alone`]), held open so that it stays where it was checked.
@@ -481,7 +485,10 @@ mod reads {
         Foundation::{HANDLE, LocalFree},
         Security::{
             ACCESS_ALLOWED_ACE, ACE_HEADER, ACL,
-            Authorization::{ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT},
+            Authorization::{
+                ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT, SE_KERNEL_OBJECT,
+                SE_OBJECT_TYPE,
+            },
             DACL_SECURITY_INFORMATION, GetAce, GetTokenInformation, OWNER_SECURITY_INFORMATION,
             PSECURITY_DESCRIPTOR, PSID, TOKEN_QUERY, TOKEN_USER, TokenUser,
         },
@@ -500,7 +507,7 @@ mod reads {
 
     /// Memory the system allocated for a call's answer, given back with
     /// `LocalFree` as this is dropped.
-    pub(super) struct Local(pub(super) *mut c_void);
+    pub(crate) struct Local(pub(super) *mut c_void);
 
     impl Drop for Local {
         fn drop(&mut self) {
@@ -539,17 +546,38 @@ mod reads {
     /// directory or a file: of what was opened, and not of what stands
     /// at a path.
     pub(crate) fn security_of(dir: &File) -> io::Result<Security> {
+        security_as(dir, SE_FILE_OBJECT)
+    }
+
+    /// The owner and the access list of the named pipe `pipe` is an end
+    /// of, either end: of the pipe that was opened, whatever its name
+    /// says.
+    ///
+    /// A pipe is asked for as a kernel object: `GetSecurityInfo` reads
+    /// every kind of one so (`SE_OBJECT_TYPE`'s page, `SE_KERNEL_OBJECT`),
+    /// and Microsoft's page "Kernel Objects" lists a pipe. Read on
+    /// Windows 11 26H2 on 2026-12-23: asked for as a file, a pipe made
+    /// with the system's default security failed with the system's
+    /// error 87, and one whose list is marked to take nothing from
+    /// above was read. Asked for as a kernel object, both were read.
+    pub(crate) fn security_of_a_pipe(pipe: &File) -> io::Result<Security> {
+        security_as(pipe, SE_KERNEL_OBJECT)
+    }
+
+    /// The owner and the access list of what `opened` is open on, which
+    /// is of the kind `kind`.
+    fn security_as(opened: &File, kind: SE_OBJECT_TYPE) -> io::Result<Security> {
         let mut owner: PSID = null_mut();
         let mut list: *mut ACL = null_mut();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
-        // SAFETY: the handle is open for as long as `dir` is borrowed,
-        // and each pointer is to a local the call writes an address
-        // into. The two that are not asked for are null, as the call
-        // allows.
+        // SAFETY: the handle is open for as long as `opened` is
+        // borrowed, and each pointer is to a local the call writes an
+        // address into. The two that are not asked for are null, as the
+        // call allows.
         let failed = unsafe {
             GetSecurityInfo(
-                dir.as_raw_handle() as HANDLE,
-                SE_FILE_OBJECT,
+                opened.as_raw_handle() as HANDLE,
+                kind,
                 OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
                 &mut owner,
                 null_mut(),
@@ -707,7 +735,7 @@ mod makes {
 
     /// The security descriptor `text` says, in the system's own form:
     /// what a making is handed.
-    fn descriptor_of(text: &str) -> io::Result<Local> {
+    pub(crate) fn descriptor_of(text: &str) -> io::Result<Local> {
         let text: Vec<u16> = text.encode_utf16().chain([0]).collect();
         let mut descriptor: PSECURITY_DESCRIPTOR = null_mut();
         // SAFETY: `text` ends in a zero and lives through the call, and
@@ -735,7 +763,7 @@ mod makes {
 
     /// What a making is handed `descriptor` in. No handle it makes is
     /// handed on to a process this one starts.
-    fn attributes_of(descriptor: &Local) -> SECURITY_ATTRIBUTES {
+    pub(crate) fn attributes_of(descriptor: &Local) -> SECURITY_ATTRIBUTES {
         SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
             lpSecurityDescriptor: descriptor.0,
