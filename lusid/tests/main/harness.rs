@@ -11,13 +11,13 @@
 //! from the code as it stands. Any other build fails every test here by
 //! name, see [`ScratchProject::new`].
 //!
-//! Built on every system. Most modules that use this hold plans written
+//! Built on every system. Some modules that use this hold plans written
 //! for a Unix machine and are left out of a build for Windows
 //! (`main.rs`), and with them the helpers only they call.
 
 // One line where each helper that only a left-out module calls would
-// carry a mark: on Windows nearly every helper here is one. The slice
-// that brings the last module back takes this out.
+// carry a mark: on Windows many helpers here are one. The slice that
+// brings the last module back takes this out.
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::{
@@ -2064,8 +2064,13 @@ setup: (params, system) =>
 /// between its parts, which a plan's string reads as the start of an
 /// escape.
 pub fn in_a_plan(path: &Path) -> String {
-    let path = path.to_str().expect("a scratch path is UTF-8");
-    format!("\"{}\"", path.replace('\\', r"\\").replace('"', "\\\""))
+    text_in_a_plan(path.to_str().expect("a scratch path is UTF-8"))
+}
+
+/// `text` as a plan's source writes a string, as [`in_a_plan`] has a
+/// path: for one that holds a path, as an atom's key does.
+pub fn text_in_a_plan(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', r"\\").replace('"', "\\\""))
 }
 
 /// The key of the `kind`, `file` or `directory`, at `path`: the path as
@@ -2075,8 +2080,8 @@ pub fn key_of(kind: &str, path: &Path) -> String {
     format!("{kind}:{}", path.display())
 }
 
-/// The program the failing probe of [`FAILING_PROBE_PLAN`] names, which is
-/// on no machine.
+/// The program that the failing probe of [`FAILING_PROBE_PLAN`] names, and
+/// that of `a_command_s_probe_fails`, which is on no machine.
 pub const NO_SUCH_PROGRAM: &str = "lusid-test-no-such-program";
 
 /// A plan whose second probe fails, and needs no root. A probe reads a
@@ -2106,15 +2111,82 @@ setup: (params, system) =>
       install: "true"
 "#;
 
-/// [`FAILING_PROBE_PLAN`] with the item of [`directory_plan`] of `path`
-/// ahead of its own: for a run after an apply of that plan, which made
-/// the directory. A plan that named nothing lusid made on the machine
-/// would be refused for that, before any probe.
-pub fn failing_probe_plan_beside_directory(path: &Path) -> String {
-    let (_, items) = FAILING_PROBE_PLAN
-        .split_once("setup: (params, system) =>\n")
-        .expect("the plan has a setup");
-    format!("{}{items}", directory_plan(path))
+/// An item whose probe fails, and what a test reads of that failure.
+pub struct ProbeFails {
+    /// The item's lines in a plan. Its id is `fails`, and it requires
+    /// nothing.
+    pub item: String,
+
+    /// The key of its atom.
+    pub key: String,
+
+    /// What the atom's label names: the path or the program its probe
+    /// asks for.
+    pub names: String,
+
+    /// What the probe's message says of the thing it could not read or
+    /// start.
+    pub says: String,
+}
+
+/// An item whose probe fails on every system, with what makes it fail put
+/// in place in `project`: a file that is to hold what the project's
+/// `source` holds, at a path beside the target where a directory stands.
+/// Its probe reads the bytes there, which no system gives of a directory.
+pub fn a_file_s_probe_fails(project: &ScratchProject) -> ProbeFails {
+    project.write_source("source", "wanted\n");
+    let in_the_way = project.target().with_file_name("in-the-way");
+    fs::create_dir(&in_the_way).expect("make the directory in the way");
+    let item = format!(
+        r#"  - module: "@resource/file"
+    id: "fails"
+    params:
+      state: "sourced"
+      source: "./source"
+      path: {}
+"#,
+        in_a_plan(&in_the_way)
+    );
+    ProbeFails {
+        item,
+        key: key_of("file", &in_the_way),
+        names: in_the_way.display().to_string(),
+        says: format!("Cannot read file '{}'", in_the_way.display()),
+    }
+}
+
+/// An item whose probe names a program that is on no machine. A probe may
+/// meet such a failure before what its atom requires is applied, and this
+/// item requires nothing, so its atom has failed.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+pub fn a_command_s_probe_fails() -> ProbeFails {
+    ProbeFails {
+        item: format!(
+            r#"  - module: "@resource/command"
+    id: "fails"
+    params:
+      status: "install"
+      is_installed: "{NO_SUCH_PROGRAM}"
+      install: "true"
+"#
+        ),
+        key: "command:fails".to_owned(),
+        names: NO_SUCH_PROGRAM.to_owned(),
+        says: NO_SUCH_PROGRAM.to_owned(),
+    }
+}
+
+/// The plan of [`directory_plan`] over the target of `project`, with the
+/// item of `fails` after its own. The two atoms are in one epoch, and the
+/// directory's probe is started first, as [`FAILING_PROBE_PLAN`] says of
+/// its own two.
+///
+/// It serves a run after an apply of the directory's plan alone too,
+/// which made the directory. A plan that named nothing lusid made on the
+/// machine would be refused for that, before any probe.
+pub fn failing_probe_plan_beside_directory(project: &ScratchProject, fails: &ProbeFails) -> String {
+    format!("{}{}", directory_plan(&project.target()), fails.item)
 }
 
 /// The program of [`program_then_command_plan`], as the project's source

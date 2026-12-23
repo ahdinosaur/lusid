@@ -3,19 +3,59 @@
 //! terminal and no `--yes`. An apply with no change set is approved as it
 //! was: by the terminal UI's prompt, or by `--yes`.
 
-use std::{fs, os::unix::fs::PermissionsExt, path::Path};
+// Used by a test that rests on Unix alone.
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+use std::{fs, path::Path};
 
-use lusid_apply_stdio::{AppUpdate, Difference, EpochAsk, RunEnding, RunErrorKind, Unapproved};
+// Used by a test that rests on Unix alone.
+#[cfg(unix)]
+use lusid_apply_stdio::EpochAsk;
+use lusid_apply_stdio::{AppUpdate, Difference, RunEnding, RunErrorKind, Unapproved};
 
-use crate::harness::{MACHINE, ScratchProject, directory_plan, ending, events, final_line};
+use crate::harness::{
+    MACHINE, ScratchProject, directory_plan, ending, events, final_line, in_a_plan, key_of,
+};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::preview::program_then_command;
+
+/// The handler of [`chain_plan`]'s `second`, as the item's lines in the
+/// plan: a change to the file makes the file `fired` under `target`.
+#[cfg(unix)]
+fn on_change(target: &Path) -> String {
+    format!(
+        r#"    on_change:
+      - module: "@operation/command"
+        params:
+          command: "touch {}/fired"
+"#,
+        target.display()
+    )
+}
+
+/// None: a plan for Windows takes no `on_change`. No test here is about
+/// the handler.
+#[cfg(windows)]
+fn on_change(_target: &Path) -> String {
+    String::new()
+}
+
+/// What the target holds once [`chain_plan`] is applied: what each item
+/// makes, and on Unix what the handler makes.
+#[cfg(unix)]
+const CHAIN_APPLIED: &[&str] = &["fired", "first", "second", "third"];
+#[cfg(windows)]
+const CHAIN_APPLIED: &[&str] = &["first", "second", "third"];
 
 /// A plan of two epochs under `target`, which the test has made: the
 /// directory `first`, then the files `second` and `third`, which both
-/// require it. A change to `second` fires a handler, which makes the file
-/// `fired`.
+/// require it. On Unix a change to `second` fires a handler
+/// ([`on_change`]).
 fn chain_plan(target: &Path) -> String {
-    let target = target.display();
+    let [first, second, third] =
+        ["first", "second", "third"].map(|name| in_a_plan(&target.join(name)));
+    let on_change = on_change(target);
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -25,22 +65,18 @@ setup: (params, system) =>
     id: "first"
     params:
       state: "present"
-      path: "{target}/first"
+      path: {first}
   - module: "@resource/file"
     id: "second"
     params:
       state: "present"
-      path: "{target}/second"
+      path: {second}
     requires: ["first"]
-    on_change:
-      - module: "@operation/command"
-        params:
-          command: "touch {target}/fired"
-  - module: "@resource/file"
+{on_change}  - module: "@resource/file"
     id: "third"
     params:
       state: "present"
-      path: "{target}/third"
+      path: {third}
     requires: ["first"]
 "#
     )
@@ -107,11 +143,7 @@ fn an_apply_handed_a_preview_s_change_set_applies_exactly_it_with_no_yes_and_no_
     assert_eq!(final_line(&run), "run succeeded: 3 change(s)", "{run}");
     // No epoch asked to be applied.
     assert!(!run.stderr.contains("[epoch 1 ready]"), "{run}");
-    assert_eq!(
-        holds(&target),
-        ["fired", "first", "second", "third"],
-        "{run}"
-    );
+    assert_eq!(holds(&target), CHAIN_APPLIED, "{run}");
     assert!(target.join("first").is_dir(), "{run}");
     // The target is what the plan wants: a fresh preview finds nothing
     // left to change.
@@ -153,7 +185,7 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
         ),
         "{run}"
     );
-    let first = format!("directory:{}/first", target.display());
+    let first = key_of("directory", &target.join("first"));
     assert!(
         line.contains(&format!(
             "{first} would not change, where a change was approved."
@@ -214,6 +246,9 @@ fn an_apply_stops_names_the_kind_not_as_approved_and_exits_3_where_the_target_ch
 /// reads the run through pipes, as the plain log, which answers no ask, so
 /// nobody is there, and the run ends as one that needs approval: no
 /// failure and no abort.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn an_apply_with_none_attached_that_answers_ends_as_needing_approval_where_an_unknown_turns_out_to_be_a_change()
  {
@@ -257,6 +292,9 @@ fn an_apply_with_none_attached_that_answers_ends_as_needing_approval_where_an_un
 /// one ask that nobody answered, and it holds the operations of each epoch
 /// before that one and of no other. The program's write leaves it at its
 /// mode, so the mode's epoch, 2, has none.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// shell script as the program its probe runs.
+#[cfg(unix)]
 #[test]
 fn under_json_the_final_event_of_a_run_that_needs_approval_says_so_and_no_operation_of_that_epoch_ran()
  {
@@ -317,11 +355,7 @@ fn under_json_an_apply_of_a_change_set_needs_no_yes_and_its_stream_asks_nothing(
             .any(|event| matches!(event, AppUpdate::EpochReady { .. })),
         "{run}"
     );
-    assert_eq!(
-        holds(&project.target()),
-        ["fired", "first", "second", "third"],
-        "{run}"
-    );
+    assert_eq!(holds(&project.target()), CHAIN_APPLIED, "{run}");
 }
 
 #[test]
@@ -448,8 +482,8 @@ fn named_files(target: &Path, names: &[&str]) -> String {
         "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n".to_owned();
     for name in names {
         plan.push_str(&format!(
-            "  - module: \"@resource/file\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: \"{}/{name}\"\n",
-            target.display()
+            "  - module: \"@resource/file\"\n    id: \"{name}\"\n    params:\n      state: \"present\"\n      path: {}\n",
+            in_a_plan(&target.join(name))
         ));
     }
     plan
@@ -477,8 +511,9 @@ fn a_preview_s_plain_log_shows_the_removed_change_of_a_dropped_file_lusid_made_a
     assert_eq!(preview.code, Some(0), "{preview}");
     let log = &preview.stderr;
     let would_remove = format!(
-        "[would remove] file:{old} (old): removed: File::Remove(path = {old})",
-        old = old.display()
+        "[would remove] {} (old): removed: File::Remove(path = {})",
+        key_of("file", &old),
+        old.display()
     );
     assert!(log.contains(&would_remove), "{preview}");
     let counted = "0 of 1 atom(s) would change, 0 handler(s) would fire, \
@@ -498,7 +533,7 @@ fn a_preview_s_plain_log_shows_the_removed_change_of_a_dropped_file_lusid_made_a
     assert_eq!(holds(&target), ["kept"], "{run}");
     let log = &run.stderr;
     let at = |said: &str| log.find(said).unwrap_or_else(|| panic!("{said}: {run}"));
-    let removed = format!("removed file:{} (old)", old.display());
+    let removed = format!("removed {} (old)", key_of("file", &old));
     assert!(at(&removed) < at("[probe]"), "{run}");
     assert!(!log.contains("ready]"), "nothing is asked: {run}");
 

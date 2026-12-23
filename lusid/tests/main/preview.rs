@@ -15,11 +15,12 @@ use lusid_apply_stdio::{
 };
 
 use crate::harness::{
-    MACHINE, Run, ScratchProject, directory_plan, ending, events, final_line, in_a_plan, key_of,
+    MACHINE, ProbeFails, Run, ScratchProject, a_file_s_probe_fails, directory_plan, ending, events,
+    final_line, in_a_plan, key_of,
 };
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use crate::harness::{TOOL, program_then_command_plan};
+use crate::harness::{TOOL, a_command_s_probe_fails, program_then_command_plan};
 
 /// A plan of two epochs: the directory at `target`, and the file `file`
 /// in it, which requires the directory.
@@ -535,65 +536,6 @@ fn once_the_program_is_written_the_command_s_probe_answers_and_a_program_that_ex
     assert!(!installed.exists(), "a preview ran the command: {run}");
 }
 
-/// An item whose probe fails, and what a test reads of that failure.
-struct ProbeFails {
-    /// The item's lines in a plan. Its id is `fails`, and it requires
-    /// nothing.
-    item: String,
-
-    /// The key of its atom.
-    key: String,
-
-    /// What the probe's message says of the thing it could not read or
-    /// start.
-    says: String,
-}
-
-/// An item whose probe fails on every system, with what makes it fail put
-/// in place in `project`: a file that is to hold what the project's
-/// `source` holds, at a path beside the target where a directory stands.
-/// Its probe reads the bytes there, which no system gives of a directory.
-fn a_file_s_probe_fails(project: &ScratchProject) -> ProbeFails {
-    project.write_source("source", "wanted\n");
-    let in_the_way = project.target().with_file_name("in-the-way");
-    std::fs::create_dir(&in_the_way).expect("make the directory in the way");
-    let item = format!(
-        r#"  - module: "@resource/file"
-    id: "fails"
-    params:
-      state: "sourced"
-      source: "./source"
-      path: {}
-"#,
-        in_a_plan(&in_the_way)
-    );
-    ProbeFails {
-        item,
-        key: key_of("file", &in_the_way),
-        says: format!("Cannot read file '{}'", in_the_way.display()),
-    }
-}
-
-/// An item whose probe names a program that is on no machine. A probe may
-/// meet such a failure before what its atom requires is applied, and this
-/// item requires nothing, so its atom has failed.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
-fn a_command_s_probe_fails() -> ProbeFails {
-    ProbeFails {
-        item: r#"  - module: "@resource/command"
-    id: "fails"
-    params:
-      status: "install"
-      is_installed: "lusid-test-no-such-program"
-      install: "true"
-"#
-        .to_owned(),
-        key: "command:fails".to_owned(),
-        says: "lusid-test-no-such-program".to_owned(),
-    }
-}
-
 /// A preview goes on past a probe that fails, and `lusid` exits 1. The
 /// plain log shows the change set: a `[failed]` line for the atom, an
 /// `[unknown]` line for the atom behind it, which names what it waits
@@ -604,7 +546,9 @@ fn a_command_s_probe_fails() -> ProbeFails {
 /// The plan is the item of `fails`, the directory `after`, which requires
 /// it, and the directory `beside`, which stands apart.
 fn a_preview_goes_on_past(project: &ScratchProject, fails: &ProbeFails) {
-    let ProbeFails { item, key, says } = fails;
+    let ProbeFails {
+        item, key, says, ..
+    } = fails;
     let target = project.target();
     std::fs::create_dir(&target).expect("make the scratch target");
     let (after, beside) = (target.join("after"), target.join("beside"));

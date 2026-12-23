@@ -1,6 +1,4 @@
-//! `lusid runs <machine>` over records a worker wrote with no `lusid`:
-//! what a build holds that starts the worker that reads and no run, as
-//! a build for Windows does. Every system builds these.
+//! `lusid runs <machine>` over records a worker wrote with no `lusid`.
 //!
 //! Each record is a run's that only parses, made by the worker built for
 //! the suite, started by hand over the scratch project

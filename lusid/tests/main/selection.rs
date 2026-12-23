@@ -3,12 +3,12 @@
 //! out is neither probed nor changed, what depends on a selected atom
 //! among it.
 
-use std::fs;
+use std::{fs, path::PathBuf};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::approved_apply::holds;
-use crate::harness::{MACHINE, Run, ScratchProject, ending, events, final_line};
+use crate::harness::{MACHINE, Run, ScratchProject, ending, events, final_line, in_a_plan, key_of};
 use crate::preview::{answer_for, change_set, would_change};
 
 const NOTHING: [&str; 0] = [];
@@ -25,7 +25,7 @@ const NOTHING: [&str; 0] = [];
 pub(crate) fn parts_project() -> ScratchProject {
     let project = ScratchProject::new();
     fs::create_dir(project.target()).expect("make the scratch target");
-    let target = project.target().display().to_string();
+    let path = |name: &str| in_a_plan(&under_target(&project, name));
     project.write_plan(&format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -35,27 +35,31 @@ setup: (params, system) =>
     id: "base"
     params:
       state: "present"
-      path: "{target}/base"
+      path: {base}
   - module: "@resource/file"
     id: "conf"
     params:
       state: "present"
-      path: "{target}/base/conf"
+      path: {conf}
     requires: ["base"]
   - module: "@resource/file"
     id: "dependent"
     params:
       state: "present"
-      path: "{target}/dependent"
+      path: {dependent}
     requires: ["conf"]
   - module: "@resource/file"
     id: "apart"
     params:
       state: "present"
-      path: "{target}/apart"
+      path: {apart}
   - module: "./web.lusid"
     id: "web"
-"#
+"#,
+        base = path("base"),
+        conf = path("base/conf"),
+        dependent = path("dependent"),
+        apart = path("apart"),
     ));
     project.write_nested_plan(
         "web.lusid",
@@ -68,23 +72,32 @@ setup: (params, system) =>
     id: "root"
     params:
       state: "present"
-      path: "{target}/web"
+      path: {root}
   - module: "@resource/file"
     id: "index"
     params:
       state: "present"
-      path: "{target}/web/index"
+      path: {index}
     requires: ["root"]
-"#
+"#,
+            root = path("web"),
+            index = path("web/index"),
         ),
     );
     project
 }
 
+/// The path of `name` under the target of `project`, as this machine
+/// spells it. `name` has a `/` between its parts on every system.
+pub(crate) fn under_target(project: &ScratchProject, name: &str) -> PathBuf {
+    name.split('/')
+        .fold(project.target(), |path, part| path.join(part))
+}
+
 /// The key of the file or the directory `name` under the target of
-/// `project`.
+/// `project`, a name as [`under_target`] takes it.
 pub(crate) fn key(project: &ScratchProject, resource_type: &str, name: &str) -> String {
-    format!("{resource_type}:{}/{name}", project.target().display())
+    key_of(resource_type, &under_target(project, name))
 }
 
 /// The key of each atom that `run` started a probe of, in the stream's
@@ -232,7 +245,7 @@ fn the_plain_log_of_an_apply_of_a_selection_names_the_selection_before_its_first
     let selected = ["conf: 1 atom(s) selected and 1 pulled in, of the plan's 6"];
     let left_out = |project: &ScratchProject| {
         ["dependent", "apart", "web", "web/index"]
-            .map(|name| format!("{}/{name} ", project.target().display()))
+            .map(|name| format!("{} ", under_target(project, name).display()))
     };
 
     let project = parts_project();
@@ -408,6 +421,8 @@ fn select_beside_a_change_set_is_refused_as_a_command_line_lusid_cannot_read() {
 /// The items `one` and `other` declare the same file, so the plan holds
 /// it as one atom with both paths. A selection that names `one` alone
 /// covers it, and its change fires the handler of each item.
+// Rests on an `on_change`, which no plan for Windows takes.
+#[cfg(unix)]
 #[test]
 fn selecting_one_path_of_an_atom_that_two_items_declare_fires_a_handler_of_each_item() {
     let project = ScratchProject::new();

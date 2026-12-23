@@ -7,8 +7,8 @@ use std::{collections::BTreeMap, fs};
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::approved_apply::holds;
-use crate::harness::{MACHINE, Run, ScratchProject, ending, events};
-use crate::selection::{key, probed};
+use crate::harness::{MACHINE, Run, ScratchProject, ending, events, in_a_plan, text_in_a_plan};
+use crate::selection::{key, probed, under_target};
 
 const NOTHING: [&str; 0] = [];
 
@@ -18,15 +18,18 @@ const NOTHING: [&str; 0] = [];
 /// - `web`, a call of a nested plan: `web/root`, the directory `web`, and
 ///   `web/index`, the file `web/index`, which requires `root`, the `id`
 ///   of the item beside it;
-/// - `page`, the file `web/page`, whose `field` holds `entry`, with the
-///   target's own path for each `{target}` in it. It stands in the root
-///   plan, where no item beside it declares the directory.
+/// - `page`, the file `web/page`, whose `field` holds the one entry that
+///   `entry` gives for the project. It stands in the root plan, where no
+///   item beside it declares the directory.
 /// - `apart`, the file `apart`, which nothing requires.
-fn project_whose_page_has(field: &str, entry: &str) -> ScratchProject {
+fn project_whose_page_has(
+    field: &str,
+    entry: impl FnOnce(&ScratchProject) -> String,
+) -> ScratchProject {
     let project = ScratchProject::new();
     fs::create_dir(project.target()).expect("make the scratch target");
-    let target = project.target().display().to_string();
-    let entry = entry.replace("{target}", &target);
+    let path = |name: &str| in_a_plan(&under_target(&project, name));
+    let entry = text_in_a_plan(&entry(&project));
     project.write_plan(&format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -36,16 +39,18 @@ setup: (params, system) =>
     id: "page"
     params:
       state: "present"
-      path: "{target}/web/page"
-    {field}: ["{entry}"]
+      path: {page}
+    {field}: [{entry}]
   - module: "@resource/file"
     id: "apart"
     params:
       state: "present"
-      path: "{target}/apart"
+      path: {apart}
   - module: "./web.lusid"
     id: "web"
-"#
+"#,
+        page = path("web/page"),
+        apart = path("apart"),
     ));
     project.write_nested_plan(
         "web.lusid",
@@ -58,14 +63,16 @@ setup: (params, system) =>
     id: "root"
     params:
       state: "present"
-      path: "{target}/web"
+      path: {root}
   - module: "@resource/file"
     id: "index"
     params:
       state: "present"
-      path: "{target}/web/index"
+      path: {index}
     requires: ["root"]
-"#
+"#,
+            root = path("web"),
+            index = path("web/index"),
         ),
     );
     project
@@ -73,13 +80,19 @@ setup: (params, system) =>
 
 /// The project in which `page` requires `requires`.
 fn project_whose_page_requires(requires: &str) -> ScratchProject {
-    project_whose_page_has("requires", requires)
+    project_whose_page_has("requires", |_| requires.to_owned())
+}
+
+/// The project in which `page` requires the key of the directory `name`
+/// under the target.
+fn project_whose_page_requires_the_key_of(name: &str) -> ScratchProject {
+    project_whose_page_has("requires", |project| key(project, "directory", name))
 }
 
 /// The project in which `page` requires the key of the directory `web`,
 /// which the nested plan declares.
 fn project_whose_page_requires_the_directory_s_key() -> ScratchProject {
-    project_whose_page_requires("directory:{target}/web")
+    project_whose_page_requires_the_key_of("web")
 }
 
 /// The epoch of each atom of `run`, counted from 0, by the atom's key.
@@ -171,7 +184,7 @@ fn an_id_no_item_beside_this_one_has_ends_the_run_with_the_entry_as_written_and_
 
 #[test]
 fn a_key_no_atom_has_ends_the_run_with_the_entry_as_written_and_its_item() {
-    let project = project_whose_page_requires("directory:{target}/nowhere");
+    let project = project_whose_page_requires_the_key_of("nowhere");
     let nowhere = key(&project, "directory", "nowhere");
 
     let message = message_of_a_run_refused_for_an_entry(&project);
@@ -189,7 +202,7 @@ fn a_key_no_atom_has_ends_the_run_with_the_entry_as_written_and_its_item() {
 
 #[test]
 fn a_required_by_entry_that_names_nothing_ends_the_run_with_the_entry_as_written_and_its_item() {
-    let project = project_whose_page_has("required_by", "ghost");
+    let project = project_whose_page_has("required_by", |_| "ghost".to_owned());
 
     let message = message_of_a_run_refused_for_an_entry(&project);
 

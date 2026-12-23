@@ -8,16 +8,24 @@ use lusid_apply_stdio::{
     AppUpdate, AppView, LeafState, ResourcesNode, RunEnding, RunErrorKind, STREAM_VERSION,
     SourcePosition,
 };
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use lusid_resource::AtomKey;
 use serde_json::Value;
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, MACHINE, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
-    ending, events, lines, opening, version_opening,
+    MACHINE, PLAN_NAME, ProbeFails, Run, ScratchProject, a_file_s_probe_fails, directory_plan,
+    ending, events, failing_probe_plan_beside_directory, in_a_plan, lines, opening,
+    version_opening,
 };
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{NO_SUCH_PROGRAM, a_command_s_probe_fails};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const FAILING_COMMAND_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 
@@ -33,6 +41,8 @@ setup: (params, system) =>
 /// A plan whose one command writes to both of its pipes at once, and needs
 /// no root. The worker reads the two together, so their events are written
 /// from two futures that run at once.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const NOISY_COMMAND_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 
@@ -75,33 +85,91 @@ fn json_stdout_is_one_json_object_per_line_and_the_log_lines_are_on_stderr() {
     }
 }
 
+/// One case of a stream's numbers: its name, the plan it writes for its
+/// project, the command lines it runs over it in turn, and how many events
+/// of an operation's output each of their streams holds.
+type NumbersCase = (
+    &'static str,
+    fn(&ScratchProject) -> String,
+    &'static [&'static [&'static str]],
+    usize,
+);
+
+const APPLY: &[&str] = &["apply", MACHINE, "-y", "--json"];
+const PREVIEW: &[&str] = &["preview", MACHINE, "--json"];
+
 #[test]
 fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final_event() {
     // Each way a stream runs: an apply that changes something, one that
-    // changes nothing, a preview, a command whose output is written from two
-    // futures at once, a command that fails, a probe that fails beside one
-    // whose answer is never sent, and a plan that does not load, whose stream
-    // is the version and the final event alone.
-    type Plan = fn(&ScratchProject) -> String;
-    let directory: Plan = |project| directory_plan(&project.target());
-    let mistake: Plan = |project| directory_plan(&project.target()).replace("present", "presnt");
-    let noisy: Plan = |_| NOISY_COMMAND_PLAN.to_string();
-    let failing: Plan = |_| FAILING_COMMAND_PLAN.to_string();
-    let failing_probe: Plan = |_| FAILING_PROBE_PLAN.to_string();
-    let apply = &["apply", MACHINE, "-y", "--json"][..];
-    let preview = &["preview", MACHINE, "--json"][..];
-    let cases: [(&str, Plan, &[&[&str]], usize); 6] = [
-        ("a directory, applied twice", directory, &[apply, apply], 0),
-        ("a directory, previewed", directory, &[preview], 0),
-        ("a noisy command", noisy, &[apply], 80),
-        ("a failing command", failing, &[apply], 0),
-        ("a failing probe", failing_probe, &[apply], 0),
-        ("a plan mistake", mistake, &[apply, preview], 0),
-    ];
-    for (name, plan, runs, output_events) in cases {
+    // changes nothing, a preview, a probe that fails beside one whose
+    // answer is never sent, and a plan that does not load, whose stream is
+    // the version and the final event alone. A command's streams are the
+    // next test's.
+    each_stream_counts_its_lines(&[
+        (
+            "a directory, applied twice",
+            |project| directory_plan(&project.target()),
+            &[APPLY, APPLY],
+            0,
+        ),
+        (
+            "a directory, previewed",
+            |project| directory_plan(&project.target()),
+            &[PREVIEW],
+            0,
+        ),
+        (
+            "a failing probe",
+            |project| failing_probe_plan_beside_directory(project, &a_file_s_probe_fails(project)),
+            &[APPLY],
+            0,
+        ),
+        (
+            "a plan mistake",
+            |project| directory_plan(&project.target()).replace("present", "presnt"),
+            &[APPLY, PREVIEW],
+            0,
+        ),
+    ]);
+}
+
+/// The cases of the test above that a `command` gives: one whose output is
+/// written from two futures at once, one that fails, and one whose probe
+/// names a program that is on no machine.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn json_stream_of_a_command_opens_with_the_version_and_numbers_its_events_by_one_to_the_final_event()
+ {
+    each_stream_counts_its_lines(&[
+        (
+            "a noisy command",
+            |_| NOISY_COMMAND_PLAN.to_owned(),
+            &[APPLY],
+            80,
+        ),
+        (
+            "a failing command",
+            |_| FAILING_COMMAND_PLAN.to_owned(),
+            &[APPLY],
+            0,
+        ),
+        (
+            "a command's failing probe",
+            |project| failing_probe_plan_beside_directory(project, &a_command_s_probe_fails()),
+            &[APPLY],
+            0,
+        ),
+    ]);
+}
+
+/// Hold each stream of `cases` to its first line, the version, and to
+/// numbers that count its lines from 0 to the final event.
+fn each_stream_counts_its_lines(cases: &[NumbersCase]) {
+    for &(name, plan, runs, output_events) in cases {
         let project = ScratchProject::new();
         project.write_plan(&plan(&project));
-        for args in runs {
+        for &args in runs {
             let run = project.lusid(args);
             let lines = lines(&run);
 
@@ -144,6 +212,8 @@ fn json_stream_opens_with_the_version_and_numbers_its_events_by_one_to_the_final
     }
 }
 
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn json_stream_of_a_failed_command_reports_the_step_failed_and_ends_naming_the_atom() {
     let project = ScratchProject::new();
@@ -196,6 +266,9 @@ fn json_stream_of_a_failed_command_reports_the_step_failed_and_ends_naming_the_a
 /// names a staged secret's plaintext puts it in the error. No run of
 /// lusid's own makes a command it captures print a secret, and this is
 /// the error a plan can put one in.
+// Rests on `command`, a resource type for Linux and macOS alone, and on a
+// staged secret.
+#[cfg(unix)]
 #[test]
 fn an_error_s_message_holds_redacted_in_the_place_of_a_staged_secret_on_the_stream_and_in_the_worker_s_log_line_for_the_error()
  {
@@ -251,6 +324,8 @@ setup: (params, system) =>
 /// Two commands in one epoch. The first's probe sleeps for a second and
 /// then writes the file at `marker`. The second's names a program that
 /// does not exist, so it fails at once, while the first is still out.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn slow_probe_beside_a_failing_one_plan(marker: &Path) -> String {
     format!(
         r#"name: "scratch"
@@ -277,6 +352,9 @@ setup: (params, system) =>
 /// A probe's command does not outlive the run: where another probe of its
 /// epoch failed, it has still ended by the time `lusid` exits. So its
 /// marker is there at the exit, and nothing writes it after.
+// Rests on `command`, a resource type for Linux and macOS alone, and on
+// `sh`, which its slow probe runs.
+#[cfg(unix)]
 #[test]
 fn failed_probe_leaves_no_other_probe_of_its_epoch_running_after_the_exit() {
     let project = ScratchProject::new();
@@ -301,10 +379,14 @@ fn failed_probe_leaves_no_other_probe_of_its_epoch_running_after_the_exit() {
     );
 }
 
-#[test]
-fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_failed() {
-    let project = ScratchProject::new();
-    project.write_plan(FAILING_PROBE_PLAN);
+/// The stream of an apply of the item of `fails`, beside a directory whose
+/// probe succeeds: it ends naming the item's atom, and folds to that atom
+/// failed.
+fn a_failed_probe_s_stream_names_its_atom(project: &ScratchProject, fails: &ProbeFails) {
+    let ProbeFails {
+        key, names, says, ..
+    } = fails;
+    project.write_plan(&failing_probe_plan_beside_directory(project, fails));
 
     let run = project.lusid(&["apply", MACHINE, "-y", "--json"]);
 
@@ -315,8 +397,8 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
     let RunErrorKind::Probe { atom } = error.kind else {
         panic!("a probe's error, with its atom: {run}");
     };
-    assert_eq!(atom, AtomKey::new("command", "not-found"), "{run}");
-    assert!(error.message.contains(NO_SUCH_PROGRAM), "{run}");
+    assert_eq!(&atom.to_string(), key, "{run}");
+    assert!(error.message.contains(says), "{run}");
 
     let events = events(&run);
     // The probe ended the run before any operation.
@@ -338,10 +420,13 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
     let tree = view.resources.as_ref().expect("the atoms tree");
     let mut cut_short = 0;
     for node in &tree.nodes {
-        let Some(ResourcesNode::Leaf { key, state, .. }) = node else {
+        let Some(ResourcesNode::Leaf {
+            key: leaf, state, ..
+        }) = node
+        else {
             continue;
         };
-        if *key == atom {
+        if *leaf == atom {
             let LeafState::ProbeFailed {
                 resource,
                 error: held,
@@ -349,17 +434,33 @@ fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_fai
             else {
                 panic!("atom {atom} is held failed, not {state:?}: {run}");
             };
-            assert!(resource.to_string().contains(NO_SUCH_PROGRAM), "{run}");
+            assert!(resource.to_string().contains(names), "{run}");
             assert_eq!(held, &error.message, "{run}");
         } else {
             assert!(
                 matches!(state, LeafState::ProbeCut { .. }),
-                "atom {key} is {state:?}: {run}"
+                "atom {leaf} is {state:?}: {run}"
             );
             cut_short += 1;
         }
     }
     assert_eq!(cut_short, 1, "the plan's other atom: {run}");
+}
+
+#[test]
+fn json_stream_of_a_failed_probe_ends_naming_its_atom_and_folds_to_that_atom_failed() {
+    let project = ScratchProject::new();
+    a_failed_probe_s_stream_names_its_atom(&project, &a_file_s_probe_fails(&project));
+}
+
+/// An apply probes an atom once what it requires is applied, so a program
+/// that is not there has failed the atom, and is not still to come as it
+/// may be for a preview.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn json_stream_of_a_failed_probe_of_a_program_on_no_machine_ends_naming_its_atom() {
+    a_failed_probe_s_stream_names_its_atom(&ScratchProject::new(), &a_command_s_probe_fails());
 }
 
 #[test]
@@ -400,18 +501,11 @@ fn json_stream_of_a_plan_mistake_ends_with_the_error_and_its_place() {
     }
 }
 
-/// A plan whose one item declares no `id`. The item is the object from
-/// line 5, column 5.
-const ITEM_WITH_NO_ID_PLAN: &str = r#"name: "scratch"
-version: "0.1.0"
-
-setup: (params, system) =>
-  - module: "@resource/command"
-    params:
-      status: "install"
-      is_installed: "true"
-      install: "true"
-"#;
+/// The plan of [`directory_plan`] of `path` with no `id` on its one item.
+/// The item is the object from line 5, column 5.
+fn item_with_no_id_plan(path: &Path) -> String {
+    directory_plan(path).replace("    id: \"directory\"\n", "")
+}
 
 /// A plan whose one item calls the nested plan `nested.lusid` and declares
 /// no `id`. The item is the object from line 5, column 5.
@@ -422,19 +516,23 @@ setup: (params, system) =>
   - module: "nested.lusid"
 "#;
 
-/// A nested plan with nothing wrong in it, for [`CALL_WITH_NO_ID_PLAN`] to
-/// call.
-const NESTED_PLAN: &str = r#"name: "nested"
+/// A nested plan with nothing wrong in it, for a plan here to call. Its
+/// one item is the directory `nested`, beside the target of `project`.
+fn nested_plan(project: &ScratchProject) -> String {
+    format!(
+        r#"name: "nested"
 version: "0.1.0"
 
 setup: (params, system) =>
-  - module: "@resource/command"
-    id: "nothing"
+  - module: "@resource/directory"
+    id: "directory"
     params:
-      status: "install"
-      is_installed: "true"
-      install: "true"
-"#;
+      state: "present"
+      path: {}
+"#,
+        in_a_plan(&project.target().with_file_name("nested"))
+    )
+}
 
 /// Run `lusid` over `project` to apply, and to preview, and hold that each run
 /// exits non-zero with a final event that is a plan error naming an item
@@ -470,7 +568,7 @@ fn assert_item_with_no_id_is_placed(project: &ScratchProject) {
 #[test]
 fn json_stream_of_a_plan_item_with_no_id_ends_with_a_plan_error_at_the_item() {
     let project = ScratchProject::new();
-    project.write_plan(ITEM_WITH_NO_ID_PLAN);
+    project.write_plan(&item_with_no_id_plan(&project.target()));
 
     assert_item_with_no_id_is_placed(&project);
 }
@@ -479,15 +577,26 @@ fn json_stream_of_a_plan_item_with_no_id_ends_with_a_plan_error_at_the_item() {
 fn json_stream_of_a_nested_plan_call_with_no_id_ends_with_a_plan_error_at_the_call() {
     let project = ScratchProject::new();
     project.write_plan(CALL_WITH_NO_ID_PLAN);
-    project.write_nested_plan("nested.lusid", NESTED_PLAN);
+    project.write_nested_plan("nested.lusid", &nested_plan(&project));
 
     assert_item_with_no_id_is_placed(&project);
 }
 
-/// A plan with a file item that sets a mode, so the item makes two atoms
-/// with an id of the resource's own between them, and a call of the nested
-/// plan `nested.lusid`. The file is at `path`.
-fn file_with_a_mode_and_a_nested_call_plan(path: &Path) -> String {
+/// The line that sets the mode of a file item, and how many times the
+/// item's tree then holds the file's own id: on the file's atom, and on
+/// the mode's, which waits on it.
+#[cfg(unix)]
+const A_MODE: (&str, usize) = ("      mode: 0o644\n", 2);
+/// A plan for Windows takes no `mode`, so the id is on the file's atom
+/// alone.
+#[cfg(windows)]
+const A_MODE: (&str, usize) = ("", 1);
+
+/// A plan with a file item, whose atom has an id of the resource's own,
+/// and a call of the nested plan `nested.lusid`. The file is at `path`,
+/// with the mode of [`A_MODE`].
+fn file_and_a_nested_call_plan(path: &Path) -> String {
+    let (mode, _) = A_MODE;
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -497,20 +606,19 @@ setup: (params, system) =>
     id: "conf"
     params:
       state: "present"
-      path: "{}"
-      mode: 0o644
-  - module: "nested.lusid"
+      path: {}
+{mode}  - module: "nested.lusid"
     id: "nested"
 "#,
-        path.display()
+        in_a_plan(path)
     )
 }
 
 #[test]
 fn json_stream_of_two_previews_of_one_plan_sends_equal_resources_node_events() {
     let project = ScratchProject::new();
-    project.write_plan(&file_with_a_mode_and_a_nested_call_plan(&project.target()));
-    project.write_nested_plan("nested.lusid", NESTED_PLAN);
+    project.write_plan(&file_and_a_nested_call_plan(&project.target()));
+    project.write_nested_plan("nested.lusid", &nested_plan(&project));
 
     // The events as the bytes on the wire say them, so nothing a reader
     // skips is left out of the comparison.
@@ -531,11 +639,12 @@ fn json_stream_of_two_previews_of_one_plan_sends_equal_resources_node_events() {
     assert_eq!(nodes, resources_nodes(&second), "{first}\n{second}");
 
     // The tree holds what a random scope would change: the file's own id,
-    // which its mode waits on, under a scope built from the item's path.
+    // under a scope built from the item's path.
     let tree = nodes[0].to_string();
     let scoped = r#"{"SubItem":{"item_id":"file","scope":{"Atoms":"conf"}}}"#;
-    assert_eq!(tree.matches(scoped).count(), 2, "{first}");
-    assert!(tree.contains(r#""path":"nested/nothing""#), "{first}");
+    let (_, held) = A_MODE;
+    assert_eq!(tree.matches(scoped).count(), held, "{first}");
+    assert!(tree.contains(r#""path":"nested/directory""#), "{first}");
 }
 
 #[test]

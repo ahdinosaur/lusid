@@ -7,12 +7,12 @@
 //! followed while it is in flight hold one, and are in `held.rs`. What
 //! the command does over a record with no `lusid` in its making, a
 //! refusal and a record with no final event among it, is in
-//! `runs_read.rs`, which every system builds.
+//! `runs_read.rs`.
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind, RunKind, Runs, STREAM_VERSION};
 
 use crate::harness::{
-    MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, ending,
+    MACHINE, PLAN_NAME, Run, ScratchProject, a_file_s_probe_fails, directory_plan, ending,
     failing_probe_plan_beside_directory, final_line, lines,
 };
 use crate::selection::parts_project;
@@ -170,7 +170,10 @@ fn runs_of_one_run_under_json_writes_the_lines_the_live_run_wrote_byte_for_byte_
     assert_eq!(apply.code, Some(0), "{apply}");
     let applied = only_run(&project);
     // A run that failed, whose live `lusid` exited 1.
-    project.write_plan(&failing_probe_plan_beside_directory(&project.target()));
+    project.write_plan(&failing_probe_plan_beside_directory(
+        &project,
+        &a_file_s_probe_fails(&project),
+    ));
     let preview = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(preview.code, Some(1), "{preview}");
     let failed = project.records().remove(1).0;
@@ -193,7 +196,10 @@ fn runs_of_one_run_ends_with_the_line_the_live_run_s_plain_log_ended_with() {
     let apply = project.lusid(&["apply", MACHINE, "--yes"]);
     assert_eq!(apply.code, Some(0), "{apply}");
     let applied = only_run(&project);
-    project.write_plan(&failing_probe_plan_beside_directory(&project.target()));
+    project.write_plan(&failing_probe_plan_beside_directory(
+        &project,
+        &a_file_s_probe_fails(&project),
+    ));
     let preview = project.lusid(&["preview", MACHINE]);
     assert_eq!(preview.code, Some(1), "{preview}");
     let failed = project.records().remove(1).0;

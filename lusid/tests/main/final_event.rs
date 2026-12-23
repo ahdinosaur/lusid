@@ -5,15 +5,22 @@
 //! passes that line through. The two are told apart by how they start: the
 //! renderer's line starts with `run `, the worker's with its timestamp.
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use std::path::Path;
 
 use crate::harness::{
-    FAILING_PROBE_PLAN, MACHINE, NO_SUCH_PROGRAM, PLAN_NAME, Run, ScratchProject, directory_plan,
-    final_line,
+    MACHINE, PLAN_NAME, ProbeFails, Run, ScratchProject, a_file_s_probe_fails, directory_plan,
+    failing_probe_plan_beside_directory, final_line,
 };
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{a_command_s_probe_fails, in_a_plan};
 
 /// A plan whose one command exits non-zero, and needs no root: the probe
 /// says "not installed", so the apply runs `install`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const FAILING_COMMAND_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 
@@ -35,6 +42,8 @@ fn worker_error_line<'a>(run: &'a Run, message: &str) -> &'a str {
         .unwrap_or_else(|| panic!("the worker's own log line for its error: {run}"))
 }
 
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
     let project = ScratchProject::new();
@@ -89,19 +98,23 @@ fn failed_command_fails_the_run_and_the_final_line_names_the_atom() {
 /// which requires it. The directory is in the epoch after the command's.
 /// The item is appended to the constant's list, so it is indented as that
 /// list's items are.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn failing_command_then_directory_plan(target: &Path) -> String {
     format!(
         r#"{FAILING_COMMAND_PLAN}  - module: "@resource/directory"
     id: "after"
     params:
       state: "present"
-      path: "{}"
+      path: {}
     requires: ["fails"]
 "#,
-        target.display()
+        in_a_plan(target)
     )
 }
 
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
 #[test]
 fn failed_command_fails_the_run_and_the_item_that_requires_it_is_not_applied() {
     let project = ScratchProject::new();
@@ -122,10 +135,13 @@ fn failed_command_fails_the_run_and_the_item_that_requires_it_is_not_applied() {
     assert!(!project.target().exists(), "{run}");
 }
 
-#[test]
-fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_it() {
-    let project = ScratchProject::new();
-    project.write_plan(FAILING_PROBE_PLAN);
+/// An apply of the item of `fails`, beside a directory whose probe
+/// succeeds, ends the run at the item's atom.
+fn a_failed_probe_fails_the_run(project: &ScratchProject, fails: &ProbeFails) {
+    let ProbeFails {
+        key, names, says, ..
+    } = fails;
+    project.write_plan(&failing_probe_plan_beside_directory(project, fails));
 
     let run = project.lusid(&["--no-tui", "apply", MACHINE, "-y"]);
 
@@ -139,16 +155,19 @@ fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_i
         .collect();
     assert_eq!(failed.len(), 1, "one atom failed: {run}");
     let failed = failed[0];
-    // It is the atom whose probe names the program: the `[probe]` line of
-    // that atom holds its key and its label, and no error.
+    // It is the atom whose label names the program or the path: the
+    // `[probe]` line of that atom holds its key and its label, and no
+    // error.
     let probed = run
         .stderr
         .lines()
         .filter_map(|line| line.strip_prefix("[probe] "))
-        .find(|atom| atom.contains(NO_SUCH_PROGRAM))
+        .find(|atom| atom.starts_with(&format!("{key} ")))
         .unwrap_or_else(|| panic!("a `[probe]` line for the atom: {run}"));
-    assert!(probed.starts_with("command:not-found "), "{run}");
-    assert!(failed.starts_with(&format!("{probed}: ")), "{run}");
+    let label = &probed[key.len()..];
+    assert!(label.contains(names), "{run}");
+    let error = failed.strip_prefix(&format!("{probed}: "));
+    assert!(error.is_some_and(|error| error.contains(says)), "{run}");
 
     // The final line names the atom as the `[failed]` line does, with the
     // same error after it.
@@ -160,10 +179,23 @@ fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_i
 
     // The probe ended the run before any operation.
     assert!(!run.stderr.contains("[op] "), "{run}");
-    assert!(
-        !worker_error_line(&run, NO_SUCH_PROGRAM).starts_with("run "),
-        "{run}"
-    );
+    assert!(!worker_error_line(&run, says).starts_with("run "), "{run}");
+}
+
+#[test]
+fn failed_probe_fails_the_run_reports_its_atom_failed_and_the_final_line_names_it() {
+    let project = ScratchProject::new();
+    a_failed_probe_fails_the_run(&project, &a_file_s_probe_fails(&project));
+}
+
+/// An apply probes an atom once what it requires is applied, so a program
+/// that is not there has failed the atom, and is not still to come as it
+/// may be for a preview.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn failed_probe_of_a_program_on_no_machine_fails_the_run_and_the_final_line_names_its_atom() {
+    a_failed_probe_fails_the_run(&ScratchProject::new(), &a_command_s_probe_fails());
 }
 
 #[test]
