@@ -76,7 +76,7 @@ use std::pin::Pin;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
-use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lusid_apply_stdio::{
     ASK_LIMIT, AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
     AtomAnswer, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LINE_MAX,
@@ -1871,11 +1871,25 @@ impl TuiApp {
 
     fn handle_event(&mut self, event: Event) -> Result<bool, TuiError> {
         let Event::Key(KeyEvent {
-            code, modifiers, ..
+            code,
+            modifiers,
+            kind,
+            ..
         }) = event
         else {
             return Ok(false);
         };
+        // A key acts as it goes down, and where it is held. Its release
+        // is an event of its own on Windows (crossterm 0.29.0,
+        // `parse_key_event_record` in `src/event/sys/windows/parse.rs`),
+        // and does nothing here: a key would else act twice there.
+        // Note(cc): a character typed by an Alt code comes there as a
+        // release alone, with no press, so the filter takes none. Trigger:
+        // someone needs one in a filter on Windows. A release is then told
+        // from an Alt code by the press it follows.
+        if kind == KeyEventKind::Release {
+            return Ok(false);
+        }
         // Ctrl-C is taken wherever the UI stands, the filter's prompt,
         // the help and the password's box included. The terminal is in
         // raw mode, so the key raises no signal and is read here. It
@@ -12742,6 +12756,66 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
+    /// A key's release is an event of its own on Windows, where every key
+    /// sends one after its press. It does nothing on the screen: the key
+    /// that asks to cancel opens no ask, a yes sends nothing, Esc keeps
+    /// the ask up, and `q` and Ctrl-C leave nothing. Each press acts.
+    #[tokio::test]
+    async fn a_key_s_release_does_nothing_on_the_screen_and_its_press_acts() {
+        let released = |code: KeyCode, modifiers: KeyModifiers| {
+            Event::Key(KeyEvent::new_with_kind(
+                code,
+                modifiers,
+                KeyEventKind::Release,
+            ))
+        };
+        let plain = |code: KeyCode| released(code, KeyModifiers::NONE);
+        let (cancel, calls, comes_back) = counted_cancel();
+        let mut back = Screen::of_a_record(cancel);
+        let (left, _) = shown(&mut back, async |hands| {
+            hands.shows_a_run_in_flight().await;
+
+            // A release of either leaves no screen: the keys after it are
+            // read.
+            hands.send(plain(KeyCode::Char('q')));
+            hands.send(released(KeyCode::Char('c'), KeyModifiers::CONTROL));
+            // A release of the key that asks opens no ask, so the yes
+            // pressed after it answers none and sends nothing.
+            hands.send(plain(KeyCode::Char(CANCEL_KEY)));
+            hands.press(KeyCode::Char('y'));
+            hands.press(KeyCode::Char(CANCEL_KEY));
+            hands.sees("Tell this run to stop?").await;
+            assert_eq!(calls.load(Ordering::SeqCst), 0, "no ask was up at the yes");
+
+            // A release of the yes sends nothing, and the Esc pressed
+            // after it takes the ask down with no cancel sent.
+            hands.send(plain(KeyCode::Char('y')));
+            hands.press(KeyCode::Esc);
+            hands.sees_no_more("Tell this run to stop?").await;
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                0,
+                "a yes's release sent a cancel"
+            );
+
+            // A release of Esc keeps the ask up, so the yes pressed after
+            // it answers it.
+            hands.press(KeyCode::Char(CANCEL_KEY));
+            hands.sees("Tell this run to stop?").await;
+            hands.send(plain(KeyCode::Esc));
+            hands.press(KeyCode::Char('y'));
+            hands.sees("sending the cancel").await;
+            assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+            comes_back.send(Ok(())).unwrap();
+            hands.sees("told to stop").await;
+            hands.press(KeyCode::Char('q'));
+        })
+        .await;
+        assert!(matches!(left, Err(TuiError::Left)), "{left:?}");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
     /// The screen of a run a person's command started, whose Ctrl-C tells
     /// the run to stop by `cancel`.
     fn started_by_a_person(cancel: Canceler) -> Screen {
@@ -12811,15 +12885,13 @@ mod tests {
     /// since the terminal is given back. It is a second Ctrl-C all the
     /// same: it waits on that cancel, sends none of its own, and leaves the
     /// run with exit 6.
-    // Rests on a signal, which Unix alone has.
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_sigint_while_a_left_screen_waits_on_its_cancel_leaves_the_run_with_exit_6_and_starts_no_second_cancel()
      {
         let watched = crate::leave::Watched::of("web");
         watched.started(None);
         watched.said_its_name("20261206-023643-123-apply".parse().unwrap());
-        let _watching = crate::leave::watch(watched).expect("a build for Unix watches a run");
+        let _watching = crate::leave::watch(watched);
 
         // The person's stop, which tells every run by one counted cancel.
         let (cancel, calls, comes_back) = counted_cancel();
@@ -12837,7 +12909,7 @@ mod tests {
             hands.send(ctrl_c());
             hands.sees_the_terminal_given_back().await;
 
-            signals.send(crate::leave::sigint()).unwrap();
+            signals.send(crate::leave::interrupt()).unwrap();
             while !crate::leave::is_leaving() {
                 tokio::task::yield_now().await;
             }

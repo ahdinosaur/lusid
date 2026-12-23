@@ -10,3 +10,8 @@ async-promise = "0.1.1"
 shell-words = "1.1.1"
 thiserror.workspace = true
 tokio.workspace = true
+
+# The flags a command is started with on Windows, where Unix has a
+# process group.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Threading"] }

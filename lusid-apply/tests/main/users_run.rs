@@ -350,16 +350,20 @@ fn a_second_apply_is_refused_while_an_apply_is_held_and_a_second_writer_is_refus
 }
 
 /// What only a worker built for Windows does: read the rights it was
-/// started with, hold a sets' directory by its access list, and refuse
-/// a cancel and an attach by name, having no road.
+/// started with, hold a sets' directory by its access list, refuse a
+/// cancel and an attach by name, having no road, and leave its console
+/// and wait on no reader where it was told to carry on.
 // Rests on a worker built for Windows, which reads the rights it was
 // started with: a worker for Linux or for a Mac is told its side.
 #[cfg(windows)]
 mod on_windows {
-    use std::process::Command;
+    use std::{
+        os::windows::io::{FromRawHandle, OwnedHandle},
+        process::Command,
+    };
 
     use super::*;
-    use crate::harness::{read_with, this_os};
+    use crate::harness::{read_with, start_worker_writing_to, this_os};
 
     /// Run `program`, a tool of Windows's own, with `args`, and return
     /// what it printed. Panics unless it succeeds.
@@ -613,5 +617,121 @@ mod on_windows {
             assert!(message.contains(named), "{message}");
             assert!(run.events_named("PipelineInfo").is_empty(), "{run}");
         }
+    }
+
+    /// The processes on this test's console, by their ids.
+    fn on_this_console() -> Vec<u32> {
+        use windows_sys::Win32::System::Console::GetConsoleProcessList;
+
+        // The console is the whole suite's, so how many are on it is not
+        // this test's to bound: the call says how many ids it wants room
+        // for, and is asked again with that room.
+        let mut found = vec![0; 64];
+        loop {
+            let room = u32::try_from(found.len()).expect("a console holds few processes");
+            // SAFETY: `found` lives through the call, which writes no
+            // more ids into it than the count it is given.
+            let count = unsafe { GetConsoleProcessList(found.as_mut_ptr(), room) } as usize;
+            assert_ne!(count, 0, "this test has a console");
+            if count <= found.len() {
+                found.truncate(count);
+                return found;
+            }
+            found.resize(count, 0);
+        }
+    }
+
+    /// A console is what stands on Windows where Unix has a terminal:
+    /// its Ctrl-C and its close reach every process on it. A worker told
+    /// to carry on has left its starter's, and one not told is on it.
+    #[test]
+    fn a_held_worker_told_to_carry_on_has_left_its_starter_s_console_and_one_not_told_is_on_it() {
+        assert!(
+            on_this_console().contains(&std::process::id()),
+            "this test is on a console"
+        );
+        for (carries_on, args) in [(true, &["--yes", "--carry-on"][..]), (false, &["--yes"])] {
+            let scratch = Scratch::new();
+            let dir = scratch.dir.path();
+            let gate = Gate::new(dir);
+            let args = as_the_user(args);
+            let worker = start_worker(dir, EMPTY_PLAN, &args, &[gate.hold_at("PipelineInfo")]);
+            let held = gate.held(&worker);
+
+            let on_it = on_this_console().contains(&worker.id());
+            assert_eq!(on_it, !carries_on, "{args:?}");
+
+            drop(held);
+            let (code, stdout, stderr) = wait_for(worker);
+            assert_eq!(code, Some(0), "{args:?}: {stdout}\n{stderr}");
+        }
+    }
+
+    /// A pipe that holds `room` bytes and no more, as its two ends: the
+    /// reader's, then the writer's. Rust makes none of a given size.
+    fn a_pipe_of(room: u32) -> (OwnedHandle, OwnedHandle) {
+        use windows_sys::Win32::System::Pipes::CreatePipe;
+
+        let (mut reader, mut writer) = (std::ptr::null_mut(), std::ptr::null_mut());
+        // SAFETY: the two handles live through the call, which writes
+        // them, and a null pointer asks for the default security.
+        let made = unsafe { CreatePipe(&mut reader, &mut writer, std::ptr::null(), room) };
+        assert_ne!(made, 0, "make a pipe: {}", std::io::Error::last_os_error());
+        // SAFETY: the call succeeded, so each is an open handle that
+        // nothing else owns.
+        unsafe {
+            (
+                OwnedHandle::from_raw_handle(reader),
+                OwnedHandle::from_raw_handle(writer),
+            )
+        }
+    }
+
+    /// A starter that lives and does not read holds no run. The worker's
+    /// stderr is a pipe far smaller than its log at its most verbose,
+    /// whose reader lives and reads nothing, so a worker that waited on
+    /// it would never end. This one goes to its end: its stderr took
+    /// what it had room for, and the rest of the log is dropped.
+    #[test]
+    fn an_apply_told_to_carry_on_goes_to_its_end_while_its_starter_lives_and_reads_nothing_of_a_log_longer_than_its_pipe_holds()
+     {
+        use std::io::Read;
+
+        let args = as_the_user(&["--yes", "--carry-on", "--log", "trace"]);
+
+        // The whole log, by a starter that reads it.
+        let read = Scratch::new();
+        let worker = start_worker(read.dir.path(), EMPTY_PLAN, &args, &[]);
+        let (code, _, whole_log) = wait_for(worker);
+        assert_eq!(code, Some(0), "{whole_log}");
+
+        const ROOM: u32 = 512;
+        assert!(whole_log.len() > 4 * ROOM as usize, "{whole_log}");
+        let scratch = Scratch::new();
+        let dir = scratch.dir.path();
+        let (stdout, to_stdout) = a_pipe_of(4096);
+        let (stderr, to_stderr) = a_pipe_of(ROOM);
+        let mut worker = start_worker_writing_to(dir, EMPTY_PLAN, &args, to_stdout, to_stderr);
+        let ended = within_budget("a worker nobody reads to end", move || {
+            worker.wait().expect("wait on the worker")
+        });
+        assert_eq!(ended.code(), Some(0));
+
+        // The worker has gone, so its stderr reads to its end: less
+        // than the log, since the pipe had no room for the rest.
+        let mut took = Vec::new();
+        std::fs::File::from(stderr)
+            .read_to_end(&mut took)
+            .expect("read what stderr took");
+        assert!(
+            !took.is_empty() && took.len() < whole_log.len() / 2,
+            "stderr took {} bytes of a log of {}",
+            took.len(),
+            whole_log.len()
+        );
+        drop(stdout);
+        let kept = records(dir);
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(events_of(&kept[0].1).last(), Some(&succeeded()), "{kept:?}");
     }
 }

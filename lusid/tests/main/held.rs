@@ -15,12 +15,25 @@
 //!
 //! A run is canceled with `lusid runs <machine> <run> --cancel`, which a
 //! test gives a held run, and then lets the run go.
+//!
+//! The tests at the head of the file run a plan that holds no item, and
+//! every system builds them: they are all a build for Windows runs of
+//! this file, beside those of `on_windows` at its end and the two of a
+//! `stat` line's reading. Each other test runs a plan that holds an
+//! item, which no resource type is for on Windows yet, or sends a signal,
+//! and is marked for Unix.
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader},
+    process::{Child, ChildStdout},
+};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use std::{
+    io::{Read, Write},
     path::Path,
-    process::{Child, ChildStderr, ChildStdout},
+    process::ChildStderr,
 };
 
 // Rests on `prctl` and `waitid`, which `nix` gives on no Apple target.
@@ -29,6 +42,8 @@ use nix::sys::{
     prctl::set_child_subreaper,
     wait::{Id, waitid},
 };
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 use nix::{
     sys::{
         signal::{Signal, kill, killpg},
@@ -36,29 +51,49 @@ use nix::{
     },
     unistd::Pid,
 };
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use rmcp::model::{CallToolResponse, InputResponses};
-use serde_json::{Value, json};
+use serde_json::Value;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use serde_json::json;
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
-use crate::harness::{
-    Gate, MACHINE, Person, Run, ScratchProject, directory_plan, discover, final_line, wait_for,
-    wait_until_over, within_budget,
-};
+use crate::harness::{MACHINE, ScratchProject, Unread, wait_for, wait_until_over, within_budget};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{Gate, Person, Run, directory_plan, discover, final_line};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp::{plan_preview, text, value};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp_apply::{apply, apply_once, previewed, yes};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp_cancel::{run_cancel, yes_to_both};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp_runs::{run_events, runs_list};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::preview::program_then_command;
 
-/// The event the tests here hold an apply at: it has found its change and
-/// approved it, and has not yet made it.
-const BEFORE_THE_CHANGE: &str = "OperationApplyStart";
+/// A plan that holds no item: the one kind every system's worker applies,
+/// since no resource type is for Windows yet.
+const NO_ITEM_PLAN: &str =
+    "name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) => []\n";
 
-/// A project whose plan holds one directory present, at its target.
-fn one_directory_project() -> ScratchProject {
+/// The event the tests of a plan with no item hold a run at: the plan is
+/// read, and the run has still to read its set and to say how it ended.
+const ONCE_THE_PLAN_IS_READ: &str = "PipelineInfo";
+
+/// A project whose plan holds no item.
+fn no_item_project() -> ScratchProject {
     let project = ScratchProject::new();
-    project.write_plan(&directory_plan(&project.target()));
+    project.write_plan(NO_ITEM_PLAN);
     project
 }
 
@@ -71,9 +106,182 @@ fn lines_of(record: &std::path::Path) -> Vec<Sequenced> {
         .collect()
 }
 
+/// Whether the run whose record is at `record` is in flight: its worker
+/// holds the lock on it.
+fn in_flight(record: &std::path::Path) -> bool {
+    let record = fs::File::open(record).expect("open the record");
+    matches!(record.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+}
+
+/// Hold that the run of the one record in `project` went to its end, as
+/// one of a plan with no item does: the record ends with a final event
+/// that says it succeeded, with nothing changed.
+fn assert_ended_with_nothing_changed(project: &ScratchProject) {
+    let record = project.only_record_file();
+    let last = lines_of(&record).pop().expect("the record holds a line");
+    assert!(
+        matches!(
+            last.event,
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false })
+        ),
+        "the record ends as succeeded: {last:?}"
+    );
+}
+
+/// The name of the run whose record is at `record`.
+fn run_of(record: &std::path::Path) -> String {
+    let name = record.file_stem().expect("a record's file has a name");
+    name.to_string_lossy().into_owned()
+}
+
+#[test]
+fn a_run_of_a_plan_with_no_item_held_at_an_event_goes_to_its_end_after_the_lusid_that_started_it_is_ended_there()
+ {
+    let project = no_item_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+
+    // The watcher is ended outright, where the run stands.
+    lusid.kill().expect("end lusid");
+    lusid.wait().expect("wait on lusid");
+    let record = project.only_record_file();
+    assert!(in_flight(&record), "the run's worker lives on, held");
+    let at_the_hold = lines_of(&record).len();
+
+    drop(held);
+    wait_until_over(&record);
+
+    let written = lines_of(&record).len();
+    assert!(written > at_the_hold, "the run wrote on once it was let go");
+    assert_ended_with_nothing_changed(&project);
+}
+
+/// What a `lusid` whose reader has gone does: it leaves the run, says
+/// which, and exits 6, and the run goes to its end. The reader of its
+/// `--json` is gone from before the first line, so `lusid` meets it at
+/// that line, while the run is held: a build for Windows learns that a
+/// reader has gone only by a write, where one for Linux or for a Mac
+/// watches the pipe too.
+#[test]
+fn a_lusid_json_whose_reader_has_gone_leaves_the_held_run_it_started_with_exit_6_and_says_which_and_the_run_goes_to_its_end()
+ {
+    let project = no_item_project();
+    let gate = project.gate();
+    let lusid = project.start_with_no_reader_of(
+        Unread::Stdout,
+        &["apply", MACHINE, "--yes", "--json"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(6), "{lusid}");
+    let record = project.only_record_file();
+    let left = format!("left the run {} of {MACHINE} in flight", run_of(&record));
+    assert!(lusid.stderr.contains(&left), "{lusid}");
+    assert!(in_flight(&record), "the run is held still");
+
+    drop(held);
+    wait_until_over(&record);
+    assert_ended_with_nothing_changed(&project);
+}
+
+/// As above, for the plain log, which is written on stderr: `lusid` ends
+/// with its own code, and no panic's, and the run goes on.
+#[test]
+fn a_plain_log_whose_reader_has_gone_has_lusid_leave_the_held_run_it_started_with_exit_6_and_the_run_goes_to_its_end()
+ {
+    let project = no_item_project();
+    let gate = project.gate();
+    let lusid = project.start_with_no_reader_of(
+        Unread::Stderr,
+        &["apply", MACHINE, "--yes"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(6), "{lusid}");
+    let record = project.only_record_file();
+    assert!(in_flight(&record), "the run is held still");
+
+    drop(held);
+    wait_until_over(&record);
+    assert_ended_with_nothing_changed(&project);
+}
+
+/// `lusid` reads the run it started through the run's record, so what
+/// `--json` writes is the record, line for line, of a preview and of an
+/// apply.
+#[test]
+fn a_preview_and_an_apply_of_a_plan_with_no_item_under_json_each_write_their_run_s_record_line_for_line_and_exit_0()
+ {
+    for command in [
+        &["preview", MACHINE, "--json"][..],
+        &["apply", MACHINE, "--yes", "--json"],
+    ] {
+        let project = no_item_project();
+
+        let lusid = project.lusid(command);
+
+        assert_eq!(lusid.code, Some(0), "{command:?}: {lusid}");
+        let record = fs::read_to_string(project.only_record_file()).expect("read the record");
+        assert!(lusid.stdout == record, "{command:?}: {lusid}");
+        assert_ended_with_nothing_changed(&project);
+    }
+}
+
+/// An apply held to the change set of a preview is handed that change
+/// set as a file `lusid` stages for its worker, which reads it: the apply
+/// goes to its end, as approved, with nothing changed.
+#[test]
+fn an_apply_held_to_the_change_set_a_preview_of_a_plan_with_no_item_wrote_is_as_approved_and_exits_0()
+ {
+    let project = no_item_project();
+    let preview = project.lusid(&["preview", MACHINE, "--json"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let change_set = project.project_dir().join("preview.jsonl");
+    fs::write(&change_set, &preview.stdout).expect("keep the preview's stream");
+
+    let change_set = change_set.display().to_string();
+    let apply = project.lusid(&["apply", MACHINE, "--change-set", &change_set, "--json"]);
+
+    assert_eq!(apply.code, Some(0), "{apply}");
+    let last = apply.stdout.lines().last().expect("the apply wrote a line");
+    let last: Sequenced = serde_json::from_str(last).expect("a line is an event");
+    assert!(
+        matches!(
+            last.event,
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: false })
+        ),
+        "{apply}"
+    );
+}
+
+/// The event the tests here hold an apply at: it has found its change and
+/// approved it, and has not yet made it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+const BEFORE_THE_CHANGE: &str = "OperationApplyStart";
+
+/// A project whose plan holds one directory present, at its target.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+fn one_directory_project() -> ScratchProject {
+    let project = ScratchProject::new();
+    project.write_plan(&directory_plan(&project.target()));
+    project
+}
+
 /// Hold that the run of the one record in `project` finished as an apply
 /// that made its change: the record ends with a final event that says it
 /// succeeded, and the target is as the plan wants it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn assert_finished(project: &ScratchProject) {
     let record = project.only_record_file();
     let last = lines_of(&record).pop().expect("the record holds a line");
@@ -111,6 +319,9 @@ fn read_to(lusid: &mut Child, event: &'static str) -> (BufReader<ChildStdout>, S
     })
 }
 
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_run_held_at_an_event_finishes_after_the_lusid_that_watched_it_is_killed_there() {
     let project = one_directory_project();
@@ -183,6 +394,8 @@ fn the_reading_worker_of_a_lusid_that_started_a_held_run_and_is_killed_outright_
 /// A plan whose one command prints more than a pipe holds, which is 65536
 /// bytes at most as Linux makes one, and then makes the directory at
 /// `target`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn printing_command_plan(target: &std::path::Path) -> String {
     format!(
         r#"name: "scratch"
@@ -202,8 +415,12 @@ setup: (params, system) =>
 
 /// A `lusid` that a test stopped, killed as this is dropped: a stopped
 /// process a failed test left would stay, with all it started.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 struct Stopped(Child);
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 impl Drop for Stopped {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -215,6 +432,8 @@ impl Drop for Stopped {
 /// line into a pipe that `lusid` reads. The test reads neither of the
 /// stopped `lusid`'s pipes, so nothing that `lusid` started is read
 /// either.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_run_held_at_an_event_goes_to_its_end_while_the_lusid_that_started_it_is_stopped_and_reads_nothing()
  {
@@ -252,6 +471,9 @@ fn a_run_held_at_an_event_goes_to_its_end_while_the_lusid_that_started_it_is_sto
 
 /// `lusid` reads the run it started through the run's record, so what
 /// `--json` writes is the record, line for line.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn lusid_json_writes_every_line_of_the_run_it_started_equal_to_the_run_s_record() {
     let project = ScratchProject::new();
@@ -269,6 +491,8 @@ fn lusid_json_writes_every_line_of_the_run_it_started_equal_to_the_run_s_record(
 /// A plan whose one command waits at `gate` and then makes the directory
 /// at `target`: a run that a test keeps in flight until it lets the
 /// command go.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn waiting_command_plan(gate: &Gate, target: &std::path::Path) -> String {
     format!(
         r#"name: "scratch"
@@ -290,8 +514,13 @@ setup: (params, system) =>
 /// The event the tests of a waiting command hold a run at: the plan is
 /// read, and nothing is probed yet. The run has lines to write once it is
 /// let go, and then waits at its command.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const BEFORE_THE_PROBES: &str = "ResourcesComplete";
 
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_run_finishes_after_the_reader_of_lusid_json_closes_its_end_and_lusid_says_which_run_it_left() {
     let project = ScratchProject::new();
@@ -331,6 +560,9 @@ fn a_run_finishes_after_the_reader_of_lusid_json_closes_its_end_and_lusid_says_w
 
 /// The plain log is written on stderr. Where nobody reads it any more,
 /// `lusid` ends with its own code, and no panic's, and the run goes on.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6() {
     let project = ScratchProject::new();
@@ -362,6 +594,9 @@ fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6(
 /// for as long as its command takes. A reader's end that another process
 /// held for a moment, as a child the reader started does until it runs
 /// its program, comes to the same.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_lusid_json_whose_reader_goes_while_the_run_writes_nothing_leaves_the_run_and_says_which() {
     let project = ScratchProject::new();
@@ -393,6 +628,9 @@ fn a_lusid_json_whose_reader_goes_while_the_run_writes_nothing_leaves_the_run_an
 }
 
 /// As above, for the plain log, which is written on stderr.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_plain_log_whose_reader_goes_while_the_run_writes_nothing_has_lusid_exit_6() {
     let project = ScratchProject::new();
@@ -592,6 +830,8 @@ fn a_held_run_s_worker_leads_a_session_of_its_own_which_is_not_lusid_s_and_has_n
 /// foreground, which is the one `lusid` runs in. It does not reach the
 /// run, and `lusid` leaves the run: a closed terminal is a front end that
 /// goes away, and no person's stop.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn sighup_sent_to_the_process_group_lusid_runs_in_leaves_a_held_run_to_finish_with_exit_6() {
     let signal = Signal::SIGHUP;
@@ -628,12 +868,16 @@ fn sighup_sent_to_the_process_group_lusid_runs_in_leaves_a_held_run_to_finish_wi
 }
 
 /// What `lusid` says on stderr once a Ctrl-C has told its run to stop.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const CTRL_C_TOLD: &str = "Ctrl-C told the run to stop";
 
 /// An apply of [`directory_with_a_handler_plan`] under `flags`, held as
 /// its change starts, whose `lusid` was sent Ctrl-C ([`sent_ctrl_c`]). The
 /// run stands at the hold, with its one change in flight and the handler
 /// that change fires still to start.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 struct StoppedByCtrlC {
     project: ScratchProject,
     lusid: Child,
@@ -650,6 +894,8 @@ struct StoppedByCtrlC {
 /// runs in, and return once it has said that it told its run to stop:
 /// the rest of its stderr, and what it wrote there as far as that line.
 /// No clock says when a cancel is written.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn sent_ctrl_c(lusid: &mut Child) -> (BufReader<ChildStderr>, String) {
     signal_the_group_of(lusid, Signal::SIGINT);
     let log = BufReader::new(lusid.stderr.take().expect("lusid's stderr is a pipe"));
@@ -658,6 +904,8 @@ fn sent_ctrl_c(lusid: &mut Child) -> (BufReader<ChildStderr>, String) {
 
 /// Read `log`, `lusid`'s stderr, as far as its first line that holds
 /// `words`, and return the rest of it and what was read.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn read_until(
     log: BufReader<ChildStderr>,
     words: &'static str,
@@ -676,6 +924,8 @@ fn read_until(
     })
 }
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn stopped_by_ctrl_c(flags: &[&str]) -> StoppedByCtrlC {
     let project = ScratchProject::new();
     let reloaded = project.target().join("reloaded");
@@ -704,6 +954,8 @@ fn stopped_by_ctrl_c(flags: &[&str]) -> StoppedByCtrlC {
 }
 
 /// The rest of what `lusid` wrote on `log`, and the code it exited with.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn ended(lusid: Child, log: BufReader<ChildStderr>) -> (String, Option<i32>) {
     within_budget("lusid to end", move || {
         let (mut lusid, mut log, mut said) = (lusid, log, String::new());
@@ -713,6 +965,8 @@ fn ended(lusid: Child, log: BufReader<ChildStderr>) -> (String, Option<i32>) {
 }
 
 /// The final event of the one record of `project`, as JSON.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn final_event_of(project: &ScratchProject) -> Value {
     let last = lines_of(&project.only_record_file())
         .pop()
@@ -724,6 +978,8 @@ fn final_event_of(project: &ScratchProject) -> Value {
 /// `lusid` stays on the run to its end and exits as the run ended. The
 /// change in flight ends, and the handler it fires, the next operation,
 /// never starts. So with the plain log, and under `--json`.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn sigint_to_an_apply_with_the_plain_log_or_under_json_ends_the_run_as_aborted_and_lusid_exits_130_and_no_operation_after_the_one_in_flight_ran()
  {
@@ -763,6 +1019,8 @@ fn sigint_to_an_apply_with_the_plain_log_or_under_json_ends_the_run_as_aborted_a
 /// A cancel waits on what the run has out, which may be long. A second
 /// Ctrl-C while it does leaves the run, as a front end that goes away:
 /// `lusid` exits 6 and names the run, which stops all the same.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_second_sigint_while_the_run_is_stopping_leaves_the_run_with_exit_6_and_the_run_still_ends_as_aborted()
  {
@@ -892,6 +1150,8 @@ fn cancel_worker_of(parent: u32) -> u32 {
 
 /// A preview changes nothing, and Ctrl-C stops it all the same: one key
 /// does one thing on every run a person started.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn sigint_to_a_preview_with_the_plain_log_stops_it_and_lusid_exits_130() {
     let project = one_directory_project();
@@ -970,6 +1230,8 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_run_s_name_and_its_worker_s_pr
 
 /// A terminal that has closed takes `lusid`'s stderr with it. `lusid` still
 /// ends on the hangup, with its own code, and the run goes on.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_lusid_whose_stderr_has_gone_still_ends_on_a_signal_with_its_own_code_and_leaves_the_run_to_finish()
  {
@@ -1033,6 +1295,9 @@ fn a_lusid_mcp_ended_by_a_signal_once_its_run_is_over_exits_128_and_the_signal_s
 
 /// The hold reaches a worker that `lusid mcp` starts, as it reaches one
 /// that a command starts: through the environment.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
     let project = one_directory_project();
@@ -1065,6 +1330,9 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
 /// The apply tool's run is its worker's own: the call returns the run's
 /// name while the run is held, the session reads the run meanwhile, and
 /// the run finishes after the server has gone.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finishes_once_the_server_has_gone()
  {
@@ -1143,15 +1411,22 @@ fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finis
 
 /// The line the server logs where a call finds another call's worker with
 /// the turn to start.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const WAITS_ITS_TURN: &str = "a call waits its turn to start a run";
 
 /// The line the server logs where a call was canceled as it waited.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const CANCELED_BEFORE_ITS_START: &str =
     "a call was canceled as it waited its turn, and starts no run";
 
 /// The server reads the cancel its client sends: the call that brought a
 /// yes waits its turn behind a preview that is held, its client cancels
 /// it there, and its turn then comes. No apply starts.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_turn_starts_no_run()
 {
@@ -1216,6 +1491,8 @@ fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_t
 }
 
 /// Every file under the directory at `dir`, at any depth.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).expect("read the directory") {
@@ -1231,6 +1508,9 @@ fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
 
 /// A run in flight is read as far as it has got: the events tool never
 /// waits on one.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn for_a_run_held_at_an_event_the_events_tool_returns_what_the_record_holds_says_the_run_has_not_ended_and_returns_while_the_run_is_held()
  {
@@ -1307,6 +1587,8 @@ fn for_a_run_held_at_an_event_the_events_tool_returns_what_the_record_holds_says
 }
 
 /// The lines of the record at `record`, each as its text, with its newline.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn text_lines_of(record: &Path) -> Vec<String> {
     fs::read_to_string(record)
         .expect("read the record")
@@ -1318,6 +1600,8 @@ fn text_lines_of(record: &Path) -> Vec<String> {
 /// A front end attached to the run `run` of `project`, under `--json` and
 /// with `flags` after it: the `lusid` that follows the run, and the reader
 /// of what it writes on stdout.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn attach(project: &ScratchProject, run: &str, flags: &[&str]) -> (Child, BufReader<ChildStdout>) {
     let args = [&["runs", MACHINE, run, "--json"], flags].concat();
     let mut front_end = project.start(&args, &[]);
@@ -1328,6 +1612,8 @@ fn attach(project: &ScratchProject, run: &str, flags: &[&str]) -> (Child, BufRea
 /// Read what a front end writes as far as its first event named `event`,
 /// and return the reader with the lines read, that event's among them. So
 /// the front end is known to be attached, and to have got that far.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn lines_to(
     mut stdout: BufReader<ChildStdout>,
     event: &'static str,
@@ -1348,6 +1634,8 @@ fn lines_to(
 }
 
 /// The lines a front end writes from here to the end of its stdout.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn lines_to_the_end(mut stdout: BufReader<ChildStdout>) -> Vec<String> {
     within_budget("a front end to end", move || {
         let mut rest = String::new();
@@ -1359,6 +1647,8 @@ fn lines_to_the_end(mut stdout: BufReader<ChildStdout>) -> Vec<String> {
 }
 
 /// Whether `line` is the final event's.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn is_final(line: &str) -> bool {
     let line: Value = serde_json::from_str(line).expect("a line is JSON");
     line["event"].get("RunEnded").is_some()
@@ -1366,6 +1656,8 @@ fn is_final(line: &str) -> bool {
 
 /// A plan whose one command is not installed, and whose install fails: an
 /// apply of it starts its one operation, and ends as failed there.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const FAILING_INSTALL_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 
@@ -1378,6 +1670,9 @@ setup: (params, system) =>
       install: "false"
 "#;
 
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_front_end_attached_from_a_point_under_json_writes_every_event_from_it_on_and_exits_as_the_run_ended()
  {
@@ -1429,6 +1724,9 @@ fn a_front_end_attached_from_a_point_under_json_writes_every_event_from_it_on_an
     }
 }
 
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_front_end_attached_from_the_start_writes_the_whole_stream_equal_to_the_record() {
     let project = one_directory_project();
@@ -1468,6 +1766,9 @@ fn a_front_end_attached_from_the_start_writes_the_whole_stream_equal_to_the_reco
     assert_eq!(wait_for(lusid).code, Some(0));
 }
 
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_front_end_that_leaves_at_the_hold_and_one_that_attaches_after_it_each_see_their_events_and_the_run_finishes()
  {
@@ -1518,6 +1819,9 @@ fn a_front_end_that_leaves_at_the_hold_and_one_that_attaches_after_it_each_see_t
     assert_eq!(wait_for(lusid).code, Some(0));
 }
 
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn two_front_ends_attached_at_once_each_write_the_whole_stream() {
     let project = one_directory_project();
@@ -1553,6 +1857,8 @@ fn two_front_ends_attached_at_once_each_write_the_whole_stream() {
     assert_eq!(wait_for(lusid).code, Some(0));
 }
 
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_lusid_that_leaves_a_run_in_flight_prints_the_command_that_follows_it() {
     let project = one_directory_project();
@@ -1605,6 +1911,8 @@ fn a_lusid_that_leaves_a_run_in_flight_prints_the_command_that_follows_it() {
 
 /// A run of `project` held at an event, with the `lusid` that started it
 /// under `--json`: a run in flight for a follower to attach to.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 struct HeldRun {
     project: ScratchProject,
     /// The `lusid` that started the run.
@@ -1618,6 +1926,8 @@ struct HeldRun {
     _gate: Gate,
 }
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn held_at(project: ScratchProject, event: &'static str) -> HeldRun {
     let gate = project.gate();
     let mut lusid = project.start(
@@ -1638,6 +1948,8 @@ fn held_at(project: ScratchProject, event: &'static str) -> HeldRun {
 
 /// A follower of the run `run` attached under `--json`, which has read as
 /// far as `event`, with the reader of the rest of what it writes.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn follower_at(
     project: &ScratchProject,
     run: &str,
@@ -1650,6 +1962,8 @@ fn follower_at(
 
 /// Wait until the one run of `project` is over, which the caller has let
 /// go, and return how the `lusid` that started it ended.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn over(project: &ScratchProject, watched: BufReader<ChildStdout>, lusid: Child) -> Run {
     wait_until_over(&project.only_record_file());
     drop(lines_to_the_end(watched));
@@ -1657,6 +1971,8 @@ fn over(project: &ScratchProject, watched: BufReader<ChildStdout>, lusid: Child)
 }
 
 /// The one line `follower` printed as it stopped following the run `run`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn stopped_following<'run>(follower: &'run Run, run: &str) -> &'run str {
     let said = format!("stopped following the run {run} of {MACHINE}");
     let lines: Vec<&str> = follower
@@ -1669,6 +1985,8 @@ fn stopped_following<'run>(follower: &'run Run, run: &str) -> &'run str {
 }
 
 /// Send `signal` to the process group `lusid` leads, as a terminal does.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn signal_the_group_of(lusid: &Child, signal: Signal) {
     let group = Pid::from_raw(lusid.id().try_into().expect("a process id"));
     killpg(group, signal).expect("signal lusid's process group");
@@ -1676,6 +1994,8 @@ fn signal_the_group_of(lusid: &Child, signal: Signal) {
 
 /// A terminal's Ctrl-C goes to the process group in its foreground: to
 /// the follower, and to the worker that reads the run's record for it.
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn a_follower_sent_sigint_in_its_process_group_exits_6_and_says_which_run_it_stopped_following_and_the_run_finishes()
  {
@@ -1770,6 +2090,9 @@ fn a_follower_under_json_whose_reader_goes_away_exits_6_and_says_which_run_it_st
 
 /// The plain log is written on stderr. Where nobody reads it any more the
 /// line has nowhere to go, and the code alone says the follower left.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn a_follower_of_the_plain_log_whose_stderr_goes_away_exits_6() {
     let held = held_at(one_directory_project(), BEFORE_THE_CHANGE);
@@ -1787,6 +2110,8 @@ fn a_follower_of_the_plain_log_whose_stderr_goes_away_exits_6() {
     assert_finished(project);
 }
 
+// Rests on a signal, which Unix alone has.
+#[cfg(unix)]
 #[test]
 fn the_command_a_follower_prints_as_it_leaves_run_once_the_run_is_let_go_exits_as_the_run_ended() {
     let project = ScratchProject::new();
@@ -1819,15 +2144,21 @@ fn the_command_a_follower_prints_as_it_leaves_run_once_the_run_is_let_go_exits_a
 
 /// The event a run asks with. A run held there has written its ask, and
 /// has not yet looked who is there to answer it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const AT_THE_ASK: &str = "EpochReady";
 
 /// The epoch of the command of [`program_then_command`], which an apply
 /// held to a preview's change set asks about: the plan's fourth.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const ASKED: usize = 3;
 
 /// An apply under `--json`, held to a preview's change set, and held at
 /// its ask about a change that preview could not know. `--json` shows no
 /// ask, so nobody is there to answer by it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 struct AtItsAsk {
     /// A project whose plan holds a command the preview cannot probe.
     project: ScratchProject,
@@ -1842,6 +2173,8 @@ struct AtItsAsk {
     _gate: Gate,
 }
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn held_at_its_ask() -> AtItsAsk {
     let project = program_then_command("{tool}");
     let preview = project.lusid(&["preview", MACHINE, "--json"]);
@@ -1867,6 +2200,8 @@ fn held_at_its_ask() -> AtItsAsk {
 }
 
 /// The final event among `lines`, the lines of a stream.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn final_event(lines: &[String]) -> RunEnding {
     let last = lines.last().expect("the stream holds a line");
     let last: Sequenced = serde_json::from_str(last).expect("a line is an event");
@@ -1880,6 +2215,9 @@ fn final_event(lines: &[String]) -> RunEnding {
 /// the run as far as its ask, and says yes to it. The run applies the
 /// change the preview could not know, and the `lusid` that started the run
 /// under `--json` exits 0.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_applies_the_unknown_s_change_and_succeeds()
  {
@@ -1941,6 +2279,9 @@ fn an_apply_held_to_a_change_set_with_a_front_end_attached_that_answers_yes_appl
 /// run reads it under `--json` too. So nobody is there when the run asks:
 /// it ends as one that needs approval, each `lusid` exits 4, and nothing of
 /// the asked epoch is applied.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someone_there_and_the_run_needs_approval_with_exit_4()
  {
@@ -2017,6 +2358,8 @@ fn the_plain_log_and_json_attached_from_the_start_or_from_a_point_are_not_someon
 /// and return it once it has told the run to stop, with the rest of its
 /// stderr. lusid says so once its worker has written the cancel: no clock
 /// says when a cancel is written.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn tell_to_stop(project: &ScratchProject, run: &str) -> (Child, BufReader<ChildStderr>) {
     let mut canceler = project.start(&["runs", MACHINE, run, "--cancel"], &[]);
     let log = BufReader::new(canceler.stderr.take().expect("lusid's stderr is a pipe"));
@@ -2041,6 +2384,9 @@ fn tell_to_stop(project: &ScratchProject, run: &str) -> (Child, BufReader<ChildS
 /// once it is let go, and ends as aborted, as the `lusid` that started it
 /// and the one that canceled it both say. A cancel of the run once it
 /// has ended is refused by its name.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go() {
     let held = held_at(one_directory_project(), BEFORE_THE_PROBES);
@@ -2098,6 +2444,8 @@ fn lusid_runs_with_cancel_cancels_a_held_run_which_ends_as_aborted_once_let_go()
 
 /// A plan of one item, `conf`: the directory at `target`, whose change
 /// fires a handler that runs `command`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 pub(crate) fn directory_with_a_handler_plan(target: &Path, command: &str) -> String {
     format!(
         r#"name: "scratch"
@@ -2121,10 +2469,14 @@ setup: (params, system) =>
 /// The event that says an operation has ended. A run of
 /// [`directory_with_a_handler_plan`] held at its first stands between its
 /// change and the handler the change fires.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const AFTER_THE_CHANGE: &str = "OperationApplyComplete";
 
 /// The line of the plain log that says the run leaves the handler of
 /// `conf` owed.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const LEFT_OWED: &str = "[left owed] the on_change of conf";
 
 /// A project of [`directory_with_a_handler_plan`] whose one apply was
@@ -2132,6 +2484,8 @@ const LEFT_OWED: &str = "[left owed] the on_change of conf";
 /// the run's name: the change was made and the handler never ran. The
 /// `lusid` that canceled it followed its record to its end, and named the
 /// handler as owed.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn canceled_between_the_change_and_its_handler() -> (ScratchProject, String) {
     let project = ScratchProject::new();
     let reloaded = project.target().join("reloaded");
@@ -2169,6 +2523,9 @@ fn canceled_between_the_change_and_its_handler() -> (ScratchProject, String) {
 /// last line of the run, after the final event's. So does the plain log
 /// of a record that holds no final event, as a killed worker leaves one,
 /// after the line that says the run did not end.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler_names_the_handler_as_owed()
  {
@@ -2214,6 +2571,9 @@ fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler
 /// event that said it, and each of the two events of what is owed is an
 /// entry that names its items. A cancel tool that finds the run over
 /// names it too.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_change_and_its_handler_name_the_handler_as_owed()
  {
@@ -2271,6 +2631,9 @@ fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_
 
 /// A live run's plain log says the same: a handler that failed stays
 /// owed, and one that ran to a good end is settled and not left.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_plain_log_of_a_live_run_names_a_handler_that_failed_as_left_owed_and_one_that_ran_as_settled()
  {
@@ -2302,6 +2665,9 @@ fn the_plain_log_of_a_live_run_names_a_handler_that_failed_as_left_owed_and_one_
 /// fires it. Where the handler fails again the log still reads to its
 /// end, and names the handler as left owed. An apply that cannot read the
 /// record before it says so on a line of its own, and fires nothing.
+// Rests on a plan that holds an item, which no resource type is for on
+// Windows yet.
+#[cfg(unix)]
 #[test]
 fn the_plain_log_of_an_apply_names_what_it_carried_in_and_fires_it_and_names_a_record_it_could_not_read()
  {
@@ -2360,4 +2726,257 @@ fn the_plain_log_of_an_apply_names_what_it_carried_in_and_fires_it_and_names_a_r
     assert!(said(&unread, &not_read), "{unread}");
     assert!(!unread.stderr.contains("[carried in]"), "{unread}");
     assert!(!unread.stderr.contains("[op]"), "{unread}");
+}
+
+/// What only a build for Windows does with a run it starts: leave it on
+/// a Ctrl-C at the console, start its worker outside the job `lusid` is
+/// in, and hand that worker no handle `lusid` was started with.
+// Rests on a console, on a job and on a handle that is inherited, which
+// Windows alone has.
+#[cfg(windows)]
+mod on_windows {
+    use std::{
+        io::Read,
+        os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+    };
+
+    use windows_sys::Win32::{
+        Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation},
+        System::{
+            Console::{
+                AttachConsole, CTRL_C_EVENT, FreeConsole, GenerateConsoleCtrlEvent,
+                SetConsoleCtrlHandler,
+            },
+            JobObjects::{
+                AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
+                JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+                JobObjectExtendedLimitInformation, SetInformationJobObject,
+            },
+            Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        },
+    };
+
+    use super::*;
+
+    /// A process on Windows takes every handle of its starter's that is
+    /// marked to be inherited, so `lusid` holds whatever its starter did,
+    /// beyond its own three streams: an SSH session's shell hands it the
+    /// session's own. The worker of a run takes none of them, so whoever
+    /// reads the far end of one reads its end once `lusid` has gone,
+    /// while the run is still held.
+    #[test]
+    fn a_handle_lusid_was_started_with_beyond_its_streams_is_closed_once_lusid_is_ended_while_the_run_it_started_is_held()
+     {
+        let (mut far_end, handed) = std::io::pipe().expect("make a pipe");
+        // SAFETY: the handle is open, and the call changes one flag of
+        // it.
+        let marked = unsafe {
+            SetHandleInformation(
+                handed.as_raw_handle(),
+                HANDLE_FLAG_INHERIT,
+                HANDLE_FLAG_INHERIT,
+            )
+        };
+        assert_ne!(marked, 0, "{}", std::io::Error::last_os_error());
+        let project = no_item_project();
+        let gate = project.gate();
+        let mut lusid = project.start(
+            &["apply", MACHINE, "--yes"],
+            &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+        );
+        // `lusid` holds its copy from its start. This is the test's own.
+        drop(handed);
+        let held = gate.held();
+
+        lusid.kill().expect("end lusid");
+        lusid.wait().expect("wait on lusid");
+
+        let read = within_budget("the handle lusid was started with to close", move || {
+            let mut read = Vec::new();
+            far_end.read_to_end(&mut read).map(|_| read)
+        });
+        assert_eq!(read.expect("read the pipe to its end"), b"");
+        let record = project.only_record_file();
+        assert!(in_flight(&record), "the run's worker lives on, held");
+
+        drop(held);
+        wait_until_over(&record);
+        assert_ended_with_nothing_changed(&project);
+    }
+
+    /// Send a Ctrl-C at the console the process `process` is on, as the
+    /// key does there: to every process on that console. This test
+    /// leaves the suite's console for that one, takes no Ctrl-C itself,
+    /// and sends it, as OpenSSH for Windows does for a session with a
+    /// terminal (`contrib/win32/win32compat/shell-host.c`, v10.4.0.0).
+    /// So nothing of the suite's is on the console the Ctrl-C goes to.
+    fn send_a_ctrl_c_at_the_console_of(process: u32) {
+        let failed = || std::io::Error::last_os_error();
+        // SAFETY: each call takes numbers alone. The test is one process
+        // of its own under nextest, so the console it leaves is its own
+        // to leave.
+        unsafe {
+            assert_ne!(FreeConsole(), 0, "leave this console: {}", failed());
+            assert_ne!(AttachConsole(process), 0, "join its console: {}", failed());
+            assert_ne!(
+                SetConsoleCtrlHandler(None, 1),
+                0,
+                "take no Ctrl-C here: {}",
+                failed()
+            );
+            assert_ne!(
+                GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0),
+                0,
+                "send the Ctrl-C: {}",
+                failed()
+            );
+        }
+    }
+
+    /// Ctrl-C on a `lusid` that watches a run it started leaves the run,
+    /// since a run on Windows takes no cancel yet: `lusid` says which run
+    /// it leaves and exits 6. The run's worker has left that console,
+    /// and the worker that reads the run for `lusid` takes no Ctrl-C
+    /// there, so neither is ended by it.
+    #[test]
+    fn a_ctrl_c_at_the_console_of_a_lusid_that_watches_a_held_run_it_started_leaves_the_run_with_exit_6_and_says_which_and_the_run_goes_to_its_end()
+     {
+        let project = no_item_project();
+        let gate = project.gate();
+        // A Ctrl-C that this test's own starter turned off would be off
+        // in what it starts too: it is on from here.
+        // SAFETY: the call takes numbers alone.
+        let on = unsafe { SetConsoleCtrlHandler(None, 0) };
+        assert_ne!(
+            on,
+            0,
+            "take a Ctrl-C here: {}",
+            std::io::Error::last_os_error()
+        );
+        let mut lusid = project.start_on_a_console_of_its_own(
+            &["apply", MACHINE, "--yes", "--json"],
+            &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+        );
+        let held = gate.held();
+        // `lusid` has passed the held event on, so it watches the run and
+        // has started the worker that reads it.
+        let (watched, run) = read_to(&mut lusid, ONCE_THE_PLAN_IS_READ);
+
+        send_a_ctrl_c_at_the_console_of(lusid.id());
+
+        let lusid = wait_for(lusid);
+        drop(watched);
+        assert_eq!(lusid.code, Some(6), "{lusid}");
+        let left = format!("left the run {run} of {MACHINE} in flight (lusid was ended by Ctrl-C)");
+        assert!(lusid.stderr.contains(&left), "{lusid}");
+        // A run there takes no cancel, so the line names none.
+        let comes_back = format!("`lusid runs {MACHINE} {run}` follows it.");
+        assert!(lusid.stderr.contains(&comes_back), "{lusid}");
+        let record = project.only_record_file();
+        assert!(in_flight(&record), "the run is held still");
+
+        drop(held);
+        wait_until_over(&record);
+        assert_ended_with_nothing_changed(&project);
+    }
+
+    /// A job with no limit but that a process whose start asks to leave
+    /// it may, with this test in it: what the test starts is in the job.
+    fn a_job_that_lets_a_start_leave_with_this_test_in_it() -> OwnedHandle {
+        let failed = || std::io::Error::last_os_error();
+        // SAFETY: both null pointers are allowed, for the default
+        // security and for a job with no name.
+        let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        assert!(!job.is_null(), "make a job: {}", failed());
+        // SAFETY: the call succeeded, so `job` is an open handle that
+        // nothing else owns.
+        let job = unsafe { OwnedHandle::from_raw_handle(job) };
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let size = u32::try_from(size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>())
+            .expect("a job's limits are a few words");
+        // SAFETY: the job's handle is open, and `limits` is of the type
+        // the class names and of the size given, and lives through the
+        // call.
+        let set = unsafe {
+            SetInformationJobObject(
+                job.as_raw_handle(),
+                JobObjectExtendedLimitInformation,
+                (&raw const limits).cast(),
+                size,
+            )
+        };
+        assert_ne!(set, 0, "set the job's limits: {}", failed());
+        // SAFETY: both handles are open.
+        let joined = unsafe { AssignProcessToJobObject(job.as_raw_handle(), GetCurrentProcess()) };
+        assert_ne!(joined, 0, "join the job: {}", failed());
+        job
+    }
+
+    /// Whether the process `process` is a handle to is in `job`.
+    fn is_in(job: &OwnedHandle, process: HANDLE) -> bool {
+        let mut in_it = 0;
+        // SAFETY: both handles are open, and `in_it` lives through the
+        // call, which writes it.
+        let asked = unsafe { IsProcessInJob(process, job.as_raw_handle(), &mut in_it) };
+        assert_ne!(
+            asked,
+            0,
+            "ask of the job: {}",
+            std::io::Error::last_os_error()
+        );
+        in_it != 0
+    }
+
+    /// A job ends its processes together where its maker says so, as
+    /// the one OpenSSH for Windows starts a session in does once the
+    /// session's command has ended. `lusid` starts the worker of a run
+    /// outside a job that lets a start leave it, so the run does not end
+    /// with what started `lusid`.
+    #[test]
+    fn the_worker_of_a_run_is_started_outside_a_job_that_lets_a_start_leave_it_and_its_lusid_is_in_that_job()
+     {
+        let job = a_job_that_lets_a_start_leave_with_this_test_in_it();
+        let project = no_item_project();
+        let gate = project.gate();
+        // A `lusid` whose reader has gone names its worker's process as
+        // it leaves the run.
+        let lusid = project.start_with_no_reader_of(
+            Unread::Stdout,
+            &["apply", MACHINE, "--yes", "--json"],
+            &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+        );
+        // Asked while `lusid` lives: it leaves its run at its first line.
+        assert!(is_in(&job, lusid.as_raw_handle()), "lusid is in the job");
+        let held = gate.held();
+
+        let lusid = wait_for(lusid);
+        assert_eq!(lusid.code, Some(6), "{lusid}");
+        let named = "it goes on with nobody watching, as process ";
+        let (_, after) = lusid
+            .stderr
+            .split_once(named)
+            .expect("lusid names the worker");
+        let digits: String = after.chars().take_while(char::is_ascii_digit).collect();
+        let worker: u32 = digits.parse().expect("a process id");
+        // SAFETY: the call takes numbers alone.
+        let opened = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, worker) };
+        assert!(
+            !opened.is_null(),
+            "open the run's worker, which is held: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the call succeeded, so `opened` is an open handle that
+        // nothing else owns.
+        let opened = unsafe { OwnedHandle::from_raw_handle(opened) };
+        assert!(
+            !is_in(&job, opened.as_raw_handle()),
+            "the run's worker is outside the job: {lusid}"
+        );
+
+        let record = project.only_record_file();
+        drop(held);
+        wait_until_over(&record);
+        assert_ended_with_nothing_changed(&project);
+    }
 }

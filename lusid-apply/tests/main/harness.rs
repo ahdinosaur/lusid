@@ -2018,6 +2018,35 @@ pub(crate) fn start_worker_under(
     env: &[(&str, String)],
     umask: Option<&str>,
 ) -> Worker {
+    Worker::start(worker_over(dir, plan, args, env, umask))
+}
+
+/// A worker started as [`start_worker`] starts one, with `stdout` and
+/// `stderr` as its two streams out, each a pipe's end the test made.
+// Used by a test that rests on Windows alone.
+#[cfg(windows)]
+pub(crate) fn start_worker_writing_to(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    stdout: std::os::windows::io::OwnedHandle,
+    stderr: std::os::windows::io::OwnedHandle,
+) -> std::process::Child {
+    let mut command = worker_over(dir, plan, args, &[], None);
+    command.stdout(stdout).stderr(stderr);
+    command.spawn().expect("start the lusid-apply binary")
+}
+
+/// The built worker over `plan` in `dir`, with `args` after the root and
+/// the plan and `env` added to its environment, its three streams pipes,
+/// not yet started.
+fn worker_over(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    env: &[(&str, String)],
+    umask: Option<&str>,
+) -> std::process::Command {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
     let plan_path = root.join("plan.lusid");
@@ -2034,7 +2063,7 @@ pub(crate) fn start_worker_under(
         .args(args);
     let mut command = command.into_std();
     command.envs(env.iter().map(|(name, value)| (name, value)));
-    Worker::start(command)
+    command
 }
 
 /// Wait on a process that was started and not waited on, to its end, and

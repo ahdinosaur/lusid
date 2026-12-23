@@ -187,7 +187,7 @@ os = { type = "windows", windows = 11 }
 
 | Key | Values | Notes |
 | --- | --- | --- |
-| `type` | `"linux"`, `"macos"`, `"windows"` | A Windows entry is declared and checked, and `lusid` applies it nowhere yet: see below. |
+| `type` | `"linux"`, `"macos"`, `"windows"` | A Windows entry is declared and checked, and a build of lusid for Windows applies it on the machine it is on: see below. |
 | `linux` | `"debian"`, `"ubuntu"`, `"arch"` | The distro. Required when `type = "linux"`. |
 | `debian` | integer | Major version (e.g. 12, 13). Required when `linux = "debian"`. |
 | `ubuntu` | string `"YY.MM"` | e.g. `"22.04"`, `"24.04"`. Required when `linux = "ubuntu"`. |
@@ -203,7 +203,7 @@ A macOS entry is one with no `remote`, run on the Mac it declares:
 - Its plan names only the resource types that are [for macOS](./resources.md#systems). An item of any other type is a mistake.
 - lusid is built on the Mac itself, with [`just build-here`](../installation.md): no release holds a build for a Mac yet.
 
-A Windows entry is one with no `remote`, as a macOS entry is. Today `lusid` declares and checks it, and a worker started by hand applies a plan that holds no item:
+A Windows entry is one with no `remote`, as a macOS entry is. Today a `lusid` built for Windows previews and applies it on the machine it is on, for a plan that holds no item:
 
 - `lusid check` reads its plan as it reads any entry's, on any machine.
 - No resource type is [for Windows](./resources.md#systems) yet. A plan that holds an item of any type is a mistake at that item, and a plan that holds none is sound.
@@ -211,7 +211,7 @@ A Windows entry is one with no `remote`, as a macOS entry is. Today `lusid` decl
 - A [`lock`](#lock) and a [`vm`](#vm) are each refused as `lusid.toml` loads, by the entry and the key. A lock holds apt's packages and sources, and a `vm` shapes a dev VM.
 - [`listed = true`](#listed-and-kinds) is refused as `lusid.toml` loads too: a Windows machine [holds no list](./list.md#where-it-lies). The entry's `kinds` still hold its runs.
 - Its [`user`](#user) holds a `name` and a `home`, and no `primary_group`.
-- A build of lusid for Windows reads the entry and [starts no run yet](./cli.md#a-build-for-windows), so `lusid` applies it nowhere. `lusid runs` there lists and shows the records a worker kept. The worker itself runs on Windows: started by hand as a standard user, it previews and applies a plan that holds no item, and keeps [the user's own set](#side).
+- A build of lusid for Windows [previews and applies the entry](./cli.md#a-build-for-windows) on the machine it is on, as a standard user: a plan that holds no item, with [the user's own set](#side) kept. No resource type is for Windows yet. `lusid runs` there lists and shows the records a worker kept.
 - `windows` is the release alone, which a worker on the machine reads from the build the machine says: 11 from build 22000 on, and 10 before it. A release of Windows Server has no number of this kind: an entry declares none, and the worker's reading of such a machine refuses it by name.
 
 ### `user`

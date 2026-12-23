@@ -43,6 +43,8 @@ use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as BaseCommand};
 
 use thiserror::Error;
+#[cfg(windows)]
+use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP};
 
 use lusid_system::{NoWindowsCase, OsKind};
 
@@ -242,6 +244,12 @@ pub struct Command {
     /// Why this command is never started, for one that its system has
     /// no way to start: a command under `sudo` on Windows.
     never: Option<NoWindowsCase>,
+
+    /// The flags Windows is to start the command with, beside those a
+    /// start always has. tokio keeps one set, so they are gathered here
+    /// and handed over at the start.
+    #[cfg(windows)]
+    creation_flags: u32,
 }
 
 /// What a command under `sudo` is refused with on Windows. Windows 11 has
@@ -273,6 +281,8 @@ impl Command {
             stdout: false,
             stderr: false,
             never: None,
+            #[cfg(windows)]
+            creation_flags: 0,
         }
     }
 
@@ -500,10 +510,34 @@ impl Command {
     /// that a signal sent to the group of the process that starts it, as a
     /// terminal's Ctrl-C is, does not reach it.
     ///
-    /// A system with no process groups starts it as any command.
+    /// On Windows the command stays on its starter's console, and the new
+    /// group is one a Ctrl-C there is turned off in: "CTRL+C signals will
+    /// be disabled for all processes within the new process group"
+    /// (Microsoft's "Process Creation Flags", `CREATE_NEW_PROCESS_GROUP`).
+    /// A Ctrl-Break and the console's close still reach it.
     pub fn in_a_group_of_its_own(&mut self) -> &mut Command {
         #[cfg(unix)]
         self.cmd.process_group(0);
+        #[cfg(windows)]
+        {
+            self.creation_flags |= CREATE_NEW_PROCESS_GROUP;
+        }
+        self
+    }
+
+    /// Start the command outside the job its starter is in, on Windows,
+    /// so that a job which ends its processes with its starter does not
+    /// end this one: `CREATE_BREAKAWAY_FROM_JOB`. The start is refused,
+    /// with the system's error 5, where that job lets no process leave
+    /// it, so a caller asks this only of a job that does. Read on Windows
+    /// 11 26H2 on 2026-12-23.
+    ///
+    /// Linux and macOS have no job, and start it as any command.
+    pub fn out_of_its_starter_s_job(&mut self) -> &mut Command {
+        #[cfg(windows)]
+        {
+            self.creation_flags |= CREATE_BREAKAWAY_FROM_JOB;
+        }
         self
     }
 
@@ -514,6 +548,8 @@ impl Command {
                 refused,
             });
         }
+        #[cfg(windows)]
+        self.cmd.creation_flags(self.creation_flags);
         self.cmd
             .stdin(Stdio::piped())
             .stdout(if self.stdout {

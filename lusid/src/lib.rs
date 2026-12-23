@@ -57,7 +57,14 @@ mod change_set;
 mod check;
 mod config;
 mod embedded;
+// Called by `main` on Windows alone, where every process a process
+// starts is handed each handle marked to be inherited.
+#[cfg(any(windows, test))]
+pub mod handles;
 mod holds;
+// Called by the start of a run on Windows alone.
+#[cfg(any(windows, test))]
+mod job_object;
 mod leave;
 mod lock;
 pub mod log;
@@ -118,13 +125,12 @@ use crate::change_set::ChangeSetFileError;
 pub use crate::config::DEFAULT_LOG;
 use crate::config::{Config, ConfigError, ListedMachine, ListedRemote, MachineConfig, OtherWay};
 use crate::embedded::EmbeddedError;
-use crate::holds::Starts;
 use crate::leave::{EXIT_LEFT_RUN, LeftRun, NameTap, Watched, Watching};
 use crate::mcp::McpError;
 use crate::reach::{
     Approval, CHANGE_SET_FILE, DevWorker, Job, Mode, ROOT, Session, Volume, Way, WayIn, Worker,
-    WorkerCommand, dev_share, dev_vm_id, dev_worker, run_worker, staged_secrets, start_here,
-    start_reader_here, way_in,
+    WorkerCommand, dev_share, dev_vm_id, dev_worker, run_worker, staged_secrets, start_a_run_here,
+    start_here, start_reader_here, way_in,
 };
 use crate::tui::{
     Canceling, PassedOn, PassedTo, Screen, TuiError, collect, is_tty_stdout, keep, listed_ending,
@@ -340,7 +346,7 @@ impl Reached {
                 reach::refuses_a_side(id, entry.side, OtherWay::Root)?;
                 Ok(Reached::InRoot(root))
             }
-            None => machine.way_in(config, Starts::ARun).map(Reached::By),
+            None => machine.way_in(config).map(Reached::By),
         }
     }
 
@@ -361,19 +367,23 @@ impl Reached {
         match self {
             Reached::By(way) => {
                 // A person gave this command, so their Ctrl-C stops the
-                // run it starts, by the one function that cancels.
+                // run it starts, by the one function that cancels: where
+                // a run takes a cancel. Where it takes none, a Ctrl-C
+                // leaves the run.
                 let way = *way;
-                let (project, id, secrets) =
-                    (config.clone(), machine_id.clone(), secrets_dir.clone());
-                leave::a_person_stops_a_run_by(move |run| {
-                    Box::pin(cancel_run(
-                        way,
-                        project.clone(),
-                        id.clone(),
-                        secrets.clone(),
-                        run,
-                    ))
-                });
+                if holds::a_run_has_a_road(OsKind::BUILT_FOR) {
+                    let (project, id, secrets) =
+                        (config.clone(), machine_id.clone(), secrets_dir.clone());
+                    leave::a_person_stops_a_run_by(move |run| {
+                        Box::pin(cancel_run(
+                            way,
+                            project.clone(),
+                            id.clone(),
+                            secrets.clone(),
+                            run,
+                        ))
+                    });
+                }
                 cmd_run(
                     way,
                     config,
@@ -399,26 +409,19 @@ impl Reached {
 }
 
 impl MachineArgs {
-    /// The way in to the machine these name, for a worker started for
-    /// `starts` ([`way_in_to`]).
-    fn way_in(&self, config: &Config, starts: Starts) -> Result<WayIn, ConfigError> {
-        way_in_to(config, &self.machine_id, self.dev, starts)
+    /// The way in to the machine these name ([`way_in_to`]).
+    fn way_in(&self, config: &Config) -> Result<WayIn, ConfigError> {
+        way_in_to(config, &self.machine_id, self.dev)
     }
 }
 
 /// The way in to the machine `machine_id` names, or to its dev VM where
-/// `dev` is set, by its entry in `config`, for a worker started for
-/// `starts` ([`way_in`]). Reaches no
+/// `dev` is set, by its entry in `config` ([`way_in`]). Reaches no
 /// machine: it reads `config` and this machine's hostname. Every command
 /// and every MCP tool that names a machine picks its way there by this,
 /// so a way this build does not hold is refused here, as [`way_in`] has
 /// it of the system this `lusid` was built for.
-fn way_in_to(
-    config: &Config,
-    machine_id: &str,
-    dev: bool,
-    starts: Starts,
-) -> Result<WayIn, ConfigError> {
+fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, ConfigError> {
     let entry = config.get_machine(machine_id)?;
     let this_hostname = Hostname::get().map_err(ConfigError::GetHostname)?;
     way_in(
@@ -427,7 +430,6 @@ fn way_in_to(
         &entry.machine,
         dev,
         &this_hostname,
-        starts,
     )
 }
 
@@ -1122,6 +1124,14 @@ pub enum AppError {
     /// The command reached a piece that no build for Windows holds yet.
     #[error(transparent)]
     NoWindowsCase(#[from] NoWindowsCase),
+
+    /// On Windows, the job this `lusid` is in could not be read. Whether
+    /// a run started here would end with what started `lusid` is then not
+    /// known, so none was started.
+    #[error(
+        "lusid could not read the job it is in, which says whether a run it starts would end with what started lusid, so no run was started: {0}"
+    )]
+    JobObject(#[source] std::io::Error),
 }
 
 /// The code `lusid` exits with where an apply's change set was not applied
@@ -1384,7 +1394,7 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             from,
             cancel,
         } => {
-            let way = machine.way_in(&config, Starts::ARead)?;
+            let way = machine.way_in(&config)?;
             if way == WayIn::Dev {
                 // A read is handed no identity, and its dev VM mounts the
                 // project all the same: the identity a run would read
@@ -1418,9 +1428,9 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
         }
         Cmd::Ssh { machine } => {
             holds::refuses_command(OsKind::BUILT_FOR, "ssh")?;
-            // A shell is no worker: the way is read as that of a read,
-            // which every build that holds this command starts.
-            let way = machine.way_in(&config, Starts::ARead)?;
+            // A shell is no worker, and is reached by the machine's way
+            // in all the same.
+            let way = machine.way_in(&config)?;
             cmd_ssh(way, config, machine.machine_id, identity_path).await
         }
         Cmd::Machines { command } => match command {
@@ -1824,7 +1834,7 @@ async fn cmd_runs(
                 from,
                 within: None,
                 follow: true,
-                answers: renderer.answers() && holds::a_follower_answers(OsKind::BUILT_FOR),
+                answers: renderer.answers() && holds::a_run_has_a_road(OsKind::BUILT_FOR),
             });
             let id = machine_id.clone();
             let followed = cmd_run(way, config, id, secrets_dir, None, mode, renderer).await;
@@ -2477,14 +2487,15 @@ impl LocalWay<'_> {
             change_set,
             None,
         )?;
-        // The entry's side, and a test's door, for the worker of a run
-        // alone: a read of the records keeps no set.
+        // The entry's side, and a test's two doors, for the worker of a
+        // run alone: a read of the records keeps no set.
         let sets = env::var_os(reach::LOCAL_SETS);
+        let rights = env::var_os(reach::LOCAL_RIGHTS);
         // A lock is read of the whole description: the worker that
         // writes one is told no side. An entry of the user's side was
         // refused its lock before this.
         let side = reach::side_told(&self.job.mode, self.side);
-        let command = command.of_the_local_way(side, sets, reads);
+        let command = command.of_the_local_way(side, sets, rights, reads);
         if reads {
             let worker = if self.job.mode.cancels() {
                 start_reader_here(&command).await?
@@ -2500,8 +2511,8 @@ impl LocalWay<'_> {
         // before the worker's process is known finds no run in flight,
         // and ends `lusid` with no line. One that comes after it, before
         // the run has said its name, waits on the run to say it or end.
-        self.watching = Some(leave::watch(self.watched.clone())?);
-        let started = start_here(&command.carrying_on()).await?;
+        self.watching = Some(leave::watch(self.watched.clone()));
+        let started = start_a_run_here(&command.carrying_on()).await?;
         let job = &self.job;
         followed_through_its_record(started, &self.watched, async |run| {
             start_reader_here(&job.following(worker, run)?).await
@@ -3101,7 +3112,7 @@ where
     }
     // A signal that comes before the worker is started finds no run in
     // flight, and ends `lusid` with no line.
-    let _watching = leave::watch(watched.clone())?;
+    let _watching = leave::watch(watched.clone());
     left_or(run_worker(way, label, renderer, None).await, watched)
 }
 
@@ -4893,13 +4904,6 @@ mod tests {
         StandIn::new(&clean_stream(), WorkerEnd::Channel(exit))
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn dev_and_remote_worker_exit_maps_to_lusid_exit_code() {
         // The codes `lusid-apply` gives and the code of a Rust panic, as on
@@ -4957,13 +4961,6 @@ mod tests {
         ends.try_into().expect("one end for each way")
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_or_a_remote_worker_a_signal_ended_is_that_failure_and_exits_128_plus_its_number()
     {
@@ -4977,13 +4974,6 @@ mod tests {
         }
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_or_a_remote_worker_ended_by_a_signal_whose_name_is_not_known_fails_and_exits_1()
     {
@@ -5081,13 +5071,6 @@ mod tests {
         reads
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_stream_of_a_version_lusid_does_not_know_is_refused_naming_both_and_fails_the_run() {
         let other = STREAM_VERSION + 1;
@@ -5119,13 +5102,6 @@ mod tests {
         }
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_stream_that_does_not_open_with_a_version_is_refused_and_fails_the_run() {
         // A stream as a worker of an older build writes it, with no
@@ -5161,13 +5137,6 @@ mod tests {
         }
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_stream_that_ends_with_no_final_event_fails_a_run_whose_worker_exited_0() {
         // A stream with no line, and one that stops after its version.
@@ -5304,11 +5273,10 @@ mod tests {
         && chmod 00700 /var/lib/lusid/stage/root";
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_remote_way_as_a_user_other_than_root_keeps_lusids_directory_roots_stages_in_order_under_its_run_s_own_name_and_starts_a_worker_that_owns_the_run()
@@ -5354,11 +5322,10 @@ mod tests {
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_remote_way_as_root_stages_under_its_run_s_own_name_too_with_no_sudo() {
@@ -5393,11 +5360,10 @@ mod tests {
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_way_stages_in_order_under_its_run_s_own_name_from_a_vm_that_is_up_then_starts_a_worker_that_owns_the_run_and_closes_its_session()
@@ -5619,11 +5585,10 @@ mod tests {
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_a_remote_makes_lusid_s_directory_stages_under_it_and_starts_its_worker_under_sudo()
@@ -5635,11 +5600,10 @@ mod tests {
     /// entry with a `remote` is. The entry has none, so the VM mounts the
     /// project, and the worker reads it there.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_no_remote_whose_declared_user_is_root_makes_lusid_s_directory_puts_no_file_of_the_project_and_starts_its_worker_under_sudo_over_the_mount()
@@ -5676,11 +5640,10 @@ mod tests {
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_no_remote_and_no_user_starts_its_worker_beside_the_login_s_home_with_no_sudo_over_the_mount()
@@ -5721,11 +5684,10 @@ mod tests {
     /// The declared user of [`local_entry`] has a home that is not under
     /// `/home`. The VM's login is that user, so the session's user is.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_way_of_an_entry_with_no_remote_puts_no_file_of_the_project_puts_the_change_set_and_the_secrets_in_the_run_s_directory_and_starts_its_worker_with_root_at_the_project_s_host_path()
@@ -5796,11 +5758,10 @@ mod tests {
     /// and as the user the run's worker was: for a run that read the
     /// mount as for one that was staged a copy. Neither is told a project.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_read_of_the_records_and_a_cancel_under_dev_for_an_entry_with_no_remote_start_the_worker_at_the_path_and_as_the_user_the_run_s_was_started()
@@ -5911,11 +5872,10 @@ mod tests {
     /// machine, and lusid holds no copy of it, so no secret is encrypted for
     /// it: the dev way uses the VM's login key, whoever the worker is.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_a_remote_whose_plan_has_a_secret_stages_the_secrets_with_the_vm_s_own_key_and_names_that_key_to_the_worker()
@@ -5955,11 +5915,10 @@ mod tests {
     /// [`run_in_dev_vm`] reads who the worker is from the machine's entry,
     /// for a run and for a read of the records alike.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_run_and_a_read_in_the_dev_vm_start_their_worker_as_who_the_machine_s_entry_gives() {
@@ -5995,11 +5954,10 @@ mod tests {
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_put_what_a_plan_reads_beside_its_directory_at_its_place_after_that_directory()
@@ -6145,13 +6103,6 @@ setup: (params, system) =>
       path: "/opt/tools"
 "#;
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_nested_plan_outside_the_plan_file_s_directory_is_read_by_a_staged_run() {
         let web = r#"name: "web"
@@ -6167,13 +6118,6 @@ setup: (params, system) =>
         a_staged_run_reads_what_a_check_calls_sound(project.path(), web_entry(None)).await;
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_host_path_source_outside_the_plan_file_s_directory_is_read_by_a_staged_run() {
         let web = r#"name: "web"
@@ -6205,13 +6149,6 @@ setup: (params, system) =>
     /// A relative `host-path` among a machine's `params` is read against
     /// the project's directory, by a check and by a staged run alike: the
     /// file is staged at its place in the project.
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_relative_host_path_among_a_machine_s_params_is_taken_alike_by_a_check_and_by_a_staged_run()
      {
@@ -6288,11 +6225,10 @@ setup: (params, system) =>
     /// `a_worker_started_as_the_dev_and_the_remote_way_start_one_with_staged_secrets_marks_a_file_sourced_from_the_staged_project_s_secrets_directory`
     /// holds that a worker started with this line marks the file.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_stage_a_file_sourced_from_the_project_s_secrets_directory_and_tell_a_worker_with_staged_secrets_where_the_staged_project_holds_that_directory()
@@ -6575,11 +6511,10 @@ setup: (params, system) =>
     /// file of the project, and its worker's `--root` is the project's own
     /// path on this machine, where the VM mounts it.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_run_of_an_entry_with_a_remote_is_staged_a_copy_and_started_over_it_and_one_of_an_entry_with_no_remote_is_put_no_file_of_the_project_and_started_over_the_mount()
@@ -6786,13 +6721,6 @@ setup: (params, system) =>
     /// Any other mistake a check finds is the worker's to say, which reads
     /// the same plan with the same `system` and ends with it: here a read
     /// of `system.user` where the entry declares no user.
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_plan_a_check_calls_a_mistake_for_another_cause_is_still_staged_and_started() {
         let web = r#"name: "web"
@@ -6909,11 +6837,10 @@ setup: (params, system) =>
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_start_the_worker_in_its_preview_mode_as_the_local_way_does()
@@ -7006,11 +6933,10 @@ setup: (params, system) =>
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_each_hand_the_worker_what_names_the_plan_file_as_the_local_way_does()
@@ -7061,13 +6987,6 @@ setup: (params, system) =>
     /// and the plan read with what each line hands gives what a check of
     /// the entry gives. The plan sources a file named for every fact, so
     /// what it reads says what it was handed.
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn one_plan_read_through_the_local_the_dev_and_the_remote_way_s_worker_line_for_one_entry_gives_one_tree()
      {
@@ -7259,13 +7178,6 @@ setup: (params, system) =>
         }
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_line_each_way_in_builds_for_a_run_carries_the_set_its_entry_names() {
         // A name of the entry's own, so the line is seen to carry what the
@@ -7360,13 +7272,6 @@ setup: (params, system) =>
     /// and the kinds the entry takes. The way into a root is held to the
     /// same in its own module. An entry that says neither hands its
     /// worker neither word, and neither does a read of the records.
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn the_worker_of_each_way_in_is_handed_what_the_entry_says_of_the_list_by_its_line() {
         let project = scratch_project(&[("plans/web.lusid", TOOLS_PLAN)]);
@@ -7486,11 +7391,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     /// A machine whose entry names no lock is told none, and neither is
     /// a read of the records.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_worker_of_each_way_in_is_handed_the_lock_by_its_line_and_what_it_stages() {
@@ -7695,11 +7599,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_start_the_worker_in_its_reading_mode_stage_no_plan_and_no_secrets_and_clear_nothing()
@@ -7816,11 +7719,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_follow_a_run_through_the_worker_s_reading_mode_and_stage_no_plan_directory_and_no_secrets()
@@ -8247,11 +8149,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     /// on, as the local way tells its own, and what was staged for it. A
     /// read of the records is no run, and is told neither.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_start_the_worker_of_a_run_to_own_it_as_the_local_way_does_and_the_worker_of_a_read_not()
@@ -8309,11 +8210,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn no_start_of_the_dev_or_the_remote_way_writes_in_place_to_the_path_its_worker_is_started_from()
@@ -8537,11 +8437,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_hand_the_worker_the_change_set_as_the_local_way_does() {
@@ -8661,11 +8560,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_way_with_no_secrets_stages_no_key_and_a_word_with_a_space_stays_one_argument()
@@ -8711,11 +8609,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_close_their_session_however_the_run_ended_and_clear_nothing_the_run_gives_back_itself()
@@ -8789,13 +8686,6 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     /// quiet. The run is the worker's, and may have written its final
     /// event to its record while nothing of it came through, so `lusid`
     /// has left it, and says neither that it goes on nor that it failed.
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_session_that_closes_with_no_word_of_the_worker_s_end_has_lusid_say_neither_that_the_run_goes_on_nor_that_it_failed_and_an_end_that_was_reported_is_the_run_s_own()
      {
@@ -8864,11 +8754,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     /// every worker writes the one stream, so the test holds what is
     /// started, and the test of the terminal UI whose stream it renders.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_start_a_second_worker_that_follows_the_run_their_first_named()
@@ -8976,11 +8865,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn what_two_runs_stage_for_themselves_have_different_names() {
@@ -9046,11 +8934,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     }
 
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_run_s_directory_whose_name_is_taken_fails_the_start_before_anything_is_staged_there()
@@ -9096,11 +8983,10 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     /// that fails does. A start that goes on takes no step to let go,
     /// which its session's close does.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn the_dev_and_the_remote_way_hold_their_run_s_directory_before_anything_is_staged_into_it_and_a_start_that_fails_lets_it_go()
@@ -9300,13 +9186,6 @@ sha256 = "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
         files
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_start_while_a_run_is_in_flight_removes_and_replaces_nothing_that_run_reads() {
         const WEB: &str = r#"name: "web"
@@ -9454,11 +9333,10 @@ setup: (params, system) =>
     /// may be in the middle of its upload, every directory it stages into
     /// as it made it.
     // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
+    // `/` in a path of the worker's machine, which `lusid` joins by this
+    // build's own rule (the `Note(cc)` at `Job::command`). Past it such a
+    // test may rest on the plain log's watch for a reader that has gone,
+    // which watches no pipe there.
     #[cfg(unix)]
     #[tokio::test]
     async fn no_step_of_a_start_as_one_ssh_user_changes_whose_a_directory_is_that_a_start_as_another_user_stages_into()
@@ -9557,13 +9435,6 @@ setup: (params, system) =>
         }
     }
 
-    // Rests on a run driven through a way's steps, which on Windows stops at
-    // one or more of three things: the plain log's watch for a reader that
-    // has gone, which watches no pipe there, the signals `lusid` takes while
-    // it watches a run, which have no case there, and `/` in a path of the
-    // worker's machine, which `lusid` joins by this build's own rule (the
-    // `Note(cc)` at `Job::command`).
-    #[cfg(unix)]
     #[tokio::test]
     async fn a_dev_ready_check_that_exits_non_zero_does_not_fail_the_run() {
         let session = clean_session(Some(0)).refusing("cloud-init");

@@ -35,7 +35,6 @@ use lusid_ssh::{Ssh, SshVolume};
 use lusid_system::{Hostname, OsKind, System, User};
 
 use crate::config::{ConfigError, OtherWay};
-use crate::holds::Starts;
 use crate::leave::Watched;
 use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -78,18 +77,14 @@ pub(crate) enum WayIn {
 ///   `lusid` was built for. It is refused first, as each road that picks
 ///   a way refuses it, so a build says one thing of a way whatever the
 ///   entry declares.
-/// - The last way is a worker `lusid` starts on this machine, for
-///   `starts`: a run, or a read of the records. A build for `os` that
-///   starts none for it refuses the way
-///   ([`holds::refuses_the_local_way`](crate::holds::refuses_the_local_way)),
-///   once the entry is known to be this machine's.
+/// - The last way is a worker `lusid` starts on this machine, which
+///   every build holds.
 pub(crate) fn way_in(
     os: OsKind,
     machine_id: &str,
     machine: &Machine,
     dev: bool,
     this_hostname: &Hostname,
-    starts: Starts,
 ) -> Result<WayIn, ConfigError> {
     if dev {
         crate::holds::refuses(os, machine_id, OtherWay::DevVm)?;
@@ -111,7 +106,6 @@ pub(crate) fn way_in(
             this_hostname: this_hostname.clone(),
         });
     }
-    crate::holds::refuses_the_local_way(os, machine_id, starts)?;
     Ok(WayIn::Local)
 }
 
@@ -1037,6 +1031,15 @@ pub(crate) fn staged_secrets(identity: &str, dir: &str) -> Vec<String> {
 /// set there lies on the machine, or in the root, it is about.
 pub(crate) const LOCAL_SETS: &str = "LUSID_LOCAL_SETS";
 
+/// A test's door, as [`LOCAL_SETS`] is: the variable of `lusid`'s own
+/// environment that names the rights the worker of a run `lusid` starts
+/// on this machine reads itself as holding, in place of those its session
+/// holds. The local way hands its value to that worker as `--rights`,
+/// which a worker built for Windows alone takes, so the suite reads the
+/// same in a standard user's session and in an administrator's. No worker
+/// here is started with the variable in its environment.
+pub(crate) const LOCAL_RIGHTS: &str = "LUSID_LOCAL_RIGHTS";
+
 /// The command that starts a worker, as its words: the program, then each
 /// argument. A machine that takes a line for its shell is given
 /// [`shell_line`](Self::shell_line), where each word is quoted.
@@ -1088,10 +1091,17 @@ impl WorkerCommand {
     /// The same command, as the local way starts it: with the worker of
     /// a run told the side of the description it applies, where the
     /// machine's entry says one, as `--side`, and handed `sets` for the
-    /// machine's sets, where a test asked for it ([`LOCAL_SETS`]).
+    /// machine's sets and `rights` for the rights it holds, as `--rights`,
+    /// where a test asked for each ([`LOCAL_SETS`], [`LOCAL_RIGHTS`]).
     /// `reads` says the worker reads the records, which keeps no set and
-    /// is told neither. No other way gives either.
-    pub fn of_the_local_way(self, side: Option<Side>, sets: Option<OsString>, reads: bool) -> Self {
+    /// is told none of them. No other way gives any.
+    pub fn of_the_local_way(
+        self,
+        side: Option<Side>,
+        sets: Option<OsString>,
+        rights: Option<OsString>,
+        reads: bool,
+    ) -> Self {
         if reads {
             return self;
         }
@@ -1099,6 +1109,10 @@ impl WorkerCommand {
             Some(sets) => self.keeping_sets_in(sets),
             None => self,
         };
+        if let Some(rights) = rights {
+            command.args.push("--rights".to_owned());
+            command.args.push(rights.to_string_lossy().into_owned());
+        }
         if let Some(side) = side {
             command.args.push("--side".to_owned());
             command.args.push(side.to_string());
@@ -1244,20 +1258,47 @@ where
 }
 
 /// Start the worker `command` names as a child of this process, on this
-/// machine, in this process's group. A worker that runs a plan was given
-/// `--carry-on`, and makes itself a session of its own as it starts, so a
-/// signal a terminal sends to `lusid`'s group reaches it only in the
-/// instant before that ([`leave`](crate::leave)). A read of the records
-/// stays in the group, so a terminal's Ctrl-C reaches it as it reaches
-/// `lusid`, but for a cancel ([`start_reader_here`]).
+/// machine, in this process's group, so a terminal's Ctrl-C reaches it
+/// as it reaches `lusid`: a read of the records, and the worker a strict
+/// box's forced command stands in for. A cancel has a group of its own
+/// ([`start_reader_here`]), and the worker of a run that is to outlive
+/// `lusid` is started by [`start_a_run_here`].
 ///
-/// Windows has no such group and no session to make. A worker there is
-/// started at `lusid`'s console, where a Ctrl-C reaches both, and
-/// `in_a_group_of_its_own` does nothing yet. What is taken out of the
-/// worker's environment is taken out on every system.
+/// What is taken out of the worker's environment is taken out on every
+/// system.
 pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppError> {
     let mut child = Command::new(&command.program);
     child.args(&command.args);
+    started_here(child).await
+}
+
+/// Start the worker of a run, which `command` names, as a child of this
+/// process, on this machine. It was given `--carry-on`, and the run is
+/// its own from there.
+///
+/// On Linux and on a Mac it is started in this process's group, and
+/// makes itself a session of its own as it starts, so a signal a terminal
+/// sends to `lusid`'s group reaches it only in the instant before that
+/// ([`leave`](crate::leave)).
+///
+/// On Windows it is started on `lusid`'s console, which it leaves as it
+/// starts, so a Ctrl-C there reaches it only in that same instant. It is
+/// started outside the job `lusid` is in, where that job lets it leave
+/// ([`job_object`](crate::job_object)): a job that does not keeps it,
+/// and `lusid` says so in its log, at `warn`.
+pub(crate) async fn start_a_run_here(command: &WorkerCommand) -> Result<Worker, AppError> {
+    let mut child = Command::new(&command.program);
+    child.args(&command.args);
+    #[cfg(windows)]
+    match crate::job_object::start_in(crate::job_object::read().map_err(AppError::JobObject)?) {
+        crate::job_object::Start::AsAnyCommand => {}
+        crate::job_object::Start::OutOfTheJob => {
+            child.out_of_its_starter_s_job();
+        }
+        crate::job_object::Start::InTheJob => {
+            tracing::warn!("{}", crate::job_object::KEPT_IN_THE_JOB)
+        }
+    }
     started_here(child).await
 }
 
@@ -1269,6 +1310,8 @@ pub(crate) async fn start_here(command: &WorkerCommand) -> Result<Worker, AppErr
 ///   signal is never taken for why `lusid` stopped watching: `lusid` says
 ///   the signal's own name as it leaves. Left behind, it ends by its own
 ///   watch on its stdout, once this process has gone and nobody reads it.
+///   On Windows it watches no pipe, and ends at the run's next line,
+///   which nobody takes, or at the run's end.
 /// - The worker that writes a cancel. A Ctrl-C after the one that sent it
 ///   would end it before it is written, where `lusid` waits on it
 ///   ([`leave`](crate::leave)). A worker ended by a signal there writes
@@ -1282,7 +1325,7 @@ pub(crate) async fn start_reader_here(command: &WorkerCommand) -> Result<Worker,
 
 /// Start `child` on this machine, as a worker.
 async fn started_here(mut child: Command) -> Result<Worker, AppError> {
-    child.env_remove(LOCAL_SETS);
+    child.env_remove(LOCAL_SETS).env_remove(LOCAL_RIGHTS);
     let output = child.output().await?;
     let status = output.status;
     Ok(Worker {
@@ -1875,22 +1918,10 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         way_of_a_build_for(OsKind::Linux, machine, dev)
     }
 
-    /// As [`way`], for a `lusid` built for `os`: the way of a run, the
-    /// stricter of the two things a worker is started for.
+    /// As [`way`], for a `lusid` built for `os`.
     fn way_of_a_build_for(os: OsKind, machine: &Machine, dev: bool) -> Result<WayIn, ConfigError> {
-        way_to_start(os, machine, dev, Starts::ARun)
-    }
-
-    /// The way in a worker of a `lusid` built for `os` takes to `machine`
-    /// on the machine `THIS_HOSTNAME`, where it is started for `starts`.
-    fn way_to_start(
-        os: OsKind,
-        machine: &Machine,
-        dev: bool,
-        starts: Starts,
-    ) -> Result<WayIn, ConfigError> {
         let this = Hostname::from(THIS_HOSTNAME.to_owned());
-        way_in(os, "web", machine, dev, &this, starts)
+        way_in(os, "web", machine, dev, &this)
     }
 
     #[test]
@@ -1928,9 +1959,6 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     /// and an entry that declares Windows has the local way alone in
     /// every build: a build for Linux refuses the entry by the entry's
     /// system, and a build that holds no other way refuses the way first.
-    /// The local way is a worker's. A build for Windows starts the one
-    /// that reads the records, and no run yet: it refuses the way of a
-    /// run, by the run's name.
     #[test]
     fn a_windows_entry_has_the_local_way_alone_and_a_build_for_windows_takes_no_other() {
         let windows_entry = |hostname: &str, remote: bool| Machine {
@@ -1941,45 +1969,27 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         let with_remote = windows_entry("desk-a", true);
         let windows = OsKind::Windows;
 
-        for os in [OsKind::Linux, OsKind::Macos] {
-            assert_eq!(way_of_a_build_for(os, &here, false).unwrap(), WayIn::Local);
-        }
+        // The local way is every build's, for an entry of this machine
+        // whatever it declares.
         for machine in [&here, &entry(THIS_HOSTNAME, false)] {
-            let refused = way_of_a_build_for(windows, machine, false).unwrap_err();
-            assert!(
-                matches!(&refused, ConfigError::NoRunInThisBuild { machine_id, .. }
-                    if machine_id == "web"),
-                "{refused:?}"
-            );
-            assert_eq!(
-                refused.to_string(),
-                "machine \"web\" would be run on this machine, by a worker lusid starts here, \
-                 which this build of lusid does not hold: lusid has no Windows case of a run \
-                 lusid starts on the machine it runs on yet. `lusid check` reads its plan with \
-                 no worker"
-            );
-            // A read of the records is started there, as in every build.
             for os in OsKind::all() {
-                let read = way_to_start(*os, machine, false, Starts::ARead);
-                assert_eq!(read.unwrap(), WayIn::Local, "{os}");
+                let local = way_of_a_build_for(*os, machine, false);
+                assert_eq!(local.unwrap(), WayIn::Local, "{os}");
             }
         }
         // An entry of another machine is refused as that in every build,
-        // whatever would be started, before a worker is: a build for
-        // Windows names the hostname and not the run it does not start.
-        // The entry's hostname is in the form a Windows 11 machine gave
-        // its own, small letters and a hyphen, with the name changed.
+        // before a worker is started. The entry's hostname is in the form
+        // a Windows 11 machine gave its own, small letters and a hyphen,
+        // with the name changed.
         let elsewhere = windows_entry("windy-harbor", false);
         for os in OsKind::all() {
-            for starts in [Starts::ARun, Starts::ARead] {
-                let refused = way_to_start(*os, &elsewhere, false, starts).unwrap_err();
-                assert!(
-                    matches!(&refused, ConfigError::NotThisMachine { hostname, this_hostname, .. }
-                        if hostname.as_ref() == "windy-harbor"
-                            && this_hostname.as_ref() == THIS_HOSTNAME),
-                    "{os}: {refused:?}"
-                );
-            }
+            let refused = way_of_a_build_for(*os, &elsewhere, false).unwrap_err();
+            assert!(
+                matches!(&refused, ConfigError::NotThisMachine { hostname, this_hostname, .. }
+                    if hostname.as_ref() == "windy-harbor"
+                        && this_hostname.as_ref() == THIS_HOSTNAME),
+                "{os}: {refused:?}"
+            );
         }
         for (machine, dev, refused) in [
             (&here, true, OtherWay::DevVm),
@@ -2233,19 +2243,33 @@ strict = false"#,
      {
         let command = || WorkerCommand::new("lusid-apply", vec!["--yes".to_owned()]);
         let user_s = Some(Side::User);
-        let told = command().of_the_local_way(user_s, None, false);
+        let told = command().of_the_local_way(user_s, None, None, false);
         assert_eq!(told.args, ["--yes", "--side", "user"]);
-        let machine_s = command().of_the_local_way(Some(Side::Machine), None, false);
+        let machine_s = command().of_the_local_way(Some(Side::Machine), None, None, false);
         assert_eq!(machine_s.args, ["--yes", "--side", "machine"]);
-        let beside_sets = command().of_the_local_way(user_s, Some("/tmp/sets".into()), false);
+        let beside_sets = command().of_the_local_way(user_s, Some("/tmp/sets".into()), None, false);
         let args = ["--yes", "--sets", "/tmp/sets", "--side", "user"];
         assert_eq!(beside_sets.args, args);
-        // A read of the records keeps no set, and a run of both sides
-        // is told none.
-        let reads = command().of_the_local_way(user_s, Some("/tmp/sets".into()), true);
+        // A test's door for the rights is handed on as the worker's own.
+        let handed = command().of_the_local_way(
+            None,
+            Some("/tmp/sets".into()),
+            Some("standard".into()),
+            false,
+        );
+        let args = ["--yes", "--sets", "/tmp/sets", "--rights", "standard"];
+        assert_eq!(handed.args, args);
+        // A read of the records keeps no set and reads no rights, and a
+        // run of both sides is told no side.
+        let reads = command().of_the_local_way(
+            user_s,
+            Some("/tmp/sets".into()),
+            Some("standard".into()),
+            true,
+        );
         assert_eq!(reads.args, ["--yes"]);
         assert_eq!(
-            command().of_the_local_way(None, None, false).args,
+            command().of_the_local_way(None, None, None, false).args,
             ["--yes"]
         );
 

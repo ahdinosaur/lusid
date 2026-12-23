@@ -80,7 +80,8 @@ impl FromStr for Rights {
 pub enum RightsError {
     /// A worker for Linux or for a Mac was handed rights. It reads none:
     /// its run is told a side. `--rights` is a test's door of a worker
-    /// built for Windows, and no way in passes it.
+    /// built for Windows, which no way in passes but `lusid`'s local way
+    /// in a test of its own.
     #[error(
         "this worker was handed the rights it holds (`--rights {handed}`), and a worker for {os} reads none: its run is told a side, by `--side`"
     )]

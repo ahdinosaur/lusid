@@ -11,7 +11,7 @@
 //! from the code as it stands. Any other build fails every test here by
 //! name, see [`ScratchProject::new`].
 //!
-//! Built on every system. A build for Windows starts no run yet, so most
+//! Built on every system. No resource type is for Windows yet, so most
 //! modules that use this are left out there (`main.rs`), and with them
 //! the helpers only they call.
 
@@ -65,6 +65,33 @@ pub const MACHINE: &str = "scratch";
 /// `remote`, so a run of it runs here.
 pub struct ScratchProject {
     dir: TempDir,
+}
+
+/// Windows removes no file a process runs from, and the project's
+/// directory holds the worker `lusid` unpacked. A worker outlives the
+/// test's last wait by an instant, and the reading worker of a `lusid`
+/// that left its run lives until the run's end. So the directory is
+/// removed again until it goes, and a test leaves nothing under the
+/// user's own directory for temporary files. On Unix it is removed once,
+/// as it is dropped.
+// Rests on a running program's file, which Windows alone holds in place.
+#[cfg(windows)]
+impl Drop for ScratchProject {
+    fn drop(&mut self) {
+        let asked = std::time::Instant::now();
+        while let Err(error) = fs::remove_dir_all(self.dir.path()) {
+            // A test that failed is already unwinding, and may have left
+            // a run held: it waits on none.
+            if error.kind() == std::io::ErrorKind::NotFound || std::thread::panicking() {
+                return;
+            }
+            assert!(
+                asked.elapsed() < RUN_BUDGET,
+                "the scratch project was not removed within {RUN_BUDGET:?}: {error}"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
 impl ScratchProject {
@@ -797,18 +824,66 @@ set = "lusid-test"
     /// terminal does, so that a test can send that group what a terminal
     /// would. The environment is [`lusid`](Self::lusid)'s otherwise.
     ///
-    /// On Windows it stays in the test's own group: no test there sends
-    /// a group anything.
+    /// On Windows it stays in the test's own group and on the test's own
+    /// console: a test that sends it a Ctrl-C starts it by
+    /// [`start_on_a_console_of_its_own`](Self::start_on_a_console_of_its_own).
     pub fn start(&self, args: &[&str], env: &[(&str, String)]) -> std::process::Child {
+        let mut command = self.piped(args, env);
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.spawn().expect("start the lusid binary")
+    }
+
+    /// As [`start`](Self::start), with `stream` of the two `lusid` writes
+    /// on a pipe that nobody reads, from before its first byte: a reader
+    /// that has gone. The test holds the other two.
+    pub fn start_with_no_reader_of(
+        &self,
+        stream: Unread,
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Child {
+        let mut command = self.piped(args, env);
+        let (reader, writer) = std::io::pipe().expect("make a pipe");
+        drop(reader);
+        match stream {
+            Unread::Stdout => command.stdout(writer),
+            Unread::Stderr => command.stderr(writer),
+        };
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        command.spawn().expect("start the lusid binary")
+    }
+
+    /// As [`start`](Self::start), with `lusid` on a console of its own,
+    /// which has no window: a Ctrl-C a test sends there reaches `lusid`
+    /// and what it started, and nothing of the suite's.
+    // Rests on a console, which Windows alone has.
+    #[cfg(windows)]
+    pub fn start_on_a_console_of_its_own(
+        &self,
+        args: &[&str],
+        env: &[(&str, String)],
+    ) -> std::process::Child {
+        use std::os::windows::process::CommandExt;
+
+        use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        let mut command = self.piped(args, env);
+        command.creation_flags(CREATE_NO_WINDOW);
+        command.spawn().expect("start the lusid binary")
+    }
+
+    /// The `lusid` binary over this project with `args` and `env` added
+    /// to its environment, its three streams pipes, not yet started.
+    fn piped(&self, args: &[&str], env: &[(&str, String)]) -> std::process::Command {
         let mut command = self.command(args).into_std();
         command
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut command, 0);
-        command.spawn().expect("start the lusid binary")
+        command
     }
 
     /// As [`start`](Self::start), with `lusid` run as root, as
@@ -945,6 +1020,9 @@ set = "lusid-test"
             .envs(self.directories())
             .env("LUSID_LOCAL_SETS", self.sets_dir())
             .kill_on_drop(true);
+        if let Some(rights) = handed_rights() {
+            command.env("LUSID_LOCAL_RIGHTS", rights);
+        }
         for name in ["PATH", "USER"] {
             if let Some(value) = std::env::var_os(name) {
                 command.env(name, value);
@@ -979,6 +1057,25 @@ fn directories_in(dir: &Path) -> Vec<(&'static str, PathBuf)> {
             ("LOCALAPPDATA", dir.join("local-app-data")),
         ],
     }
+}
+
+/// The rights a local run's worker here is handed, through `lusid`'s own
+/// door for a test (`LUSID_LOCAL_RIGHTS`): a standard user's on Windows,
+/// where a worker reads its rights for the side it applies, so the suite
+/// reads the same in a standard user's session and in an administrator's.
+/// None on Linux and on a Mac, whose worker is refused the word.
+fn handed_rights() -> Option<&'static str> {
+    match OsKind::BUILT_FOR {
+        OsKind::Linux | OsKind::Macos => None,
+        OsKind::Windows => Some("standard"),
+    }
+}
+
+/// One of the two streams `lusid` writes on.
+#[derive(Debug, Clone, Copy)]
+pub enum Unread {
+    Stdout,
+    Stderr,
 }
 
 /// The uid of this process, which Linux's and a Mac's directories are
@@ -1404,15 +1501,18 @@ impl ScratchRoot {
 /// worker it starts on this machine, which stops once it has written its
 /// first event of that name, and writes no line after it, until the test
 /// lets it go. `lusid-apply/README.md`, "The hold", has the whole of it.
+#[cfg(unix)]
 pub struct Gate {
     path: PathBuf,
 }
 
 /// A run that is held at its gate. Dropping it lets the run go.
+#[cfg(unix)]
 pub struct Held {
     _gate: fs::File,
 }
 
+#[cfg(unix)]
 impl Gate {
     fn new(dir: &Path, name: &str) -> Self {
         let path = dir.join(name);
@@ -1477,6 +1577,7 @@ impl Gate {
     }
 }
 
+#[cfg(unix)]
 impl Drop for Gate {
     /// Leave no run waiting at the gate, whatever became of the test: one
     /// that waits is let go, and one that comes later finds no gate, and
@@ -1490,6 +1591,121 @@ impl Drop for Gate {
             .open(&self.path);
         let _ = fs::remove_file(&self.path);
         drop(other_end);
+    }
+}
+
+/// Windows's case of a gate: a named pipe, which stands where Windows has
+/// no FIFO. The test holds the pipe's server end and the run opens its
+/// other end to read. The server's connect returns once the run has
+/// opened it, so the run is held, and closing the server ends the run's
+/// read, so the run is let go.
+#[cfg(windows)]
+pub struct Gate {
+    /// The pipe's name, as `\\.\pipe\lusid-test-gate-<scratch>`, which
+    /// Windows reads as an absolute path.
+    name: String,
+
+    /// The server end, until a run is held at it. Dropped with the gate,
+    /// it leaves no run waiting: one that waits reads its end, and one
+    /// that comes later finds no pipe, and ends there as failed.
+    server: Mutex<Option<std::os::windows::io::OwnedHandle>>,
+}
+
+/// A run that is held at its gate. Dropping it lets the run go.
+#[cfg(windows)]
+pub struct Held {
+    _gate: std::os::windows::io::OwnedHandle,
+}
+
+#[cfg(windows)]
+impl Gate {
+    /// A gate named for `dir`, a scratch directory of this test's alone,
+    /// and for `name`.
+    fn new(dir: &Path, name: &str) -> Self {
+        use std::os::windows::{
+            ffi::OsStrExt,
+            io::{FromRawHandle, OwnedHandle},
+        };
+
+        use windows_sys::Win32::{
+            Foundation::INVALID_HANDLE_VALUE,
+            Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND},
+            System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE},
+        };
+
+        let scratch = dir.file_name().expect("a scratch directory has a name");
+        let scratch = scratch.to_string_lossy();
+        let name = format!(r"\\.\pipe\lusid-test-{name}-{scratch}");
+        let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+            .encode_wide()
+            .chain([0])
+            .collect();
+        // SAFETY: `wide` is the name as 16-bit units with a zero at its
+        // end, and lives through the call. The pipe takes the default
+        // security, which a null pointer asks for.
+        let server = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                0,
+                0,
+                0,
+                std::ptr::null(),
+            )
+        };
+        assert_ne!(
+            server,
+            INVALID_HANDLE_VALUE,
+            "make the gate's pipe {name}: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the call succeeded, so `server` is an open handle that
+        // nothing else owns.
+        let server = unsafe { OwnedHandle::from_raw_handle(server) };
+        Self {
+            name,
+            server: Mutex::new(Some(server)),
+        }
+    }
+
+    /// The environment variable that asks a worker for a hold, and its
+    /// value for a hold at the first event named `event`.
+    pub fn hold_at(&self, event: &str) -> (&'static str, String) {
+        (
+            lusid_apply::Hold::VARIABLE,
+            format!("{event}={}", self.name),
+        )
+    }
+
+    /// Wait until a run is held at this gate, as Unix's case does, with
+    /// no wait on a clock: the connect returns once the run has opened
+    /// the pipe's other end. One gate holds one run. A run that never
+    /// gets there within [`RUN_BUDGET`] fails the test.
+    pub fn held(&self) -> Held {
+        use std::os::windows::io::AsRawHandle;
+
+        use windows_sys::Win32::{
+            Foundation::{ERROR_PIPE_CONNECTED, GetLastError},
+            System::Pipes::ConnectNamedPipe,
+        };
+
+        let server = self.server.lock().expect("lock the gate").take();
+        let server = server.expect("a gate on Windows holds one run");
+        let gate = within_budget("a run to be held at its gate", move || {
+            // SAFETY: the handle is open, and this thread owns it. With
+            // no overlapped structure the call waits for the other end.
+            let connected =
+                unsafe { ConnectNamedPipe(server.as_raw_handle(), std::ptr::null_mut()) } != 0;
+            // A run that opened its end before this call is connected
+            // already, which the call says as a failure of this code.
+            // SAFETY: the call reads this thread's last error.
+            let connected = connected || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
+            assert!(connected, "wait for the run at the gate");
+            server
+        });
+        Held { _gate: gate }
     }
 }
 

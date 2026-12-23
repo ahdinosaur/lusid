@@ -1203,7 +1203,8 @@ fn gained_on_change(differences: &[Unapproved]) -> Vec<&PlanPath> {
 /// the worker's binary, and never by a program that has its own use for
 /// those signals. A run that only parses takes neither, and nor does any
 /// run of a worker built for Windows, which has no `SIGTERM`: a Ctrl-C
-/// ends that worker as the system does, with no final event.
+/// that reaches that worker ends it as the system does, with no final
+/// event. One told to carry on has left its console, and none reaches it.
 ///
 /// The run's record is begun first, so that it holds every line. A run
 /// whose record cannot be begun writes its version and its final event to
@@ -3226,8 +3227,9 @@ fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
 
 /// Windows's case: no signal is taken, so what this returns never says
 /// that one came. Windows has no `SIGTERM`, and a Ctrl-C or a closed
-/// console ends the worker as the system does, with no final event: its
-/// record then reads as a run that did not end.
+/// console ends a worker on that console as the system does, with no
+/// final event: its record then reads as a run that did not end. A worker
+/// told to carry on has left its console, so neither reaches it.
 #[cfg(windows)]
 fn stop_signalled() -> std::io::Result<watch::Receiver<bool>> {
     let (_never_says, signalled) = watch::channel(false);

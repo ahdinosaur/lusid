@@ -12,7 +12,8 @@
 //! the run, an `apply` or a `preview`: it is a person's stop. The first one
 //! tells the run to stop ([`stop_watched`]) and `lusid` stays on the run to
 //! its end. A second leaves the run, as any other signal does, once every
-//! cancel on its way is written ([`on_its_way`]).
+//! cancel on its way is written ([`on_its_way`]). On Windows a run takes no
+//! cancel yet, so the first Ctrl-C there leaves the run.
 //!
 //! A `lusid` that follows a run through its record holds nothing of the
 //! run, and leaves it too where it stops watching before it has shown how
@@ -40,7 +41,7 @@ use tokio::{
 };
 
 use lusid_apply_stdio::RunName;
-use lusid_system::NoWindowsCase;
+use lusid_system::OsKind;
 
 use crate::{AppError, tui::Canceling};
 
@@ -309,12 +310,22 @@ impl fmt::Display for LeftRun {
             None => write!(f, ": it goes on with nobody watching")?,
         }
         match run {
-            Some(run) => write!(
-                f,
-                ". `lusid runs {machine} {run}` follows it, and with `--cancel` stops it."
-            ),
+            Some(run) => {
+                let does = comes_back_and(OsKind::BUILT_FOR);
+                write!(f, ". `lusid runs {machine} {run}` {does}.")
+            }
             None => write!(f, ". `lusid runs {machine}` lists it."),
         }
+    }
+}
+
+/// What the command that comes back to a run in flight does, on a
+/// machine of `os`, for the line that names the command. A run with no
+/// road takes no cancel, so the line names none there.
+fn comes_back_and(os: OsKind) -> &'static str {
+    match crate::holds::a_run_has_a_road(os) {
+        true => "follows it, and with `--cancel` stops it",
+        false => "follows it",
     }
 }
 
@@ -341,42 +352,23 @@ impl Drop for Watching {
 /// `lusid` meanwhile has it say that it leaves the run.
 ///
 /// The first call has this process take the signals a terminal and a
-/// service manager end a program with, for the rest of its life. From then
-/// on one that comes while no watched run is in flight ends `lusid` with
-/// 128 plus the signal's number, where the signal itself ended it before.
-/// A command that starts no worker's run never gets here, and keeps the
-/// system's own way with them.
-#[cfg(unix)]
-pub(crate) fn watch(run: Arc<Watched>) -> Result<Watching, NoWindowsCase> {
+/// service manager end a program with, for the rest of its life
+/// ([`Signals::taken`]). From then on one that comes while no watched run
+/// is in flight ends `lusid` with 128 plus the signal's number, where the
+/// signal itself ended it before. A command that starts no worker's run
+/// never gets here, and keeps the system's own way with them.
+pub(crate) fn watch(run: Arc<Watched>) -> Watching {
     static TAKEN: Once = Once::new();
 
     // The listeners are made here, at the call, so that a signal which
     // comes before the task is first polled is kept for it.
     TAKEN.call_once(|| {
-        if let Some((interrupt, hangup, terminate)) = listeners() {
-            tokio::spawn(leave_on_a_signal(Signals::Taken {
-                interrupt,
-                hangup,
-                terminate,
-            }));
+        if let Some(signals) = Signals::taken() {
+            tokio::spawn(leave_on_a_signal(signals));
         }
     });
-    Ok(watched(run))
+    watched(run)
 }
-
-/// Windows's case: refused, by name. A run that is watched says which run
-/// `lusid` leaves where a signal ends it, and Windows has no such signal.
-#[cfg(windows)]
-pub(crate) fn watch(_run: Arc<Watched>) -> Result<Watching, NoWindowsCase> {
-    Err(NO_SIGNALS)
-}
-
-/// What a build for Windows says where `lusid` would take the signals
-/// that end it.
-#[cfg(windows)]
-const NO_SIGNALS: NoWindowsCase = NoWindowsCase {
-    piece: "the signals that end lusid while it watches a run",
-};
 
 /// `run`, among the runs this process watches until what this returns is
 /// dropped.
@@ -526,32 +518,73 @@ async fn stop_each(stop: &Stop) -> Result<(), AppError> {
 /// A signal that ends `lusid`, by its name and its number.
 pub(crate) type Ending = (&'static str, i32);
 
+/// What a Ctrl-C at `lusid`'s terminal comes as: `SIGINT`.
 #[cfg(unix)]
-pub(crate) fn sigint() -> Ending {
+pub(crate) fn interrupt() -> Ending {
     ("SIGINT", SignalKind::interrupt().as_raw_value())
 }
 
+/// Windows's case: a Ctrl-C at `lusid`'s console, which is no signal and
+/// has no number there. It is given the interrupt's number in Windows's
+/// own C runtime, 2, so that a `lusid` it ends with no run in flight
+/// exits 130, as on Linux and on a Mac.
+#[cfg(windows)]
+pub(crate) fn interrupt() -> Ending {
+    ("Ctrl-C", 2)
+}
+
 /// The signals that end `lusid`, as they come.
-#[cfg(unix)]
 enum Signals {
     /// The three [`listeners`] takes.
+    #[cfg(unix)]
     Taken {
         interrupt: Signal,
         hangup: Signal,
         terminate: Signal,
     },
 
+    /// Windows's case: a Ctrl-C at `lusid`'s console, which is all that
+    /// Windows has of the three. A Ctrl-Break and the console's close are
+    /// not taken, and end `lusid` as they end any program, with no word
+    /// of the run it leaves.
+    #[cfg(windows)]
+    Taken(tokio::signal::windows::CtrlC),
+
     /// Those a test sends.
     #[cfg(test)]
     Sent(tokio::sync::mpsc::UnboundedReceiver<Ending>),
 }
 
-#[cfg(unix)]
 impl Signals {
+    /// The signals that end `lusid`, taken from here on for the rest of
+    /// this process's life: none of them ends it as the system would.
+    /// `None`, with a warning, where one cannot be listened for.
+    #[cfg(unix)]
+    fn taken() -> Option<Self> {
+        let (interrupt, hangup, terminate) = listeners()?;
+        Some(Self::Taken {
+            interrupt,
+            hangup,
+            terminate,
+        })
+    }
+
+    /// Windows's case: the Ctrl-C at `lusid`'s console.
+    #[cfg(windows)]
+    fn taken() -> Option<Self> {
+        tokio::signal::windows::ctrl_c()
+            .inspect_err(|error| {
+                tracing::warn!(%error, "lusid cannot listen for a Ctrl-C: one ends it with no word of the run it leaves");
+            })
+            .ok()
+            .map(Self::Taken)
+    }
+
     /// The next signal. A signal that comes while nothing waits on one is
     /// kept for the next call, so a call may be dropped.
     async fn next(&mut self) -> Ending {
         match self {
+            #[cfg(unix)]
             Self::Taken {
                 interrupt,
                 hangup,
@@ -559,10 +592,15 @@ impl Signals {
             } => {
                 // unbiased: whichever came first.
                 tokio::select! {
-                    _ = interrupt.recv() => sigint(),
+                    _ = interrupt.recv() => self::interrupt(),
                     _ = hangup.recv() => ("SIGHUP", SignalKind::hangup().as_raw_value()),
                     _ = terminate.recv() => ("SIGTERM", SignalKind::terminate().as_raw_value()),
                 }
+            }
+            #[cfg(windows)]
+            Self::Taken(ctrl_c) => {
+                ctrl_c.recv().await;
+                interrupt()
             }
             #[cfg(test)]
             Self::Sent(sent) => match sent.recv().await {
@@ -583,7 +621,6 @@ impl Signals {
 /// lands over it. A terminal's own Ctrl-C raises no signal there: the
 /// screen reads the key and sends the cancel itself. Trigger: the first
 /// report of a screen written over so.
-#[cfg(unix)]
 async fn leave_on_a_signal(signals: Signals) {
     let code = left_on_a_signal(signals, PERSON_S_STOP.get()).await;
     std::process::exit(code);
@@ -592,7 +629,6 @@ async fn leave_on_a_signal(signals: Signals) {
 /// Wait for a signal that ends `lusid`, as [`leave_on_a_signal`] does, and
 /// return the code it exits with, with the line said of each run it
 /// leaves.
-#[cfg(unix)]
 async fn left_on_a_signal(signals: Signals, stop: Option<&'static Stop>) -> i32 {
     let ((name, number), watched) = left_by(signals, stop).await;
     if TERMINAL_TAKEN.load(Ordering::Relaxed) {
@@ -622,7 +658,7 @@ async fn left_on_a_signal(signals: Signals, stop: Option<&'static Stop>) -> i32 
 }
 
 /// As [`left_on_a_signal`], on the signals a test sends on `sent`.
-#[cfg(all(test, unix))]
+#[cfg(test)]
 pub(crate) async fn left_on_signals_sent(
     sent: tokio::sync::mpsc::UnboundedReceiver<Ending>,
     stop: &'static Stop,
@@ -649,11 +685,12 @@ pub(crate) fn is_leaving() -> bool {
 /// `lusid` reads as they come, and a second signal ends it: a run still
 /// unnamed then is said to be left before it said its name.
 ///
-/// One signal does not end `lusid`: the first `SIGINT`, where a person's
+/// One signal does not end `lusid`: the first interrupt, where a person's
 /// Ctrl-C stops a run, a watched run is in flight and no cancel is on its
 /// way. `lusid` tells each such run to stop and goes on watching, so the
 /// command ends as the run does. The next signal of any kind then leaves
-/// the run.
+/// the run. On Windows no Ctrl-C stops a run yet, since a run there takes
+/// no cancel, so the first one leaves.
 ///
 /// Every signal that leaves waits first on each cancel on its way, so that
 /// it is written: one the first `SIGINT` sent, and one a screen sent, as
@@ -666,7 +703,6 @@ pub(crate) fn is_leaving() -> bool {
 /// another, a session to open and the worker to stage, which a slow
 /// connection makes long. So one more signal while `lusid` waits leaves at
 /// once, and the cancel may then not be written.
-#[cfg(unix)]
 async fn left_by(mut signals: Signals, stop: Option<&'static Stop>) -> (Ending, Vec<Arc<Watched>>) {
     let mut by = signals.next().await;
 
@@ -682,7 +718,7 @@ async fn left_by(mut signals: Signals, stop: Option<&'static Stop>) -> (Ending, 
         _ = signals.next() => false,
     };
     let stops = waited
-        && by == sigint()
+        && by == interrupt()
         && !a_cancel_on_its_way()
         && watched.iter().any(|run| run.in_flight());
     if let (true, Some(stop)) = (stops, stop) {
@@ -1058,8 +1094,8 @@ mod tests {
             named.to_string(),
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
-                 nobody watching, as process 4242. `lusid runs web {RUN}` follows it, and with \
-                 `--cancel` stops it."
+                 nobody watching, as process 4242. `lusid runs web {RUN}` {}.",
+                comes_back_and(OsKind::BUILT_FOR)
             )
         );
         assert_eq!(
@@ -1067,6 +1103,15 @@ mod tests {
             "left a run of web in flight before it said its name (lusid was ended by SIGINT): it \
              goes on with nobody watching. `lusid runs web` lists it."
         );
+    }
+
+    #[test]
+    fn the_line_of_a_run_left_in_flight_names_a_cancel_where_a_run_has_a_road_and_none_on_windows()
+    {
+        let with_a_cancel = "follows it, and with `--cancel` stops it";
+        assert_eq!(comes_back_and(OsKind::Linux), with_a_cancel);
+        assert_eq!(comes_back_and(OsKind::Macos), with_a_cancel);
+        assert_eq!(comes_back_and(OsKind::Windows), "follows it");
     }
 
     #[test]
@@ -1079,7 +1124,8 @@ mod tests {
             remote.left("the terminal UI was left").to_string(),
             format!(
                 "left the run {RUN} of web in flight (the terminal UI was left): it goes on with \
-                 nobody watching. `lusid runs web {RUN}` follows it, and with `--cancel` stops it."
+                 nobody watching. `lusid runs web {RUN}` {}.",
+                comes_back_and(OsKind::BUILT_FOR)
             )
         );
 
@@ -1091,8 +1137,8 @@ mod tests {
             dev.left("the terminal UI was left").to_string(),
             format!(
                 "left the run {RUN} of web --dev in flight (the terminal UI was left): it goes \
-                 on with nobody watching. `lusid runs web --dev {RUN}` follows it, and with \
-                 `--cancel` stops it."
+                 on with nobody watching. `lusid runs web --dev {RUN}` {}.",
+                comes_back_and(OsKind::BUILT_FOR)
             )
         );
         assert_eq!(

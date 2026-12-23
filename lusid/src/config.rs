@@ -17,7 +17,7 @@ use lusid_apply::{EntryList, List, SetName, SetNameError, Side, SideError};
 use lusid_machine::Machine;
 use lusid_params::{DotDotAfterSymlink, resolve_by_text};
 use lusid_plan::{PlanId, PlanNameError};
-use lusid_system::{Arch, Hostname, NoWindowsCase, Os, OsKind, is_relative};
+use lusid_system::{Arch, Hostname, Os, OsKind, is_relative};
 
 use crate::Cli;
 use crate::reach::{DevWorker, dev_worker};
@@ -176,20 +176,6 @@ pub enum ConfigError {
         machine_id: String,
         way: OtherWay,
         os: OsKind,
-    },
-
-    /// The machine is the one `lusid` runs on, and this build starts no
-    /// run there. Refused where the way is picked, as a way a build does
-    /// not hold is, so nothing was started.
-    #[error(
-        "machine {machine_id:?} would be run on this machine, by a worker lusid starts here, \
-         which this build of lusid does not hold: {refused}. `lusid check` reads its plan with \
-         no worker"
-    )]
-    NoRunInThisBuild {
-        machine_id: String,
-        #[source]
-        refused: NoWindowsCase,
     },
 
     /// An entry that names no managed set. The name is the one thing that

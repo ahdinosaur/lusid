@@ -137,10 +137,10 @@ use tracing::{debug, error, warn};
 use tracing_subscriber::{EnvFilter, fmt};
 
 use lusid_apply::{
-    ApplyOptions, Approval, Hold, Holder, Landed, Mode, Project, Read, ReadError, Request, Rights,
-    RunNotSucceeded, RunRequest, SESSIONS_DIR, SESSIONS_VARIABLE, SetName, Side, Staged, apply,
-    keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records, read_rest,
-    read_version, refuse_session, say_secrets_wrote, session_version_line,
+    ApplyOptions, Approval, Hold, Holder, Landed, Mode, OwnSessionError, Project, Read, ReadError,
+    Request, Rights, RunNotSucceeded, RunRequest, SESSIONS_DIR, SESSIONS_VARIABLE, SetName, Side,
+    Staged, apply, keep_until_let_go, never_wait_on, own_session, plan_in_project, read_records,
+    read_rest, read_version, refuse_session, say_secrets_wrote, session_version_line,
     starts_as_root_for_a_worker,
 };
 use lusid_apply_stdio::{RunName, SessionPart};
@@ -273,9 +273,10 @@ struct Cli {
     #[arg(long = "sets", value_name = "DIR")]
     sets: Option<PathBuf>,
 
-    /// A test's door, which no way in passes: the rights this worker is
-    /// to read itself as holding, `standard` or `administrator`, in
-    /// place of what its own process holds. Only a worker built for
+    /// A test's door, which no way in passes but `lusid`'s local way in
+    /// a test of its own: the rights this worker is to read itself as
+    /// holding, `standard` or `administrator`, in place of what its own
+    /// process holds. Only a worker built for
     /// Windows reads its rights, which say the side its run applies: a
     /// standard user's apply the user's side, and an administrator's the
     /// machine's. A worker for Linux or for a Mac is refused it by name.
@@ -863,7 +864,7 @@ async fn session_s_run(
     sets: Option<PathBuf>,
     paths: Result<Paths, PathsError>,
 ) -> i32 {
-    if let Err(code) = carry_on() {
+    if let Err(code) = carry_on().said() {
         return code;
     }
     if let Err(err) = lusid_apply::askpass::name_helper() {
@@ -888,26 +889,53 @@ async fn session_s_run(
     ended(options).await
 }
 
+/// What making a run its worker's own came to ([`carry_on`]), to say
+/// once the log is there to say it in.
+struct CarriedOn {
+    /// Why the worker has no session of its own, where it has none.
+    session: Result<(), OwnSessionError>,
+
+    /// Each stream that could not be told never to wait, with why.
+    streams: Vec<(&'static str, String)>,
+}
+
 /// Make this worker's run its own, as `--carry-on` asks: a session of the
 /// system's of its own, with no terminal, and no write to stdout or to
-/// the log that waits on a reader. The code to exit with where the worker
-/// cannot leave its terminal.
-fn carry_on() -> Result<(), i32> {
-    if let Err(err) = own_session() {
-        error!("{err}");
-        return Err(2);
-    }
-    // Whoever started the run may live and read nothing. The log goes
-    // on where the flag could not be set, and such a run may wait.
-    for (name, set) in [
-        ("stdout", never_wait_on(std::io::stdout())),
-        ("stderr", never_wait_on(std::io::stderr())),
-    ] {
-        if let Err(error) = set {
-            warn!(%error, stream = name, "a write to this stream may wait on whoever reads it: it could not be told not to");
+/// the log that waits on a reader. Nothing is written here: a stream is
+/// told never to wait before its first line, and on Windows it cannot be
+/// told once it is full of lines nobody has read.
+fn carry_on() -> CarriedOn {
+    let session = own_session();
+    let mut streams = Vec::new();
+    if session.is_ok() {
+        // Whoever started the run may live and read nothing.
+        let told = [
+            ("stdout", never_wait_on(std::io::stdout()).err()),
+            ("stderr", never_wait_on(std::io::stderr()).err()),
+        ];
+        for (stream, refused) in told {
+            if let Some(error) = refused {
+                streams.push((stream, error.to_string()));
+            }
         }
     }
-    Ok(())
+    CarriedOn { session, streams }
+}
+
+impl CarriedOn {
+    /// Say in the log what [`carry_on`] could not do. The code to exit
+    /// with where the worker could not leave its terminal. The log goes
+    /// on where a stream could not be told, and such a run may wait.
+    fn said(self) -> Result<(), i32> {
+        if let Err(err) = self.session {
+            error!("{err}");
+            return Err(2);
+        }
+        for (stream, error) in self.streams {
+            warn!(%error, stream, "a write to this stream may wait on whoever reads it: it could not be told not to");
+        }
+        Ok(())
+    }
 }
 
 /// Do what `cli` says, in the runtime. The process's environment is as
@@ -923,18 +951,17 @@ async fn start(cli: Cli, paths: Result<Paths, PathsError>, opened: Option<Opened
         }
         return;
     }
-    install_tracing(&cli.log);
-    debug!(cli = ?cli, "parsed cli");
-
     // First of all, so that the instant in which a terminal's signal can
-    // still reach the run is as short as it can be. A worker that cannot
-    // leave its terminal ends as a command line that does not read: with
-    // no stream.
-    if cli.carry_on
-        && let Err(code) = carry_on()
-    {
+    // still reach the run is as short as it can be, and before the log is
+    // installed, so that no line is written to a stream that still waits
+    // on its reader. A worker that cannot leave its terminal ends as a
+    // command line that does not read: with no stream.
+    let carried_on = cli.carry_on.then(carry_on);
+    install_tracing(&cli.log);
+    if let Some(Err(code)) = carried_on.map(CarriedOn::said) {
         std::process::exit(code);
     }
+    debug!(cli = ?cli, "parsed cli");
 
     // `--follow`, `--from` and `--within` say how one run's record is
     // read, and nothing of any other start. Without `--show-run` each is
