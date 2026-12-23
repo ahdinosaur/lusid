@@ -11,13 +11,12 @@
 //! from the code as it stands. Any other build fails every test here by
 //! name, see [`ScratchProject::new`].
 //!
-//! Built on every system. Some modules that use this hold plans written
-//! for a Unix machine and are left out of a build for Windows
-//! (`main.rs`), and with them the helpers only they call.
+//! Built on every system. A build for Windows leaves out some modules that
+//! use this, and tests of others (`main.rs`), and with them the helpers
+//! only they call.
 
-// One line where each helper that only a left-out module calls would
-// carry a mark: on Windows many helpers here are one. The slice that
-// brings the last module back takes this out.
+// One line where each helper that only a left-out test calls would carry
+// a mark: on Windows many helpers here are one.
 #![cfg_attr(windows, allow(dead_code))]
 
 use std::{
@@ -211,9 +210,11 @@ set = "lusid-test"
             config.contains(&line),
             "lusid.toml holds the plan: {config}"
         );
+        // A JSON string is a TOML one too, with a Windows path's `\` escaped.
+        let plan = Value::from(plan);
         fs::write(
             self.config_file(),
-            config.replace(&line, &format!("plan = \"{plan}\"\n")),
+            config.replace(&line, &format!("plan = {plan}\n")),
         )
         .expect("write lusid.toml");
     }
@@ -1569,24 +1570,15 @@ impl Gate {
     /// As [`held`](Self::held), for a test that drives something else on
     /// its runtime meanwhile, as an MCP client's call: the wait is off the
     /// runtime's thread.
-    ///
-    /// The open is on a thread of its own, and no blocking task of the
-    /// runtime's: a runtime waits for those as it is dropped, so a run
-    /// that never came to the gate would hold the test past its budget.
     pub async fn held_meanwhile(&self) -> Held {
         let path = self.path.clone();
-        let (opened, open) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let gate = fs::OpenOptions::new().write(true).open(path);
-            let _ = opened.send(gate);
-        });
-        let gate = timeout(RUN_BUDGET, open)
-            .await
-            .unwrap_or_else(|_| {
-                panic!("waited for a run to be held at its gate for {RUN_BUDGET:?}")
-            })
-            .expect("the gate's opener ended")
-            .expect("open the gate");
+        let gate = within_budget_meanwhile("a run to be held at its gate", move || {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)
+                .expect("open the gate")
+        })
+        .await;
         Held { _gate: gate }
     }
 }
@@ -1613,15 +1605,19 @@ impl Drop for Gate {
 /// other end to read. The server's connect returns once the run has
 /// opened it, so the run is held, and closing the server ends the run's
 /// read, so the run is let go.
+///
+/// A server end holds one run. So once a run is held, the gate makes the
+/// next end under the same name, and a run that comes after waits at that
+/// one. On Unix a run that comes while another is held is let go with it.
 #[cfg(windows)]
 pub struct Gate {
     /// The pipe's name, as `\\.\pipe\lusid-test-gate-<scratch>`, which
     /// Windows reads as an absolute path.
     name: String,
 
-    /// The server end, until a run is held at it. Dropped with the gate,
-    /// it leaves no run waiting: one that waits reads its end, and one
-    /// that comes later finds no pipe, and ends there as failed.
+    /// The server end the next run is held at. Dropped with the gate, it
+    /// leaves no run waiting: one that waits reads its end, and one that
+    /// comes later finds no free pipe, and ends there as failed.
     server: Mutex<Option<std::os::windows::io::OwnedHandle>>,
 }
 
@@ -1636,6 +1632,22 @@ impl Gate {
     /// A gate named for `dir`, a scratch directory of this test's alone,
     /// and for `name`.
     fn new(dir: &Path, name: &str) -> Self {
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_FIRST_PIPE_INSTANCE;
+
+        let scratch = dir.file_name().expect("a scratch directory has a name");
+        let scratch = scratch.to_string_lossy();
+        let name = format!(r"\\.\pipe\lusid-test-{name}-{scratch}");
+        let server = Self::server_end(&name, FILE_FLAG_FIRST_PIPE_INSTANCE);
+        Self {
+            name,
+            server: Mutex::new(Some(server)),
+        }
+    }
+
+    /// A server end of the pipe `name`, for one run, made with `first`:
+    /// the flag that has the call fail where the pipe is there already, or
+    /// none.
+    fn server_end(name: &str, first: u32) -> std::os::windows::io::OwnedHandle {
         use std::os::windows::{
             ffi::OsStrExt,
             io::{FromRawHandle, OwnedHandle},
@@ -1643,14 +1655,14 @@ impl Gate {
 
         use windows_sys::Win32::{
             Foundation::INVALID_HANDLE_VALUE,
-            Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_OUTBOUND},
-            System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE},
+            Storage::FileSystem::PIPE_ACCESS_OUTBOUND,
+            System::Pipes::{
+                CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE,
+                PIPE_UNLIMITED_INSTANCES,
+            },
         };
 
-        let scratch = dir.file_name().expect("a scratch directory has a name");
-        let scratch = scratch.to_string_lossy();
-        let name = format!(r"\\.\pipe\lusid-test-{name}-{scratch}");
-        let wide: Vec<u16> = std::ffi::OsStr::new(&name)
+        let wide: Vec<u16> = std::ffi::OsStr::new(name)
             .encode_wide()
             .chain([0])
             .collect();
@@ -1660,9 +1672,9 @@ impl Gate {
         let server = unsafe {
             CreateNamedPipeW(
                 wide.as_ptr(),
-                PIPE_ACCESS_OUTBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_ACCESS_OUTBOUND | first,
                 PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS,
-                1,
+                PIPE_UNLIMITED_INSTANCES,
                 0,
                 0,
                 0,
@@ -1677,11 +1689,7 @@ impl Gate {
         );
         // SAFETY: the call succeeded, so `server` is an open handle that
         // nothing else owns.
-        let server = unsafe { OwnedHandle::from_raw_handle(server) };
-        Self {
-            name,
-            server: Mutex::new(Some(server)),
-        }
+        unsafe { OwnedHandle::from_raw_handle(server) }
     }
 
     /// The environment variable that asks a worker for a hold, and its
@@ -1695,9 +1703,33 @@ impl Gate {
 
     /// Wait until a run is held at this gate, as Unix's case does, with
     /// no wait on a clock: the connect returns once the run has opened
-    /// the pipe's other end. One gate holds one run. A run that never
-    /// gets there within [`RUN_BUDGET`] fails the test.
+    /// the pipe's other end. A run that never gets there within
+    /// [`RUN_BUDGET`] fails the test. A test that holds a second run at
+    /// this gate starts it once this has returned: until then the pipe has
+    /// no other free end, and that run ends there as failed.
     pub fn held(&self) -> Held {
+        let wait = self.connect();
+        self.hold(within_budget("a run to be held at its gate", wait))
+    }
+
+    /// As [`held`](Self::held), for a test that drives something else on
+    /// its runtime meanwhile, as Unix's case does.
+    pub async fn held_meanwhile(&self) -> Held {
+        let wait = self.connect();
+        self.hold(within_budget_meanwhile("a run to be held at its gate", wait).await)
+    }
+
+    /// Hold the run that is connected to `server`, and stand the gate for
+    /// the run after it.
+    fn hold(&self, server: std::os::windows::io::OwnedHandle) -> Held {
+        let next = Self::server_end(&self.name, 0);
+        *self.server.lock().expect("lock the gate") = Some(next);
+        Held { _gate: server }
+    }
+
+    /// Take the gate's server end, and give the wait for a run to open its
+    /// other end, which returns the end it took.
+    fn connect(&self) -> impl FnOnce() -> std::os::windows::io::OwnedHandle + Send + use<> {
         use std::os::windows::io::AsRawHandle;
 
         use windows_sys::Win32::{
@@ -1706,8 +1738,8 @@ impl Gate {
         };
 
         let server = self.server.lock().expect("lock the gate").take();
-        let server = server.expect("a gate on Windows holds one run");
-        let gate = within_budget("a run to be held at its gate", move || {
+        let server = server.expect("one wait at a time stands at a gate");
+        move || {
             // SAFETY: the handle is open, and this thread owns it. With
             // no overlapped structure the call waits for the other end.
             let connected =
@@ -1718,8 +1750,7 @@ impl Gate {
             let connected = connected || unsafe { GetLastError() } == ERROR_PIPE_CONNECTED;
             assert!(connected, "wait for the run at the gate");
             server
-        });
-        Held { _gate: gate }
+        }
     }
 }
 
@@ -1737,6 +1768,26 @@ pub fn within_budget<T: Send + 'static>(
     waited
         .recv_timeout(RUN_BUDGET)
         .unwrap_or_else(|_| panic!("waited for {what} for {RUN_BUDGET:?}"))
+}
+
+/// As [`within_budget`], for a wait beside something else a test drives on
+/// its runtime.
+///
+/// The wait is on a thread of its own, and no blocking task of the
+/// runtime's: a runtime waits for those as it is dropped, so a wait that
+/// never returned would hold the test past its budget.
+async fn within_budget_meanwhile<T: Send + 'static>(
+    what: &str,
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, waited) = tokio::sync::oneshot::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(wait());
+    });
+    timeout(RUN_BUDGET, waited)
+        .await
+        .unwrap_or_else(|_| panic!("waited for {what} for {RUN_BUDGET:?}"))
+        .unwrap_or_else(|_| panic!("the wait for {what} ended with no answer"))
 }
 
 /// Wait until the run whose record is at `record` is over, with no wait on
@@ -2094,36 +2145,9 @@ pub fn key_of(kind: &str, path: &Path) -> String {
     format!("{kind}:{}", path.display())
 }
 
-/// The program that the failing probe of [`FAILING_PROBE_PLAN`] names, and
-/// that of `a_command_s_probe_fails`, which is on no machine.
+/// The program that the probe of `a_command_s_probe_fails` names, which is
+/// on no machine.
 pub const NO_SUCH_PROGRAM: &str = "lusid-test-no-such-program";
-
-/// A plan whose second probe fails, and needs no root. A probe reads a
-/// non-zero status as a fact, so this one names a program that does not
-/// exist, which cannot be started at all.
-///
-/// The two atoms are in one epoch, and the worker starts their probes in
-/// the plan's order, each start written before the next. So the first
-/// atom's probe is started before the second's fails. The worker runs it
-/// to its end and sends no answer for it: it sends an epoch's answers only
-/// where every probe of it has succeeded.
-pub const FAILING_PROBE_PLAN: &str = r#"name: "scratch"
-version: "0.1.0"
-
-setup: (params, system) =>
-  - module: "@resource/command"
-    id: "found"
-    params:
-      status: "install"
-      is_installed: "true"
-      install: "true"
-  - module: "@resource/command"
-    id: "not-found"
-    params:
-      status: "install"
-      is_installed: "lusid-test-no-such-program"
-      install: "true"
-"#;
 
 /// An item whose probe fails, and what a test reads of that failure.
 pub struct ProbeFails {
@@ -2192,9 +2216,13 @@ pub fn a_command_s_probe_fails() -> ProbeFails {
 }
 
 /// The plan of [`directory_plan`] over the target of `project`, with the
-/// item of `fails` after its own. The two atoms are in one epoch, and the
-/// directory's probe is started first, as [`FAILING_PROBE_PLAN`] says of
-/// its own two.
+/// item of `fails` after its own.
+///
+/// The two atoms are in one epoch, and the worker starts their probes in
+/// the plan's order, each start written before the next. So the
+/// directory's probe is started before the other fails. The worker runs it
+/// to its end and sends no answer for it: it sends an epoch's answers only
+/// where every probe of it has succeeded.
 ///
 /// It serves a run after an apply of the directory's plan alone too,
 /// which made the directory. A plan that named nothing lusid made on the

@@ -10,12 +10,18 @@
 //! as apt 3.0.4 does. The worker's own suite runs the real ones over a
 //! scratch archive (`lusid-apply/tests/main/apt.rs`).
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use std::fs;
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::PermissionsExt;
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use rmcp::model::CallToolRequestParams;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use serde_json::json;
 
 // Used by tests that rest on Linux alone.
@@ -28,6 +34,8 @@ use crate::harness::ScratchRoot;
 use crate::harness::{MACHINE, ScratchProject};
 
 /// The lock's place in the project, as the entry names it.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const PLACE: &str = "locks/scratch.lock";
 
 /// A plan that wants one package installed.
@@ -43,6 +51,8 @@ setup: (params, system) =>
 
 /// A project whose machine's entry names [`PLACE`] as its lock, and
 /// whose plan is [`PLAN`]. The file is not there.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn locked_project() -> ScratchProject {
     let project = ScratchProject::new();
     let config = fs::read_to_string(project.config_file()).expect("read lusid.toml");
@@ -216,6 +226,9 @@ fn a_source_that_can_be_pinned_to_no_instant_is_named_in_the_preview_s_output_an
     );
 }
 
+// Rests on an entry's `lock`, which holds apt's packages: a `lusid.toml`
+// whose Windows entry has one does not load.
+#[cfg(unix)]
 #[test]
 fn writing_a_lock_on_a_way_in_that_is_neither_a_root_nor_the_dev_vm_with_no_yes_is_refused_and_no_fetch_is_started()
  {
@@ -261,6 +274,9 @@ fn writing_the_lock_of_a_machine_whose_entry_names_none_is_refused_by_name_befor
 /// would write a lock, a call that holds one is refused, and a preview
 /// of a locked machine whose lock is not there is refused as any is,
 /// and writes none.
+// Rests on an entry's `lock`, which holds apt's packages: a `lusid.toml`
+// whose Windows entry has one does not load.
+#[cfg(unix)]
 #[test]
 fn the_mcp_server_s_plan_preview_writes_no_lock_and_takes_no_word_that_would() {
     let project = locked_project();

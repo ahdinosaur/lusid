@@ -3,30 +3,36 @@
 //! probed, and where they agree they are one atom, which the tree holds
 //! once with both paths and the run probes and changes once.
 
-use std::fs;
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, RunErrorKind};
 
 use crate::atom_names::{stream_names, tool_names};
-use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, ending, events, final_line};
+use crate::harness::{
+    MACHINE, PLAN_NAME, Run, ScratchProject, ending, events, final_line, in_a_plan, key_of,
+};
 use crate::mcp::plan_tree;
 
 /// The file every plan here manages, inside `project`'s target directory.
-fn motd(project: &ScratchProject) -> String {
-    project.target().join("motd").display().to_string()
+fn motd(project: &ScratchProject) -> PathBuf {
+    project.target().join("motd")
 }
 
 /// A plan item `id` that holds the file at `path` to what `source`, a file
 /// beside the plan, holds.
-fn sourced_item(id: &str, source: &str, path: &str) -> String {
+fn sourced_item(id: &str, source: &str, path: &Path) -> String {
     format!(
         r#"  - module: "@resource/file"
     id: "{id}"
     params:
       state: "sourced"
       source: "./{source}"
-      path: "{path}"
-"#
+      path: {}
+"#,
+        in_a_plan(path)
     )
 }
 
@@ -82,7 +88,7 @@ fn assert_key_conflict(project: &ScratchProject, places: &[(&str, &str)]) {
         };
         assert_eq!(
             key.to_string(),
-            format!("file:{}", motd(project)),
+            key_of("file", &motd(project)),
             "{args:?}: {run}"
         );
         let named: Vec<(String, String)> = named
@@ -214,11 +220,7 @@ fn two_items_that_agree_on_one_file_are_one_atom_with_two_paths_and_an_apply_wri
 
     assert_eq!(run.code, Some(0), "{run}");
     let both = vec!["one".to_owned(), "again".to_owned()];
-    assert_eq!(
-        stream_names(&run),
-        [(format!("file:{path}"), both)],
-        "{run}"
-    );
+    assert_eq!(stream_names(&run), [(key_of("file", &path), both)], "{run}");
     let events = events(&run);
     let count = |is: fn(&AppUpdate) -> bool| events.iter().filter(|event| is(event)).count();
     assert_eq!(
@@ -245,7 +247,7 @@ fn the_plan_tree_tool_returns_an_atom_that_two_items_agree_on_once_with_both_pat
     let both = vec!["one".to_owned(), "again".to_owned()];
     assert_eq!(
         tool_names(&tree),
-        [(format!("file:{}", motd(&project)), both)],
+        [(key_of("file", &motd(&project)), both)],
         "{run}"
     );
     assert_target_is_as_it_was(&project, &run);
@@ -268,8 +270,8 @@ fn two_items_that_agree_on_one_file_where_one_requires_the_other_end_the_run_bef
         error.message,
         format!(
             "items that agree on a key are one atom, and the plan's order then has a cycle, \
-             through file:{} (declared by one, again)",
-            motd(&project)
+             through {} (declared by one, again)",
+            key_of("file", &motd(&project))
         ),
         "{run}"
     );
@@ -304,8 +306,9 @@ fn the_plain_log_s_run_failed_line_names_both_paths_of_a_key_conflict() {
         assert_eq!(
             final_line(&run),
             format!(
-                "run failed (key-conflict): items that declare file:{path} want different \
-                 things for it: one in {PLAN_NAME}, other in {PLAN_NAME}"
+                "run failed (key-conflict): items that declare {} want different \
+                 things for it: one in {PLAN_NAME}, other in {PLAN_NAME}",
+                key_of("file", &path)
             ),
             "{args:?}: {run}"
         );

@@ -3,14 +3,20 @@
 //! it. The name is what a plan error's `file`, the plain log and each id of
 //! the tree call the file, and a relative host path is spelled one way too.
 
-use std::{fs, os::unix::fs::symlink, path::Path};
+use std::path::Path;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use std::{fs, os::unix::fs::symlink};
 
 use serde_json::Value;
 
 use lusid_apply_stdio::{RunEnding, RunError, RunErrorKind, SourcePosition};
 
 use crate::atom_names::stream_names;
-use crate::harness::{MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, ending, final_line};
+use crate::harness::{
+    MACHINE, PLAN_NAME, Run, ScratchProject, directory_plan, ending, final_line, in_a_plan, key_of,
+    text_in_a_plan,
+};
 
 /// A plan of one item `id`, a call of the plan file `module` names.
 fn calling(module: &str, id: &str) -> String {
@@ -19,16 +25,17 @@ fn calling(module: &str, id: &str) -> String {
 version: "0.1.0"
 
 setup: (params, system) =>
-  - module: "{module}"
+  - module: {}
     id: "{id}"
-"#
+"#,
+        text_in_a_plan(module)
     )
 }
 
 /// A plan of one item `id`, which holds the file at `path` to what
 /// `source` holds, a host path as the plan writes it.
 fn sourcing(id: &str, source: &str, path: &Path) -> String {
-    sourcing_from(id, &format!("{source:?}"), path)
+    sourcing_from(id, &text_in_a_plan(source), path)
 }
 
 /// As [`sourcing`], with the source a rimu expression, which starts on
@@ -44,9 +51,9 @@ setup: (params, system) =>
     params:
       state: "sourced"
       source: {source}
-      path: "{}"
+      path: {}
 "#,
-        path.display()
+        in_a_plan(path)
     )
 }
 
@@ -155,6 +162,8 @@ fn an_error_in_a_nested_plan_called_through_a_dot_and_a_dot_dot_names_the_nested
     );
 }
 
+// Rests on a link, which lusid's tests make on Unix alone.
+#[cfg(unix)]
 #[test]
 fn a_dot_dot_that_follows_a_symlink_is_a_plan_error_that_names_the_symlink() {
     let project = ScratchProject::new();
@@ -362,7 +371,7 @@ fn no_id_in_the_tree_a_preview_sends_holds_an_absolute_path() {
     for id in ids {
         let absolute: Vec<&str> = strings(id)
             .into_iter()
-            .filter(|string| string.starts_with('/'))
+            .filter(|string| Path::new(string).has_root())
             .collect();
         assert_eq!(absolute, [""; 0], "{id}: {run}");
     }
@@ -413,10 +422,12 @@ fn one_host_file_that_plan_files_in_two_directories_reach_is_one_source() {
 
     let run = project.lusid(&["preview", MACHINE, "--json"]);
     assert_eq!(run.code, Some(0), "{run}");
-    let key = format!("file:{}", motd.display());
     assert_eq!(
         stream_names(&run),
-        [(key, vec!["motd".to_owned(), "web/motd".to_owned()])],
+        [(
+            key_of("file", &motd),
+            vec!["motd".to_owned(), "web/motd".to_owned()]
+        )],
         "{run}"
     );
 }
@@ -601,7 +612,7 @@ fn host_path_called_with_a_path_that_leads_outside_the_project_or_with_an_absolu
     let project = ScratchProject::new();
     project.write_at("motd", "hello\n");
     let inside = project.project_dir().join("motd");
-    let call = format!(r#"host_path("{}")"#, inside.display());
+    let call = format!("host_path({})", in_a_plan(&inside));
     project.write_plan(&sourcing_from("motd", &call, &project.target()));
     assert_host_path_refused(
         &project,

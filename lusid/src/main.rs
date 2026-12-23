@@ -34,4 +34,12 @@ fn main() {
             std::process::exit(error.exit_code());
         }
     });
+    // On Windows tokio reads what a child writes on a thread that blocks
+    // (tokio 1.52.3, `src/process/windows.rs`), and a runtime that is
+    // dropped waits for each such read. `lusid mcp` ends while a run it
+    // started is in flight, and would stay until each read of that run's
+    // two streams returned, which may be the run's end. So the runtime ends
+    // here with no wait: `lusid` has said and written all it will.
+    #[cfg(windows)]
+    runtime.shutdown_background();
 }

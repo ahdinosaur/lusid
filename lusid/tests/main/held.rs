@@ -17,22 +17,22 @@
 //! test gives a held run, and then lets the run go.
 //!
 //! Every system builds the tests at the head of the file, which run a
-//! plan that holds no item, five that hold a run of one directory's
-//! plan, a cancel by name and a read through `lusid mcp` among them, the
-//! two of a `stat` line's reading, and those of `on_windows` at the
-//! file's end. Each other test is marked for Unix, under what it rests on:
-//! a signal, `command`, an `on_change`, the plain log's watch for a reader
-//! that has gone, the gate's wait beside a client's call, or the helpers
-//! of a module a build for Windows leaves out.
+//! plan that holds no item, eight that hold a run of one directory's
+//! plan, a cancel by name and four over `lusid mcp` among them, the two of
+//! a `stat` line's reading, and those of `on_windows` at the file's end.
+//! Each other test is marked for Unix or for Linux alone, under what it
+//! rests on: a signal, `command`, an `on_change`, `/proc`, or the plain
+//! log's watch for a reader that has gone.
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
+    path::Path,
     process::{Child, ChildStderr, ChildStdout},
 };
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
-use std::{io::Write, path::Path};
+use std::io::Write;
 
 // Rests on `prctl` and `waitid`, which `nix` gives on no Apple target.
 #[cfg(target_os = "linux")]
@@ -49,26 +49,16 @@ use nix::{
     },
     unistd::Pid,
 };
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 use rmcp::model::{CallToolResponse, InputResponses};
 use serde_json::{Value, json};
 
 use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
-    Gate, MACHINE, Run, ScratchProject, Unread, directory_plan, final_line, wait_for,
-    wait_until_over, within_budget,
+    Gate, MACHINE, Person, Run, ScratchProject, Unread, directory_plan, discover, final_line,
+    wait_for, wait_until_over, within_budget,
 };
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
-use crate::harness::{Person, discover};
-use crate::mcp::value;
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
-use crate::mcp::{plan_preview, text};
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
+use crate::mcp::{plan_preview, text, value};
 use crate::mcp_apply::{apply, apply_once, previewed, yes};
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
@@ -1268,8 +1258,6 @@ fn a_lusid_mcp_ended_by_a_signal_once_its_run_is_over_exits_128_and_the_signal_s
 
 /// The hold reaches a worker that `lusid mcp` starts, as it reaches one
 /// that a command starts: through the environment.
-// Rests on `Gate::held_meanwhile`, which the harness has for Unix alone.
-#[cfg(unix)]
 #[test]
 fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
     let project = one_directory_project();
@@ -1302,8 +1290,6 @@ fn a_run_an_mcp_tool_starts_is_held_at_an_event_and_let_go_gives_its_result() {
 /// The apply tool's run is its worker's own: the call returns the run's
 /// name while the run is held, the session reads the run meanwhile, and
 /// the run finishes after the server has gone.
-// Rests on `Gate::held_meanwhile`, which the harness has for Unix alone.
-#[cfg(unix)]
 #[test]
 fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finishes_once_the_server_has_gone()
  {
@@ -1382,23 +1368,15 @@ fn the_apply_tool_returns_its_run_s_name_while_the_run_is_held_and_the_run_finis
 
 /// The line the server logs where a call finds another call's worker with
 /// the turn to start.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 const WAITS_ITS_TURN: &str = "a call waits its turn to start a run";
 
 /// The line the server logs where a call was canceled as it waited.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 const CANCELED_BEFORE_ITS_START: &str =
     "a call was canceled as it waited its turn, and starts no run";
 
 /// The server reads the cancel its client sends: the call that brought a
 /// yes waits its turn behind a preview that is held, its client cancels
 /// it there, and its turn then comes. No apply starts.
-// Rests on `Gate::held_meanwhile`, which the harness has for Unix alone,
-// and on a gate that holds two runs, one after the other: Windows's holds
-// one.
-#[cfg(unix)]
 #[test]
 fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_turn_starts_no_run()
 {
@@ -1463,8 +1441,6 @@ fn an_apply_whose_client_cancels_the_call_that_brought_the_yes_as_it_waits_its_t
 }
 
 /// Every file under the directory at `dir`, at any depth.
-// Used by tests that rest on Unix alone.
-#[cfg(unix)]
 fn walk(dir: &Path) -> Vec<std::path::PathBuf> {
     let mut files = Vec::new();
     for entry in fs::read_dir(dir).expect("read the directory") {
@@ -2513,8 +2489,6 @@ fn the_plain_log_of_the_record_of_a_run_stopped_between_a_change_and_its_handler
 /// names it too.
 // Rests on an `on_change`, which a plan for Windows takes none of: no
 // operation is for it yet.
-// And on the helpers of `mcp_cancel`, a module a build for Windows leaves
-// out.
 #[cfg(unix)]
 #[test]
 fn the_events_tool_and_a_cancel_tool_over_the_record_of_a_run_stopped_between_a_change_and_its_handler_name_the_handler_as_owed()

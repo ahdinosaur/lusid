@@ -146,7 +146,8 @@ fn a_held_run_the_apply_tool_started_is_canceled_by_its_handle_with_the_ask_answ
         } } }),
     );
     // The operation that was out ran to its end, and none after it: the
-    // second directory was not made, and its handler did not fire.
+    // second directory was not made, and the handler it has on Unix did
+    // not fire.
     let target = project.target();
     assert!(target.is_dir(), "the first directory was made: {server}");
     let made: Vec<_> = fs::read_dir(&target).expect("read the target").collect();

@@ -11,24 +11,33 @@ use serde_json::Value;
 
 use lusid_apply_stdio::{STREAM_VERSION, StreamReader};
 
-use crate::atom_names::{Name, stream_names, tool_names, write_project};
-use crate::harness::{FAILING_PROBE_PLAN, MACHINE, Run, ScratchProject, opening, version_opening};
+use crate::atom_names::{ATOMS_WITH_EXTRA, Name, stream_names, tool_names, write_project};
+use crate::harness::{
+    MACHINE, Run, ScratchProject, a_file_s_probe_fails, failing_probe_plan_beside_directory,
+    in_a_plan, key_of, opening, version_opening,
+};
 use crate::mcp::{plan_preview, plan_tree, value};
 use crate::mcp_runs::{every_result, runs_list};
 
-/// A plan whose one command exits non-zero, and needs no root: the probe
-/// says "not installed", so the apply runs `install`.
-const FAILING_COMMAND_PLAN: &str = r#"name: "scratch"
+/// A plan whose one operation fails on every system: a file wanted in a
+/// directory that is not there and that no item makes. Its probe finds
+/// nothing at its path, so the apply writes the file, and finds no
+/// directory to write it in.
+fn failing_operation_plan(project: &ScratchProject) -> String {
+    format!(
+        r#"name: "scratch"
 version: "0.1.0"
 
 setup: (params, system) =>
-  - module: "@resource/command"
+  - module: "@resource/file"
     id: "fails"
     params:
-      status: "install"
-      is_installed: "false"
-      install: "exit 1"
-"#;
+      state: "present"
+      path: {}
+"#,
+        in_a_plan(&project.target().join("no-dir").join("file"))
+    )
+}
 
 /// An event's name, and the key of an atom it names.
 type Named = (String, String);
@@ -152,16 +161,17 @@ fn apply(project: &ScratchProject, extra: bool) -> (Vec<Name>, Vec<Named>) {
 
 #[test]
 fn every_event_of_an_apply_names_an_atom_by_a_key_the_tree_holds_and_none_holds_an_index() {
-    // An apply that changes every atom, one whose command fails, one
+    // An apply that changes every atom, one whose operation fails, one
     // whose probe fails, and one of a part of the plan, which says what
     // it covers: between them, every event that names an atom.
     let changing = ScratchProject::new();
     write_project(&changing, true);
     empty_target(&changing);
     let failing = ScratchProject::new();
-    failing.write_plan(FAILING_COMMAND_PLAN);
+    failing.write_plan(&failing_operation_plan(&failing));
     let failing_probe = ScratchProject::new();
-    failing_probe.write_plan(FAILING_PROBE_PLAN);
+    let fails = a_file_s_probe_fails(&failing_probe);
+    failing_probe.write_plan(&failing_probe_plan_beside_directory(&failing_probe, &fails));
 
     let mut events = BTreeSet::new();
     let whole: &[&str] = &[];
@@ -216,7 +226,7 @@ fn two_runs_of_an_unchanged_plan_give_every_atom_the_same_key_and_path_in_the_tr
     let (first_tree, first_named) = apply(&project, true);
     let (second_tree, second_named) = apply(&project, true);
 
-    assert_eq!(first_tree.len(), 4, "the plan's four atoms");
+    assert_eq!(first_tree.len(), ATOMS_WITH_EXTRA, "the plan's atoms");
     assert_eq!(first_tree, second_tree);
     assert!(events_of(&first_named).contains("EpochReady"));
     assert_eq!(first_named, second_named);
@@ -232,7 +242,7 @@ fn dropping_an_item_by_a_condition_changes_no_other_atom_s_key_or_path_in_any_ev
     // The dropped item stands first, so every other atom moves up the
     // tree, and none of them is where it was.
     let (dropped, paths) = kept_tree.remove(0);
-    let extra = format!("directory:{}/extra", project.target().display());
+    let extra = key_of("directory", &project.target().join("extra"));
     assert_eq!(
         (dropped.as_str(), paths),
         (extra.as_str(), vec!["extra".to_owned()])

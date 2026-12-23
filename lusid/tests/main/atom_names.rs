@@ -7,12 +7,14 @@ use std::fs;
 use rmcp::model::CallToolResult;
 use serde_json::Value;
 
-use crate::harness::{MACHINE, Run, ScratchProject};
+use crate::harness::{MACHINE, Run, ScratchProject, in_a_plan, key_of};
 use crate::mcp::{plan_tree, value};
 
 /// A nested plan of one command, an atom that nothing on the machine
 /// names, so its key is its path.
-const WEB_PLAN: &str = r#"name: "web"
+#[cfg(unix)]
+fn web_plan(_project: &ScratchProject) -> String {
+    r#"name: "web"
 version: "0.1.0"
 
 setup: (params, system) =>
@@ -22,13 +24,49 @@ setup: (params, system) =>
       status: "install"
       install: "true"
       is_installed: "true"
-"#;
+"#
+    .to_owned()
+}
+
+/// A nested plan of one directory: no type for Windows gives an atom that
+/// nothing on the machine names.
+#[cfg(windows)]
+fn web_plan(project: &ScratchProject) -> String {
+    format!(
+        r#"name: "web"
+version: "0.1.0"
+
+setup: (params, system) =>
+  - module: "@resource/directory"
+    id: "migrate"
+    params:
+      state: "present"
+      path: {}
+"#,
+        in_a_plan(&project.target().join("web"))
+    )
+}
+
+/// The line that sets the mode of the plan's file, which makes it one item
+/// of two atoms. A plan for Windows takes no `mode`, so the file is one
+/// atom there.
+#[cfg(unix)]
+const A_MODE: &str = "      mode: 0o644\n";
+#[cfg(windows)]
+const A_MODE: &str = "";
+
+/// How many atoms the plan of [`write_project`] has, with `extra`.
+#[cfg(unix)]
+pub(crate) const ATOMS_WITH_EXTRA: usize = 4;
+#[cfg(windows)]
+pub(crate) const ATOMS_WITH_EXTRA: usize = 3;
 
 /// Write the project's plan, and hand it `extra` in `lusid.toml`, the param
-/// its condition reads: a directory that the condition drops where `extra` is false, a
-/// file with a mode, which is one item of two atoms, and a call of
-/// [`WEB_PLAN`]. Everything it manages is under the scratch target.
+/// its condition reads: a directory that the condition drops where `extra`
+/// is false, a file with the mode of [`A_MODE`], and a call of
+/// [`web_plan`]. Everything it manages is under the scratch target.
 pub(crate) fn write_project(project: &ScratchProject, extra: bool) {
+    let target = project.target();
     let plan = format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -44,23 +82,23 @@ setup: (params, system) =>
       id: "extra"
       params:
         state: "present"
-        path: "{target}/extra"
+        path: {extra}
     else null
 
   - module: "@resource/file"
     id: "conf"
     params:
       state: "present"
-      path: "{target}/conf"
-      mode: 0o644
-
+      path: {conf}
+{A_MODE}
   - module: "./web.lusid"
     id: "web"
 "#,
-        target = project.target().display()
+        extra = in_a_plan(&target.join("extra")),
+        conf = in_a_plan(&target.join("conf")),
     );
     project.write_plan(&plan);
-    project.write_nested_plan("web.lusid", WEB_PLAN);
+    project.write_nested_plan("web.lusid", &web_plan(project));
 
     // The machine's table is the last of `lusid.toml`, so a line after it
     // is the machine's.
@@ -134,13 +172,25 @@ pub(crate) fn stream_names(run: &Run) -> Vec<Name> {
 }
 
 /// The names of the plan's atoms where the condition drops its item.
+#[cfg(unix)]
 fn names_without_extra(project: &ScratchProject) -> Vec<Name> {
-    let target = project.target().display().to_string();
+    let conf = project.target().join("conf");
     let named = |key: String, path: &str| (key, vec![path.to_owned()]);
     vec![
-        named(format!("file:{target}/conf"), "conf"),
-        named(format!("file.mode:{target}/conf"), "conf"),
+        named(key_of("file", &conf), "conf"),
+        named(key_of("file.mode", &conf), "conf"),
         named("command:web/migrate".to_owned(), "web/migrate"),
+    ]
+}
+
+/// As on Unix, with no mode, and with the directory of [`web_plan`].
+#[cfg(windows)]
+fn names_without_extra(project: &ScratchProject) -> Vec<Name> {
+    let target = project.target();
+    let named = |key: String, path: &str| (key, vec![path.to_owned()]);
+    vec![
+        named(key_of("file", &target.join("conf")), "conf"),
+        named(key_of("directory", &target.join("web")), "web/migrate"),
     ]
 }
 
@@ -177,7 +227,7 @@ fn dropping_an_item_by_a_condition_leaves_every_other_atom_its_key_and_its_path(
     // tree, and none of them is where it was.
     let mut kept = tool_names(&with);
     let dropped = kept.remove(0);
-    let extra = format!("directory:{}/extra", project.target().display());
+    let extra = key_of("directory", &project.target().join("extra"));
     assert_eq!(dropped, (extra, vec!["extra".to_owned()]), "{run}");
     assert_eq!(kept, names_without_extra(&project), "{run}");
     assert_eq!(kept, tool_names(&without), "{run}");
@@ -194,6 +244,6 @@ fn the_tree_a_preview_sends_gives_every_atom_the_key_and_the_path_the_plan_tree_
     assert_eq!(preview.code, Some(0), "{preview}");
     assert_eq!(run.code, Some(0), "{run}");
     let sent = stream_names(&preview);
-    assert_eq!(sent.len(), 4, "the plan's four atoms: {preview}");
+    assert_eq!(sent.len(), ATOMS_WITH_EXTRA, "the plan's atoms: {preview}");
     assert_eq!(sent, tool_names(&tree), "{preview}\n{run}");
 }

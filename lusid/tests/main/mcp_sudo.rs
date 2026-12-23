@@ -2,23 +2,43 @@
 //! carries one: a run a tool starts waits at the password's ask for a
 //! person at a terminal, and each tool says so and does not wait with it.
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use std::fs;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use serde_json::{Value, json};
+use serde_json::Value;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use serde_json::json;
 
-use crate::harness::{MACHINE, ScratchProject, wait_until_over, within_budget};
+use crate::harness::ScratchProject;
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+use crate::harness::{MACHINE, wait_until_over, within_budget};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp::{call_with, plan_preview, text, value};
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 use crate::mcp_runs::run_events;
 
 /// The password the stub `sudo` grants on.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const PASSWORD: &str = "rehearsal-hunter2";
 
 /// A `sudo` that wants [`PASSWORD`] once for each process that starts it,
 /// as `sudo` keeps its grant for a parent with no terminal: it runs the
 /// helper `SUDO_ASKPASS` names and reads the password from its stdout.
 /// Where the helper gives none, or another, it runs nothing and exits 1.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn sudo_that_asks(grants: &std::path::Path) -> String {
     format!(
         "#!/bin/sh
@@ -38,6 +58,8 @@ exec \"$@\"
 
 /// A plan whose one item has a probe under `sudo`, so that a preview of
 /// it authenticates.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 const PRIVILEGED_PLAN: &str = r#"name: "scratch"
 version: "0.1.0"
 
@@ -53,6 +75,8 @@ setup: (params, system) =>
 
 /// A scratch project whose plan has a privileged step, and the `PATH` of
 /// a `lusid` whose worker finds [`sudo_that_asks`] as its `sudo`.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn where_sudo_asks() -> (ScratchProject, String) {
     let project = ScratchProject::where_a_program_runs();
     project.write_plan(PRIVILEGED_PLAN);
@@ -67,6 +91,8 @@ fn where_sudo_asks() -> (ScratchProject, String) {
 /// A front end that answers, attached to a run and standing at the
 /// password's ask: the reading worker, what it writes, and the token of
 /// the ask it read.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 struct AtTheAsk {
     front_end: std::process::Child,
     /// Held to the end: a reading worker whose stdout has no reader ends.
@@ -76,6 +102,8 @@ struct AtTheAsk {
 
 /// Attach to the run `run` as a front end that answers, and read as far
 /// as the password's ask, as a real one does before it writes.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 fn attached_at_the_ask(project: &ScratchProject, run: &str) -> AtTheAsk {
     let mut front_end = project.attach_answering(run);
     let followed = front_end.stdout.take().expect("the front end's stdout");
@@ -99,6 +127,8 @@ fn attached_at_the_ask(project: &ScratchProject, run: &str) -> AtTheAsk {
     }
 }
 
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
 impl AtTheAsk {
     /// Write the password's line for the ask on the reading worker's
     /// stdin, which passes it on into the run's road, and read what the
@@ -128,6 +158,8 @@ impl AtTheAsk {
 /// leaves the run to wait. `run_events` then says the same under `waits`,
 /// and another call is answered meanwhile. A person who attaches by the
 /// run's road and gives the password lets the preview go on to its end.
+// Rests on the suite's stand-in for `sudo`, a shell script.
+#[cfg(unix)]
 #[test]
 fn the_preview_tool_returns_at_the_password_s_ask_with_what_the_run_waits_for_and_the_command_that_attaches_and_a_later_call_is_answered_while_that_preview_waits()
  {

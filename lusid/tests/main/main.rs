@@ -3,25 +3,19 @@
 //!
 //! A `file`, a `directory`, a `registry` value, a `scheduled-task`, a
 //! `user`, a `windows-service` and a `winget` package are for Windows,
-//! and no other resource type. Some modules here were written for a Unix
-//! machine: their plans name a type that is not for Windows, or take a
-//! scratch path into the plan's text as Unix spells one. Such a module is
-//! left out of a build for Windows, and so is one that calls its helpers.
-//! A few of its tests need no item, and are left out with it.
+//! and no other resource type. A module whose every test rests on what
+//! Windows has none of is left out of a build for Windows, and says what
+//! that is on its `mod` line below: `secret_change` rests on a secret, and
+//! each other one on Linux alone.
 //!
-//! `held` marks each of its tests for what that test rests on: a signal,
-//! `command`, an `on_change`, the plain log's watch for a reader that has
-//! gone, the gate's wait beside a client's call, or the helpers of a
-//! left-out module.
+//! Every other module is built on every system, and marks each test that
+//! rests on Unix or on Linux alone, under what it rests on. A plan that
+//! every system runs on this machine holds a file, a directory or no item,
+//! at scratch paths spelled the machine's way ([`harness::in_a_plan`]):
 //!
-//! `approved_apply`, `check`, `examples`, `final_event`, `json_stream`,
-//! `local_apply`, `machines_list`, `mcp`, `mcp_apply`, `mcp_runs`,
-//! `preview`, `record`, `requires_key`, `runs`, `runs_read`, `selection`,
-//! `skill` and `verbs` are built on every system. A plan of theirs that
-//! every system runs on this machine holds a file, a directory or no
-//! item, at scratch paths spelled the machine's way
-//! ([`harness::in_a_plan`]):
-//!
+//! - `held` holds a run in flight. It marks its tests of a signal, a
+//!   `command`, an `on_change`, `/proc` and the plain log's watch for a
+//!   reader that has gone.
 //! - `local_apply` applies a file and a directory through `lusid`.
 //! - `preview` previews the two, and a probe that fails. It marks its
 //!   tests of a `command`.
@@ -43,27 +37,30 @@
 //!   `mcp` marks for Linux its test of the dev VM, and `mcp_apply` its one
 //!   of an answer that comes once a machine is reached over SSH. The plan
 //!   of two epochs in `mcp` hangs a handler on Unix alone.
+//! - `mcp_cancel` cancels a held run through the server, and marks for
+//!   Linux its test of the dev VM. `mcp_reading` holds the server that
+//!   serves the reading tools alone, and `mcp_rehearse` what the rehearsal
+//!   tool refuses before any VM: it marks for Linux its tests of what a
+//!   build that holds the dev VM says. `mcp_sudo` marks its one of `sudo`.
+//! - `atom_names` and `event_names` hold the key and the path an atom goes
+//!   by. Their plan has a `command` and a file's mode on Unix alone, and a
+//!   directory in the command's place on Windows. `key_conflict` holds two
+//!   items over one file.
+//! - `plan_names` holds how a plan file and a source are named, with `/`
+//!   on every system. It marks its test of a link, and two for Linux.
+//! - `write_lock` marks its tests over an entry with a `lock`, which a
+//!   Windows entry takes none of, and those over a root.
 //! - `check` reads a plan for the system its entry declares, on any
 //!   machine, so a plan it holds names each type and each path as that
 //!   system has them. It marks for Linux its tests of a way to another
 //!   machine.
 
 mod approved_apply;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod atom_names;
 mod check;
 // Rests on a build for Linux, which alone holds the dev VM.
 #[cfg(target_os = "linux")]
 mod dev_apply;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod event_names;
 mod examples;
 mod final_event;
@@ -73,46 +70,16 @@ mod held;
 #[cfg(target_os = "linux")]
 mod help;
 mod json_stream;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod key_conflict;
 mod local_apply;
 mod machines_list;
 mod mcp;
 mod mcp_apply;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp_cancel;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp_reading;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp_rehearse;
 mod mcp_runs;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod mcp_sudo;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod plan_names;
 mod preview;
 mod record;
@@ -123,10 +90,8 @@ mod requires_key;
 mod root_apply;
 mod runs;
 mod runs_read;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
+// Rests on a secret, which a plan for Windows holds none of: `secret` is a
+// resource type for Linux and macOS alone.
 #[cfg(unix)]
 mod secret_change;
 mod selection;
@@ -139,9 +104,4 @@ mod sourced_owner;
 #[cfg(target_os = "linux")]
 mod strict;
 mod verbs;
-// Rests on a plan written for a Unix machine, which is a mistake for a
-// Windows one: it names a type that is not for Windows, or takes a
-// scratch path into its text as Unix spells one. Or on the helpers of a
-// module that holds such plans.
-#[cfg(unix)]
 mod write_lock;
