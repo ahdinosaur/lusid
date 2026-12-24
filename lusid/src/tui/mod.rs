@@ -877,6 +877,13 @@ impl TreePageState {
         }
     }
 
+    /// Select `row`, whose detail then opens at its top, wherever the
+    /// detail before it was scrolled to.
+    fn select(&mut self, row: Option<usize>) {
+        self.selected = row;
+        self.detail_scroll = 0;
+    }
+
     fn toggle_collapse(&mut self, arena_index: usize) {
         if self.collapsed.contains(&arena_index) {
             self.collapsed.remove(&arena_index);
@@ -936,6 +943,13 @@ struct EpochsPageState {
 }
 
 impl EpochsPageState {
+    /// Select `row`, whose detail then opens at its top, wherever the
+    /// detail before it was scrolled to.
+    fn select(&mut self, row: Option<EpochsCursor>) {
+        self.selected = row;
+        self.detail_scroll = 0;
+    }
+
     fn toggle_collapse(&mut self, epoch: usize) {
         if self.collapsed.contains(&epoch) {
             self.collapsed.remove(&epoch);
@@ -1210,7 +1224,6 @@ struct TuiApp {
 
     // Collect *all* stderr output.
     stderr_buffer: String,
-    stderr_lines_count: usize,
 
     // stderr page UI state.
     stderr_scroll: u16,
@@ -1337,7 +1350,6 @@ impl TuiApp {
             cancel: Cancel::Idle,
             ended_at: None,
             stderr_buffer: String::new(),
-            stderr_lines_count: 0,
             stderr_scroll: 0,
             stderr_follow: true,
             stderr_view_height: 0,
@@ -1708,9 +1720,9 @@ impl TuiApp {
             // keeps it.
             AppUpdate::ChangeSet(_) if self.follow => {
                 self.follow = false;
-                self.tree.selected = None;
+                self.tree.select(None);
                 self.tree.list_offset = 0;
-                self.epochs.selected = None;
+                self.epochs.select(None);
                 self.epochs.list_offset = 0;
             }
             _ => {}
@@ -2320,7 +2332,7 @@ impl TuiApp {
     fn tree_move(&mut self, delta: i32) {
         let rows = build_visible_rows(&self.app_view, &self.tree);
         if rows.is_empty() {
-            self.tree.selected = None;
+            self.tree.select(None);
             self.tree.list_offset = 0;
             return;
         }
@@ -2333,21 +2345,20 @@ impl TuiApp {
         } else {
             current.saturating_sub((-delta) as usize)
         };
-        self.tree.selected = Some(rows[next].arena_index);
-        self.tree.detail_scroll = 0;
+        self.tree.select(Some(rows[next].arena_index));
     }
 
     fn tree_jump_first(&mut self) {
         let rows = build_visible_rows(&self.app_view, &self.tree);
         if let Some(first) = rows.first() {
-            self.tree.selected = Some(first.arena_index);
+            self.tree.select(Some(first.arena_index));
         }
     }
 
     fn tree_jump_last(&mut self) {
         let rows = build_visible_rows(&self.app_view, &self.tree);
         if let Some(last) = rows.last() {
-            self.tree.selected = Some(last.arena_index);
+            self.tree.select(Some(last.arena_index));
         }
     }
 
@@ -2380,8 +2391,7 @@ impl TuiApp {
         };
         match target {
             Some(idx) => {
-                self.tree.selected = Some(rows[idx].arena_index);
-                self.tree.detail_scroll = 0;
+                self.tree.select(Some(rows[idx].arena_index));
             }
             None => {
                 self.tree.toast = Some("no more changes".into());
@@ -2401,11 +2411,11 @@ impl TuiApp {
     fn clamp_tree_selection_to_visible(&mut self) {
         let rows = build_visible_rows(&self.app_view, &self.tree);
         if rows.is_empty() {
-            self.tree.selected = None;
+            self.tree.select(None);
             return;
         }
         let Some(prev) = self.tree.selected else {
-            self.tree.selected = rows.first().map(|r| r.arena_index);
+            self.tree.select(rows.first().map(|r| r.arena_index));
             return;
         };
         if rows.iter().any(|r| r.arena_index == prev) {
@@ -2416,7 +2426,7 @@ impl TuiApp {
             .filter(|r| r.arena_index <= prev)
             .max_by_key(|r| r.arena_index)
             .or_else(|| rows.first());
-        self.tree.selected = fallback.map(|r| r.arena_index);
+        self.tree.select(fallback.map(|r| r.arena_index));
     }
 
     fn epochs_move_or_scroll(&mut self, delta: i32) {
@@ -2439,7 +2449,7 @@ impl TuiApp {
     fn epochs_move(&mut self, delta: i32) {
         let rows = self.epochs_rows();
         if rows.is_empty() {
-            self.epochs.selected = None;
+            self.epochs.select(None);
             self.epochs.list_offset = 0;
             return;
         }
@@ -2448,8 +2458,7 @@ impl TuiApp {
             .position(|r| Some(r.cursor) == self.epochs.selected)
             .unwrap_or(0);
         let next = step_skipping_non_selectable(&rows, current, delta);
-        self.epochs.selected = Some(rows[next].cursor);
-        self.epochs.detail_scroll = 0;
+        self.epochs.select(Some(rows[next].cursor));
     }
 
     fn epochs_jump_first(&mut self) {
@@ -2458,7 +2467,7 @@ impl TuiApp {
             .iter()
             .find(|r| !matches!(r.cursor, EpochsCursor::PendingPreview { .. }))
         {
-            self.epochs.selected = Some(first.cursor);
+            self.epochs.select(Some(first.cursor));
         }
     }
 
@@ -2468,7 +2477,7 @@ impl TuiApp {
             .iter()
             .rfind(|r| !matches!(r.cursor, EpochsCursor::PendingPreview { .. }))
         {
-            self.epochs.selected = Some(last.cursor);
+            self.epochs.select(Some(last.cursor));
         }
     }
 
@@ -2500,8 +2509,7 @@ impl TuiApp {
         };
         match target {
             Some(idx) => {
-                self.epochs.selected = Some(rows[idx].cursor);
-                self.epochs.detail_scroll = 0;
+                self.epochs.select(Some(rows[idx].cursor));
             }
             None => {
                 self.epochs.toast = Some("no more changes".into());
@@ -2516,11 +2524,11 @@ impl TuiApp {
     fn clamp_epochs_selection_to_visible(&mut self) {
         let rows = self.epochs_rows();
         if rows.is_empty() {
-            self.epochs.selected = None;
+            self.epochs.select(None);
             return;
         }
         let Some(prev) = self.epochs.selected else {
-            self.epochs.selected = rows.first().map(|r| r.cursor);
+            self.epochs.select(rows.first().map(|r| r.cursor));
             return;
         };
         if rows.iter().any(|r| r.cursor == prev) {
@@ -2531,7 +2539,7 @@ impl TuiApp {
             .iter()
             .rfind(|r| matches!(r.cursor, EpochsCursor::EpochHeader { epoch } if Some(epoch) == prev_epoch))
             .or_else(|| rows.first());
-        self.epochs.selected = fallback.map(|r| r.cursor);
+        self.epochs.select(fallback.map(|r| r.cursor));
     }
 
     fn push_stderr(&mut self, line: String) {
@@ -2539,7 +2547,6 @@ impl TuiApp {
             self.stderr_buffer.push('\n');
         }
         self.stderr_buffer.push_str(&line);
-        self.stderr_lines_count = self.stderr_lines_count.saturating_add(1);
 
         if self.page == UiPage::Stderr && self.stderr_follow {
             self.stderr_scroll = u16::MAX;
@@ -3934,7 +3941,7 @@ fn draw_tree_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     // Lazy-default the selection to the first visible row.
     if app.tree.selected.is_none() {
         let rows = build_visible_rows(&app.app_view, &app.tree);
-        app.tree.selected = rows.first().map(|r| r.arena_index);
+        app.tree.select(rows.first().map(|r| r.arena_index));
     }
 
     // Follow-mode: snap selection to the latest probed/changed atom. The
@@ -3945,7 +3952,7 @@ fn draw_tree_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     {
         let rows = build_visible_rows(&app.app_view, &app.tree);
         if rows.iter().any(|r| r.arena_index == candidate) {
-            app.tree.selected = Some(candidate);
+            app.tree.select(Some(candidate));
         } else if let Some(fallback) = rows
             .iter()
             .filter(|r| r.arena_index <= candidate)
@@ -3954,7 +3961,7 @@ fn draw_tree_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
             // Candidate is hidden (collapsed branch, filtered out, etc).
             // Mirror the clamp routine: land on the nearest visible ancestor
             // / preceding row in arena order.
-            app.tree.selected = Some(fallback.arena_index);
+            app.tree.select(Some(fallback.arena_index));
         }
     }
 
@@ -4259,65 +4266,49 @@ fn draw_detail_pane(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
         None => Text::from("(no selection)"),
     };
 
-    app.tree.detail_scroll = resolve_detail_scroll(&text, area, app.follow, app.tree.detail_scroll);
-
     let title = if app.tree.detail_focus == DetailFocus::Detail {
         "detail (focused)"
     } else {
         "detail"
     };
-    let widget = Paragraph::new(text)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false })
-        .scroll((app.tree.detail_scroll, 0));
-    frame.render_widget(widget, area);
+    let scroll = &mut app.tree.detail_scroll;
+    frame.render_widget(scrolled_pane(text, title, area, app.follow, scroll), area);
 }
 
-/// Bounded scroll value for a bordered detail pane rendering `text` into
-/// `area`. In follow-mode we pin the scroll to the bottom so streamed output
-/// (op stdout/stderr) stays visible; otherwise we clamp the current scroll so
-/// stale values from a prior frame can never push content offscreen. The
-/// per-line wrap estimate is approximate (see [`approx_wrapped_line_count`]);
-/// for follow-pinning purposes a small undercount only shows a few extra rows
-/// of context above the latest line.
-fn resolve_detail_scroll(text: &Text<'_>, area: Rect, follow: bool, scroll: u16) -> u16 {
+/// `text` in a bordered pane titled `title` that is drawn into `area`,
+/// scrolled by `scroll` rows. Follow-mode sets `scroll` to the pane's last
+/// screenful, so that its newest line shows, and else a `scroll` past that
+/// is brought back to it.
+///
+/// The rows are counted by ratatui's own wrapping, which is the one that
+/// draws them: a count by the lines' widths comes out short where a line
+/// wraps at its words, and the last rows are then out of reach.
+///
+/// Note(cc): the count wraps the whole text on every frame, about 3 ms for
+/// each thousand lines of 100 columns in a release build. The screen is drawn
+/// for each line it reads. Trigger to keep a count between frames: a pane
+/// that is slow to scroll, or a run the screen is slow to read.
+fn scrolled_pane<'a>(
+    text: impl Into<Text<'a>>,
+    title: &'a str,
+    area: Rect,
+    follow: bool,
+    scroll: &mut u16,
+) -> Paragraph<'a> {
     let inner_width = area.width.saturating_sub(2);
     let inner_height = area.height.saturating_sub(2) as usize;
-    let total_lines = approx_wrapped_line_count(text, inner_width);
-    let max_scroll = total_lines.saturating_sub(inner_height) as u16;
-    if follow {
-        max_scroll
-    } else {
-        scroll.min(max_scroll)
-    }
-}
-
-/// Approximate wrapped-line count for `text` rendered at `width`. Sums
-/// `ceil(line_width / width)` per source line (an empty line still occupies
-/// one row). WordWrapper may produce one extra row for an over-long single
-/// word, but the difference is small and only matters near the bottom edge
-/// when follow-mode pins scroll.
-fn approx_wrapped_line_count(text: &Text<'_>, width: u16) -> usize {
-    if width == 0 {
-        return text.lines.len().max(1);
-    }
-    let w = width as usize;
-    text.lines
-        .iter()
-        .map(|line| {
-            let lw = line.width();
-            if lw == 0 { 1 } else { lw.div_ceil(w) }
-        })
-        .sum::<usize>()
-        .max(1)
+    let pane = Paragraph::new(text).wrap(Wrap { trim: false });
+    let past_the_pane = pane.line_count(inner_width).saturating_sub(inner_height);
+    // Ratatui scrolls by a `u16`, so no pane reaches further than that.
+    let last = u16::try_from(past_the_pane).unwrap_or(u16::MAX);
+    *scroll = if follow { last } else { last.min(*scroll) };
+    pane.block(Block::default().borders(Borders::ALL).title(title))
+        .scroll((*scroll, 0))
 }
 
 /// How many rows `text` takes in a pane that is `width` columns wide
 /// inside and wraps at the words, by ratatui's own wrapping, which is the
 /// one that draws the pane. So a pane sized by it holds its whole text.
-/// [`approx_wrapped_line_count`] may come out a row short: a long word that
-/// moves to the next row, as a key or a path does, leaves the row before
-/// it part empty.
 fn wrapped_rows(text: &Text<'_>, width: u16) -> usize {
     let pane = Paragraph::new(text.clone()).wrap(Wrap { trim: false });
     pane.line_count(width).max(1)
@@ -4681,13 +4672,14 @@ fn draw_epochs_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
 
     // Lazy-default the selection to the first visible row (an epoch header).
     if app.epochs.selected.is_none() {
-        app.epochs.selected = rows.first().map(|r| r.cursor);
+        app.epochs.select(rows.first().map(|r| r.cursor));
     }
 
     // Follow-mode: prefer the latest op (we're in apply phase) and fall back
-    // to the latest atom (probe/change phase). The detail pane pins to the
+    // to the latest atom (probe/change phase). An atom's detail pins to the
     // bottom inside `draw_epochs_detail`, which knows the pane height and
-    // can clamp the scroll to actual content.
+    // can clamp the scroll to actual content, and an operation's summary
+    // stays at its top.
     if app.follow {
         let candidate = app
             .last_activity_op
@@ -4702,7 +4694,7 @@ fn draw_epochs_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
         if let Some(cursor) = candidate
             && rows.iter().any(|r| r.cursor == cursor)
         {
-            app.epochs.selected = Some(cursor);
+            app.epochs.select(Some(cursor));
         }
     }
 
@@ -5082,20 +5074,15 @@ fn draw_epochs_detail(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) 
         None => Text::from("(no selection)"),
     };
 
-    app.epochs.detail_scroll =
-        resolve_detail_scroll(&text, area, app.follow, app.epochs.detail_scroll);
-
-    let widget = Paragraph::new(text)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false })
-        .scroll((app.epochs.detail_scroll, 0));
-    frame.render_widget(widget, area);
+    let scroll = &mut app.epochs.detail_scroll;
+    frame.render_widget(scrolled_pane(text, title, area, app.follow, scroll), area);
 }
 
 /// Split the detail pane vertically for a selected op: structured summary on
 /// top, `PseudoTerminal` for live stdout/stderr on the bottom. The summary
-/// height adapts to its line count up to a soft cap, so short summaries don't
-/// crowd out the terminal pane.
+/// height adapts to the rows it takes up to a soft cap, so short summaries
+/// don't crowd out the terminal pane, and one past the cap scrolls. Follow-mode
+/// keeps the summary at its top: what it follows here is the output.
 fn draw_epochs_detail_with_terminal(
     frame: &mut ratatui::Frame,
     area: Rect,
@@ -5107,18 +5094,22 @@ fn draw_epochs_detail_with_terminal(
     let summary = detail_for_op(&app.app_view, index.0, index.1, palette);
     // 2 lines per border + content. Cap at half the area to keep the terminal
     // pane large enough to be useful even on tall outputs.
-    let summary_lines = summary.lines.len() as u16;
+    let summary_rows = wrapped_rows(&summary, area.width.saturating_sub(2));
     let max_summary = (area.height / 2).max(3);
-    let summary_height = (summary_lines + 2).min(max_summary).max(3);
+    let summary_height = u16::try_from(summary_rows + 2)
+        .unwrap_or(u16::MAX)
+        .min(max_summary);
 
     let layout = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Length(summary_height), Constraint::Min(3)].as_ref())
         .split(area);
 
-    let summary_widget = Paragraph::new(summary)
-        .block(Block::default().borders(Borders::ALL).title(title))
-        .wrap(Wrap { trim: false });
+    if app.follow {
+        app.epochs.detail_scroll = 0;
+    }
+    let scroll = &mut app.epochs.detail_scroll;
+    let summary_widget = scrolled_pane(summary, title, layout[0], false, scroll);
     frame.render_widget(summary_widget, layout[0]);
 
     let term_area = layout[1];
@@ -5675,8 +5666,7 @@ fn epochs_cursor_epoch(view: &AppView, cursor: EpochsCursor) -> Option<usize> {
 // --------------------------------------------------------------------------
 
 fn draw_stderr_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
-    let inner_height = area.height.saturating_sub(2) as usize;
-    app.stderr_view_height = inner_height as u16;
+    app.stderr_view_height = area.height.saturating_sub(2);
 
     // Follow-mode pins stderr to the bottom by setting the page's own follow
     // flag. The flag stays true as long as global follow is on; stderr's
@@ -5684,13 +5674,6 @@ fn draw_stderr_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
     // is off.
     if app.follow {
         app.stderr_follow = true;
-    }
-
-    let total_lines = app.stderr_lines_count.max(1);
-    let max_scroll = total_lines.saturating_sub(inner_height) as u16;
-
-    if app.stderr_follow || app.stderr_scroll > max_scroll {
-        app.stderr_scroll = max_scroll;
     }
 
     let title = if app.stderr_follow {
@@ -5706,11 +5689,9 @@ fn draw_stderr_page(frame: &mut ratatui::Frame, area: Rect, app: &mut TuiApp) {
             .wrap(Wrap { trim: false })
             .style(Style::default().fg(Color::DarkGray))
     } else {
-        Paragraph::new(app.stderr_buffer.as_str())
-            .block(Block::default().borders(Borders::ALL).title(title))
-            .alignment(Alignment::Left)
-            .wrap(Wrap { trim: false })
-            .scroll((app.stderr_scroll, 0))
+        let stderr = app.stderr_buffer.as_str();
+        let scroll = &mut app.stderr_scroll;
+        scrolled_pane(stderr, title, area, app.stderr_follow, scroll)
             .style(Style::default().fg(Color::Red))
     };
 
@@ -7848,9 +7829,11 @@ mod tests {
             followed.app.tree.selected.is_some(),
             "follow selected the atom"
         );
+        followed.app.tree.detail_scroll = 5;
         read(&mut followed, "preview web", rest);
         assert!(!followed.app.follow);
         assert_eq!(followed.app.tree.selected, None);
+        assert_eq!(followed.app.tree.detail_scroll, 0, "the plan, at its top");
 
         let mut taken = Screen::new();
         read(&mut taken, "preview web", probes);
@@ -8305,6 +8288,182 @@ mod tests {
             rendered.contains("line 039"),
             "expected last stdout line in PseudoTerminal pane; got:\n{rendered}",
         );
+    }
+
+    /// One of the screen's pieces that draws into the area it is given.
+    type Draw = fn(&mut ratatui::Frame, Rect, &mut TuiApp);
+
+    /// What `draw` puts on a terminal of `width` by `height`, row by row.
+    fn drawn((width, height): (u16, u16), app: &mut TuiApp, draw: Draw) -> String {
+        let mut terminal = ratatui::Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| draw(f, f.area(), app)).unwrap();
+        screen_text(&terminal)
+    }
+
+    /// A press of `j` for each row of a text of 200 rows, more than any
+    /// text of these tests takes.
+    fn scroll_to_the_end(app: &mut TuiApp) {
+        for _ in 0..200 {
+            app.handle_event(key_event(KeyCode::Char('j'))).unwrap();
+        }
+    }
+
+    /// The view of a run whose atom at arena index 3 has an upgrade of 100
+    /// packages for its change, `package-1:amd64` to `package-100:amd64`.
+    fn view_with_an_upgrade_of_100_packages() -> AppView {
+        let packages = (1..=100).map(|n| lusid_operation::Waiting {
+            package: format!("package-{n}:amd64"),
+            from: Some("8.14.1-1".into()),
+            to: "8.14.1-2".into(),
+        });
+        let upgrade = lusid_resource::apt_upgrade::AptUpgradeChange::Upgrade {
+            packages: packages.collect(),
+        };
+        view_with_two_branches()
+            .update(AppUpdate::ResourceStatesNodeStart { atom: key("/a/2") })
+            .unwrap()
+            .update(AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a/2"),
+                state: ResourceState::File(FileState::Absent),
+            })
+            .unwrap()
+            .update(AppUpdate::ResourceChangesNode {
+                atom: key("/a/2"),
+                change: Some(lusid_resource::ResourceChange::AptUpgrade(upgrade)),
+            })
+            .unwrap()
+    }
+
+    /// An upgrade's change is one line that names every package, and wraps
+    /// at its words. A person reads the last package in the atom's detail,
+    /// on both pages that show one, by scrolling there and by follow-mode.
+    #[test]
+    fn the_detail_of_an_upgrade_of_100_packages_scrolls_to_the_last_package() {
+        let pane = (60, 30);
+        let last = "package-100:amd64";
+        let mut app = TuiApp::new("test".into());
+        app.app_view = view_with_an_upgrade_of_100_packages();
+        app.tree.selected = Some(3);
+        app.tree.detail_focus = DetailFocus::Detail;
+        app.epochs.selected = Some(EpochsCursor::Atom { arena_index: 3 });
+        app.epochs.detail_focus = DetailFocus::Detail;
+
+        let pages: [(UiPage, &str, Draw); 2] = [
+            (UiPage::Tree, "tree", draw_detail_pane),
+            (UiPage::Epochs, "epochs", draw_epochs_detail),
+        ];
+        for (page, name, draw) in pages {
+            app.page = page;
+            app.follow = false;
+            let top = drawn(pane, &mut app, draw);
+            assert!(!top.contains(last), "{name}: more than a pane:\n{top}");
+
+            scroll_to_the_end(&mut app);
+            let end = drawn(pane, &mut app, draw);
+            assert!(end.contains(last), "{name}: scrolled to the end:\n{end}");
+
+            app.follow = true;
+            let followed = drawn(pane, &mut app, draw);
+            assert!(followed.contains(last), "{name}: followed:\n{followed}");
+        }
+    }
+
+    /// The summary of an operation that has output stands above it in half
+    /// of the pane. One that takes more rows than that scrolls to its end,
+    /// and a followed one stays at its top: what follow-mode shows of an
+    /// operation is its output.
+    #[test]
+    fn the_summary_above_an_operation_s_output_scrolls_to_its_last_line() {
+        let pane = (60, 30);
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        for update in [
+            AppUpdate::OperationsApplyEpochAdded {
+                epoch_index: 0,
+                resource_epoch: 0,
+                phase: Phase::Change,
+                operations: vec![command_op("noisy")],
+            },
+            AppUpdate::OperationApplyStart { index: (0, 0) },
+            AppUpdate::OperationApplyStdout {
+                index: (0, 0),
+                stdout: b"the output\n".to_vec(),
+            },
+            AppUpdate::OperationApplyComplete {
+                index: (0, 0),
+                error: Some(format!("{}the-cause", "a-long-reason ".repeat(100))),
+            },
+        ] {
+            app.apply_update(update).unwrap();
+        }
+        app.page = UiPage::Epochs;
+        app.epochs.selected = Some(EpochsCursor::Op {
+            epoch_index: 0,
+            op_index: 0,
+        });
+        app.epochs.detail_focus = DetailFocus::Detail;
+
+        app.follow = true;
+        let followed = drawn(pane, &mut app, draw_epochs_detail);
+        assert!(followed.contains("status: failed"), "{followed}");
+        assert!(followed.contains("the output"), "{followed}");
+        assert!(!followed.contains("the-cause"), "{followed}");
+
+        scroll_to_the_end(&mut app);
+        let end = drawn(pane, &mut app, draw_epochs_detail);
+        assert!(end.contains("the-cause"), "{end}");
+        assert!(end.contains("the output"), "{end}");
+    }
+
+    /// A collapse that hides the selected atom selects its branch, whose
+    /// detail opens at its top, wherever the atom's was scrolled to.
+    #[test]
+    fn a_collapse_that_moves_the_selection_opens_the_branch_s_detail_at_the_top() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = view_with_two_branches();
+        app.tree.selected = Some(3);
+        app.tree.detail_scroll = 5;
+        app.tree.toggle_collapse(1);
+        app.clamp_tree_selection_to_visible();
+        assert_eq!(app.tree.selected, Some(1));
+        assert_eq!(app.tree.detail_scroll, 0);
+    }
+
+    /// A row jumped to shows its detail from the top, wherever the detail
+    /// of the row before it was scrolled to.
+    #[test]
+    fn a_jump_to_the_first_or_the_last_row_opens_its_detail_at_the_top() {
+        let mut app = TuiApp::new("test".into());
+        app.app_view = epochs_view();
+        for page in [UiPage::Tree, UiPage::Epochs] {
+            app.page = page;
+            for keys in ["gg", "G"] {
+                app.tree.detail_scroll = 5;
+                app.epochs.detail_scroll = 5;
+                for key in keys.chars() {
+                    app.handle_event(key_event(KeyCode::Char(key))).unwrap();
+                }
+                let scroll = match page {
+                    UiPage::Tree => app.tree.detail_scroll,
+                    _ => app.epochs.detail_scroll,
+                };
+                assert_eq!(scroll, 0, "{page:?}, {keys}");
+            }
+        }
+    }
+
+    /// A line of stderr longer than the page wraps, and the page still
+    /// follows to its last line.
+    #[test]
+    fn the_stderr_page_follows_to_its_last_line_past_lines_that_wrap() {
+        let mut app = TuiApp::new("test".into());
+        app.page = UiPage::Stderr;
+        for _ in 0..20 {
+            app.push_stderr("a warning of the worker ".repeat(10));
+        }
+        app.push_stderr("the last line".into());
+        let screen = drawn((60, 30), &mut app, draw_stderr_page);
+        assert!(screen.contains("the last line"), "{screen}");
     }
 
     /// Verifies that ANSI colour escapes survive the wire and reach the

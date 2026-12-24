@@ -78,7 +78,7 @@ set = "my-project-update"
    lusid apply desk-update
    ```
 
-   - **Your yes is to this second preview.** Before it, open the `apt-upgrade:packages` row and check that the versions are the ones you read. For a long list that view may not scroll to the end: go by a file, as next.
+   - **Your yes is to this second preview.** Before it, open the `apt-upgrade:packages` row and check that the versions are the ones you read. `Tab` moves to its detail and `j` scrolls there, to the last package. For a long list, going by a file may be easier, as next.
    - **To approve the very preview you read**, write one to a file, read it from its record, and hand the file to the apply:
 
      ```sh

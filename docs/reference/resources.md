@@ -665,7 +665,7 @@ The item takes no param, so it may leave `params` out.
   - A package the upgrade adds, since a new version depends on it, reads `added at`.
   - The change holds every package, and an apply is held to exactly those versions. The plain log's line names them all and is never cut, and the preview's stream under `--json` holds the whole change.
   - **Read them there before a yes.** No ask names them all:
-    - The terminal UI's ask after a preview holds the counts, and names no change. The atom's detail shows the change, wrapped. For a change of many packages the detail may not scroll to its last rows.
+    - The terminal UI's ask after a preview holds the counts, and names no change. The atom's detail shows the change, wrapped, and scrolls to its last package.
     - The ask of an apply under `--step`, and of [a change the preview could not know](./cli.md#a-change-the-preview-could-not-know), names the changes that fit its pane and counts the rest.
     - The MCP server's ask names the atom's key and the kind of its change. [A result of its tools](./cli.md#a-bounded-result) cuts a text over 4 KiB and says that it did.
   - Nothing waiting is no change.
