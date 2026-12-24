@@ -10,7 +10,7 @@ use lusid_resource::{
     file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group,
     launchd::Launchd, pacman::Pacman, pacman_upgrade::PacmanUpgrade, podman::Podman,
     registry::Registry, scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd,
-    user::User, windows_service::WindowsService, winget::Winget,
+    user::User, windows_service::WindowsService, winget::Winget, winget_upgrade::WingetUpgrade,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -85,6 +85,8 @@ pub fn resource_module(
         }
         Winget::ID => resource_module_for_resource::<Winget>(params, &span, ctx, os)
             .map(ResourceParams::Winget),
+        WingetUpgrade::ID => resource_module_for_resource::<WingetUpgrade>(params, &span, ctx, os)
+            .map(ResourceParams::WingetUpgrade),
         Command::ID => resource_module_for_resource::<Command>(params, &span, ctx, os)
             .map(ResourceParams::Command),
         Git::ID => {

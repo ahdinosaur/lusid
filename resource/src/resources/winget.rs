@@ -425,9 +425,12 @@ pub(crate) async fn versions() -> Result<Versions, VersionsError> {
 ///
 /// Note(cc): a version of winget's may itself hold a space, as
 /// `< 3.15.2`, so a package's version that holds one cannot be told
-/// from two versions. Nothing in lusid splits a version. Trigger: a
-/// reader that counts or compares the versions of one package.
-fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
+/// from two versions. Nothing in lusid splits a version: a
+/// `winget-upgrade` item compares a package's version whole, to the
+/// newest of winget's index and to winget's word for a version it
+/// cannot tell. Trigger: a reader that counts or orders the versions of
+/// one package.
+pub(crate) fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
     let mut packages: Vec<(String, String)> = Vec::new();
     for line in stdout.split(|byte| *byte == b'\n') {
         let line = line.trim_ascii();
@@ -462,6 +465,28 @@ fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
         }
     }
     listed_by(PackageManager::Winget, packages)
+}
+
+/// Whether `package` is installed in its scope: ask `winget list` for
+/// the package's id there, and read how it exits ([`installed`]). It
+/// installs and removes nothing. A `winget` atom's probe, and how an
+/// upgrade of one scope's packages tells whose a package that waits is.
+///
+/// What it writes is winget's own and nothing a plan manages: a log of
+/// the run under winget's own directory, and its copy of the source's
+/// index where that is older than winget's interval.
+pub(crate) async fn installed_in(package: &Package) -> Result<WingetState, WingetStateError> {
+    let mut command = list(package);
+    let listing = command.outcome().await?;
+    let said = printed(&listing.stdout, &listing.stderr);
+    // What winget printed decides nothing, and is kept for a person:
+    // a source that failed in a search is a warning here alone.
+    debug!(command = %command, status = %listing.status, said = %said, "winget listed");
+    installed(listing.status.code()).map_err(|no_answer| WingetStateError::Listing {
+        command: command.to_string(),
+        no_answer,
+        said,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -572,12 +597,7 @@ impl ResourceType for Winget {
         matches!(error, WingetStateError::Command(error) if error.program_not_found())
     }
 
-    /// Ask `winget list` for the package's id in its scope, and read how
-    /// it exits ([`installed`]). It installs and removes nothing.
-    ///
-    /// What it writes is winget's own and nothing a plan manages: a log
-    /// of the run under winget's own directory, and its copy of the
-    /// source's index where that is older than winget's interval.
+    /// Whether the package is installed in its scope ([`installed_in`]).
     ///
     /// Note(cc): no test of the suite holds that the probe leaves the
     /// machine's packages as they were, since the suite installs none.
@@ -588,17 +608,7 @@ impl ResourceType for Winget {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        let mut command = list(resource.package());
-        let listing = command.outcome().await?;
-        let said = printed(&listing.stdout, &listing.stderr);
-        // What winget printed decides nothing, and is kept for a person:
-        // a source that failed in a search is a warning here alone.
-        debug!(command = %command, status = %listing.status, said = %said, "winget listed");
-        installed(listing.status.code()).map_err(|no_answer| WingetStateError::Listing {
-            command: command.to_string(),
-            no_answer,
-            said,
-        })
+        installed_in(resource.package()).await
     }
 
     type Change = WingetChange;

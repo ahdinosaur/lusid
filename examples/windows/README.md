@@ -1,6 +1,6 @@
 # lusid windows example
 
-One Windows machine, applied twice from one description: the user's side from a standard user's session, and the machine's side from an administrator's. It uses each resource type lusid has for Windows alone, `winget`, `registry`, `scheduled-task` and `windows-service`, with a `user`, a `file` and a `directory`, under names that say they are lusid's example, and a second plan takes it all back.
+One Windows machine, applied twice from one description: the user's side from a standard user's session, and the machine's side from an administrator's. It uses each resource type lusid has for Windows alone but [`winget-upgrade`](../../docs/reference/resources.md#resourcewinget-upgrade), which would upgrade every package winget holds on the machine: `winget`, `registry`, `scheduled-task` and `windows-service`, with a `user`, a `file` and a `directory`, under names that say they are lusid's example, and a second plan takes it all back.
 
 ## What it changes
 

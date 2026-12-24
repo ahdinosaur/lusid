@@ -314,7 +314,12 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 /// `pacman -Syu` an install starts with is `RefreshAndUpgrade`, which
 /// was the bare `Upgrade` before. A package an upgrade leaves may hold
 /// a `reason`.
-pub const STREAM_VERSION: u32 = 85;
+///
+/// From 86 on an atom, a state and a change may each be a
+/// `WingetUpgrade`, an upgrade of every package winget holds in one
+/// scope, and a winget operation may be an `Upgrade` that holds its
+/// scope and its packages.
+pub const STREAM_VERSION: u32 = 86;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -530,10 +535,10 @@ pub enum AppUpdate {
     /// event and no change is not as the plan wants it.
     ///
     /// Note(cc): the name says offline, and an upgrade's packages are
-    /// left on a live machine too, apt's, Homebrew's and pacman's. A
-    /// rename, with `left_offline` of an answer and of a leaf, touches
-    /// every reader and raises the stream's version. The trigger is the
-    /// operator's word.
+    /// left on a live machine too, apt's, Homebrew's, pacman's and
+    /// winget's. A rename, with `left_offline` of an answer and of a
+    /// leaf, touches every reader and raises the stream's version. The
+    /// trigger is the operator's word.
     ResourceLeftOffline {
         atom: AtomKey,
         left: Left,

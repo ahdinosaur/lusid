@@ -104,8 +104,10 @@ pub fn left_steps(left: Option<&Left>) -> VersionSteps {
 /// of an upgrade says of the lists it read, and the probe of a refresh
 /// of the lists it would read again.
 ///
-/// None of apt, Homebrew and pacman tells such a thing as data: no
-/// page of pacman 7.0.0 gives a reading of when `-y` last ran. No page
+/// None of apt, Homebrew, pacman and winget tells such a thing as
+/// data: no page of pacman 7.0.0 gives a reading of when `-y` last
+/// ran, and winget v1.30.320 says of its index when its source wrote
+/// it, and not when the machine fetched it. No page
 /// of apt 3.0.4 gives a reading of when `apt-get update` last ran: a
 /// list's `Date` is when its archive last changed, and a list file's
 /// own time is the server's. Homebrew 7.0.11 prints the time of its package

@@ -22,7 +22,7 @@ use crate::resources::{
     flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
     pacman_upgrade::PacmanUpgrade, podman::Podman, registry::Registry,
     scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd, user::User,
-    windows_service::WindowsService, winget::Winget,
+    windows_service::WindowsService, winget::Winget, winget_upgrade::WingetUpgrade,
 };
 
 /// One resource type of the catalog.
@@ -78,6 +78,7 @@ fn each_type(each: &mut impl EachType) {
     each.of::<User>();
     each.of::<WindowsService>();
     each.of::<Winget>();
+    each.of::<WingetUpgrade>();
 }
 
 /// The catalog: every resource type a plan can name, in the order of their
@@ -369,7 +370,7 @@ mod tests {
             .map(|entry| (entry.resource_type, entry.systems))
             .collect();
 
-        let wanted: [(&str, &[OsKind]); 27] = [
+        let wanted: [(&str, &[OsKind]); 28] = [
             ("apt", &[Linux]),
             ("apt-refresh", &[Linux]),
             ("apt-repo", &[Linux]),
@@ -397,6 +398,7 @@ mod tests {
             ("user", &[Linux, Macos, Windows]),
             ("windows-service", &[Windows]),
             ("winget", &[Windows]),
+            ("winget-upgrade", &[Windows]),
         ];
         assert_eq!(said, wanted);
     }

@@ -88,7 +88,7 @@ To call it as `lusid`, copy it to a directory on your `PATH`, such as `.cargo\bi
 
 ## What lusid does not do on Windows
 
-- **It installs none of the tools above**, and not `winget`, which its [`winget` items](./reference/resources.md#resourcewinget) run.
+- **It installs none of the tools above**, and not `winget`, which its [`winget`](./reference/resources.md#resourcewinget) and [`winget-upgrade`](./reference/resources.md#resourcewinget-upgrade) items run.
 - **It reaches no other machine.** A build for Windows applies plans to the machine it runs on: nothing over SSH, and no dev VM. See [A build that holds the local mode alone](./reference/cli.md#a-build-that-holds-the-local-mode-alone).
 - **It does not apply both sides in one run.** A machine with a standard user and a separate administrator is applied twice from one description, once by each: see [A machine with two accounts](./guides/apply-modes.md#a-machine-with-two-accounts).
 - **It answers no consent prompt, and shows none.** lusid reads the rights it was started with. For the machine's side, start it from a terminal opened with "Run as administrator".
@@ -100,6 +100,7 @@ To call it as `lusid`, copy it to a directory on your `PATH`, such as `.cargo\bi
 ## Before an apply
 
 - **A [`winget`](./reference/resources.md#resourcewinget) item** accepts its package's license for you.
+- **A [`winget-upgrade`](./reference/resources.md#resourcewinget-upgrade) item** upgrades every package winget holds for you, or with `sudo: true` every package it holds for the machine, and accepts each one's license for you. Preview first: the preview names each package with its old version and its new. lusid restarts nothing, and does not say where an installer wants a restart.
 - **A [`windows-service`](./reference/resources.md#resourcewindows-service) lusid makes, or a machine's [`scheduled-task`](./reference/resources.md#resourcescheduled-task)** runs its program as the account the item names. `LocalSystem` holds every right on the machine. `LocalService` and `NetworkService` cannot read a program in a user's own folder.
 
 ## Apply the machine's side over SSH
@@ -119,4 +120,4 @@ This was read on Windows 11, for a local administrator who signed in with a key.
 ## Next
 
 - [Quickstart](./quickstart.md) - write and apply your first plan. In its `lusid.toml`, declare the machine's [`os`](./reference/lusid-toml.md#os). In its plan, use resource types that are [for Windows](./reference/resources.md#systems), and write each path [the Windows way](./reference/resources.md#target-paths).
-- [The windows example](../examples/windows/) - one Windows machine's description, with each resource type that is for Windows alone.
+- [The windows example](../examples/windows/) - one Windows machine's description, with each resource type that is for Windows alone but `winget-upgrade`.

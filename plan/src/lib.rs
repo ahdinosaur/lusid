@@ -893,14 +893,14 @@ setup: (params, system) =>
     }
 
     /// A `file`, a `directory`, a `registry` value, a `scheduled-task`, a
-    /// `user`, a `windows-service` and a `winget` package are for Windows,
-    /// and no other type is yet. So a
+    /// `user`, a `windows-service`, a `winget` package and a
+    /// `winget-upgrade` are for Windows, and no other type is yet. So a
     /// plan for a Windows entry that holds an item of any other type is
     /// refused at that item, by the type's name and `windows`, before its
     /// params are read. The types are the catalog's, so a new one is held
     /// here too until it says it is for Windows.
     #[tokio::test]
-    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_scheduled_task_a_user_a_windows_service_and_a_winget_package_are_for_it()
+    async fn a_windows_entry_s_plan_with_an_item_of_a_type_that_is_not_for_windows_is_refused_by_the_type_s_name_and_only_a_file_a_directory_a_registry_value_a_scheduled_task_a_user_a_windows_service_a_winget_package_and_a_winget_upgrade_are_for_it()
      {
         let system = a_windows_machine();
         let catalog = lusid_resource::catalog();
@@ -945,7 +945,8 @@ setup: (params, system) =>
                 "scheduled-task",
                 "user",
                 "windows-service",
-                "winget"
+                "winget",
+                "winget-upgrade"
             ]
         );
     }
@@ -1697,6 +1698,62 @@ setup: (params, system) =>
             error.to_string(),
             "Failed to convert plan item to resource: `@resource/pacman-upgrade` is not for macos: it is for linux"
         );
+    }
+
+    /// A `winget-upgrade` item names no package, so it reads for a
+    /// Windows entry with its `params` left out, as one item that
+    /// upgrades the packages of the run's user's own. Its mark says the
+    /// scope: marked `sudo: true` it upgrades the machine's. A param
+    /// that names a package is refused by its name, at the item, since
+    /// there is no upgrade of one package, and so is a `scope`, which
+    /// the mark alone says. For a Linux entry and for a Mac's the type
+    /// is refused by name.
+    #[tokio::test]
+    async fn a_winget_upgrade_item_reads_for_a_windows_entry_with_no_params_its_mark_says_the_scope_and_it_is_refused_a_package_and_for_a_linux_entry()
+     {
+        let bare = names("@resource/winget-upgrade");
+        let marked = one_item_plan("@resource/winget-upgrade", &["sudo: true"]);
+        for (plan, reads) in [
+            (&bare, "WingetUpgrade(scope = user)"),
+            (&marked, "WingetUpgrade(scope = machine)"),
+        ] {
+            let read = planned_on(&[("plan.lusid", plan.as_str())], None, &a_windows_machine())
+                .await
+                .unwrap_or_else(|error| panic!("{error}"));
+            let PlanTree::Branch { children, .. } = read else {
+                panic!("a plan is a branch");
+            };
+            let [PlanTree::Leaf { node, .. }] = &children[..] else {
+                panic!("one item: {children:?}");
+            };
+            assert_eq!(node.to_string(), reads);
+        }
+
+        for (param, name) in [(r#"id: "Git.Git""#, "id"), (r#"scope: "machine""#, "scope")] {
+            let one = one_item_plan("@resource/winget-upgrade", &[param]);
+            let error = planned_on(&[("plan.lusid", one.as_str())], None, &a_windows_machine())
+                .await
+                .expect_err("the item takes its mark alone");
+            let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+                panic!("{error}");
+            };
+            assert!(
+                matches!(error.inner(), lusid_params::ParseError::UnknownField { key, .. } if key == name),
+                "{error}"
+            );
+        }
+
+        for (system, os) in [(scratch_system(), "linux"), (a_mac(), "macos")] {
+            let error = planned_on(&[("plan.lusid", bare.as_str())], None, &system)
+                .await
+                .expect_err("a winget-upgrade item is for Windows alone");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "Failed to convert plan item to resource: `@resource/winget-upgrade` is not for {os}: it is for windows"
+                )
+            );
+        }
     }
 
     /// A `brew-upgrade` item takes no param, so it reads for a Mac's

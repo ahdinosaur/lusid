@@ -56,6 +56,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/scheduled-task` | Keep one task of a Windows machine's Task Scheduler registered: one program started at the user's sign-in, or as the machine starts. |
 | `@resource/windows-service` | Keep one service of a Windows machine: there or not, how it starts and whether it runs. |
 | `@resource/winget` | Install or uninstall one package of the Windows Package Manager's, for the user or for the machine. |
+| `@resource/winget-upgrade` | Upgrade every package winget holds on a Windows machine, the user's or the machine's, with each package's old version and its new shown first. |
 
 The full param schema for each lives in the [resource reference](../reference/resources.md).
 

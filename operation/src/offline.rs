@@ -63,8 +63,9 @@ pub enum Left {
     /// one as data ([`LeftReason`]), which pacman does. apt gives none
     /// as data: a newer version that would have another package
     /// removed, a hold and a version that cannot be installed read
-    /// alike. Each package Homebrew's item names is a pinned one, so
-    /// its type says the reason.
+    /// alike. Each package Homebrew's item names is a pinned one, and
+    /// each winget's item names is one whose installed version winget
+    /// cannot tell, so its type says the reason.
     Packages(Vec<LeftPackage>),
 }
 

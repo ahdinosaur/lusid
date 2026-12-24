@@ -25,3 +25,4 @@ pub mod systemd;
 pub mod user;
 pub mod windows_service;
 pub mod winget;
+pub mod winget_upgrade;

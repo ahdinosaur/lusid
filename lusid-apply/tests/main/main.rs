@@ -4,11 +4,11 @@
 //!
 //! A worker built for Windows applies a `file` and a `directory`, at
 //! paths written the Windows way, a `registry` value, a `scheduled-task`,
-//! a `user`, a `windows-service` and a `winget` package, and no other
-//! resource type. A test that rests on Unix or on Linux alone is left
-//! out of a build for Windows, under what it rests on: a plan that names
-//! another type, or takes a scratch path into its text as Unix spells
-//! one, is such a thing.
+//! a `user`, a `windows-service`, a `winget` package and a
+//! `winget-upgrade`, and no other resource type. A test that rests on
+//! Unix or on Linux alone is left out of a build for Windows, under what
+//! it rests on: a plan that names another type, or takes a scratch path
+//! into its text as Unix spells one, is such a thing.
 //!
 //! A module whose every test rests on one thing is marked once, and says
 //! what that is on its `mod` line below. `held` is the exception: it is

@@ -4,11 +4,12 @@
 //! which tests each marks.
 //!
 //! A `file`, a `directory`, a `registry` value, a `scheduled-task`, a
-//! `user`, a `windows-service` and a `winget` package are for Windows,
-//! and no other resource type. A module whose every test rests on what
-//! Windows has none of is left out of a build for Windows, and says what
-//! that is on its `mod` line below: `secret_change` rests on a secret, and
-//! each other one on Linux alone.
+//! `user`, a `windows-service`, a `winget` package and a
+//! `winget-upgrade` are for Windows, and no other resource type. A
+//! module whose every test rests on what Windows has none of is left out
+//! of a build for Windows, and says what that is on its `mod` line
+//! below: `secret_change` rests on a secret, and each other one on Linux
+//! alone.
 //!
 //! Every other module is built on every system, and marks each test that
 //! rests on Unix or on Linux alone, under what it rests on. A plan that

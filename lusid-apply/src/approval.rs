@@ -501,6 +501,7 @@ mod tests {
         directory::DirectoryChange,
         file::{Content, FileChange},
         registry::{Registry, RegistryResource, RegistryState},
+        winget_upgrade::WingetUpgradeChange,
     };
 
     use super::*;
@@ -718,6 +719,59 @@ mod tests {
             named(held.difference(&key(), Some(&one_less), None, false)).0,
             ["curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)"]
         );
+    }
+
+    /// An apply held to a change set that holds an upgrade of winget's
+    /// packages stops where a newer version has come since, and names
+    /// the package with the version found and the version approved: the
+    /// change gives its packages by the one seam every upgrade's does.
+    /// The packages are those that waited in the user's scope on a
+    /// Windows machine on 2026-12-25.
+    #[test]
+    fn an_apply_held_to_an_upgrade_of_winget_s_stops_where_a_newer_version_has_appeared_and_names_the_package()
+     {
+        let winget = |packages: &[(&str, &str, &str)]| {
+            let packages = packages.iter().map(|(package, from, to)| Waiting {
+                package: (*package).to_owned(),
+                from: Some((*from).to_owned()),
+                to: (*to).to_owned(),
+            });
+            ResourceChange::WingetUpgrade(WingetUpgradeChange::Upgrade {
+                scope: lusid_operation::operations::winget::WingetScope::User,
+                packages: packages.collect(),
+            })
+        };
+        let teams = (
+            "Microsoft.Teams",
+            "26304.1215.5447.8183",
+            "26334.1708.5530.6563",
+        );
+        let terminal = ("Microsoft.WindowsTerminal", "1.25.3131.0", "1.25.3551.0");
+        let held = approved(winget(&[teams, terminal]), false);
+
+        assert_eq!(
+            held.difference(&key(), Some(&winget(&[teams, terminal])), None, false),
+            None
+        );
+        let newer = winget(&[
+            teams,
+            ("Microsoft.WindowsTerminal", "1.25.3131.0", "1.25.3601.0"),
+        ]);
+        assert_eq!(
+            named(held.difference(&key(), Some(&newer), None, false)),
+            (
+                vec![
+                    "Microsoft.WindowsTerminal 1.25.3131.0 -> 1.25.3601.0 (approved: 1.25.3131.0 \
+                     -> 1.25.3551.0)"
+                        .to_owned()
+                ],
+                false
+            )
+        );
+        // A package that no longer waits, as one someone upgraded since,
+        // is named too: the approved upgrade moved it.
+        let fewer = held.difference(&key(), Some(&winget(&[teams])), None, false);
+        assert_eq!(named(fewer).0.len(), 1);
     }
 
     /// An apply held to a change set that holds an upgrade of

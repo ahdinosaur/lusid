@@ -42,6 +42,9 @@ use lusid_resource::{
         WindowsServiceChange, WindowsServiceParams, WindowsServiceResource, WindowsServiceState,
     },
     winget::{WingetChange, WingetParams, WingetResource, WingetState},
+    winget_upgrade::{
+        WingetUpgradeChange, WingetUpgradeParams, WingetUpgradeResource, WingetUpgradeState,
+    },
 };
 
 display_render!(AptParams);
@@ -107,6 +110,11 @@ display_render!(PacmanUpgradeParams);
 display_render!(PacmanUpgradeResource);
 display_render!(PacmanUpgradeState);
 display_render!(PacmanUpgradeChange);
+
+display_render!(WingetUpgradeParams);
+display_render!(WingetUpgradeResource);
+display_render!(WingetUpgradeState);
+display_render!(WingetUpgradeChange);
 
 display_render!(DefaultsParams);
 display_render!(RegistryParams);

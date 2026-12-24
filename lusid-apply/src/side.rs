@@ -170,12 +170,14 @@ pub(crate) fn format_machines_side_not_granted(needs: &[NeedsRoot], error: &str)
 #[cfg(test)]
 mod tests {
     use lusid_operation::operations::file::FilePath;
+    use lusid_operation::operations::winget::WingetScope;
     use lusid_resource::apt_refresh::AptRefreshResource;
     use lusid_resource::apt_upgrade::AptUpgradeResource;
     use lusid_resource::brew_refresh::BrewRefreshResource;
     use lusid_resource::brew_upgrade::BrewUpgradeResource;
     use lusid_resource::file::FileResource;
     use lusid_resource::pacman_upgrade::PacmanUpgradeResource;
+    use lusid_resource::winget_upgrade::WingetUpgradeResource;
 
     use super::*;
 
@@ -209,6 +211,16 @@ mod tests {
         // with two accounts it is the user's, of the account that owns
         // Homebrew.
         let upgrade = Resource::BrewUpgrade(BrewUpgradeResource {});
+        assert_eq!(side_of(&upgrade), Side::User);
+        // An upgrade of winget's packages is of the side its mark
+        // says: the machine's packages are the machine's side's, and a
+        // user's own are that user's. So on a machine with two accounts
+        // it runs once for each.
+        let scope = WingetScope::Machine;
+        let upgrade = Resource::WingetUpgrade(WingetUpgradeResource { scope });
+        assert_eq!(side_of(&upgrade), Side::Machine);
+        let scope = WingetScope::User;
+        let upgrade = Resource::WingetUpgrade(WingetUpgradeResource { scope });
         assert_eq!(side_of(&upgrade), Side::User);
         // And so does a refresh of Homebrew, unlike apt's.
         let refresh = Resource::BrewRefresh(BrewRefreshResource {});

@@ -858,6 +858,7 @@ mod tests {
             json!({ "Defaults": { "Delete": { "setting": { "domain": "com.apple.loginwindow", "key": "DisableFDEAutoLogin", "sudo": true } } } }),
             json!({ "Registry": { "Delete": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
             json!({ "Winget": { "Uninstall": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
+            json!({ "Winget": { "Upgrade": { "scope": "Machine", "packages": [] } } }),
             json!({ "WindowsService": { "Stop": { "name": "lusid-test" } } }),
             json!({ "ScheduledTask": { "Delete": { "name": "lusid-test", "sudo": true } } }),
             json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.backup", "user": false } } } }),
@@ -878,6 +879,7 @@ mod tests {
             json!({ "Defaults": { "Write": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
             json!({ "Registry": { "Write": { "place": { "hive": "User", "key": "Software\\Example", "name": "level" }, "data": { "Dword": 2 } } } }),
             json!({ "Winget": { "Install": { "package": { "id": "jqlang.jq", "scope": "User" } } } }),
+            json!({ "Winget": { "Upgrade": { "scope": "User", "packages": [] } } }),
             json!({ "Launchd": { "Bootout": { "job": { "name": "com.example.sync", "user": true } } } }),
         ];
         for written in as_the_worker {

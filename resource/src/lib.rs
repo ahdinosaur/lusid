@@ -100,6 +100,10 @@ use crate::resources::windows_service::{
     WindowsServiceState,
 };
 use crate::resources::winget::{Winget, WingetChange, WingetParams, WingetResource, WingetState};
+use crate::resources::winget_upgrade::{
+    WingetUpgrade, WingetUpgradeChange, WingetUpgradeParams, WingetUpgradeResource,
+    WingetUpgradeState,
+};
 
 /// Coarse classification of a [`ResourceChange`], used by the apply pipeline
 /// to size the per-epoch confirm prompt and label each pending change with one
@@ -320,6 +324,7 @@ pub enum ResourceParams {
     Defaults(DefaultsParams),
     Registry(RegistryParams),
     Winget(WingetParams),
+    WingetUpgrade(WingetUpgradeParams),
     WindowsService(WindowsServiceParams),
     ScheduledTask(ScheduledTaskParams),
     Launchd(LaunchdParams),
@@ -353,6 +358,7 @@ impl Display for ResourceParams {
             Defaults(params) => params.fmt(f),
             Registry(params) => params.fmt(f),
             Winget(params) => params.fmt(f),
+            WingetUpgrade(params) => params.fmt(f),
             WindowsService(params) => params.fmt(f),
             ScheduledTask(params) => params.fmt(f),
             Launchd(params) => params.fmt(f),
@@ -397,6 +403,7 @@ pub enum Resource {
     Defaults(DefaultsResource),
     Registry(RegistryResource),
     Winget(WingetResource),
+    WingetUpgrade(WingetUpgradeResource),
     WindowsService(WindowsServiceResource),
     ScheduledTask(ScheduledTaskResource),
     Launchd(LaunchdResource),
@@ -429,6 +436,7 @@ impl Display for Resource {
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
+            WingetUpgrade(winget_upgrade) => winget_upgrade.fmt(f),
             WindowsService(windows_service) => windows_service.fmt(f),
             ScheduledTask(scheduled_task) => scheduled_task.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
@@ -475,6 +483,7 @@ pub enum ResourceState {
     Defaults(DefaultsState),
     Registry(RegistryState),
     Winget(WingetState),
+    WingetUpgrade(WingetUpgradeState),
     WindowsService(WindowsServiceState),
     ScheduledTask(ScheduledTaskState),
     Launchd(LaunchdState),
@@ -507,6 +516,7 @@ impl Display for ResourceState {
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
+            WingetUpgrade(winget_upgrade) => winget_upgrade.fmt(f),
             WindowsService(windows_service) => windows_service.fmt(f),
             ScheduledTask(scheduled_task) => scheduled_task.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
@@ -567,6 +577,9 @@ pub enum ResourceStateError {
     #[error("winget state error: {0}")]
     Winget(#[from] <Winget as ResourceType>::StateError),
 
+    #[error("winget-upgrade state error: {0}")]
+    WingetUpgrade(#[from] <WingetUpgrade as ResourceType>::StateError),
+
     #[error("windows-service state error: {0}")]
     WindowsService(#[from] <WindowsService as ResourceType>::StateError),
 
@@ -626,6 +639,7 @@ impl ResourceStateError {
             ResourceStateError::Defaults(error) => Defaults::cannot_probe_yet(error),
             ResourceStateError::Registry(error) => Registry::cannot_probe_yet(error),
             ResourceStateError::Winget(error) => Winget::cannot_probe_yet(error),
+            ResourceStateError::WingetUpgrade(error) => WingetUpgrade::cannot_probe_yet(error),
             ResourceStateError::WindowsService(error) => WindowsService::cannot_probe_yet(error),
             ResourceStateError::ScheduledTask(error) => ScheduledTask::cannot_probe_yet(error),
             ResourceStateError::Launchd(error) => Launchd::cannot_probe_yet(error),
@@ -658,6 +672,7 @@ pub enum ResourceChange {
     Defaults(DefaultsChange),
     Registry(RegistryChange),
     Winget(WingetChange),
+    WingetUpgrade(WingetUpgradeChange),
     WindowsService(WindowsServiceChange),
     ScheduledTask(ScheduledTaskChange),
     Launchd(LaunchdChange),
@@ -690,6 +705,7 @@ impl Display for ResourceChange {
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
             Winget(winget) => winget.fmt(f),
+            WingetUpgrade(winget_upgrade) => winget_upgrade.fmt(f),
             WindowsService(windows_service) => windows_service.fmt(f),
             ScheduledTask(scheduled_task) => scheduled_task.fmt(f),
             Launchd(launchd) => launchd.fmt(f),
@@ -724,6 +740,7 @@ impl ResourceChangeTrait for ResourceChange {
             Defaults(c) => c.kind(),
             Registry(c) => c.kind(),
             Winget(c) => c.kind(),
+            WingetUpgrade(c) => c.kind(),
             WindowsService(c) => c.kind(),
             ScheduledTask(c) => c.kind(),
             Launchd(c) => c.kind(),
@@ -782,6 +799,9 @@ impl ResourceParams {
             ResourceParams::Defaults(params) => typed::<Defaults>(params, Resource::Defaults),
             ResourceParams::Registry(params) => typed::<Registry>(params, Resource::Registry),
             ResourceParams::Winget(params) => typed::<Winget>(params, Resource::Winget),
+            ResourceParams::WingetUpgrade(params) => {
+                typed::<WingetUpgrade>(params, Resource::WingetUpgrade)
+            }
             ResourceParams::WindowsService(params) => {
                 typed::<WindowsService>(params, Resource::WindowsService)
             }
@@ -971,6 +991,15 @@ impl Resource {
                 )
                 .await
             }
+            Resource::WingetUpgrade(resource) => {
+                typed::<WingetUpgrade>(
+                    ctx,
+                    resource,
+                    ResourceState::WingetUpgrade,
+                    ResourceStateError::WingetUpgrade,
+                )
+                .await
+            }
             Resource::WindowsService(resource) => {
                 typed::<WindowsService>(
                     ctx,
@@ -1132,6 +1161,9 @@ impl Resource {
             (Resource::Winget(resource), ResourceState::Winget(state)) => {
                 typed::<Winget>(resource, state, ResourceChange::Winget)
             }
+            (Resource::WingetUpgrade(resource), ResourceState::WingetUpgrade(state)) => {
+                typed::<WingetUpgrade>(resource, state, ResourceChange::WingetUpgrade)
+            }
             (Resource::WindowsService(resource), ResourceState::WindowsService(state)) => {
                 typed::<WindowsService>(resource, state, ResourceChange::WindowsService)
             }
@@ -1192,6 +1224,7 @@ impl Resource {
             Resource::Defaults(resource) => Defaults::offline(resource),
             Resource::Registry(resource) => Registry::offline(resource),
             Resource::Winget(resource) => Winget::offline(resource),
+            Resource::WingetUpgrade(resource) => WingetUpgrade::offline(resource),
             Resource::WindowsService(resource) => WindowsService::offline(resource),
             Resource::ScheduledTask(resource) => ScheduledTask::offline(resource),
             Resource::Launchd(resource) => Launchd::offline(resource),
@@ -1226,6 +1259,7 @@ impl Resource {
             Resource::Defaults(resource) => Defaults::fetch(resource),
             Resource::Registry(resource) => Registry::fetch(resource),
             Resource::Winget(resource) => Winget::fetch(resource),
+            Resource::WingetUpgrade(resource) => WingetUpgrade::fetch(resource),
             Resource::WindowsService(resource) => WindowsService::fetch(resource),
             Resource::ScheduledTask(resource) => ScheduledTask::fetch(resource),
             Resource::Launchd(resource) => Launchd::fetch(resource),
@@ -1280,6 +1314,9 @@ impl Resource {
             }
             (Resource::Winget(resource), ResourceState::Winget(state)) => {
                 Winget::first(resource, state)
+            }
+            (Resource::WingetUpgrade(resource), ResourceState::WingetUpgrade(state)) => {
+                WingetUpgrade::first(resource, state)
             }
             (Resource::WindowsService(resource), ResourceState::WindowsService(state)) => {
                 WindowsService::first(resource, state)
@@ -1338,6 +1375,7 @@ impl Resource {
             Defaults::ID => Defaults::undo(made).map(Resource::Defaults),
             Registry::ID => Registry::undo(made).map(Resource::Registry),
             Winget::ID => Winget::undo(made).map(Resource::Winget),
+            WingetUpgrade::ID => WingetUpgrade::undo(made).map(Resource::WingetUpgrade),
             WindowsService::ID => WindowsService::undo(made).map(Resource::WindowsService),
             ScheduledTask::ID => ScheduledTask::undo(made).map(Resource::ScheduledTask),
             Launchd::ID => Launchd::undo(made).map(Resource::Launchd),
@@ -1383,6 +1421,9 @@ impl Resource {
             (R::Defaults(resource), S::Defaults(state)) => Defaults::wrote(resource, state),
             (R::Registry(resource), S::Registry(state)) => Registry::wrote(resource, state),
             (R::Winget(resource), S::Winget(state)) => Winget::wrote(resource, state),
+            (R::WingetUpgrade(resource), S::WingetUpgrade(state)) => {
+                WingetUpgrade::wrote(resource, state)
+            }
             (R::WindowsService(resource), S::WindowsService(state)) => {
                 WindowsService::wrote(resource, state)
             }
@@ -1531,6 +1572,9 @@ impl Resource {
             (R::Defaults(resource), S::Defaults(state)) => Defaults::left(resource, state),
             (R::Registry(resource), S::Registry(state)) => Registry::left(resource, state),
             (R::Winget(resource), S::Winget(state)) => Winget::left(resource, state),
+            (R::WingetUpgrade(resource), S::WingetUpgrade(state)) => {
+                WingetUpgrade::left(resource, state)
+            }
             (R::WindowsService(resource), S::WindowsService(state)) => {
                 WindowsService::left(resource, state)
             }
@@ -1576,7 +1620,11 @@ impl Resource {
             (R::AptUpgrade(_), S::AptUpgrade(state)) => AptUpgrade::leaves(state),
             (R::BrewUpgrade(_), S::BrewUpgrade(state)) => BrewUpgrade::leaves(state),
             (R::PacmanUpgrade(_), S::PacmanUpgrade(state)) => PacmanUpgrade::leaves(state),
-            (R::AptUpgrade(_) | R::BrewUpgrade(_) | R::PacmanUpgrade(_), _) => {
+            (R::WingetUpgrade(_), S::WingetUpgrade(state)) => WingetUpgrade::leaves(state),
+            (
+                R::AptUpgrade(_) | R::BrewUpgrade(_) | R::PacmanUpgrade(_) | R::WingetUpgrade(_),
+                _,
+            ) => {
                 panic!("Unmatched resource and state")
             }
             (
@@ -1725,6 +1773,7 @@ impl Resource {
             Resource::Defaults(resource) => both(resource.sudo()),
             Resource::Registry(resource) => both(resource.sudo()),
             Resource::Winget(resource) => both(resource.sudo()),
+            Resource::WingetUpgrade(resource) => both(resource.sudo()),
             Resource::WindowsService(resource) => both(resource.sudo()),
             Resource::ScheduledTask(resource) => both(resource.sudo()),
             Resource::Launchd(resource) => change(!resource.job().user),
@@ -1764,6 +1813,7 @@ impl Resource {
             Resource::Defaults(resource) => Defaults::key(resource, path),
             Resource::Registry(resource) => Registry::key(resource, path),
             Resource::Winget(resource) => Winget::key(resource, path),
+            Resource::WingetUpgrade(resource) => WingetUpgrade::key(resource, path),
             Resource::WindowsService(resource) => WindowsService::key(resource, path),
             Resource::ScheduledTask(resource) => ScheduledTask::key(resource, path),
             Resource::Launchd(resource) => Launchd::key(resource, path),
@@ -2210,6 +2260,7 @@ pub fn is_key_type(found: &str) -> bool {
         Defaults::ID,
         Registry::ID,
         Winget::ID,
+        WingetUpgrade::ID,
         WindowsService::ID,
         ScheduledTask::ID,
         Launchd::ID,
@@ -2272,6 +2323,7 @@ impl ResourceChange {
             Change::Defaults(_) => Defaults::undo_reach(),
             Change::Registry(_) => Registry::undo_reach(),
             Change::Winget(_) => Winget::undo_reach(),
+            Change::WingetUpgrade(_) => WingetUpgrade::undo_reach(),
             Change::WindowsService(_) => WindowsService::undo_reach(),
             Change::ScheduledTask(_) => ScheduledTask::undo_reach(),
             Change::Launchd(_) => Launchd::undo_reach(),
@@ -2303,6 +2355,7 @@ impl ResourceChange {
             AptUpgrade(change) => Some(change.steps()),
             BrewUpgrade(change) => Some(change.steps()),
             PacmanUpgrade(change) => Some(change.steps()),
+            WingetUpgrade(change) => Some(change.steps()),
             Apt(_) | AptRefresh(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | BrewRefresh(_)
             | Defaults(_) | Registry(_) | Winget(_) | WindowsService(_) | ScheduledTask(_)
             | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_)
@@ -2322,9 +2375,9 @@ impl ResourceChange {
             File(change) => File(change.less_what_it_replaces()),
             Apt(_) | AptRefresh(_) | AptRepo(_) | AptUpgrade(_) | Aur(_) | Brew(_)
             | BrewRefresh(_) | BrewUpgrade(_) | Defaults(_) | Registry(_) | Winget(_)
-            | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
-            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | PacmanUpgrade(_) | Podman(_)
-            | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => self.clone(),
+            | WingetUpgrade(_) | WindowsService(_) | ScheduledTask(_) | Directory(_)
+            | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | PacmanUpgrade(_)
+            | Podman(_) | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -2345,6 +2398,7 @@ impl ResourceChange {
             ResourceChange::Defaults(change) => Defaults::operations(change),
             ResourceChange::Registry(change) => Registry::operations(change),
             ResourceChange::Winget(change) => Winget::operations(change),
+            ResourceChange::WingetUpgrade(change) => WingetUpgrade::operations(change),
             ResourceChange::WindowsService(change) => WindowsService::operations(change),
             ResourceChange::ScheduledTask(change) => ScheduledTask::operations(change),
             ResourceChange::Launchd(change) => Launchd::operations(change),
@@ -3013,6 +3067,7 @@ mod dispatch_tests {
             json!({ "Defaults": { "Absent": { "setting": { "domain": "com.apple.loginwindow", "key": "DisableFDEAutoLogin", "sudo": true } } } }),
             json!({ "Registry": { "Absent": { "place": { "hive": "Machine", "key": "SOFTWARE\\Policies\\Example", "name": "level" } } } }),
             json!({ "Winget": { "Absent": { "package": { "id": "jqlang.jq", "scope": "Machine" } } } }),
+            json!({ "WingetUpgrade": { "scope": "Machine" } }),
             json!({ "WindowsService": { "Absent": { "name": "lusid-test" } } }),
             json!({ "ScheduledTask": { "Absent": { "name": "lusid-test", "sudo": true } } }),
             json!({ "ScheduledTask": { "Present": { "name": "lusid-test", "task": { "program": "x.exe", "arguments": "", "runs": { "AtBoot": { "account": "LocalService" } } } } } }),
@@ -3033,6 +3088,7 @@ mod dispatch_tests {
             json!({ "Defaults": { "Present": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
             json!({ "Registry": { "Present": { "place": { "hive": "User", "key": "Software\\Example", "name": "level" }, "data": { "Dword": 2 } } } }),
             json!({ "Winget": { "Present": { "package": { "id": "jqlang.jq", "scope": "User" } } } }),
+            json!({ "WingetUpgrade": { "scope": "User" } }),
             json!({ "ScheduledTask": { "Absent": { "name": "lusid-test", "sudo": false } } }),
             json!({ "ScheduledTask": { "Present": { "name": "lusid-test", "task": { "program": "x.exe", "arguments": "", "runs": "AtSignIn" } } } }),
             json!({ "Launchd": { "NotLoaded": { "job": { "name": "com.example.sync", "user": true } } } }),
