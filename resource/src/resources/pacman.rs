@@ -291,6 +291,38 @@ pub enum PacmanStateError {
     /// A line of pacman's list of packages is not a name and a version.
     #[error("failed to parse a line of pacman's packages: {line:?}")]
     ParseInstalled { line: String },
+
+    /// The item's name is no package's own: the machine holds a package
+    /// that provides it, `by` at `version`, and pacman would install no
+    /// package of that name, so no install makes the item true
+    /// ([`install_adds`]).
+    #[error(
+        "pacman holds no package named {package} and would install none of that name: {by} \
+         {version}, which the machine holds, provides it, and an item names a package by its own \
+         name"
+    )]
+    ProvidedAlone {
+        package: String,
+        by: String,
+        version: String,
+    },
+
+    /// An atom wants a name gone that is no package's own, `by` at
+    /// `version` provides it, and the machine still holds `still`, which
+    /// an install of the name added: pacman removes no package by such
+    /// a name ([`added_still_held`]).
+    #[error(
+        "pacman holds no package named {package} to remove, where {by} {version} provides that \
+         name, and still holds what its install added: {}, so name each in an item to keep it, \
+         or remove it by hand",
+        still.join(", ")
+    )]
+    AddedUnderAnotherName {
+        package: String,
+        by: String,
+        version: String,
+        still: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -332,41 +364,225 @@ impl ResourceChangeTrait for PacmanChange {
     }
 }
 
-/// Whether pacman's database of this machine holds `package` as
-/// installed. A package an AUR helper built is held there too.
-pub(crate) async fn is_installed(package: &str) -> Result<bool, PacmanStateError> {
+/// What pacman's database of this machine holds under a package's name,
+/// as `pacman -Q <package>` answers ([`read_held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Held {
+    /// The package itself. A package an AUR helper built is held there
+    /// too.
+    Package,
+
+    /// No package of that name, and another that provides the name:
+    /// `by`, at `version`.
+    Provided { by: String, version: String },
+
+    /// Neither.
+    Nothing,
+}
+
+/// A line of `pacman -Q`: a package's name and its version, with a
+/// space between.
+fn name_and_version(line: &str) -> Option<(&str, &str)> {
+    let fields: Vec<&str> = line.split(' ').collect();
+    match fields[..] {
+        [name, version] if !name.is_empty() && !version.is_empty() => Some((name, version)),
+        _ => None,
+    }
+}
+
+/// The name of the package an item names, ahead of a version it may
+/// hold the package to, as `bash>=3.2`.
+///
+/// pacman(8) gives that form to `-S`, and PKGBUILD(5) holds a package's
+/// name to alphanumerics and `@ . _ + -`, so the first `<`, `=` or `>`
+/// ends the name. Run with pacman 7.0.0 over a scratch root that holds
+/// `jack2` at 1.0-1: `pacman -Q 'jack2>=1'` printed `jack2 1.0-1`, and
+/// `pacman -S --print --print-format %n -- 'jack2>=1'` printed `jack2`.
+/// For `jack2>=5` each failed, as for a package that is not there.
+fn own_name(package: &str) -> &str {
+    let end = package.find(['<', '=', '>']).unwrap_or(package.len());
+    &package[..end]
+}
+
+/// Read what `pacman -Q <package>` printed where it exited 0: one line
+/// of a package's name and its version.
+///
+/// The line may be another package's. Run with pacman 7.0.0 over a
+/// scratch root that holds `jack2`, which provides `jack`, and no
+/// `jack`: `pacman -Q jack` printed `jack2 1.0-1` and exited 0, and so
+/// it answered for a package that provides the name at a version, as
+/// `jack=1.5`. Over a root that holds both a `foo` and a package that
+/// provides `foo` it printed `foo 1.0-1`. So a package is installed
+/// where the line names it, and a line that names another says which
+/// package provides the name.
+///
+/// Note(cc): pacman(8) does not say that `-Q` finds a package by a name
+/// it provides, so that half of the reading rests on those runs. Under
+/// a pacman whose `-Q` finds none, such a name reads as held by
+/// nothing, and the atom's install is offered. Trigger: a pacman that
+/// answers a provided name another way, which a run of it over a
+/// scratch root shows.
+fn read_held(package: &str, stdout: &str) -> Result<Held, PacmanStateError> {
+    let line = stdout.strip_suffix('\n').unwrap_or(stdout);
+    match name_and_version(line) {
+        Some((name, version)) if !line.contains('\n') => Ok(if name == own_name(package) {
+            Held::Package
+        } else {
+            Held::Provided {
+                by: name.to_owned(),
+                version: version.to_owned(),
+            }
+        }),
+        _ => Err(PacmanStateError::ParseStatus {
+            output: stdout.to_owned(),
+        }),
+    }
+}
+
+/// What pacman's database of this machine holds under `package`'s name.
+async fn held(package: &str) -> Result<Held, PacmanStateError> {
     Command::new("pacman")
         .args(["-Q", package])
         .handle(
-            |stdout| {
-                let stdout = String::from_utf8_lossy(stdout);
-                if stdout.trim().is_empty() {
-                    Err(PacmanStateError::ParseStatus {
-                        output: stdout.to_string(),
-                    })
-                } else {
-                    Ok(true)
-                }
-            },
+            |stdout| read_held(package, &String::from_utf8_lossy(stdout)),
             |stderr| {
                 let stderr = String::from_utf8_lossy(stderr);
-                if stderr.contains("was not found") {
-                    Ok(Some(false))
-                } else {
-                    Ok(None)
-                }
+                Ok(stderr.contains("was not found").then_some(Held::Nothing))
             },
         )
         .await?
 }
 
-/// pacman's version list: every package its database holds as installed
-/// with its version, a package an AUR helper built among them. `pacman
-/// -Q` reads the database and writes nothing.
-pub(crate) async fn versions() -> Result<Versions, VersionsError> {
+/// Whether pacman's database of this machine holds `package` as
+/// installed, by its own name: a package that only provides the name
+/// is another package.
+pub(crate) async fn is_installed(package: &str) -> Result<bool, PacmanStateError> {
+    Ok(held(package).await? == Held::Package)
+}
+
+/// The packages an install of `package` would add, where pacman does
+/// not hold it by its own name: what its print named, and none where
+/// the print failed (`None`).
+///
+/// Where the machine holds a package that provides the name, and the
+/// print names no package of that name, the reading fails by both
+/// names: pacman's databases, as it last fetched them, hold no such
+/// package, so no install makes the atom as wanted. Run with pacman
+/// 7.0.0 over scratch roots that hold a package that provides the
+/// name, with no package of that name in the databases, `pacman -S
+/// --noconfirm --print --print-format %n -- <name>` named a package
+/// the databases hold that provides it:
+///
+/// - The one the machine holds, at its version. `pacman -S --noconfirm
+///   --needed -- virt` then said `prov-1.0-1 is up to date -- skipping`
+///   and exited 0. An install offered there would be a change on every
+///   run that installs nothing.
+/// - Another, where the databases do not hold the one the machine
+///   does. The install then failed on the conflict of the two.
+///
+/// Where the databases hold no package that provides the name either,
+/// the print failed with `target not found`, which is the print that
+/// says nothing: the install is offered, since its refresh may bring
+/// the package.
+///
+/// Where the print names the package, the install is offered. Run over
+/// a root that holds `jack2`, which provides `jack` and conflicts with
+/// it, with a `jack` in the databases: the print named `jack`, and the
+/// install failed with `unresolvable package conflicts detected`, with
+/// nothing changed. Over a root whose provider conflicts with nothing,
+/// pacman installed the package beside it.
+///
+/// Note(cc): so an install's conflict is not read, with the package
+/// that provides the name or with any other, and the install then fails
+/// by pacman's words. The print does not look for one, and a provider's
+/// own `conflicts` is in no print. Trigger: a reading of an installed
+/// package's `conflicts` that a page of pacman's gives a layout.
+fn install_adds(
+    package: &str,
+    held: Held,
+    printed: Option<Vec<String>>,
+) -> Result<Vec<String>, PacmanStateError> {
+    match (held, printed) {
+        (Held::Provided { by, version }, Some(adds))
+            if !adds.iter().any(|added| added == own_name(package)) =>
+        {
+            Err(PacmanStateError::ProvidedAlone {
+                package: package.to_owned(),
+                by,
+                version,
+            })
+        }
+        (_, printed) => Ok(printed.unwrap_or_default()),
+    }
+}
+
+/// Whether an atom that wants `package` gone, with `with`, may read
+/// nothing there, where pacman holds no package of that name and `by`
+/// provides it. `listed` is what `pacman -Q` wrote.
+///
+/// The package that provides the name is not the atom's to remove:
+/// `pacman -R --print -- jack` over a root that holds `jack2` alone
+/// failed with `target not found: jack`. So an item's `state: "absent"`
+/// has nothing to do there.
+///
+/// An undo may not read nothing there while the machine holds a
+/// package of `with`: an install of the name added it, as pacman
+/// installs a package that provides a name no package has, and nothing
+/// there would have the managed set forget a package lusid installed.
+/// The reading then fails, by each such package. It reads the whole
+/// list and not `by` alone: over a root that holds three packages that
+/// provide one name, `pacman -Q <name>` printed one of them, which was
+/// not the one the install had added.
+///
+/// Note(cc): an undo whose `with` is empty reads as an item's word
+/// does, nothing there, and its entry is forgotten with the package
+/// that provides the name left. That is an entry whose probe could not
+/// read what the install would add, and every `aur` entry. Trigger: an
+/// undo that is told apart from an item's word, which is the atom's
+/// own variant, as a file's undo has.
+fn added_still_held(
+    package: &str,
+    with: &[String],
+    (by, version): (String, String),
+    listed: &str,
+) -> Result<(), PacmanStateError> {
+    let mut held = Vec::new();
+    for line in listed.lines() {
+        match name_and_version(line) {
+            Some((name, _)) => held.push(name),
+            None => {
+                return Err(PacmanStateError::ParseInstalled {
+                    line: line.to_owned(),
+                });
+            }
+        }
+    }
+    let added = with.iter().filter(|added| held.contains(&added.as_str()));
+    let still: Vec<String> = added.cloned().collect();
+    if still.is_empty() {
+        return Ok(());
+    }
+    Err(PacmanStateError::AddedUnderAnotherName {
+        package: package.to_owned(),
+        by,
+        version,
+        still,
+    })
+}
+
+/// What `pacman -Q` wrote: a line for each installed package. It reads
+/// the database and writes nothing.
+async fn list() -> Result<String, CommandError> {
     let mut command = Command::new("pacman");
     command.arg("-Q");
-    let listed = listed(command)
+    listed(command).await
+}
+
+/// pacman's version list: every package its database holds as installed
+/// with its version, a package an AUR helper built among them
+/// ([`list`]).
+pub(crate) async fn versions() -> Result<Versions, VersionsError> {
+    let listed = list()
         .await
         .map_err(|error| VersionsError::Pacman(error.into()))?;
     read_versions(&listed)
@@ -377,16 +593,11 @@ pub(crate) async fn versions() -> Result<Versions, VersionsError> {
 fn read_versions(listed: &str) -> Result<Versions, VersionsError> {
     let packages = listed
         .lines()
-        .map(|line| {
-            let fields: Vec<&str> = line.split(' ').collect();
-            match fields[..] {
-                [package, version] if !package.is_empty() && !version.is_empty() => {
-                    Ok((package.to_owned(), version.to_owned()))
-                }
-                _ => Err(VersionsError::Pacman(PacmanStateError::ParseInstalled {
-                    line: line.to_owned(),
-                })),
-            }
+        .map(|line| match name_and_version(line) {
+            Some((package, version)) => Ok((package.to_owned(), version.to_owned())),
+            None => Err(VersionsError::Pacman(PacmanStateError::ParseInstalled {
+                line: line.to_owned(),
+            })),
         })
         .collect::<Result<Vec<_>, _>>()?;
     listed_by(PackageManager::Pacman, packages)
@@ -488,39 +699,52 @@ impl ResourceType for Pacman {
         matches!(error, PacmanStateError::Command(error) if error.program_not_found())
     }
 
-    /// Whether pacman holds the package as installed, and then what it
-    /// says of the change the atom may want, by a print, which changes
-    /// nothing ([`print`]).
+    /// Whether pacman holds the package as installed, by its own name
+    /// ([`held`]), and then what it says of the change the atom may
+    /// want, by a print, which changes nothing ([`print`]).
     ///
     /// For an atom that wants the package installed and finds it is
-    /// not: what an install would add. A print that fails says nothing,
-    /// and is no failure of the probe: pacman knows no package its
-    /// databases do not hold, and the install refreshes them first.
+    /// not: what an install would add ([`install_adds`]). A print that
+    /// fails says nothing, and is no failure of the probe: pacman knows
+    /// no package its databases do not hold, and the install refreshes
+    /// them first.
     ///
     /// For an atom that wants the package gone and finds it installed:
-    /// the removal ([`Removal::read`]).
+    /// the removal ([`Removal::read`]). A package that only provides
+    /// the name is not the atom's to remove, and an undo there fails
+    /// while the machine holds a package its install added
+    /// ([`added_still_held`]).
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        let installed = is_installed(resource.package()).await?;
-        match resource {
-            PacmanResource::Present { .. } if installed => Ok(PacmanState::Installed),
-            PacmanResource::Present { package } => {
-                let adds = match read_print(&["-S"], std::slice::from_ref(package)).await {
-                    Ok(adds) => adds,
+        let held = held(resource.package()).await?;
+        match (resource, held) {
+            (PacmanResource::Present { .. }, Held::Package) => Ok(PacmanState::Installed),
+            (PacmanResource::Present { package }, held) => {
+                let printed = match read_print(&["-S"], std::slice::from_ref(package)).await {
+                    Ok(adds) => Some(adds),
                     Err(error) => {
                         debug!(%package, %error, "[pacman] a printed install said nothing");
-                        Vec::new()
+                        None
                     }
                 };
+                let adds = install_adds(package, held, printed)?;
                 Ok(PacmanState::NotInstalled { adds })
             }
-            PacmanResource::Absent { .. } if !installed => {
+            (PacmanResource::Absent { package, with }, Held::Package) => {
+                Ok(PacmanState::Removable(Removal::read(package, with).await?))
+            }
+            (PacmanResource::Absent { package, with }, Held::Provided { by, version }) => {
+                debug!(%package, %by, "[pacman] no removal by a name another package provides");
+                // An item's word has no `with`, and reads no list.
+                if !with.is_empty() {
+                    added_still_held(package, with, (by, version), &list().await?)?;
+                }
                 Ok(PacmanState::NotInstalled { adds: Vec::new() })
             }
-            PacmanResource::Absent { package, with } => {
-                Ok(PacmanState::Removable(Removal::read(package, with).await?))
+            (PacmanResource::Absent { .. }, Held::Nothing) => {
+                Ok(PacmanState::NotInstalled { adds: Vec::new() })
             }
         }
     }
@@ -903,6 +1127,135 @@ mod removal_tests {
         assert_eq!(
             named_by_a_removal("app", &with, &unneeded),
             ["app", "lib-a"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod held_tests {
+    use super::*;
+
+    /// What `pacman -Q <package>` printed, with pacman 7.0.0 run as a
+    /// user over a scratch root. The package is installed where the
+    /// line names it. A line that names another package, as pacman
+    /// printed for a name that package provides, is not the package
+    /// installed, and says which package provides the name.
+    #[test]
+    fn a_recorded_answer_that_names_another_package_is_not_the_package_installed() {
+        let read = |package, stdout| read_held(package, stdout).expect("the answer reads");
+        // Over a root that holds `jack2`, which provides `jack`.
+        let provided = Held::Provided {
+            by: "jack2".into(),
+            version: "1.0-1".into(),
+        };
+        assert_eq!(read("jack", "jack2 1.0-1\n"), provided);
+        assert_eq!(read("jack2", "jack2 1.0-1\n"), Held::Package);
+        // Over a root that holds `foo` and a package that provides it.
+        assert_eq!(read("foo", "foo 1.0-1\n"), Held::Package);
+        // A name with a version the package meets is that package, and
+        // one a package provides at a version is not.
+        assert_eq!(read("jack2>=1", "jack2 1.0-1\n"), Held::Package);
+        assert_eq!(read("jack2=1.0-1", "jack2 1.0-1\n"), Held::Package);
+        assert_eq!(read("jack<2", "jack2 1.0-1\n"), provided);
+
+        // Nothing, a name with no version and two lines, whole or cut:
+        // each fails the reading with what pacman printed.
+        for stdout in [
+            "",
+            "\n",
+            "jack2\n",
+            "jack 1.0-1\njack2 1.0-1\n",
+            "jack\njack2 1.0-1\n",
+        ] {
+            let error = read_held("jack", stdout).expect_err("the reading fails");
+            assert_eq!(
+                error.to_string(),
+                format!("failed to determine package status: {stdout}")
+            );
+        }
+    }
+
+    /// An install is offered where pacman's print names the package,
+    /// whatever provides its name, and where the print failed. Where
+    /// the machine holds a package that provides the name and the
+    /// print names no package of that name, the reading fails by both
+    /// names: pacman would install none.
+    #[test]
+    fn an_install_pacman_would_not_make_of_a_name_an_installed_package_provides_fails_by_both_names()
+     {
+        let provided = || Held::Provided {
+            by: "jack2".into(),
+            version: "1.0-1".into(),
+        };
+        let names = |names: &[&str]| Some(names.iter().map(|name| (*name).to_owned()).collect());
+        let adds = |held, printed| install_adds("jack", held, printed).expect("an install");
+
+        assert_eq!(
+            adds(Held::Nothing, names(&["lib-a", "jack"])),
+            ["lib-a", "jack"]
+        );
+        assert_eq!(
+            adds(provided(), names(&["lib-a", "jack"])),
+            ["lib-a", "jack"]
+        );
+        // The print names a package by its name alone.
+        let versioned = install_adds("jack>=1", provided(), names(&["jack"]));
+        assert_eq!(versioned.expect("an install"), ["jack"]);
+        // The databases do not hold the package yet.
+        assert!(adds(Held::Nothing, None).is_empty());
+        assert!(adds(provided(), None).is_empty());
+        // A name nothing installed provides is left to pacman, which
+        // installs a package that provides it.
+        assert_eq!(
+            adds(Held::Nothing, names(&["pipewire-jack"])),
+            ["pipewire-jack"]
+        );
+
+        // pacman 7.0.0 printed a package the databases hold that
+        // provides the name: the one the machine holds, or another. A
+        // print that names nothing is no install of the package either.
+        for printed in [names(&["jack2"]), names(&["pipewire-jack"]), names(&[])] {
+            let error = install_adds("jack", provided(), printed).expect_err("no install");
+            assert_eq!(
+                error.to_string(),
+                "pacman holds no package named jack and would install none of that name: jack2 \
+                 1.0-1, which the machine holds, provides it, and an item names a package by \
+                 its own name"
+            );
+        }
+    }
+
+    /// An atom that wants a name gone that another package provides
+    /// reads nothing there where the machine holds no package its
+    /// install added: one removed by hand, and one the plan has come to
+    /// name, which is then none of the atom's. While the machine holds
+    /// one, the reading fails by each, whichever package pacman named
+    /// as the one that provides the name.
+    #[test]
+    fn an_undo_of_a_provided_name_fails_while_the_machine_holds_a_package_its_install_added() {
+        // `pacman -Q` over a root where three packages provide `jack`,
+        // and `pacman -Q jack` named the first.
+        let listed = "ajack 1.0-1\njack2 1.0-1\nlib-a 2.0-1\nzjack 1.0-1\n";
+        let named = || ("ajack".to_owned(), "1.0-1".to_owned());
+        let with =
+            |with: &[&str]| -> Vec<String> { with.iter().map(|w| (*w).to_owned()).collect() };
+
+        assert!(added_still_held("jack", &with(&["gone-by-hand"]), named(), listed).is_ok());
+
+        let added = with(&["lib-a", "gone-by-hand", "jack2"]);
+        let error = added_still_held("jack", &added, named(), listed).expect_err("no forgetting");
+        assert_eq!(
+            error.to_string(),
+            "pacman holds no package named jack to remove, where ajack 1.0-1 provides that \
+             name, and still holds what its install added: lib-a, jack2, so name each in an \
+             item to keep it, or remove it by hand"
+        );
+
+        // A line that is no package and version fails the reading.
+        let error = added_still_held("jack", &added, named(), "jack2\n").expect_err("no list");
+        assert_eq!(
+            error.to_string(),
+            "failed to parse a line of pacman's packages: \"jack2\""
         );
     }
 }

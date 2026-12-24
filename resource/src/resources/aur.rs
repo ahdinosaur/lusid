@@ -290,10 +290,19 @@ impl ResourceType for Aur {
         Pacman::cannot_probe_yet(&error.0)
     }
 
-    /// Whether pacman holds the package as installed: what an AUR
-    /// helper builds it hands to pacman, so the helper is not asked.
-    /// For an atom that wants the package gone and finds it installed,
-    /// the removal too, read from pacman ([`Removal::read`]).
+    /// Whether pacman holds the package as installed, by its own name
+    /// ([`is_installed`]): what an AUR helper builds it hands to
+    /// pacman, so the helper is not asked. For an atom that wants the
+    /// package gone and finds it installed, the removal too, read from
+    /// pacman ([`Removal::read`]).
+    ///
+    /// Note(cc): where another installed package only provides the
+    /// name, the install is offered with nothing read of what the
+    /// helper would do for it, where a `pacman` atom reads pacman's
+    /// print. And an undo there reads nothing there, so its entry is
+    /// forgotten: an aur entry holds the name alone, so nothing says
+    /// which package the helper installed for it. Trigger: a reading of
+    /// the helper, as a print of `paru`'s made on an Arch machine.
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,

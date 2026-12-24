@@ -43,9 +43,14 @@ use crate::set::set_file;
 /// and `ignored`, a file of the packages `pacman.conf` has pacman
 /// ignore. A file of `sync` holds the version on its first line, and
 /// then a line `replaces <package>` where the package replaces one, and
-/// a line `conflicts <package>` where it conflicts with one.
+/// a line `conflicts <package>` where it conflicts with one, and a
+/// line `provides <name>` where it provides a name beside its own. And
+/// `provides` holds a file for each installed package that provides
+/// such a name and that the databases do not hold, with that name.
 ///
-/// - `-Q <package>` prints the package and its version, or fails with
+/// - `-Q <package>` prints the package and its version. Where no
+///   package of that name is installed and one that provides the name
+///   is, it prints that one and its version. Else it fails with
 ///   `error: package '<package>' was not found`.
 /// - `-Q` alone prints every installed package and its version, in the
 ///   order of the names. Where none is installed it prints nothing and
@@ -71,7 +76,12 @@ use crate::set::set_file;
 /// - `-S --nodeps --nodeps --print` prints each target with the version
 ///   the databases hold, an ignored one too.
 /// - `-S` adds its targets and what they depend on, and with `--print`
-///   prints those names instead, what a target depends on before it.
+///   prints those names instead, what a target depends on before it. A
+///   target is a package the stand-in knows or one the databases hold.
+///   A target that is neither stands for a package of the databases
+///   that provides its name, which is then installed explicitly, and
+///   fails as `target not found` where they hold none, whatever is
+///   installed.
 /// - `-R` removes its targets alone, and fails where an installed
 ///   package requires one. `--cascade` takes each such package with it.
 ///   `--recursive` takes each dependency that was not installed
@@ -92,6 +102,22 @@ installed() { [ -e "$db/$1" ]; }
 ver=${db%/*}/versions; sync=${db%/*}/sync
 version_of() { if [ -e "$ver/$1" ]; then cat "$ver/$1"; else echo 1.0-1; fi; }
 held_as() { [ -e "$sync/$1" ] && sed -n 1p "$sync/$1"; }
+# What the package $1 of the databases provides beside its own name.
+provides() { sed -n 's/^provides //p' "$sync/$1" 2>/dev/null; }
+# The installed package that provides the name $1, as $by.
+provided() {
+  for q in $(ls "$db"); do
+    has "$(cat "${db%/*}/provides/$q" 2>/dev/null) $(provides "$q")" "$1" && { by=$q; return 0; }
+  done
+  return 1
+}
+# The package of the databases that provides the name $1, as $by.
+provider() {
+  for q in $(ls "$sync"); do
+    has "$(provides "$q")" "$1" && { by=$q; return 0; }
+  done
+  return 1
+}
 
 op=$1; shift
 print=; format=; cascade=; recursive=; nodeps=; ignored=; targets=
@@ -118,8 +144,9 @@ case $op in
       exit $none
     fi
     for t in $targets; do
-      installed "$t" || { echo "error: package '$t' was not found" >&2; exit 1; }
-      echo "$t $(version_of "$t")"
+      installed "$t" || provided "$t" || { echo "error: package '$t' was not found" >&2; exit 1; }
+      installed "$t" && by=$t
+      echo "$by $(version_of "$by")"
     done ;;
   -Qq)
     for t in $targets; do
@@ -188,13 +215,20 @@ case $op in
       for d in $(deps_of "$1"); do add "$d"; done
       adds="$adds $1"
     }
+    known() { has "lib-a lib-shared app other plugin" "$1" || [ -e "$sync/$1" ]; }
     for t in $targets; do
-      has "lib-a lib-shared app other plugin" "$t" || { echo "error: target not found: $t" >&2; exit 1; }
+      known "$t" || provider "$t" || { echo "error: target not found: $t" >&2; exit 1; }
     done
-    for t in $targets; do add "$t"; done
+    asked=$targets
+    for t in $targets; do
+      if known "$t"; then add "$t"
+      elif provider "$t" && [ -n "$print" ]; then echo "$by"
+      else add "$by"; asked="$asked $by"
+      fi
+    done
     for p in $adds; do
       if [ -n "$print" ]; then echo "$p"
-      elif has "$targets" "$p"; then echo explicit > "$db/$p"
+      elif has "$asked" "$p"; then echo explicit > "$db/$p"
       else echo dep > "$db/$p"
       fi
     done ;;
@@ -263,16 +297,17 @@ impl ScratchPacman {
         let dir = scratch.dir.path();
         let db = dir.join("db");
         fs::create_dir(&db).expect("make the stand-in's database");
-        for held in ["versions", "sync"] {
+        for held in ["versions", "sync", "provides"] {
             fs::create_dir(dir.join(held)).expect("make the stand-in's directory");
-        }
-        for package in found {
-            fs::write(db.join(package), "explicit\n").expect("write the package");
         }
         let pacman = PACMAN
             .replace("@DB@", &db.display().to_string())
             .replace("@CALLS@", &dir.join("calls").display().to_string());
-        Self { scratch, pacman }
+        let machine = Self { scratch, pacman };
+        for package in found {
+            machine.holds(package);
+        }
+        machine
     }
 
     fn dir(&self) -> &Path {
@@ -301,18 +336,41 @@ impl ScratchPacman {
         .expect("write the databases' package");
     }
 
-    /// [`Self::publish`], of a package that replaces `replaced`.
-    fn publish_replacing(&self, package: &str, version: &str, replaced: &str) {
-        let held = format!("{version}\nreplaces {replaced}\n");
+    /// [`Self::publish`], of a package whose file says `more` beside
+    /// its version, as `replaces other`.
+    fn publish_saying(&self, package: &str, version: &str, more: &str) {
+        let held = format!("{version}\n{more}\n");
         fs::write(self.dir().join("sync").join(package), held)
             .expect("write the databases' package");
     }
 
+    /// [`Self::publish`], of a package that replaces `replaced`.
+    fn publish_replacing(&self, package: &str, version: &str, replaced: &str) {
+        self.publish_saying(package, version, &format!("replaces {replaced}"));
+    }
+
     /// [`Self::publish`], of a package that conflicts with `other`.
     fn publish_conflicting(&self, package: &str, version: &str, other: &str) {
-        let held = format!("{version}\nconflicts {other}\n");
-        fs::write(self.dir().join("sync").join(package), held)
-            .expect("write the databases' package");
+        self.publish_saying(package, version, &format!("conflicts {other}"));
+    }
+
+    /// [`Self::publish`], of a package that provides `name` beside its
+    /// own.
+    fn publish_providing(&self, package: &str, version: &str, name: &str) {
+        self.publish_saying(package, version, &format!("provides {name}"));
+    }
+
+    /// Have the machine hold `package` as installed explicitly, by
+    /// someone other than lusid.
+    fn holds(&self, package: &str) {
+        fs::write(self.dir().join("db").join(package), "explicit\n").expect("write the package");
+    }
+
+    /// Have `package`, which the databases do not hold, provide `name`
+    /// beside its own.
+    fn provides(&self, package: &str, name: &str) {
+        fs::write(self.dir().join("provides").join(package), name)
+            .expect("write the provided name");
     }
 
     /// The `sh` script that has the databases hold `package` at
@@ -591,6 +649,160 @@ fn a_pacman_item_s_word_takes_a_package_that_requires_its_own_and_shows_it() {
         ["-R --noconfirm --color=never -- lib-shared other"]
     );
     assert!(machine.installed().is_empty(), "{removed}");
+}
+
+/// A package is installed where pacman holds it by its own name. On a
+/// machine that holds `jack2`, which provides `jack`, and no `jack`,
+/// `pacman -Q jack` answers with `jack2`: an item of `jack` is not as
+/// wanted, and where the databases hold a `jack` its preview offers the
+/// install, for a `pacman` item and an `aur` item alike. An item that
+/// wants `jack` gone has nothing to do, and asks pacman for no removal,
+/// which pacman would refuse.
+#[test]
+fn a_preview_of_a_pacman_item_whose_name_another_installed_package_provides_offers_the_install() {
+    let machine = ScratchPacman::holding(&["jack2"]);
+    machine.provides("jack2", "jack");
+    machine.publish("jack", "1.0-1");
+    let before = machine.database();
+
+    for (resource_type, install, calls) in [
+        (
+            "pacman",
+            json!({ "Pacman": { "Install": { "package": "jack" } } }),
+            &[
+                "-Q jack",
+                "-S --noconfirm --print --print-format %n -- jack",
+            ][..],
+        ),
+        (
+            "aur",
+            json!({ "Aur": { "Install": { "package": "jack" } } }),
+            &["-Q jack"][..],
+        ),
+    ] {
+        let key = format!("{resource_type}:jack");
+        let wanted = plan_of(&[(resource_type, "jack", "")]);
+
+        let preview = machine.run(&wanted, &["--preview"]);
+
+        assert_eq!(preview.code, Some(0), "{preview}");
+        let found = &answer(change_set(&preview), &key)["answer"]["Change"];
+        assert_eq!(found["kind"], "Added", "{preview}");
+        assert_eq!(found["change"], install, "{preview}");
+        assert_eq!(machine.calls(), calls, "{preview}");
+
+        let gone = plan_of(&[(resource_type, "jack", "state: \"absent\"")]);
+
+        let preview = machine.run(&gone, &["--preview"]);
+
+        assert_eq!(preview.code, Some(0), "{preview}");
+        let found = answer(change_set(&preview), &key);
+        assert_eq!(found["answer"], json!({ "NoChange": {} }), "{preview}");
+        assert_eq!(machine.calls(), ["-Q jack"], "{preview}");
+    }
+    assert_eq!(machine.database(), before, "no preview wrote a thing");
+}
+
+/// Where the databases hold no `jack`, an item of `jack` beside a
+/// `jack2` that provides the name is read from pacman's print of the
+/// install. With no package in the databases that provides the name
+/// the print fails, and the install is offered: its refresh may bring
+/// the package. With `jack2` there the print names it, so pacman would
+/// install no package named `jack`: the probe fails by both names, and
+/// an apply starts nothing.
+#[test]
+fn a_pacman_item_whose_name_only_a_package_of_the_databases_provides_fails_its_probe_by_both_names()
+{
+    let machine = ScratchPacman::holding(&["jack2"]);
+    machine.provides("jack2", "jack");
+    let wanted = plan_of(&[("pacman", "jack", "")]);
+    let print = "-S --noconfirm --print --print-format %n -- jack";
+
+    let preview = machine.run(&wanted, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let found = &answer(change_set(&preview), "pacman:jack")["answer"]["Change"];
+    assert_eq!(found["kind"], "Added", "{preview}");
+    assert_eq!(machine.calls(), ["-Q jack", print], "{preview}");
+
+    machine.publish_providing("jack2", "1.0-1", "jack");
+    let before = machine.database();
+
+    let preview = machine.run(&wanted, &["--preview"]);
+
+    assert_eq!(preview.code, Some(1), "{preview}");
+    let found = answer(change_set(&preview), "pacman:jack");
+    let said = found["answer"]["Failed"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the probe failed: {preview}"));
+    let names_both = "pacman holds no package named jack and would install none of that name: \
+                      jack2 1.0-1, which the machine holds, provides it";
+    assert!(said.contains(names_both), "{preview}");
+    assert_eq!(machine.calls(), ["-Q jack", print], "{preview}");
+
+    let applied = machine.run(&wanted, &["--yes"]);
+
+    assert_eq!(applied.code, Some(1), "{applied}");
+    let ended = applied.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Probe", "{applied}");
+    assert_eq!(error["atom"], "pacman:jack", "{applied}");
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{applied}");
+    assert_eq!(machine.database(), before, "the apply wrote nothing");
+}
+
+/// On a machine that holds nothing of the name, pacman installs a
+/// package that provides it, explicitly, and the set's entry holds
+/// that package as added. Dropping the item is then no removal lusid
+/// can make by the item's name, and nothing there would forget a
+/// package it installed: the undo's probe fails by the package, with
+/// the package and the entry kept, though pacman names another
+/// package as the one that provides the name. Naming the package
+/// itself keeps it, and the entry of the name is forgotten.
+#[test]
+fn the_undo_of_a_name_whose_install_added_the_package_that_provides_it_fails_by_that_package_and_keeps_its_entry()
+ {
+    let machine = ScratchPacman::holding(&[]);
+    machine.publish_providing("jack2", "1.0-1", "jack");
+    let named = plan_of(&[("pacman", "jack", ""), ("pacman", "other", "")]);
+    let installed = machine.run(&named, &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    assert_eq!(machine.installed(), ["jack2", "lib-shared", "other"]);
+    let explicit = fs::read_to_string(machine.dir().join("db/jack2")).expect("read the package");
+    assert_eq!(explicit, "explicit\n", "{installed}");
+    let entry = machine
+        .entry("pacman:jack")
+        .expect("the set holds the name");
+    assert_eq!(entry["first"], json!({ "thing": "made" }), "{installed}");
+    assert_eq!(entry["added"], json!(["jack2"]), "{installed}");
+    // A second package that provides the name, which `-Q jack` names.
+    machine.holds("ajack");
+    machine.provides("ajack", "jack");
+    let all = ["ajack", "jack2", "lib-shared", "other"];
+    machine.calls();
+
+    let dropped = plan_of(&[("pacman", "other", "")]);
+    for args in [["--preview"], ["--yes"]] {
+        let refused = machine.run(&dropped, &args);
+
+        assert_eq!(refused.code, Some(1), "{refused}");
+        let names_each = "pacman holds no package named jack to remove, where ajack 1.0-1 \
+                          provides that name, and still holds what its install added: jack2";
+        assert!(refused.to_string().contains(names_each), "{refused}");
+        assert_eq!(changing(machine.calls()), [] as [&str; 0], "{refused}");
+        assert_eq!(machine.installed(), all, "{refused}");
+        assert!(machine.entry("pacman:jack").is_some(), "{refused}");
+    }
+
+    let itself = plan_of(&[("pacman", "jack2", ""), ("pacman", "other", "")]);
+    let kept = machine.run(&itself, &["--yes"]);
+
+    assert_eq!(kept.code, Some(0), "{kept}");
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{kept}");
+    assert_eq!(machine.installed(), all, "{kept}");
+    assert_eq!(machine.entry("pacman:jack"), None, "{kept}");
+    let found = machine.entry("pacman:jack2").expect("the set holds it");
+    assert_eq!(found["first"], json!({ "thing": "found" }), "{kept}");
 }
 
 /// An apply that installs a package leaves two version lists in its

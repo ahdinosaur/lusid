@@ -237,7 +237,7 @@ What each type's probe does where what it rests on is not there:
 | `apt-refresh` | Reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that apt does not tell when its lists were last refreshed. | Never. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing, then `apt-cache show --no-all-versions` for each installed package, which gives the version apt would install and keeps no cache: a newer one that the upgrade does not install is a package it leaves. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query`, `apt-get` or `apt-cache` is not on the machine. |
-| `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
+| `aur`, `pacman` | Runs `pacman -Q <package>`, and reads the package by its own name: a package that only provides the name is another package, so the item's is not installed. Then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. Where an installed package only provides a `pacman` item's name, and the print of the install names no package of that name, the probe fails by both names. The removal of a dropped item of such a name runs `pacman -Q` once more, for each installed package, and fails while the machine holds one its install added. | `pacman` is not on the machine. |
 | `pacman-upgrade` | Runs `pacman -Q`, for the version each package is installed at, then `pacman -Su --print`, pacman's own print of what an upgrade would install, which takes no lock and changes nothing, and `pacman -Qqu`, the names pacman counts as out of date, each as the run's user and never under `sudo`. Where a package of the print would replace an installed one, the print is made again with that one ignored, with a `pacman -T` first where the print's `replaces` holds a version, and where `pacman.conf` holds a package back, one more print names the version that waits for it. Where a package of the print names another in its `conflicts`, a `pacman -T` says which of those the machine meets, and a `pacman -Qq` of each one met names the installed package that meets it. It runs no `pacman -Sy`, so it reads the databases pacman has. Nothing waiting is an answer. A line of a print that is no package at a version fails the probe, and so does a conflict, by both packages. | `pacman` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `brew-refresh` | Starts no `brew`, reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that Homebrew does not tell when it was last refreshed, and it holds no version of Homebrew. | Never. |
@@ -757,6 +757,8 @@ Install Arch User Repository packages (requires an AUR helper on the target), or
 | `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
 
 With `state: "absent"` each package is removed where it is installed, by pacman's own remove under `sudo` and with no helper, as a [`pacman`](#resourcepacman) item with the word does.
+
+A package is installed where pacman holds it by its own name, as for a `pacman` item: see [A package is named by its own name](#a-package-is-named-by-its-own-name). Where another installed package only provides the name, an `aur` item's install is offered and the helper is started for it. What the helper then does is the helper's, and lusid reads none of it first.
 
 An `aur` item whose package is installed leaves it at its version, and no item upgrades it: see [AUR packages](#aur-packages).
 
@@ -1406,6 +1408,37 @@ With `state: "absent"` each package is removed where it is installed, and nothin
 - **The packages that came with it stay.** Dropping the item of a package lusid installed, while the package is installed, is what takes those too: see [A type's undo](#a-types-undo).
 - **The item removes its own package whichever set of the machine holds it**, as every `state: "absent"` does.
 - **Two items of one package that differ in `state` are a key conflict.** A `pacman` and an `aur` item of one package have two keys, so they are none: where one wants the package gone and the other installed, the run is refused as a removal that takes a kept package.
+
+### A package is named by its own name
+
+An item's package is installed where pacman holds a package of that name. A package may provide another name beside its own, as Arch's `jack2` provides `jack`, and pacman counts such a name as met where another package depends on it. An item does not: on a machine that holds `jack2` and no `jack`, an item of `jack` is not as wanted.
+
+- **The probe reads the name of the package pacman answers with.** `pacman -Q jack` answers with `jack2` and its version there, and exits 0. The item's package is installed where the answer names it.
+- **What a `pacman` item then does is read from pacman's print of the install**, which reads the databases as pacman last fetched them:
+  - **The print names the package: the install is offered**, as for any package that is not installed.
+    - **A conflict is not read.** pacman's print of an install does not look for one. Where the package conflicts with the one that provides its name, the preview shows the install as a change, and the apply fails at the install, by pacman's words: `unresolvable package conflicts detected`. The install's `pacman -Syu` has run by then. The package the machine held stays: pacman asks whether to remove it for the other, and under `--noconfirm` takes its own answer, a no.
+    - **The way out is yours**: name the package the machine holds, or make the swap by hand, with `pacman -S <package>`, which asks before it removes the other.
+    - Where the two do not conflict, pacman installs the package beside the other.
+  - **The print names no package of that name: the probe fails, by both names.**
+
+    ```
+    pacman holds no package named jack and would install none of that name: jack2 1.0-1, which the machine holds, provides it, and an item names a package by its own name
+    ```
+
+    - The databases hold no package of the item's name, and one that provides it. For such a name pacman installs a package that provides it, or nothing where the machine holds that package at the databases' version. So no install makes the item true: a preview offers no change for it, and an apply ends at the probe.
+    - **The way out is yours**: name the package itself, as `jack2`.
+    - A package of the item's name that came to Arch after the databases were last fetched is not seen until they are fetched again.
+  - **The print fails: the install is offered.** pacman could not say what the install would add. The databases hold neither a package of that name nor one that provides it, as where the package the machine holds was built from the AUR, or the package needs one they do not hold. The install's `pacman -Syu` fetches them again, and the install fails by pacman's words where it still cannot be made, as `target not found`.
+- **A name that only a package provides, on a machine that holds no such package, is left to pacman**, which installs a package that provides it. The set holds that package as what the install added. The item then fails its probe on the next run, as above. So name the package itself.
+- **An item with `state: "absent"` has nothing to do** where another package only provides its name: the package is not installed. pacman's remove finds no package by such a name.
+- **Dropping an item of such a name removes no package**: pacman removes none by a name that is only provided.
+  - **While the machine holds a package the item's install added, the run fails, by each**, and the set keeps its entry:
+
+    ```
+    pacman holds no package named jack to remove, where jack2 1.0-1 provides that name, and still holds what its install added: jack2, so name each in an item to keep it, or remove it by hand
+    ```
+
+  - **Where the set's entry holds no package beside the name, the entry is forgotten**, and the package that provides the name stays. That is an entry whose install pacman could not print before it was made, and every `aur` item's.
 
 ---
 
