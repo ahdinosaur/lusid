@@ -1304,7 +1304,14 @@ pub(crate) async fn start_a_run_here(command: &WorkerCommand) -> Result<Worker, 
 
 /// Start `command`, a reading worker, as a child of this process in a
 /// process group of its own, so that a terminal's Ctrl-C reaches `lusid`
-/// and not that worker. Two are started so:
+/// and not that worker.
+///
+/// On Linux and on a Mac it holds the interrupt blocked from its start,
+/// for good, which [`Command::in_a_group_of_its_own`] gives the reason
+/// for. A reading worker starts no program, and nothing here ends one by
+/// an interrupt.
+///
+/// Two are started so:
 ///
 /// - The worker that follows a run this process started. Its end by the
 ///   signal is never taken for why `lusid` stopped watching: `lusid` says

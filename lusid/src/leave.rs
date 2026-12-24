@@ -684,8 +684,9 @@ pub(crate) fn is_leaving() -> bool {
 /// it is written: one the first `SIGINT` sent, and one a screen sent, as
 /// the first Ctrl-C on a screen does. A signal while a cancel is on its way
 /// is so a second one, and sends none. Its worker on this machine is in a
-/// group of its own ([`start_reader_here`](crate::reach::start_reader_here)),
-/// so a terminal's Ctrl-C does not end it.
+/// group of its own and takes no interrupt
+/// ([`start_reader_here`](crate::reach::start_reader_here)), so a
+/// terminal's Ctrl-C does not end it.
 ///
 /// A cancel waits on no step of the run, but on reaching its machine: on
 /// another, a session to open and the worker to stage, which a slow

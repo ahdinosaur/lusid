@@ -2750,6 +2750,7 @@ version = "0.2.0"
 dependencies = [
  "async-promise",
  "lusid-system",
+ "nix 0.31.3",
  "shell-words",
  "thiserror 2.0.18",
  "tokio",

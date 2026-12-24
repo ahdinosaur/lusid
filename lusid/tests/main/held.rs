@@ -1091,24 +1091,29 @@ fn two_sigints_to_an_apply_with_the_plain_log_the_second_before_the_run_was_told
     assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
 }
 
+/// The process id of the worker the `lusid` at `parent` started with the
+/// word `flag`, once it has started it. Nothing says when it starts, so
+/// the test looks again until it is there, with no wait on a clock.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
+fn worker_once_told(parent: u32, flag: &'static str) -> u32 {
+    within_budget(&format!("lusid to start its worker {flag}"), move || {
+        loop {
+            let children = children_of(parent);
+            if let Some(pid) = children.into_iter().find(|pid| told(*pid, flag)) {
+                return pid;
+            }
+            std::thread::yield_now();
+        }
+    })
+}
+
 /// The process id of the worker the `lusid` at `parent` started to write a
-/// cancel, once it has started it. Nothing says when it starts, so the
-/// test looks again until it is there, with no wait on a clock.
+/// cancel, once it has started it.
 // Rests on `/proc`, which Linux alone has.
 #[cfg(target_os = "linux")]
 fn cancel_worker_of(parent: u32) -> u32 {
-    within_budget(
-        "lusid to start the worker that writes its cancel",
-        move || {
-            loop {
-                let children = children_of(parent);
-                if let Some(pid) = children.into_iter().find(|pid| told(*pid, "--cancel-run")) {
-                    return pid;
-                }
-                std::thread::yield_now();
-            }
-        },
-    )
+    worker_once_told(parent, "--cancel-run")
 }
 
 /// A preview changes nothing, and Ctrl-C stops it all the same: one key
@@ -1127,6 +1132,38 @@ fn sigint_to_a_preview_with_the_plain_log_stops_it_and_lusid_exits_130() {
     let (rest, code) = ended(lusid, log);
 
     assert_eq!(code, Some(130), "{rest}");
+    assert!(rest.contains("it was canceled"), "{rest}");
+    let last = final_event_of(&project);
+    assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");
+}
+
+/// A Ctrl-C can reach the worker that reads the run for `lusid`, in the
+/// instant before that worker has its group (`in_a_group_of_its_own` in
+/// `lusid-cmd`). The worker holds the interrupt off from its start, so
+/// the Ctrl-C ends as the run does, as one that reached `lusid` alone.
+///
+/// The instant is inside the system's start of a program, where only a
+/// tracer holds a process. So the test sends the reading worker the
+/// interrupt itself, once that worker runs, which it holds off as it
+/// does one from that instant.
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
+#[test]
+fn sigint_that_reaches_the_reading_worker_of_a_preview_too_stops_the_run_and_lusid_exits_130() {
+    let project = one_directory_project();
+    let gate = project.gate();
+    let mut lusid = project.start(&["preview", MACHINE], &[gate.hold_at(BEFORE_THE_PROBES)]);
+    let held = gate.held();
+    let reader = worker_once_told(lusid.id(), "--follow");
+
+    let reader = Pid::from_raw(reader.try_into().expect("a process id"));
+    kill(reader, Signal::SIGINT).expect("signal the reading worker");
+    let (log, said) = sent_ctrl_c(&mut lusid);
+    drop(held);
+    let (rest, code) = ended(lusid, log);
+
+    assert_eq!(code, Some(130), "{said}{rest}");
+    assert!(!rest.contains("left the run"), "{rest}");
     assert!(rest.contains("it was canceled"), "{rest}");
     let last = final_event_of(&project);
     assert_eq!(last["RunEnded"]["Aborted"]["by"], json!("Cancel"), "{last}");

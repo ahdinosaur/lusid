@@ -44,6 +44,8 @@ use std::sync::{OnceLock, PoisonError, RwLock};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command as BaseCommand};
 
+#[cfg(unix)]
+use nix::sys::signal::{SigSet, SigmaskHow, Signal};
 use thiserror::Error;
 #[cfg(windows)]
 use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP};
@@ -264,6 +266,11 @@ pub struct Command {
     /// that holds no administrator's rights.
     never: Option<NoWindowsCase>,
 
+    /// Whether the command is started with the interrupt blocked, as one
+    /// in a group of its own is ([`Command::in_a_group_of_its_own`]).
+    #[cfg(unix)]
+    holds_off_the_interrupt: bool,
+
     /// The flags Windows is to start the command with, beside those a
     /// start always has. tokio keeps one set, so they are gathered here
     /// and handed over at the start.
@@ -300,6 +307,8 @@ impl Command {
             stdout: false,
             stderr: false,
             never: None,
+            #[cfg(unix)]
+            holds_off_the_interrupt: false,
             #[cfg(windows)]
             creation_flags: 0,
         }
@@ -550,8 +559,23 @@ impl Command {
     }
 
     /// Start the command as the leader of a process group of its own, so
-    /// that a signal sent to the group of the process that starts it, as a
-    /// terminal's Ctrl-C is, does not reach it.
+    /// that a terminal's Ctrl-C, which is sent to the group of the process
+    /// that starts it, does not end it.
+    ///
+    /// On Linux a child is given its group only once it is made: it calls
+    /// `setpgid` itself before it becomes its program, as a tracer showed
+    /// on glibc 2.41. In the instant between the two it is in its
+    /// starter's group, and a signal sent to that group is sent to it
+    /// too. So on Linux and on a Mac the command is started with the
+    /// interrupt blocked, and holds it blocked for good
+    /// ([`Command::spawn`]): one sent in that instant stays pending and
+    /// never ends it. Whether a Mac has such an instant was not read, and
+    /// the command is started the same way there.
+    ///
+    /// Whatever the command starts holds the interrupt blocked too, so
+    /// this is for a program that takes no interrupt and starts none that
+    /// should. Any other signal sent to the group in that instant still
+    /// reaches the command.
     ///
     /// On Windows the command stays on its starter's console, and the new
     /// group is one a Ctrl-C there is turned off in: "CTRL+C signals will
@@ -560,7 +584,10 @@ impl Command {
     /// A Ctrl-Break and the console's close still reach it.
     pub fn in_a_group_of_its_own(&mut self) -> &mut Command {
         #[cfg(unix)]
-        self.cmd.process_group(0);
+        {
+            self.cmd.process_group(0);
+            self.holds_off_the_interrupt = true;
+        }
         #[cfg(windows)]
         {
             self.creation_flags |= CREATE_NEW_PROCESS_GROUP;
@@ -604,12 +631,55 @@ impl Command {
                 Stdio::inherit()
             } else {
                 Stdio::piped()
-            })
-            .spawn()
-            .map_err(|error| CommandError::Spawn {
-                command: self.to_string(),
-                error,
-            })
+            });
+        #[cfg(unix)]
+        if self.holds_off_the_interrupt {
+            return self.started_with_the_interrupt_blocked();
+        }
+        self.started()
+    }
+
+    /// Start the command as it stands.
+    fn started(&mut self) -> Result<Child, CommandError> {
+        self.cmd.spawn().map_err(|error| self.not_started(error))
+    }
+
+    /// Start the command with the interrupt blocked. A child is made with
+    /// its starter's signal mask and keeps it as it becomes its program,
+    /// and the mask is a thread's: on Linux by man-pages 6.9.1,
+    /// `signal(7)`, "Signal mask and pending signals", and
+    /// `posix_spawn(3)` under `POSIX_SPAWN_SETSIGMASK`, a flag that would
+    /// give the child another mask. Neither Rust's `std` nor tokio sets
+    /// it.
+    ///
+    /// So this thread blocks the interrupt before the child is made, for
+    /// as long as the start takes, which is until the child has become
+    /// its program, and then takes it as before. That order is what
+    /// holds the child's first instant, and no test does: the test of
+    /// this start holds that the program runs with the interrupt blocked,
+    /// on each system it runs on, a Mac among them.
+    #[cfg(unix)]
+    fn started_with_the_interrupt_blocked(&mut self) -> Result<Child, CommandError> {
+        let mut interrupt = SigSet::empty();
+        interrupt.add(Signal::SIGINT);
+        let before = interrupt
+            .thread_swap_mask(SigmaskHow::SIG_BLOCK)
+            .map_err(|errno| self.not_started(errno.into()))?;
+        let child = self.started();
+        // The mask the system gave a moment ago is one it takes back: a
+        // mask is refused only for how it is set, which is fixed here
+        // (`sigprocmask(2)`, "ERRORS").
+        let put_back = before.thread_set_mask();
+        debug_assert!(put_back.is_ok(), "this thread's mask is put back");
+        child
+    }
+
+    /// The command was not started, for `error`.
+    fn not_started(&self, error: std::io::Error) -> CommandError {
+        CommandError::Spawn {
+            command: self.to_string(),
+            error,
+        }
     }
 }
 
@@ -1247,6 +1317,27 @@ mod unix_tests {
             let outcome = cmd.outcome().await.expect("sh runs");
             assert_eq!(outcome.status.code(), Some(code), "{program} {args:?}");
         }
+    }
+
+    /// A command in a group of its own runs with the interrupt blocked:
+    /// the one `sh` sends itself here never ends it. Its starter takes an
+    /// interrupt as before.
+    #[tokio::test]
+    async fn a_command_in_a_group_of_its_own_is_not_ended_by_an_interrupt_and_its_starter_still_takes_one()
+     {
+        let before = SigSet::thread_get_mask().expect("read this thread's mask");
+        assert!(!before.contains(Signal::SIGINT), "the test takes it");
+
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg("kill -INT $$; echo went on")
+            .in_a_group_of_its_own();
+        let outcome = cmd.outcome().await.expect("sh runs");
+
+        assert_eq!(outcome.status.code(), Some(0), "{:?}", outcome.status);
+        assert_eq!(outcome.stdout, b"went on\n");
+        let after = SigSet::thread_get_mask().expect("read this thread's mask");
+        assert!(!after.contains(Signal::SIGINT), "the starter takes it");
     }
 
     /// Regression: pre-fix, `run`/`outcome`/`handle` awaited `child.wait()`

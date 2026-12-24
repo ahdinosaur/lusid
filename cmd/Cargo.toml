@@ -11,6 +11,11 @@ shell-words = "1.1.1"
 thiserror.workspace = true
 tokio.workspace = true
 
+# The signals a command is started with blocked, where it is given a
+# process group of its own.
+[target.'cfg(unix)'.dependencies]
+nix.workspace = true
+
 # The flags a command is started with on Windows, where Unix has a
 # process group.
 [target.'cfg(windows)'.dependencies]
