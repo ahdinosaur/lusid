@@ -16,19 +16,21 @@
 //! A run is canceled with `lusid runs <machine> <run> --cancel`, which a
 //! test gives a held run, and then lets the run go.
 //!
-//! Every system builds the tests at the head of the file, which run a
-//! plan that holds no item, eight that hold a run of one directory's
-//! plan, a cancel by name and four over `lusid mcp` among them, the two of
-//! a `stat` line's reading, and those of `on_windows` at the file's end.
-//! Each other test is marked for Unix or for Linux alone, under what it
-//! rests on: a signal, `command`, an `on_change`, `/proc`, or the plain
-//! log's watch for a reader that has gone.
+//! Every system builds the tests at the head of the file that run a
+//! plan that holds no item, but three of what a wait that gives up says,
+//! eight that hold a run of one directory's plan, a cancel by name and
+//! four over `lusid mcp` among them, the two of a `stat` line's reading,
+//! and those of `on_windows` at the file's end. Each other test is marked
+//! for Unix or for Linux alone, under what it rests on: a signal,
+//! `command`, an `on_change`, `/proc`, `ps`, a gate that is a FIFO, or
+//! the plain log's watch for a reader that has gone.
 
 use std::{
     fs,
     io::{BufRead, BufReader, Read},
     path::Path,
     process::{Child, ChildStderr, ChildStdout},
+    time::Duration,
 };
 // Used by tests that rest on Unix alone.
 #[cfg(unix)]
@@ -56,7 +58,7 @@ use lusid_apply_stdio::{AppUpdate, RunEnding, Sequenced};
 
 use crate::harness::{
     Gate, MACHINE, Person, Run, ScratchProject, Unread, directory_plan, discover, final_line,
-    wait_for, wait_until_over, within_budget,
+    wait_for, wait_until_over, within, within_budget,
 };
 use crate::mcp::{plan_preview, text, value};
 use crate::mcp_apply::{apply, apply_once, previewed, yes};
@@ -119,6 +121,153 @@ fn assert_ended_with_nothing_changed(project: &ScratchProject) {
 fn run_of(record: &std::path::Path) -> String {
     let name = record.file_stem().expect("a record's file has a name");
     name.to_string_lossy().into_owned()
+}
+
+/// What a wait of the harness says as it gives up, beside a run of a plan
+/// with no item that is held once its plan is read, and that run's name.
+/// The run is let go after, and goes to its end.
+fn said_by_a_wait_that_gives_up_beside_a_held_run() -> (String, String) {
+    let project = no_item_project();
+    let gate = project.gate();
+    let lusid = project.start(
+        &["apply", MACHINE, "--yes"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+
+    // A wait that never returns, since nothing is ever sent: a budget of
+    // no time at all is met, with no wait on a clock.
+    let (_never_sent, never) = std::sync::mpsc::channel::<()>();
+    let said = said_as_it_gave_up(|| {
+        let _ = within(Duration::ZERO, "a wait that never returns", move || {
+            never.recv()
+        });
+    });
+
+    let run = run_of(&project.only_record_file());
+    drop(held);
+    let lusid = wait_for(lusid);
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_ended_with_nothing_changed(&project);
+    (said, run)
+}
+
+/// The words of the panic that `wait` ends with.
+fn said_as_it_gave_up(wait: impl FnOnce()) -> String {
+    let gave_up = std::panic::catch_unwind(std::panic::AssertUnwindSafe(wait));
+    let said = gave_up.expect_err("the wait gave up");
+    *said.downcast::<String>().expect("a panic's words")
+}
+
+/// A wait that gives up names itself and says what the run did: the test's
+/// scratch directory goes as the test fails, so what the panic does not
+/// say of the run is lost.
+#[test]
+fn a_wait_that_gives_up_says_which_wait_it_was_and_the_last_lines_of_the_held_run_s_record() {
+    let (said, run) = said_by_a_wait_that_gives_up_beside_a_held_run();
+
+    assert!(
+        said.starts_with("waited for a wait that never returns for 0ns\n"),
+        "{said}"
+    );
+    assert!(
+        said.contains(&format!("the record {run}.jsonl holds ")),
+        "{said}"
+    );
+    // The held run's last line is the event it is held at.
+    let last = said
+        .lines()
+        .rfind(|line| line.contains("\"event\""))
+        .expect("a line of the record");
+    assert!(last.contains(ONCE_THE_PLAN_IS_READ), "{said}");
+}
+
+/// It lists the run's processes too, so a `lusid` that has ended is told
+/// from one that stands still.
+// Rests on `ps`, a program Unix alone has.
+#[cfg(unix)]
+#[test]
+fn a_wait_that_gives_up_lists_the_lusid_and_the_worker_of_the_held_run() {
+    let (said, _) = said_by_a_wait_that_gives_up_beside_a_held_run();
+
+    let processes: Vec<&str> = said
+        .lines()
+        .skip_while(|line| !line.contains("the processes that name it:"))
+        .collect();
+    let named = |words: &str| processes.iter().any(|line| line.contains(words));
+    assert!(named("lusid --config"), "{said}");
+    // The run's own worker, which alone is told to carry on.
+    assert!(named("--carry-on"), "{said}");
+}
+
+/// A `lusid` that ends before its run began leaves no record, and says
+/// why on a stream only the test holds. The wait at the gate that is
+/// handed it fails at once, with those words.
+// Rests on a gate that is a FIFO, whose wait beside `lusid` Unix alone has.
+#[cfg(unix)]
+#[test]
+fn a_wait_at_the_gate_beside_a_lusid_that_ends_first_fails_at_once_with_what_lusid_wrote() {
+    let project = no_item_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", "no-such-machine", "--yes"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+
+    let said = said_as_it_gave_up(|| drop(gate.held_beside(&mut lusid)));
+
+    assert!(
+        said.starts_with("`lusid` ended before its run was held at its gate: "),
+        "{said}"
+    );
+    assert!(said.contains("no worker began a record"), "{said}");
+    let wrote = said
+        .split_once("on its stderr:\n")
+        .expect("what lusid wrote on its stderr");
+    assert!(wrote.1.contains("no-such-machine"), "{said}");
+}
+
+/// A wait at the gate that gives up ends the `lusid` it was handed, and
+/// says what the run did, and after it what `lusid` wrote on each stream.
+// Rests on a gate that is a FIFO, whose wait beside `lusid` Unix alone has.
+#[cfg(unix)]
+#[test]
+fn a_wait_at_the_gate_that_gives_up_ends_the_lusid_it_was_handed_and_says_what_the_run_did() {
+    let project = no_item_project();
+    let gate = project.gate();
+    let mut lusid = project.start(
+        &["apply", MACHINE, "--yes"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held();
+    // A gate no run comes to.
+    let another = project.command_gate();
+
+    let said = said_as_it_gave_up(|| {
+        drop(another.held_beside_within(Duration::ZERO, &mut lusid));
+    });
+
+    assert!(
+        said.starts_with("waited for a run to be held at its gate for 0ns\n"),
+        "{said}"
+    );
+    let record = project.only_record_file();
+    let run = run_of(&record);
+    let record_said = said
+        .find(&format!("the record {run}.jsonl holds "))
+        .expect("the run's record");
+    for stream in ["stdout", "stderr"] {
+        let wrote = said
+            .find(&format!(" byte(s) on its {stream}:\n"))
+            .unwrap_or_else(|| panic!("what lusid wrote on its {stream}: {said}"));
+        assert!(record_said < wrote, "{said}");
+    }
+    let ended = lusid.try_wait().expect("look at lusid");
+    assert!(ended.is_some(), "the wait ended lusid");
+
+    drop(held);
+    wait_until_over(&record);
+    assert_ended_with_nothing_changed(&project);
 }
 
 #[test]
@@ -546,7 +695,7 @@ fn a_run_finishes_after_the_reader_of_the_plain_log_goes_away_and_lusid_exits_6(
         &["apply", MACHINE, "--yes"],
         &[gate.hold_at(BEFORE_THE_PROBES)],
     );
-    let held = gate.held();
+    let held = gate.held_beside(&mut lusid);
 
     drop(lusid.stderr.take());
     drop(held);

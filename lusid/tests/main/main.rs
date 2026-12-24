@@ -23,9 +23,11 @@
 //!   one directory's plan finishes after its `lusid` is killed, has front
 //!   ends attached to it, is canceled by its name, and is held beside a
 //!   client's calls of `lusid mcp`. The two tests of how a `stat` line
-//!   reads are built on every system too. It marks its tests of a signal,
-//!   a `command`, an `on_change`, `/proc` and the plain log's watch for a
-//!   reader that has gone.
+//!   reads are built on every system too, and so is the one of what a
+//!   wait that gives up says of a held run's record, at the head with
+//!   three more of such a wait that are marked. It marks its tests of a
+//!   signal, a `command`, an `on_change`, `/proc`, `ps`, a gate that is a
+//!   FIFO and the plain log's watch for a reader that has gone.
 //! - `local_apply` applies a file and a directory through `lusid`: made by
 //!   a first apply, left by a second and taken back by a third. It marks
 //!   its test of a `command` and its one of a lock.

@@ -16,6 +16,7 @@
 //! only they call, each under a mark of its own.
 
 use std::{
+    cell::RefCell,
     env::VarError,
     fmt, fs,
     path::{Path, PathBuf},
@@ -46,6 +47,33 @@ use lusid_system::{Arch, Hostname, Os, OsKind};
 /// fails the test. A run here takes under a second, so only a run that
 /// hangs meets it, on a loaded machine too.
 const RUN_BUDGET: Duration = Duration::from_secs(300);
+
+/// How many of a record's last lines a wait that gave up says
+/// ([`what_the_runs_did`]): the events a run wrote just before it stood
+/// still, or its final event, which says why it failed.
+const LINES_SAID: usize = 8;
+
+/// How long a wait that gave up lets one thing it reads take: `ps`, as
+/// it lists the machine's processes, and a stream of a `lusid` that has
+/// ended ([`read_within`]). Each ends by itself, so only one that hangs
+/// meets this, and the panic comes all the same.
+const READ_BUDGET: Duration = Duration::from_secs(10);
+
+/// How long [`Gate::held_beside`] waits at its gate between two looks at
+/// its `lusid`. A run that is held ends the wait at once, whatever this
+/// is: it bounds only how soon a `lusid` that ended is seen.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+const BETWEEN_LOOKS: Duration = Duration::from_millis(50);
+
+thread_local! {
+    /// The scratch directory of each project this test's thread made, in
+    /// the order they were made: what a wait that gives up reads to say
+    /// what the runs it waited on did ([`what_the_runs_did`]). A test is
+    /// a thread of its own, or under nextest a process, so one test reads
+    /// nothing of another's.
+    static PROJECTS: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
 
 /// The name of a scratch project's plan file, as `lusid` names it in an
 /// error and in the tree's ids: its place in the project.
@@ -155,6 +183,7 @@ set = "lusid-test"
             arch = Arch::get(),
             os = this_os_toml(),
         );
+        PROJECTS.with_borrow_mut(|projects| projects.push(dir.path().to_owned()));
         let project = Self { dir };
         // A test may read the directory lusid's cache is made in before
         // any run: for a build for macOS it is in the home, and is made
@@ -443,7 +472,7 @@ set = "lusid-test"
     // Used by tests that rest on Linux alone.
     #[cfg(target_os = "linux")]
     pub fn builds_of(&self, machine: &str) -> PathBuf {
-        self.paths().state_dir().join("builds").join(machine)
+        builds_in(self.dir.path()).join(machine)
     }
 
     /// The records of the builds of the entry `machine` into a root, as
@@ -451,7 +480,7 @@ set = "lusid-test"
     // Used by tests that rest on Linux alone.
     #[cfg(target_os = "linux")]
     pub fn build_records(&self, machine: &str) -> Vec<(String, String)> {
-        records_in(&self.builds_of(machine).join("lusid/runs"))
+        records_in(&self.builds_of(machine).join(RUNS_OF_A_BUILD))
     }
 
     /// Write `text` as the record of the run `name`, where a worker here
@@ -493,7 +522,7 @@ set = "lusid-test"
     }
 
     fn records_dir(&self) -> PathBuf {
-        self.paths().state_dir().join("runs")
+        records_dir_in(self.dir.path())
     }
 
     /// The variables of the directories a `lusid` here is handed, each
@@ -506,19 +535,7 @@ set = "lusid-test"
     /// from [`directories`](Self::directories): by the rules of the system
     /// they and this test were built for.
     fn paths(&self) -> Paths {
-        let directories = self.directories();
-        let var = |name: &str| {
-            let found = directories.iter().find(|(named, _)| *named == name);
-            found
-                .map(|(_, dir)| path_text(dir))
-                .ok_or(VarError::NotPresent)
-        };
-        let paths = match OsKind::BUILT_FOR {
-            OsKind::Macos => Paths::macos(var, uid()),
-            OsKind::Linux => Paths::linux(var, uid()),
-            OsKind::Windows => Paths::windows(var),
-        };
-        paths.expect("name lusid's directories")
+        paths_in(self.dir.path())
     }
 
     /// Run the worker built for these tests over this project's plan as
@@ -652,9 +669,19 @@ set = "lusid-test"
     /// end, with its stdin closed.
     fn run_to_its_end(&self, mut command: Command, args: &[&str]) -> Run {
         command.stdin(Stdio::null());
-        let output = block_on(async { timeout(RUN_BUDGET, command.output()).await })
-            .unwrap_or_else(|_| panic!("`lusid` with {args:?} had not ended after {RUN_BUDGET:?}"))
-            .expect("start the lusid binary");
+        let output = block_on(async {
+            // The run is killed as it is dropped, so it is held past the
+            // panic's words, which list it where it stands still.
+            let run = std::pin::pin!(command.output());
+            match timeout(RUN_BUDGET, run).await {
+                Ok(output) => output,
+                Err(_) => panic!(
+                    "`lusid` with {args:?} had not ended after {RUN_BUDGET:?}\n{}",
+                    what_the_runs_did()
+                ),
+            }
+        })
+        .expect("start the lusid binary");
         Run {
             code: output.status.code(),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
@@ -815,8 +842,17 @@ set = "lusid-test"
                 Err(error) => panic!("no MCP client could start ({error}): {run}"),
             }
         };
-        block_on(async { timeout(RUN_BUDGET, session).await }).unwrap_or_else(|_| {
-            panic!("the session with `lusid` {args:?} had not ended after {RUN_BUDGET:?}")
+        block_on(async {
+            // As in `run_to_its_end`: the server is held past the panic's
+            // words.
+            let session = std::pin::pin!(session);
+            match timeout(RUN_BUDGET, session).await {
+                Ok(ended) => ended,
+                Err(_) => panic!(
+                    "the session with `lusid` {args:?} had not ended after {RUN_BUDGET:?}\n{}",
+                    what_the_runs_did()
+                ),
+            }
         })
     }
 
@@ -1056,6 +1092,40 @@ set = "lusid-test"
         self.dir.path().join("project")
     }
 }
+
+/// lusid's own directories, as a `lusid` in the scratch directory `dir`
+/// and its worker name them from [`directories_in`].
+fn paths_in(dir: &Path) -> Paths {
+    let directories = directories_in(dir);
+    let var = |name: &str| {
+        let found = directories.iter().find(|(named, _)| *named == name);
+        found
+            .map(|(_, dir)| path_text(dir))
+            .ok_or(VarError::NotPresent)
+    };
+    let paths = match OsKind::BUILT_FOR {
+        OsKind::Macos => Paths::macos(var, uid()),
+        OsKind::Linux => Paths::linux(var, uid()),
+        OsKind::Windows => Paths::windows(var),
+    };
+    paths.expect("name lusid's directories")
+}
+
+/// The directory a local worker of a `lusid` in the scratch directory
+/// `dir` keeps the records of its runs in.
+fn records_dir_in(dir: &Path) -> PathBuf {
+    paths_in(dir).state_dir().join("runs")
+}
+
+/// The directory a `lusid` in the scratch directory `dir` keeps the state
+/// of its builds into a root in, one directory for each entry.
+fn builds_in(dir: &Path) -> PathBuf {
+    paths_in(dir).state_dir().join("builds")
+}
+
+/// Where the records of an entry's builds into a root are kept, in that
+/// entry's directory of [`builds_in`].
+const RUNS_OF_A_BUILD: &str = "lusid/runs";
 
 /// The variables of the directories a `lusid` in the scratch directory
 /// `dir` is handed, each a directory inside `dir`, which a `lusid` and a
@@ -1587,6 +1657,96 @@ impl Gate {
         .await;
         Held { _gate: gate }
     }
+
+    /// As [`held`](Self::held), for a run whose `lusid` is there until the
+    /// run is held, and whose streams the test has not read: a `lusid`
+    /// that ends first fails the test at once, with no wait for
+    /// [`RUN_BUDGET`], and a wait that gives up ends it. Either panic
+    /// holds what `lusid` wrote ([`wrote`]) after what the test's runs
+    /// did ([`what_the_runs_did`]), so a `lusid` that failed before its
+    /// run began says why.
+    ///
+    /// The wait looks at `lusid` every [`BETWEEN_LOOKS`], and a run that
+    /// is held ends it at once.
+    //
+    // Note(cc): one test of a run waits so. The trigger to move another
+    // held test to it: a red of that test whose words hold no record and
+    // no `lusid`.
+    pub fn held_beside(&self, lusid: &mut std::process::Child) -> Held {
+        self.held_beside_within(RUN_BUDGET, lusid)
+    }
+
+    /// As [`held_beside`](Self::held_beside), with `budget` in place of
+    /// [`RUN_BUDGET`]: for the test of a wait that gives up.
+    pub fn held_beside_within(&self, budget: Duration, lusid: &mut std::process::Child) -> Held {
+        let path = self.path.clone();
+        let (done, waited) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(fs::OpenOptions::new().write(true).open(path));
+        });
+        let asked = std::time::Instant::now();
+        loop {
+            if let Ok(gate) = waited.recv_timeout(BETWEEN_LOOKS) {
+                let gate = gate.expect("open the gate");
+                return Held { _gate: gate };
+            }
+            if let Some(status) = lusid.try_wait().expect("look at lusid") {
+                panic!(
+                    "`lusid` ended before its run was held at its gate: {status}\n{}{}",
+                    what_the_runs_did(),
+                    wrote(lusid)
+                );
+            }
+            if asked.elapsed() >= budget {
+                // The processes are listed first, with `lusid` among
+                // them. Its streams end once it has.
+                let did = what_the_runs_did();
+                let _ = lusid.kill();
+                let _ = lusid.wait();
+                panic!(
+                    "waited for a run to be held at its gate for {budget:?}\n{did}{}",
+                    wrote(lusid)
+                );
+            }
+        }
+    }
+}
+
+/// What `lusid`, which has ended, wrote on each of its two streams that
+/// the test still holds, for the panic of a wait at a gate
+/// ([`Gate::held_beside`]). Each is read to its end, which comes at once:
+/// a worker `lusid` started writes to pipes of its own. One that is not
+/// read to its end is said so, with nothing of what it held.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+fn wrote(lusid: &mut std::process::Child) -> String {
+    type Stream = Box<dyn std::io::Read + Send>;
+    let streams: [(&str, Option<Stream>); 2] = [
+        (
+            "stdout",
+            lusid.stdout.take().map(|held| Box::new(held) as _),
+        ),
+        (
+            "stderr",
+            lusid.stderr.take().map(|held| Box::new(held) as _),
+        ),
+    ];
+    let mut said = String::new();
+    for (name, stream) in streams {
+        let Some(stream) = stream else {
+            said.push_str(&format!("the test had taken `lusid`'s {name}\n"));
+            continue;
+        };
+        match read_within(stream) {
+            Ok(text) => said.push_str(&format!(
+                "`lusid` wrote {} byte(s) on its {name}:\n{}\n",
+                text.len(),
+                String::from_utf8_lossy(&text)
+            )),
+            Err(why) => said.push_str(&format!("`lusid`'s {name} is not read: {why}\n")),
+        }
+    }
+    said
 }
 
 #[cfg(unix)]
@@ -1763,7 +1923,20 @@ impl Gate {
 /// What `wait` returns, which blocks on something a run does. Panics where
 /// it has not returned within [`RUN_BUDGET`], which only a run that hangs
 /// meets: the budget bounds a test that broke, and no test waits it out.
+/// The panic says which wait gave up and what the test's runs did
+/// ([`what_the_runs_did`]).
 pub fn within_budget<T: Send + 'static>(
+    what: &str,
+    wait: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    within(RUN_BUDGET, what, wait)
+}
+
+/// As [`within_budget`], with `budget` in place of [`RUN_BUDGET`]: for
+/// the test of what a wait that gives up says, which no test could wait
+/// [`RUN_BUDGET`] for.
+pub fn within<T: Send + 'static>(
+    budget: Duration,
     what: &str,
     wait: impl FnOnce() -> T + Send + 'static,
 ) -> T {
@@ -1772,8 +1945,203 @@ pub fn within_budget<T: Send + 'static>(
         let _ = done.send(wait());
     });
     waited
-        .recv_timeout(RUN_BUDGET)
-        .unwrap_or_else(|_| panic!("waited for {what} for {RUN_BUDGET:?}"))
+        .recv_timeout(budget)
+        .unwrap_or_else(|_| panic!("waited for {what} for {budget:?}\n{}", what_the_runs_did()))
+}
+
+/// What the runs of this test did, for the panic of a wait that gave up:
+/// without it the panic names the wait, and the test's scratch directory
+/// goes as the test unwinds, with every line that said why.
+///
+/// For each scratch project this thread made that is still there, in the
+/// order they were made:
+///
+/// - **Each run's record**, by its last [`LINES_SAID`] lines: of a run on
+///   this machine, and of a build into a root ([`builds_records_in`]). A run
+///   that stands still ends on the last event it wrote, and one that
+///   failed on its final event, which holds the error. Where no record
+///   is there, no worker began one: it was not started, or ended first.
+/// - **Each process on the machine that names the project's directory**,
+///   as `ps` prints it with its state and its age: `lusid`, by its
+///   `--config`, and a worker, by the path it was unpacked to. So a
+///   `lusid` that has ended is told from one that stands still. Where
+///   `ps` cannot be started, as on Windows, or has not ended within
+///   [`READ_BUDGET`], the words say so.
+///
+/// What `lusid` wrote on a stream the test still holds is not here: only
+/// a wait that is handed the `lusid` reads that ([`Gate::held_beside`]).
+///
+/// What cannot be read is said so, and fails nothing: this is read while
+/// a panic's message is made. A project the test has removed is passed
+/// over.
+fn what_the_runs_did() -> String {
+    let projects = PROJECTS.with_borrow(|projects| projects.clone());
+    let mut said = String::new();
+    for dir in &projects {
+        match dir.try_exists() {
+            Ok(true) => {}
+            // The test removed it: none of its runs is waited on.
+            Ok(false) => continue,
+            Err(error) => {
+                said.push_str(&format!(
+                    "the scratch project at {} is not read ({error})\n",
+                    dir.display()
+                ));
+                continue;
+            }
+        }
+        said.push_str(&format!("the scratch project at {}:\n", dir.display()));
+        said.push_str(&records_said(&records_dir_in(dir)));
+        match builds_records_in(dir) {
+            Ok(of_builds) => {
+                for records in of_builds {
+                    said.push_str(&records_said(&records));
+                }
+            }
+            Err(error) => said.push_str(&format!(
+                "  the records of its builds into a root are not read: {} ({error})\n",
+                builds_in(dir).display()
+            )),
+        }
+        said.push_str(&processes_said(dir));
+    }
+    if said.is_empty() {
+        said.push_str("this thread holds no scratch project, so nothing of a run is read here\n");
+    }
+    said
+}
+
+/// The records' directory of each entry's builds into a root that a
+/// `lusid` in the scratch directory `dir` has made, in the order of their
+/// names. None where it has built into no root.
+fn builds_records_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let entries = match fs::read_dir(builds_in(dir)) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error),
+    };
+    let mut records = Vec::new();
+    for entry in entries {
+        let runs = entry?.path().join(RUNS_OF_A_BUILD);
+        if runs.try_exists()? {
+            records.push(runs);
+        }
+    }
+    records.sort();
+    Ok(records)
+}
+
+/// The records in the records' directory `dir`, each by its name, how
+/// many lines it holds and its last [`LINES_SAID`], or why none is read.
+fn records_said(dir: &Path) -> String {
+    let entries = fs::read_dir(dir)
+        .and_then(|entries| entries.collect::<std::io::Result<Vec<fs::DirEntry>>>());
+    let entries = match entries {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return format!(
+                "  no worker began a record: {} is not there\n",
+                dir.display()
+            );
+        }
+        Err(error) => {
+            return format!(
+                "  the records in {} are not read ({error})\n",
+                dir.display()
+            );
+        }
+    };
+    let mut records: Vec<PathBuf> = entries
+        .iter()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ends| ends == "jsonl"))
+        .collect();
+    records.sort();
+    if records.is_empty() {
+        return format!("  no worker began a record: {} holds none\n", dir.display());
+    }
+    let mut said = String::new();
+    for record in records {
+        let name = record.file_name().unwrap_or_default().to_string_lossy();
+        match fs::read_to_string(&record) {
+            Ok(text) => {
+                let lines: Vec<&str> = text.lines().collect();
+                let from = lines.len().saturating_sub(LINES_SAID);
+                said.push_str(&format!(
+                    "  the record {name} holds {} line(s), and ends:\n",
+                    lines.len()
+                ));
+                for line in &lines[from..] {
+                    said.push_str(&format!("    {line}\n"));
+                }
+            }
+            Err(error) => said.push_str(&format!("  the record {name} is not read ({error})\n")),
+        }
+    }
+    said
+}
+
+/// All of `stream`, or why it is not read whole, in words: its read
+/// failed, or it has not ended within [`READ_BUDGET`]. It is read on a
+/// thread of its own, so that one that never ends holds no panic back.
+fn read_within(mut stream: impl std::io::Read + Send + 'static) -> Result<Vec<u8>, String> {
+    let (done, read) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut all = Vec::new();
+        let _ = done.send(stream.read_to_end(&mut all).map(|_| all));
+    });
+    match read.recv_timeout(READ_BUDGET) {
+        Ok(Ok(all)) => Ok(all),
+        Ok(Err(error)) => Err(format!("its read failed ({error})")),
+        Err(_) => Err(format!("it had not ended after {READ_BUDGET:?}")),
+    }
+}
+
+/// Each process on the machine whose command line names the scratch
+/// directory `dir`, as `ps` prints it under its heading, or why none is
+/// listed.
+fn processes_said(dir: &Path) -> String {
+    // `-A` is every process and `-ww` a command line of any length, on
+    // Linux's `ps` and on a Mac's alike.
+    let started = std::process::Command::new("ps")
+        .args(["-A", "-ww", "-o", "pid,ppid,stat,etime,command"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn();
+    let mut ps = match started {
+        Ok(ps) => ps,
+        Err(error) => return format!("  its processes could not be listed: `ps`: {error}\n"),
+    };
+    let listed = match ps.stdout.take().map(read_within) {
+        Some(Ok(listed)) => listed,
+        Some(Err(why)) => {
+            let _ = ps.kill();
+            let _ = ps.wait();
+            return format!("  its processes could not be listed: of what `ps` wrote, {why}\n");
+        }
+        None => return "  its processes could not be listed: `ps` has no stdout\n".to_owned(),
+    };
+    match ps.wait() {
+        Ok(status) if status.success() => {}
+        Ok(status) => {
+            return format!("  its processes could not be listed: `ps` ended with {status}\n");
+        }
+        Err(error) => return format!("  its processes could not be listed: `ps`: {error}\n"),
+    }
+    let listed = String::from_utf8_lossy(&listed);
+    let named = dir.to_string_lossy();
+    let mut lines = listed.lines();
+    let heading = lines.next().unwrap_or_default();
+    let processes: Vec<&str> = lines.filter(|line| line.contains(named.as_ref())).collect();
+    if processes.is_empty() {
+        return "  no process names it: no `lusid` and no worker of it is left\n".to_owned();
+    }
+    let mut said = format!("  the processes that name it:\n    {heading}\n");
+    for process in processes {
+        said.push_str(&format!("    {process}\n"));
+    }
+    said
 }
 
 /// As [`within_budget`], for a wait beside something else a test drives on
@@ -1792,7 +2160,12 @@ async fn within_budget_meanwhile<T: Send + 'static>(
     });
     timeout(RUN_BUDGET, waited)
         .await
-        .unwrap_or_else(|_| panic!("waited for {what} for {RUN_BUDGET:?}"))
+        .unwrap_or_else(|_| {
+            panic!(
+                "waited for {what} for {RUN_BUDGET:?}\n{}",
+                what_the_runs_did()
+            )
+        })
         .unwrap_or_else(|_| panic!("the wait for {what} ended with no answer"))
 }
 
