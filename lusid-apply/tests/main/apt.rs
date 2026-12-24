@@ -31,11 +31,12 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::harness::{
-    Run, Say, Scratch, built_worker, records, run_worker_with_programs_answering, sets_dir,
+    Run, SET, Say, Scratch, built_worker, records, run_plan_file_with_programs, sets_dir,
 };
 use crate::pinned::GRANTS;
 use crate::preview::change_set;
 use crate::set::set_file;
+use crate::unnamed::UNNAMED;
 
 /// Where this machine holds `program`, by its `PATH`.
 fn real(program: &str) -> PathBuf {
@@ -240,13 +241,26 @@ impl ScratchApt {
 
     /// [`Self::run`], answered with `answers`, one at each ask.
     fn run_answering(&self, plan: &str, args: &[&str], answers: &[Say]) -> Run {
+        self.run_plan_file("plan.lusid", plan, args, answers)
+    }
+
+    /// [`Self::run`], as the machine's update entry would have it: over a
+    /// plan file of its own, keeping the set [`UPDATE_SET`].
+    fn run_update_entry(&self, plan: &str, args: &[&str]) -> Run {
+        let args = [args, &["--set", UPDATE_SET]].concat();
+        self.run_plan_file("update.lusid", plan, &args, &[])
+    }
+
+    /// Run the worker over the project's plan file `name`, which holds
+    /// `plan`, on this machine.
+    fn run_plan_file(&self, name: &str, plan: &str, args: &[&str], answers: &[Say]) -> Run {
         let programs: Vec<(&str, &str)> = self
             .programs
             .iter()
             .map(|(name, script)| (*name, script.as_str()))
             .collect();
         let dir = self.scratch.dir.path();
-        run_worker_with_programs_answering(dir, plan, args, &programs, answers)
+        run_plan_file_with_programs(dir, name, plan, args, &programs, answers)
     }
 
     /// The `sh` script that puts `name` at `version` in the archive and
@@ -2086,6 +2100,88 @@ fn an_apply_of_a_plan_of_apt_items_that_holds_no_upgrade_item_upgrades_nothing_t
     for package in ["app", "lib-a", "lib-shared", "other"] {
         assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
     }
+}
+
+/// The set a machine's update entry keeps, beside the set of its other
+/// entry.
+const UPDATE_SET: &str = "lusid-test-update";
+
+/// One machine has two entries, each with a plan file and a set of its
+/// own: one of apt items, and one of the upgrade item. Applied one after
+/// the other, and then each once more, no run is refused, none stops
+/// naming a thing its set holds, and none writes the other's set. The
+/// plan of apt items upgrades nothing, and the plan with the upgrade item
+/// upgrades the package that waits.
+///
+/// The sets are what keep the two apart: under the set of the apt items
+/// the update plan reads as that description with every package dropped,
+/// and is refused.
+#[test]
+fn two_plans_of_one_machine_each_under_its_own_set_apply_one_after_the_other_with_neither_refused_and_nothing_dropped_and_only_the_one_with_the_upgrade_item_upgrades()
+ {
+    let machine = machine_one_behind();
+    let packages = plan_of(&[("app", ""), ("other", "")]);
+    let update = plan_with_the_upgrade(&[]);
+    let sets = sets_dir(machine.scratch.dir.path());
+    let set =
+        |name: &str| fs::read_to_string(sets.join(format!("{name}.json"))).expect("read the set");
+    let drops_nothing = |run: &Run| {
+        assert!(run.events_named(UNNAMED).is_empty(), "{run}");
+    };
+    let assert_went_on = |run: &Run| {
+        assert_eq!(run.code, Some(0), "{run}");
+        assert_eq!(machine.installed(), ["app", "lib-a", "lib-shared", "other"]);
+    };
+
+    let one_set = machine.run(&update, &["--yes"]);
+    let refused = failure(&one_set);
+    assert!(
+        refused.contains("every thing lusid made is refused"),
+        "{refused}"
+    );
+    assert_eq!(machine.version("lib-a"), "1.0", "{one_set}");
+
+    let of_packages = machine.run(&packages, &["--yes"]);
+
+    assert_went_on(&of_packages);
+    drops_nothing(&of_packages);
+    assert_eq!(started(&of_packages), [] as [&str; 0], "{of_packages}");
+    assert_eq!(machine.version("lib-a"), "1.0", "{of_packages}");
+
+    let packages_set = set(SET);
+    let of_update = machine.run_update_entry(&update, &["--yes"]);
+
+    assert_went_on(&of_update);
+    // The update entry's first run finds no set of its own, and says so.
+    // No other run has anything to say.
+    let unnamed = of_update.events_named(UNNAMED);
+    assert_eq!(unnamed.len(), 1, "{of_update}");
+    assert_eq!(unnamed[0]["no_set"], true, "{of_update}");
+    let operations = started(&of_update);
+    assert_eq!(operations.len(), 1, "one operation: {of_update}");
+    assert!(operations[0].contains("\"Upgrade\""), "{of_update}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{of_update}");
+    assert_eq!(set(SET), packages_set, "{of_update}");
+
+    let update_set = set(UPDATE_SET);
+    assert!(update_set.contains(UPGRADE_KEY), "{update_set}");
+    let packages_again = machine.run(&packages, &["--yes"]);
+
+    assert_went_on(&packages_again);
+    drops_nothing(&packages_again);
+    assert_eq!(
+        started(&packages_again),
+        [] as [&str; 0],
+        "{packages_again}"
+    );
+    assert_eq!(set(UPDATE_SET), update_set, "{packages_again}");
+
+    let update_again = machine.run_update_entry(&update, &["--yes"]);
+
+    assert_went_on(&update_again);
+    drops_nothing(&update_again);
+    assert_eq!(started(&update_again), [] as [&str; 0], "{update_again}");
+    assert_eq!(set(SET), packages_set, "{update_again}");
 }
 
 /// On a locked machine a plan with the upgrade item is refused by the

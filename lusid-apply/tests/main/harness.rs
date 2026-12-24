@@ -420,6 +420,16 @@ fn rights_handed(os: OsKind, runs_as: RunsAs, args: &[&str]) -> &'static [&'stat
     }
 }
 
+/// What [`worker_command_as`] puts on a run's command line for its set:
+/// [`SET`], and nothing where `args`, the test's own, holds a `--set`. A
+/// worker takes that flag once.
+fn set_handed(args: &[&str]) -> &'static [&'static str] {
+    match args.contains(&"--set") {
+        true => &[],
+        false => &["--set", SET],
+    }
+}
+
 /// The built worker with `root` as its `--root` and `plan_path` as its
 /// `--plan`, then `args`, with `stdout` as its stdout, and everything it
 /// writes kept inside `dir`. A run, so it is handed its rights
@@ -449,7 +459,8 @@ fn worker_command_as(
         .arg(root)
         .arg("--plan")
         .arg(plan_path)
-        .args(["--system", &declared(), "--set", SET])
+        .args(["--system", &declared()])
+        .args(set_handed(args))
         .arg("--sets")
         .arg(sets_dir(dir))
         .args(rights_handed(OsKind::BUILT_FOR, runs_as, args))
@@ -2519,9 +2530,25 @@ pub(crate) fn run_worker_with_programs_answering(
     programs: &[(&str, &str)],
     answers: &[Say],
 ) -> Run {
+    run_plan_file_with_programs(dir, "plan.lusid", plan, args, programs, answers)
+}
+
+/// As [`run_worker_with_programs_answering`], over the plan file `name`
+/// of the project in `dir`, which holds `plan`: for a run of another entry
+/// of the machine, whose test hands it a `--set` of its own too.
+// Used by tests that rest on Unix alone.
+#[cfg(unix)]
+pub(crate) fn run_plan_file_with_programs(
+    dir: &Path,
+    name: &str,
+    plan: &str,
+    args: &[&str],
+    programs: &[(&str, &str)],
+    answers: &[Say],
+) -> Run {
     let root = dir.join("project");
     fs::create_dir_all(&root).expect("create the scratch project");
-    let plan_path = root.join("plan.lusid");
+    let plan_path = root.join(name);
     fs::write(&plan_path, plan).expect("write the plan file");
     let mut command = worker_command(dir, &root, &plan_path, args, Stdio::piped());
     command.env("PATH", path_with_programs(dir, programs));

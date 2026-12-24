@@ -531,7 +531,7 @@ The item takes no param, so it may leave `params` out.
     [would change] apt-refresh:lists AptRefresh: modified: AptRefresh::Refresh
     ```
 
-  - An apply of a plan that holds the item never ends as `no changes`. So keep it in the plan file that holds the machine's [`apt-upgrade`](#resourceapt-upgrade) item, under an entry of its own, and out of a description you apply to find nothing to do.
+  - An apply of a plan that holds the item never ends as `no changes`. So keep it in the plan file that holds the machine's [`apt-upgrade`](#resourceapt-upgrade) item, under [an entry of its own](../guides/updating-a-machine.md), and out of a description you apply to find nothing to do.
 - **The command is `apt-get update --error-on=any`**, under `sudo`. It installs and upgrades no package.
 - **It fails where a fetch from a source failed**, as for a source that cannot be reached. apt's plain update only warns there, keeps the lists it has and exits 0. The item's does not: the run ends as failed, with apt's own errors in the operation's output, and nothing behind the item starts. So an upgrade behind a refresh never runs from lists an outage left as they were. Mend the source, or take it off the machine, and apply again.
 - **You order the upgrade after it**, with `requires`, as the example does. lusid adds no order between the two items.
@@ -831,7 +831,7 @@ The item takes no param, so it may leave `params` out.
     ```
 
   - **A preview names no version of Homebrew.** Nothing says which version Homebrew comes to before the refresh has fetched it, and the probe reads none. A yes to the change is a yes to the newest Homebrew, whatever it is.
-  - An apply of a plan that holds the item never ends as `no changes`. So keep it in the plan file that holds the Mac's [`brew-upgrade`](#resourcebrew-upgrade) item, under an entry of its own, and out of a description you apply to find nothing to do.
+  - An apply of a plan that holds the item never ends as `no changes`. So keep it in the plan file that holds the Mac's [`brew-upgrade`](#resourcebrew-upgrade) item, under [an entry of its own](../guides/updating-a-machine.md), and out of a description you apply to find nothing to do.
 - **The command is `brew update`**, as the run's user, with the variables [every `brew` of lusid's](#resourcebrew) is given. The one of them that keeps a `brew` from updating itself, `HOMEBREW_NO_AUTO_UPDATE`, stops no update asked for by name. It is given no `--force`.
 - **The run's record holds Homebrew's own version from before the refresh and from after**, in the operation's output: lusid runs `brew --version` ahead of the update and behind it, each under a line that says which.
 
@@ -925,6 +925,7 @@ The item takes no param, so it may leave `params` out.
 - **On a locked machine the item is refused**, by its name, before anything is probed: a lock holds no package of Homebrew's.
 - **It is the user's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): `brew` never runs as root, and never under `sudo`. A run whose worker is root is refused the item, by name, before any probe. On a Mac with two accounts it is applied by the run of the account that owns Homebrew.
 - **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
+- **No apply of the item has run on a Mac.** Its commands are read in Homebrew's manual and source.
 
 ### A refresh on a Mac
 
@@ -2097,3 +2098,4 @@ The item requires no param, so it may leave `params` out.
 - **No lock holds a package of winget's**, so a locked machine would refuse the item by its name, as it would a `winget` install. A Windows entry names no [lock](./lusid-toml.md#lock), so no run meets that refusal.
 - **Offline the item is a plan error**, as a `winget` item is.
 - **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
+- **No apply of the item has run on a Windows machine.** Its probe has, on the two above, and its commands are read in winget's source.

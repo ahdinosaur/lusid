@@ -97,7 +97,7 @@ set = "wormfarm"
 
 The name of the managed set a run of the entry keeps on its machine: what lusid manages there. Every entry names one, and a file with an entry that names none does not load, naming the entry. Nothing stands in for the name.
 
-- **Write the project's own name**, as `wormfarm`. Where one project keeps two descriptions on one machine, put a word after it, as `wormfarm-nas`.
+- **Write the project's own name**, as `wormfarm`. Where one project keeps two descriptions on one machine, put a word after it, as `wormfarm-nas`. The entry that updates a machine's packages is such a second description, as `wormfarm-update`: see [How to update a machine](../guides/updating-a-machine.md).
 - Entries that write one name are one description, whatever plan file or `params` each gives, and whichever way reaches the machine: an entry with a `remote` and one with none for the same machine, or the entry an image is built from and the entry of a box made from it, share a set by writing one name. Entries that write two names keep two sets.
 - **Two sets on one machine may hold one thing**, as where two entries of one machine give two plan files and each declares the same file. A thing one description stops naming while the other set still holds it is dropped from the first set and never removed, and the run [says so](./cli.md#output) with the other set's name. Every run reads all the sets of its machine for this, so a set that does not read refuses each run on that machine, by its file's name, until it is mended or moved out of `/var/lib/lusid/sets`.
 - **A name is the machine's to keep unique**, as a package's name is. Two projects that reach one machine write two names. Lusid cannot tell two descriptions that were given one name apart, and refuses neither. The one tell is the plan file's name: a preview or an apply whose plan file is another than the one that last wrote the set [says so](./cli.md#output), with both names, before it probes anything.
@@ -320,5 +320,6 @@ Use [`@resource/secret`](../guides/secrets.md) for sensitive values. It is [not 
 ## See also
 
 - [Apply modes guide](../guides/apply-modes.md) - when `remote`, `vm`, and `params` matter.
+- [How to update a machine](../guides/updating-a-machine.md) - when one machine has two entries, each with a `set` of its own.
 - [A listed machine](../guides/listed-machine.md) - when `listed` and `kinds` matter.
 - [`lusid` crate README](../../lusid/README.md) - the CLI's view of the config.
