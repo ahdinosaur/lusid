@@ -297,7 +297,10 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 ///
 /// From 81 on a version list may be Homebrew's: the `manager` of a
 /// `VersionList` may be `Brew`.
-pub const STREAM_VERSION: u32 = 81;
+///
+/// From 82 on a version list may be winget's: the `manager` of a
+/// `VersionList` may be `Winget`.
+pub const STREAM_VERSION: u32 = 82;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -829,7 +832,7 @@ pub enum AppUpdate {
     /// its version, as the machine gave it: a version list. An apply
     /// sends two of a manager, and only where it comes to an operation of
     /// that manager's, as an install, an upgrade or a removal of a
-    /// package of apt's, of pacman's or of Homebrew's:
+    /// package of apt's, of pacman's, of Homebrew's or of winget's:
     ///
     /// - one taken [`Taken::Before`], just ahead of the start event of
     ///   the first such operation, so before the run's first package

@@ -20,7 +20,7 @@ use crate::{Offline, OperationType};
 /// package of the Microsoft Store's source, or of a source of its own,
 /// read on a Windows machine first: the Store's asks for an agreement,
 /// and most of its packages have no scope.
-const SOURCE: &str = "winget";
+pub const SOURCE: &str = "winget";
 
 /// Whose a package is: winget installs one for the user who runs it, or
 /// for the machine. One id can be installed in both, and the two are
@@ -110,6 +110,44 @@ fn winget(verb: &str, package: &Package) -> Command {
 /// removes nothing.
 pub fn list(package: &Package) -> Command {
     winget("list", package)
+}
+
+/// The `winget` that lists the installed packages: the export of the
+/// package resource winget ships for Microsoft's DSC, which prints one
+/// JSON object for each installed package it matches to a package of a
+/// source, on a line of its own, and installs and removes nothing
+/// (`ResourceFunctionExport` in
+/// `src/AppInstallerCLICore/Commands/DscPackageResource.cpp` of
+/// `microsoft/winget-cli` v1.30.320). It is told what to list on its
+/// stdin, by [`export_asks`], and reads that to its end.
+///
+/// It takes no `--scope`, and the resource has none: "TODO: To support
+/// Scope on this resource" (line 29 of that file). So it lists the
+/// machine's packages and those of the user who runs it together, and
+/// says of none whose it is. It is never built through
+/// [`Command::sudo`]: the list is read as the worker's user, whoever
+/// that is.
+pub fn export() -> Command {
+    let mut cmd = Command::new("winget");
+    cmd.args(["dscv3", "package", "--export"]);
+    cmd
+}
+
+/// What [`export`] is told on its stdin, as the package resource's own
+/// schema names each key:
+///
+/// - `source` is the one source lusid names, so winget opens no other:
+///   with none named it opens each, the Microsoft Store's among them.
+/// - `useLatest: false` has each package listed with the version that
+///   is installed. With `true`, or with nothing on its stdin, winget
+///   lists each with no version.
+/// - `acceptAgreements: true` is a resource's
+///   `--accept-source-agreements`, which every other `winget` lusid
+///   starts is given too. It is `--accept-package-agreements` as
+///   well, which means nothing to an export: it installs no package.
+///   The resource turns winget's own questions off itself.
+pub fn export_asks() -> String {
+    format!(r#"{{"source":"{SOURCE}","useLatest":false,"acceptAgreements":true}}"#)
 }
 
 /// Operations against the Windows Package Manager's `winget`, each of
@@ -276,6 +314,21 @@ mod tests {
         for operation in [install, uninstall] {
             assert!(operation.under_sudo(), "{operation}");
         }
+    }
+
+    /// The `winget` that lists the installed packages is told winget's
+    /// own source and no other, with each package's version. It names
+    /// no scope, since the resource it asks takes none, and it is not
+    /// the machine's side's: it lists as the worker's user.
+    #[test]
+    fn the_winget_that_lists_the_installed_packages_is_told_winget_s_own_source_alone_and_names_no_scope()
+     {
+        let export = export();
+        assert_eq!(export.to_string(), "winget dscv3 package --export");
+        assert_eq!(
+            export_asks(),
+            r#"{"source":"winget","useLatest":false,"acceptAgreements":true}"#
+        );
     }
 
     /// An epoch's operations stay one `winget` each, in their order.

@@ -11,7 +11,9 @@ use lusid_cmd::CommandError;
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::winget::{Package, WingetOperation, WingetScope, list},
+    operations::winget::{
+        Package, SOURCE, WingetOperation, WingetScope, export, export_asks, list,
+    },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
 use lusid_system::OsKind;
@@ -20,6 +22,7 @@ use super::pacman::parse_state;
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Scope, Undo,
     UndoReach,
+    versions::{PackageManager, Versions, VersionsError, listed as listed_by},
 };
 
 /// The params of a `winget` item: one package of the Windows Package
@@ -278,6 +281,187 @@ fn printed(stdout: &[u8], stderr: &[u8]) -> String {
         .filter(|text| !text.is_empty())
         .collect();
     said.join("\n")
+}
+
+/// Why winget's version list did not read.
+#[derive(Error, Debug)]
+pub enum WingetVersionsError {
+    /// `winget dscv3 package --export` could not be started, or ended
+    /// with a code other than 0.
+    #[error("the export failed: {0}")]
+    Command(#[from] CommandError),
+
+    /// A line of what the export printed is no JSON object with an id,
+    /// a source and a version, each of text. A line with no version is
+    /// what winget prints where it was not told to list versions.
+    #[error("the export printed a line that is no package at a version: {line}: {error}")]
+    Line {
+        line: String,
+        #[source]
+        error: serde_json::Error,
+    },
+
+    /// A line is a package of another source than the one lusid named:
+    /// winget read a source it was not told to.
+    #[error("the export listed a package of another source than winget's own: {line}")]
+    AnotherSource { line: String },
+
+    /// A line is a package whose id or whose version is of no text.
+    #[error("the export listed a package whose id or version is empty: {line}")]
+    Empty { line: String },
+}
+
+/// One line of what `winget dscv3 package --export` prints: an
+/// installed package, as the package resource winget ships for
+/// Microsoft's DSC exports one, read in `microsoft/winget-cli` at
+/// v1.30.320 (`e83fda9`). `Core/` is `src/AppInstallerCLICore/`.
+///
+/// - **What is listed.** winget searches what is installed, in the
+///   machine's scope and in that of the user who runs it together, and
+///   lists each installed program it matches to a package of the
+///   source it was told, by that package's id and the source's name
+///   (`SearchSourceForPackageExport` in
+///   `Core/Workflows/ConfigurationFlow.cpp`, then
+///   `SelectVersionsToExport` in `Core/Workflows/ImportExportFlow.cpp`).
+///   A program it matches to none is passed over with a warning, which
+///   a resource prints nowhere. So the list holds no program that
+///   winget's source does not know, and none that winget cannot match.
+/// - **The version** is the installed one, as winget names it:
+///   `GetInstalledVersion`, the highest where winget folded several
+///   installed programs into one package (`FoldResults` in
+///   `src/AppInstallerRepositoryCore/CompositeSource.cpp`). It is
+///   written where the resource is told `useLatest: false`, and left
+///   out where it is not (`ResourceFunctionExport` in
+///   `Core/Commands/DscPackageResource.cpp`).
+/// - **winget names a version in one of three ways**
+///   (`GetMappedInstalledVersion` in the same `CompositeSource.cpp`).
+///   Where the source's manifests give no range of the texts a
+///   program's own entry may hold, it is that entry's text. Where they
+///   do, it is the source's version whose range holds the entry's
+///   text. Where none does and the ranges are in the order of their
+///   versions, it is a guess from the nearest, of which a machine gave
+///   `< 3.15.2`, and where they are in no such order the entry's text
+///   again. The second and the third read the source's index. So two
+///   lists may differ in a package's version where the index changed
+///   between them and nothing on the machine did.
+/// - **No scope.** The resource has none: "TODO: Exporting scope
+///   requires one or more of the following" (line 527 of
+///   `DscPackageResource.cpp`). With none, winget reads the programs
+///   registered for the machine and for the user, and of packaged apps
+///   (MSIX) those registered for the user alone (`CreateAndPopulateIndex`
+///   in `src/AppInstallerRepositoryCore/Microsoft/PredefinedInstalledSourceFactory.cpp`).
+/// - **It fetches what it lacks of each package it lists.** For each
+///   one it reads the source's file of that package's versions, and
+///   one manifest (`GetAvailableVersionForInstalledPackage` and
+///   `GetManifest` in `SelectVersionsToExport`). The source's second
+///   index holds neither: winget takes each from its cache under the
+///   user's temporary directory, `WinGet\cache`, and downloads and
+///   keeps there what the cache lacks
+///   (`src/AppInstallerRepositoryCore/Microsoft/SQLiteIndexSourceV2.cpp`,
+///   `FileCache::GetFile` in `src/AppInstallerCommonCore/FileCache.cpp`).
+///   A download that fails fails the export.
+/// - **A source that fails in the search fails the export**, with no
+///   line printed. `winget export` and `winget list` take such a
+///   failure as a warning, by a flag the resource does not set
+///   (`HandleSearchResultFailures` in
+///   `Core/Workflows/WorkflowBase.cpp`).
+/// - **The lines are sorted by id**, and one id stands on a line for
+///   each match winget did not fold, since a list with versions is not
+///   cut to one line an id (`SelectVersionsToExport`). Seen on no
+///   machine.
+///
+/// Every other key of a line is passed over.
+#[derive(Debug, Deserialize)]
+struct Exported {
+    id: String,
+    source: String,
+    version: String,
+}
+
+/// winget's version list: every installed package winget matches to a
+/// package of its own source, the machine's and the worker's user's
+/// together, each with its version. It runs as the worker's user,
+/// never built through `sudo`, and installs and removes nothing
+/// ([`Exported`]).
+///
+/// What it writes is winget's own and nothing a plan manages: a log
+/// under winget's own directory and its copy of the source's index
+/// where that is older than winget's interval, as the probe's
+/// `winget` does, and the files it fetches of each package it lists,
+/// in winget's cache. So where that cache is cold the reading needs
+/// the source's server in reach.
+///
+/// Note(cc): any ending but 0 fails the reading. By winget's source an
+/// export exits 0x8A150014 on a machine where it finds no installed
+/// program at all (`EnsureMatchesFromSearchResult` in
+/// `src/AppInstallerCLICore/Workflows/WorkflowBase.cpp`), which no
+/// machine gave: a Windows that runs winget holds winget's own package.
+/// Trigger: a machine whose export ends so.
+pub(crate) async fn versions() -> Result<Versions, VersionsError> {
+    let failed = |error: CommandError| VersionsError::Winget(error.into());
+    let asks = export_asks();
+    let stdout = export().run_given(asks.as_bytes()).await;
+    read_versions(&stdout.map_err(failed)?)
+}
+
+/// Read what `winget dscv3 package --export` wrote ([`Exported`]): each
+/// line as one package, named by the id winget's source gives it.
+///
+/// The name holds no scope, since winget says none: a list holds the
+/// machine's packages and the user's together, and tells nobody whose
+/// one is. An atom's key holds its scope, so the package a list holds
+/// under an atom's id may be the other scope's: never take it for the
+/// atom's package.
+///
+/// A line that is no package of winget's own source at a version fails
+/// the reading. One with no version is what winget prints where it was
+/// not told to list versions, as where what it was asked did not reach
+/// it, and it then reads every source: so such a line is never read as
+/// a package at no version.
+///
+/// One id on several lines is one package at each of those versions,
+/// with a space between, in winget's order, as Homebrew's list has a
+/// formula that is there at several.
+///
+/// Note(cc): a version of winget's may itself hold a space, as
+/// `< 3.15.2`, so a package's version that holds one cannot be told
+/// from two versions. Nothing in lusid splits a version. Trigger: a
+/// reader that counts or compares the versions of one package.
+fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
+    let mut packages: Vec<(String, String)> = Vec::new();
+    for line in stdout.split(|byte| *byte == b'\n') {
+        let line = line.trim_ascii();
+        if line.is_empty() {
+            continue;
+        }
+        let said = || String::from_utf8_lossy(line).into_owned();
+        let exported: Result<Exported, _> = serde_json::from_slice(line);
+        let Exported {
+            id,
+            source,
+            version,
+        } = exported.map_err(|error| {
+            let line = said();
+            VersionsError::Winget(WingetVersionsError::Line { line, error })
+        })?;
+        if source != SOURCE {
+            let line = said();
+            let another = WingetVersionsError::AnotherSource { line };
+            return Err(VersionsError::Winget(another));
+        }
+        if id.is_empty() || version.is_empty() {
+            let line = said();
+            return Err(VersionsError::Winget(WingetVersionsError::Empty { line }));
+        }
+        match packages.last_mut() {
+            Some((last, versions)) if *last == id => {
+                versions.push(' ');
+                versions.push_str(&version);
+            }
+            _ => packages.push((id, version)),
+        }
+    }
+    listed_by(PackageManager::Winget, packages)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -641,6 +825,207 @@ mod reading_tests {
                 format!("winget's listing gave no answer (`winget list --id jqlang.jq`): {said}")
             );
             assert!(!Winget::cannot_probe_yet(&error));
+        }
+    }
+}
+
+#[cfg(test)]
+mod versions_tests {
+    use super::*;
+
+    /// A part of what `winget dscv3 package --export` printed on a
+    /// Windows 11 machine with winget v1.30.320, in a standard user's
+    /// session over SSH, told `{"source":"winget","useLatest":false,
+    /// "acceptAgreements":true}` on its stdin: four of its 21 lines,
+    /// each as it was printed, with the line's end. It exited 0, and
+    /// wrote nothing on its stderr.
+    const FROM_A_STANDARD_USER_S_SESSION: &str = "{\"id\":\"Git.Git\",\"source\":\"winget\",\"version\":\"2.56.1.2\"}\r\n{\"id\":\"Microsoft.AppInstaller\",\"source\":\"winget\",\"version\":\"1.30.319.0\"}\r\n{\"id\":\"Microsoft.VCRedist.2015+.x64\",\"source\":\"winget\",\"version\":\"14.44.35211.0\"}\r\n{\"id\":\"Rustlang.Rustup\",\"source\":\"winget\",\"version\":\"1.29.4\"}\r\n";
+
+    /// A part of what the same `winget` printed on another machine of
+    /// the same Windows and winget, in an administrator's session: three
+    /// of its 36 lines. One version is winget's guess, which holds a
+    /// space.
+    const FROM_AN_ADMINISTRATOR_S_SESSION: &str = "{\"id\":\"MSYS2.MSYS2\",\"source\":\"winget\",\"version\":\"20260611\"}\r\n{\"id\":\"Python.Launcher\",\"source\":\"winget\",\"version\":\"< 3.15.2\"}\r\n{\"id\":\"jqlang.jq\",\"source\":\"winget\",\"version\":\"1.8.2\"}\r\n";
+
+    /// What the same `winget` printed on the second machine with nothing
+    /// on its stdin: one of its 36 lines. It exited 0. On the first
+    /// machine it ended with winget's 0x8A150046 and printed no line:
+    /// with no source named it reads every source, and that machine's
+    /// user has not accepted the Microsoft Store's agreement.
+    const TOLD_NOTHING: &str = "{\"id\":\"Casey.Just\",\"source\":\"winget\"}\r\n";
+
+    fn read(exported: &str) -> Vec<(String, String)> {
+        let versions = read_versions(exported.as_bytes()).expect("the list reads");
+        versions.into_iter().collect()
+    }
+
+    fn held(packages: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned =
+            |(package, version): &(&str, &str)| ((*package).to_owned(), (*version).to_owned());
+        packages.iter().map(owned).collect()
+    }
+
+    /// What a Windows machine's winget printed reads as a version list:
+    /// each package by its id in winget's source, in the order of the
+    /// ids, at the version winget wrote, a guess of winget's among
+    /// them.
+    #[test]
+    fn a_list_a_windows_machine_s_winget_printed_reads_as_a_version_list_of_its_packages_each_named_by_its_id()
+     {
+        assert_eq!(
+            read(FROM_A_STANDARD_USER_S_SESSION),
+            held(&[
+                ("Git.Git", "2.56.1.2"),
+                ("Microsoft.AppInstaller", "1.30.319.0"),
+                ("Microsoft.VCRedist.2015+.x64", "14.44.35211.0"),
+                ("Rustlang.Rustup", "1.29.4"),
+            ])
+        );
+        assert_eq!(
+            read(FROM_AN_ADMINISTRATOR_S_SESSION),
+            held(&[
+                ("MSYS2.MSYS2", "20260611"),
+                ("Python.Launcher", "< 3.15.2"),
+                ("jqlang.jq", "1.8.2"),
+            ])
+        );
+    }
+
+    /// A winget that printed no line gives a list of no package: a
+    /// machine none of whose installed programs winget matches to a
+    /// package of its source. No machine gave it: by winget's source
+    /// the export then writes nothing and exits 0. One id on two lines
+    /// is one package at both versions, in winget's order, which no
+    /// machine gave either.
+    #[test]
+    fn a_winget_list_of_no_line_reads_as_a_list_of_no_package_and_one_id_on_two_lines_as_one_package_at_both_versions()
+     {
+        assert_eq!(read(""), held(&[]));
+        assert_eq!(read("\r\n"), held(&[]));
+        let twice = concat!(
+            r#"{"id":"Python.Python.3","source":"winget","version":"3.12.10"}"#,
+            "\r\n",
+            r#"{"id":"Python.Python.3","source":"winget","version":"3.14.10"}"#,
+            "\r\n",
+            r#"{"id":"jqlang.jq","source":"winget","version":"1.8.2"}"#,
+            "\r\n",
+        );
+        assert_eq!(
+            read(twice),
+            held(&[
+                ("Python.Python.3", "3.12.10 3.14.10"),
+                ("jqlang.jq", "1.8.2"),
+            ])
+        );
+    }
+
+    /// A reading that is no such list fails by winget's name, with the
+    /// line, and none reads as a machine with nothing installed: what a
+    /// winget told nothing printed, whose lines hold no version, the
+    /// table `winget list` prints, a line with no id, with no source or
+    /// with a version that is no text, a list cut in the middle of a
+    /// line, a line of another source's, and an id or a version of no
+    /// text.
+    #[test]
+    fn a_reading_that_is_no_winget_list_fails_the_reading_by_name() {
+        let said = |reading: &str| {
+            let error = read_versions(reading.as_bytes()).expect_err(reading);
+            error.to_string()
+        };
+        let not_read = "winget's list of installed packages could not be read: the export";
+
+        // A winget told nothing lists each package with no version.
+        let no_version = r#"{"id":"Casey.Just","source":"winget"}"#;
+        let no_package = format!("{not_read} printed a line that is no package at a version: ");
+        let told_nothing = said(TOLD_NOTHING);
+        assert!(
+            told_nothing.starts_with(&format!(
+                "{no_package}{no_version}: missing field `version`"
+            )),
+            "{told_nothing}"
+        );
+        for reading in [
+            "Name Id           Version\r\n-------------------------\r\nyq   MikeFarah.yq 4.55.1\r\n",
+            "No installed package found matching input criteria.",
+            "[]",
+            r#"{"source":"winget","version":"1.8.2"}"#,
+            r#"{"id":"jqlang.jq","version":"1.8.2"}"#,
+            r#"{"id":"jqlang.jq","source":"winget","version":1}"#,
+            r#"{"id":"jqlang.jq","source":"winget","version":null}"#,
+            "{\"id\":\"Git.Git\",\"source\":\"winget\",\"version\":\"2.56.1.2\"}\r\n{\"id\":\"GitHub.cli\",\"sour",
+        ] {
+            let said = said(reading);
+            assert!(said.starts_with(&no_package), "{reading}: {said}");
+        }
+
+        let of_the_store = r#"{"id":"9NBLGGH4NNS1","source":"msstore","version":"1.30.319.0"}"#;
+        assert_eq!(
+            said(of_the_store),
+            format!(
+                "{not_read} listed a package of another source than winget's own: {of_the_store}"
+            )
+        );
+        for empty in [
+            r#"{"id":"","source":"winget","version":"1.8.2"}"#,
+            r#"{"id":"jqlang.jq","source":"winget","version":""}"#,
+        ] {
+            assert_eq!(
+                said(empty),
+                format!("{not_read} listed a package whose id or version is empty: {empty}")
+            );
+        }
+
+        // The parser's own error is handed on as the cause.
+        let error = read_versions(no_version.as_bytes()).expect_err("no version");
+        let VersionsError::Winget(cause) = error else {
+            panic!("the error is winget's: {error}");
+        };
+        let parser_s = std::error::Error::source(&cause).expect("a cause");
+        assert!(parser_s.is::<serde_json::Error>(), "{parser_s}");
+
+        // One id on two lines that do not follow each other is no list
+        // of winget's, which sorts its lines by id.
+        let apart = concat!(
+            r#"{"id":"jqlang.jq","source":"winget","version":"1.8.1"}"#,
+            "\n",
+            r#"{"id":"Git.Git","source":"winget","version":"2.56.1.2"}"#,
+            "\n",
+            r#"{"id":"jqlang.jq","source":"winget","version":"1.8.2"}"#,
+            "\n",
+        );
+        assert_eq!(
+            said(apart),
+            "winget's list of installed packages names jqlang.jq twice"
+        );
+    }
+
+    /// A run takes a manager's list where it comes to an operation of
+    /// that manager's. Each change of a `winget` atom, an install and
+    /// an uninstall of a package of the user's and of the machine's, is
+    /// an operation of winget's, so a run that covers a `winget` atom
+    /// and changes its package takes winget's list.
+    #[test]
+    fn a_run_that_changes_a_winget_atom_s_package_comes_to_an_operation_of_winget_s_and_so_takes_its_list()
+     {
+        for scope in [WingetScope::User, WingetScope::Machine] {
+            let package = package("jqlang.jq", scope);
+            let wanted = WingetResource::Present {
+                package: package.clone(),
+            };
+            let gone = WingetResource::Absent { package };
+            for (atom, state) in [
+                (&wanted, WingetState::NotInstalled),
+                (&gone, WingetState::Installed),
+            ] {
+                let change = Winget::change(atom, &state).expect("a change");
+                let operations = crate::key::leaves(Winget::operations(change));
+                assert_eq!(operations.len(), 1, "{atom}");
+                assert_eq!(
+                    PackageManager::of(&operations[0]),
+                    Some(PackageManager::Winget),
+                    "{atom}"
+                );
+            }
         }
     }
 }

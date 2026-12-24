@@ -2,9 +2,10 @@
 //! each with its version, as the machine gives it.
 //!
 //! A reading starts the manager's own query, which needs no root and
-//! writes nothing, and parses what it printed with a pure function. A
-//! line of it that is no package and version fails the reading by name:
-//! a list is whole or it is none.
+//! changes no package, and parses what it printed with a pure function.
+//! It writes nothing, but for winget's, which writes files of winget's
+//! own. A line of it that is no package and version fails the reading
+//! by name: a list is whole or it is none.
 //!
 //! A manager is added in three places: a variant of [`PackageManager`],
 //! its operations' arm in [`PackageManager::of`], and its reading's arm
@@ -22,6 +23,7 @@ use crate::resources::{
     apt::{self, AptStateError},
     brew::{self, BrewVersionsError},
     pacman::{self, PacmanStateError},
+    winget::{self, WingetVersionsError},
 };
 
 /// The packages of one version list: each package's name, as its manager
@@ -31,7 +33,10 @@ use crate::resources::{
 /// one name as two packages, so a package of Homebrew's is named with
 /// its kind, as `formula/xz`, and it keeps a formula at each version
 /// nothing cleaned up, so such a formula's version is each one it holds
-/// with a space between, as `5.8.3 5.8.4`.
+/// with a space between, as `5.8.3 5.8.4`. A package of winget's is
+/// named by its id in winget's source, with no scope: winget lists the
+/// machine's packages and the user's together, and says of none whose
+/// it is.
 pub type Versions = BTreeMap<String, String>;
 
 /// What an upgrade names for one package: the version that is
@@ -103,6 +108,11 @@ pub enum PackageManager {
 
     /// Homebrew's Cellar and Caskroom: its formulae and its casks.
     Brew,
+
+    /// What winget finds installed on a Windows machine and matches to
+    /// a package of its own source: the machine's packages and those of
+    /// the user who asks, together.
+    Winget,
 }
 
 impl PackageManager {
@@ -110,21 +120,18 @@ impl PackageManager {
     /// for an operation that changes no package of a manager lusid reads
     /// a list of. It goes by the operation's family: an `apt-get update`
     /// changes no package, and is an operation of apt's all the same.
-    //
-    // TODO(cc): an operation of `Winget` changes a package, and winget
-    // has no reading yet.
     pub fn of(operation: &Operation) -> Option<Self> {
         match operation {
             Operation::Apt(_) => Some(Self::Apt),
             Operation::Pacman(_) | Operation::Aur(_) => Some(Self::Pacman),
             Operation::Brew(_) => Some(Self::Brew),
+            Operation::Winget(_) => Some(Self::Winget),
             // Every other family, by name, so that the compiler asks
             // where a new one goes.
             Operation::AptRepo(_)
             | Operation::Podman(_)
             | Operation::Defaults(_)
             | Operation::Registry(_)
-            | Operation::Winget(_)
             | Operation::WindowsService(_)
             | Operation::ScheduledTask(_)
             | Operation::Launchd(_)
@@ -141,7 +148,10 @@ impl PackageManager {
 
     /// Read this manager's version list off the machine. It starts the
     /// manager's query as the user the worker runs as, with no `sudo`,
-    /// and writes nothing. In a root the worker was started inside it
+    /// and changes no package. It writes nothing, but for winget's,
+    /// which writes files of winget's own: its log, its copy of its
+    /// source's index, and what it fetches of each package it lists.
+    /// In a root the worker was started inside it
     /// reads that root's database, which needs no machine that is
     /// booted.
     pub async fn versions(self) -> Result<Versions, VersionsError> {
@@ -149,6 +159,7 @@ impl PackageManager {
             Self::Apt => apt::versions().await,
             Self::Pacman => pacman::versions().await,
             Self::Brew => brew::versions().await,
+            Self::Winget => winget::versions().await,
         }
     }
 
@@ -158,6 +169,7 @@ impl PackageManager {
             Self::Apt => "apt",
             Self::Pacman => "pacman",
             Self::Brew => "brew",
+            Self::Winget => "winget",
         }
     }
 }
@@ -185,6 +197,11 @@ pub enum VersionsError {
     /// is no list of formulae and casks, each with a version.
     #[error("Homebrew's list of installed packages could not be read: {0}")]
     Brew(#[source] BrewVersionsError),
+
+    /// `winget dscv3 package --export` failed, or a line of what it
+    /// wrote is no package of winget's own source at a version.
+    #[error("winget's list of installed packages could not be read: {0}")]
+    Winget(#[source] WingetVersionsError),
 
     /// The manager's list names one package twice, so it is no list of
     /// what is installed.
@@ -214,17 +231,31 @@ pub(crate) fn listed(
 #[cfg(test)]
 mod tests {
     use lusid_operation::operations::{
-        apt::AptOperation, apt_repo::AptRepoOperation, aur::AurOperation, brew::BrewOperation,
+        apt::AptOperation,
+        apt_repo::AptRepoOperation,
+        aur::AurOperation,
+        brew::BrewOperation,
         pacman::PacmanOperation,
+        winget::{Package, WingetOperation, WingetScope},
     };
 
     use super::*;
 
-    /// An operation of apt's, of pacman's or of Homebrew's is its
-    /// manager's, whatever it does, an AUR helper's install is pacman's,
-    /// and an operation of any other family is no manager's.
+    /// An operation of apt's, of pacman's, of Homebrew's or of winget's
+    /// is its manager's, whatever it does, an AUR helper's install is
+    /// pacman's, and an operation of any other family is no manager's.
     #[test]
     fn an_operation_is_of_the_manager_whose_packages_its_family_changes() {
+        let uninstalled = Operation::Winget(WingetOperation::Uninstall {
+            package: Package {
+                id: "jqlang.jq".to_owned(),
+                scope: WingetScope::Machine,
+            },
+        });
+        assert_eq!(
+            PackageManager::of(&uninstalled),
+            Some(PackageManager::Winget)
+        );
         let poured = Operation::Brew(BrewOperation::Install {
             packages: vec!["wget".to_owned()],
             cask: false,

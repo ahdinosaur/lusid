@@ -336,6 +336,8 @@ fn a_second_apply_is_refused_while_an_apply_is_held_and_a_second_writer_is_refus
 /// the side that holds an administrator's, read a `scheduled-task` of
 /// each side, hold a sets' directory by its access list, and leave
 /// its console and wait on no reader where it was told to carry on.
+/// One test here starts no worker: it reads this machine's own winget
+/// for its version list, as a worker does.
 // Rests on a worker built for Windows, which reads the rights it was
 // started with: a worker for Linux or for a Mac is told its side.
 #[cfg(windows)]
@@ -343,7 +345,10 @@ mod on_windows {
     use std::{
         os::windows::io::{FromRawHandle, OwnedHandle},
         process::Command,
+        time::Duration,
     };
+
+    use lusid_apply_stdio::PackageManager;
 
     use super::*;
     use crate::harness::{run_with_the_session_s_rights, start_worker_writing_to, this_os};
@@ -526,6 +531,42 @@ setup: (params, system) =>
                 "{preview}"
             );
             assert!(preview.events_named("OperationApplyStart").is_empty());
+        }
+    }
+
+    /// This machine's own winget, read as a run reads it ahead of its
+    /// first `winget` operation and again as it ends, gives a version
+    /// list: each package at a version, winget's own package among
+    /// them. It starts no worker, and installs nothing: no test of the
+    /// suite does.
+    ///
+    /// Rests on winget and on its source's index, as the preview above
+    /// does, and on winget's own package, `Microsoft.AppInstaller`,
+    /// which carries `winget` and which winget's source holds.
+    #[test]
+    fn this_machine_s_own_winget_reads_as_a_version_list_that_holds_winget_s_own_package() {
+        // Longer than one start of `winget` takes: one took 13 seconds
+        // on a machine where winget first fetched what it lacked of its
+        // source.
+        let limit = Duration::from_secs(300);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .expect("build a runtime");
+        let read = async { tokio::time::timeout(limit, PackageManager::Winget.versions()).await };
+        let versions = runtime
+            .block_on(read)
+            .expect("one start of winget ends in time")
+            .expect("this machine's winget reads");
+
+        let own = versions.get("Microsoft.AppInstaller");
+        assert!(
+            own.is_some(),
+            "winget's own package is listed: {versions:?}"
+        );
+        for (package, version) in &versions {
+            assert!(!package.is_empty() && !version.is_empty(), "{versions:?}");
         }
     }
 

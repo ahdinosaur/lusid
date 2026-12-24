@@ -212,7 +212,8 @@ A Windows machine needs, before the first build, the tools below. [How to instal
 - `rustup`, which installs the toolchain `rust-toolchain.toml` pins as the first `cargo` runs.
 - Microsoft's C++ build tools with a Windows SDK. Three crates under the worker build with them: `psm` is assembled by its `ml64.exe`, and `stacker` and `aws-lc-sys` are compiled by its `cl.exe`. `aws-lc-sys` takes its assembly from the objects it ships, so it needs no NASM.
 - `just`, and `cargo-nextest`, as the [README's prerequisites](../README.md#development) say.
-- `git`, which the tests of the `git` type run.
+- `git`, which the tests of the `git` type run, and the tests of a command that is given its stdin.
+- `winget`, which comes with Windows 11, with its own source in reach. Two tests of the worker's suite read the machine's own winget and install nothing: one asks it for a package no source holds, and one reads its [version list](./reference/cli.md#the-versions-before-and-after), with `winget dscv3 package --export`.
 
 A test that rests on what Unix alone has, such as a link, a mode, an owner or `sh`, is not built on Windows: it carries `#[cfg(unix)]`, under a comment that says what it rests on. One that rests on Linux alone carries `#[cfg(target_os = "linux")]`, and is not built there either. No test is skipped at run time. To read the marks:
 

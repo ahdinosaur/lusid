@@ -83,8 +83,9 @@
 //!   Windows refuses, a name in another case, and a junction;
 //! - in `on_windows` of `users_run`, the rights a worker reads and the side
 //!   they give, over plans of the types for Windows alone and of a `user`,
-//!   a sets' directory held by its access list, what a run is refused, and
-//!   the console a worker leaves;
+//!   a sets' directory held by its access list, what a run is refused,
+//!   the console a worker leaves, and this machine's own winget read for
+//!   its version list;
 //! - in one test of `parse`, an entry that says its machine is listed,
 //!   refused, and a run held to the entry's kinds.
 //!
