@@ -72,13 +72,19 @@ impl ScratchApt {
     /// `apt-get update` has run.
     fn new() -> Self {
         let machine = Self::with_no_lists();
-        let (_, apt_get) = machine
+        machine.refresh();
+        machine
+    }
+
+    /// Have the machine's apt read the archive's index again, as
+    /// `apt-get update` does.
+    fn refresh(&self) {
+        let (_, apt_get) = self
             .programs
             .iter()
             .find(|(name, _)| *name == "apt-get")
             .expect("the stand-in");
         ran(Command::new("/bin/sh").args(["-c", apt_get, "apt-get", "update"]));
-        machine
     }
 
     /// A machine whose apt has read no index yet, so knows no package
@@ -262,9 +268,16 @@ impl ScratchApt {
     /// The machine's apt knows of it once it reads the archive's index
     /// again, as an install's `apt-get update` does.
     fn publish(&self, name: &str, version: &str) {
+        self.publish_with(name, version, "", None);
+    }
+
+    /// [`Self::publish`], for a package whose control file holds
+    /// `fields` too, each a line as `Depends: lib-a`, and that ships
+    /// `conffile` as its configuration file under `/etc`.
+    fn publish_with(&self, name: &str, version: &str, fields: &str, conffile: Option<&str>) {
         let dir = self.scratch.dir.path();
         let archive = dir.join("archive");
-        let paragraph = package_at(dir, &archive, name, version, "", false);
+        let paragraph = package_of(dir, &archive, name, version, fields, conffile);
         let index = archive.join("Packages");
         let mut held = fs::read_to_string(&index).expect("read the archive's index");
         held.push_str(&paragraph);
@@ -370,17 +383,24 @@ impl ScratchApt {
 /// the archive's index. It ships one file, and a configuration file
 /// under `/etc` where `has_conffile`.
 fn package(dir: &Path, archive: &Path, name: &str, depends: &str, has_conffile: bool) -> String {
-    package_at(dir, archive, name, "1.0", depends, has_conffile)
+    let fields = match depends {
+        "" => String::new(),
+        depends => format!("Depends: {depends}"),
+    };
+    let conffile = has_conffile.then_some("as shipped\n");
+    package_of(dir, archive, name, "1.0", &fields, conffile)
 }
 
-/// [`package`], at `version`.
-fn package_at(
+/// [`package`], at `version`, for a package whose control file holds
+/// `fields` too, each a line as `Depends: lib-a`, and that ships
+/// `conffile` as its configuration file under `/etc`.
+fn package_of(
     dir: &Path,
     archive: &Path,
     name: &str,
     version: &str,
-    depends: &str,
-    has_conffile: bool,
+    fields: &str,
+    conffile: Option<&str>,
 ) -> String {
     let tree = dir.join("packages").join(format!("{name}-{version}"));
     let share = tree.join("usr/share").join(name);
@@ -390,13 +410,13 @@ fn package_at(
     let mut control = format!(
         "Package: {name}\nVersion: {version}\nArchitecture: all\nMaintainer: A Test <test@example.invalid>\nDescription: a package of the scratch archive\n"
     );
-    if !depends.is_empty() {
-        control.push_str(&format!("Depends: {depends}\n"));
+    for field in fields.lines() {
+        control.push_str(&format!("{field}\n"));
     }
     fs::write(tree.join("DEBIAN/control"), control).expect("write the control file");
-    if has_conffile {
+    if let Some(conffile) = conffile {
         fs::create_dir_all(tree.join("etc")).expect("make the package's etc");
-        fs::write(tree.join(format!("etc/{name}.conf")), "as shipped\n").expect("write it");
+        fs::write(tree.join(format!("etc/{name}.conf")), conffile).expect("write it");
         let conffiles = format!("/etc/{name}.conf\n");
         fs::write(tree.join("DEBIAN/conffiles"), conffiles).expect("write the conffiles");
     }
@@ -1347,4 +1367,410 @@ fn a_run_told_it_is_offline_takes_a_version_list_before_and_one_after_as_a_live_
     });
     let dir = machine.scratch.dir.path();
     assert_eq!(version_lists(dir), [none, after], "{built}");
+}
+
+/// The item that upgrades every package apt holds, as a plan's lines,
+/// under the id `upgrade`.
+const UPGRADE_ITEM: &str = "  - module: \"@resource/apt-upgrade\"\n    id: \"upgrade\"\n";
+
+/// The key of the upgrade item's one atom.
+const UPGRADE_KEY: &str = "apt-upgrade:packages";
+
+/// [`plan_of`], with the upgrade item after its apt items.
+fn plan_with_the_upgrade(packages: &[(&str, &str)]) -> String {
+    format!("{}{UPGRADE_ITEM}", plan_of(packages))
+}
+
+/// The upgrade's change, as a change set holds one that names each of
+/// `packages`: a name with its architecture, the version installed, and
+/// the version the upgrade installs.
+fn upgrade_of(packages: &[(&str, Option<&str>, &str)]) -> Value {
+    let packages: Vec<Value> = packages
+        .iter()
+        .map(|(package, from, to)| json!({ "package": package, "from": from, "to": to }))
+        .collect();
+    json!({ "AptUpgrade": { "Upgrade": { "packages": packages } } })
+}
+
+/// A machine that holds `app` and `other`, with what each needs, each
+/// at 1.0, and whose apt's lists hold `lib-a` at 2.0 too: one installed
+/// package waits for an upgrade.
+fn machine_one_behind() -> ScratchApt {
+    let machine = ScratchApt::new();
+    let installed = machine.run(&plan_of(&[("app", ""), ("other", "")]), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    machine.publish("lib-a", "2.0");
+    machine.refresh();
+    machine
+}
+
+/// Over a scratch archive that holds a newer version of one installed
+/// package, a preview of a plan with the upgrade item names that package
+/// with its old version and its new, as the one change of the item's
+/// atom, and names no other. The scratch root is byte for byte as it
+/// was: the probe reads dpkg's list and a simulation, and writes
+/// nothing.
+#[test]
+fn a_preview_of_the_upgrade_item_names_the_package_that_waits_with_its_old_version_and_its_new_and_leaves_the_root_byte_for_byte_as_it_was()
+ {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let before = machine.files();
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(machine.files(), before, "the preview wrote nothing");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["answer"]["Change"]["kind"], "Modified", "{preview}");
+    assert_eq!(
+        answer["answer"]["Change"]["change"],
+        upgrade_of(&[("lib-a:all", Some("1.0"), "2.0")]),
+        "{preview}"
+    );
+    for key in ["apt:app", "apt:other"] {
+        let answer = answer_of(change_set(&preview), key);
+        assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
+    }
+    assert_eq!(machine.version("lib-a"), "1.0", "{preview}");
+}
+
+/// An apply held to that preview's change set installs the version the
+/// change named, and the run's record holds dpkg's version list from
+/// before the upgrade and the one from after, which differ in that
+/// package alone. The upgrade is one operation, with no update ahead of
+/// it.
+#[test]
+fn an_apply_of_the_upgrade_s_change_set_installs_that_version_and_its_record_holds_a_version_list_before_and_one_after_that_differ_in_that_package_alone()
+ {
+    let machine = machine_one_behind();
+    let dir = machine.scratch.dir.path();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let approved = dir.join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{applied}");
+    let started = started(&applied);
+    assert_eq!(started.len(), 1, "one operation: {applied}");
+    assert!(started[0].contains("\"Upgrade\""), "{applied}");
+    let held = |lib_a: &str| {
+        json!({
+            "app:all": "1.0",
+            "lib-a:all": lib_a,
+            "lib-shared:all": "1.0",
+            "other:all": "1.0",
+        })
+    };
+    let before = json!({ "manager": "Apt", "taken": "Before", "packages": held("1.0") });
+    let after = json!({ "manager": "Apt", "taken": "After", "packages": held("2.0") });
+    assert_eq!(version_lists(dir), [before, after], "{applied}");
+    let entry = machine.entry(UPGRADE_KEY).expect("the set holds the atom");
+    assert_eq!(entry["first"], json!({ "thing": "changed" }), "{applied}");
+    assert_eq!(entry.get("added"), None, "{applied}");
+}
+
+/// Once the upgrade is applied, a second apply changes nothing, starts
+/// no operation and takes no version list, and its preview says that the
+/// item's atom would not change.
+#[test]
+fn a_second_apply_of_the_upgrade_item_changes_nothing_and_its_preview_says_so() {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let first = machine.run(&plan, &["--yes"]);
+    assert_eq!(first.code, Some(0), "{first}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{first}");
+
+    let second = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(second.code, Some(0), "{second}");
+    assert_eq!(
+        second.events.last(),
+        Some(&json!({ "RunEnded": { "Succeeded": { "had_changes": false } } })),
+        "{second}"
+    );
+    assert_eq!(second.events_named("OperationApplyStart").len(), 0);
+    let dir = machine.scratch.dir.path();
+    assert_eq!(version_lists(dir), [] as [Value; 0], "{second}");
+
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
+}
+
+/// An upgrade that would have to remove a package leaves it. Here the
+/// newer `lib-shared` conflicts with `lib-a`, which is installed and
+/// which `app` needs: a larger upgrade would remove both. apt keeps
+/// `lib-shared` back, so the change names `other` alone, whose own
+/// newer version waits. The apply leaves `lib-shared` at its version,
+/// and removes nothing.
+#[test]
+fn an_upgrade_that_would_have_to_remove_a_package_leaves_it_installed_at_its_version_and_removes_nothing()
+ {
+    let machine = ScratchApt::new();
+    let apt_items = [("app", ""), ("other", "")];
+    let installed = machine.run(&plan_of(&apt_items), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    machine.publish_with("other", "2.0", "Depends: lib-shared", None);
+    machine.publish_with("lib-shared", "2.0", "Conflicts: lib-a", None);
+    machine.refresh();
+    let all = ["app", "lib-a", "lib-shared", "other"];
+    assert_eq!(machine.installed(), all);
+    let plan = plan_with_the_upgrade(&apt_items);
+
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(
+        answer["answer"]["Change"]["change"],
+        upgrade_of(&[("other:all", Some("1.0"), "2.0")]),
+        "{preview}"
+    );
+
+    let applied = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.installed(), all, "{applied}");
+    assert_eq!(machine.version("other"), "2.0", "{applied}");
+    for package in ["app", "lib-a", "lib-shared"] {
+        assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
+    }
+    // What is left waits for a larger upgrade, and is no change.
+    let again = machine.run(&plan, &["--preview"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    let answer = answer_of(change_set(&again), UPGRADE_KEY);
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{again}");
+}
+
+/// A configuration file someone changed is as it was after its
+/// package's upgrade, though the new version ships another: the upgrade
+/// answers no prompt, and dpkg keeps the changed file and puts the
+/// package's beside it.
+#[test]
+fn a_configuration_file_someone_changed_is_as_it_was_after_its_package_s_upgrade() {
+    let machine = ScratchApt::new();
+    let installed = machine.run(&plan_of(&[("app", "")]), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    let conf = machine.root().join("etc/app.conf");
+    fs::write(&conf, "changed by hand\n").expect("change the configuration file");
+    machine.publish_with(
+        "app",
+        "2.0",
+        "Depends: lib-a, lib-shared",
+        Some("as shipped in 2.0\n"),
+    );
+    machine.refresh();
+
+    let applied = machine.run(&plan_with_the_upgrade(&[("app", "")]), &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.version("app"), "2.0", "{applied}");
+    assert_eq!(
+        fs::read_to_string(&conf).expect("read it"),
+        "changed by hand\n",
+        "{applied}"
+    );
+    let shipped = machine.root().join("etc/app.conf.dpkg-dist");
+    assert_eq!(
+        fs::read_to_string(&shipped).expect("read the package's own"),
+        "as shipped in 2.0\n",
+        "{applied}"
+    );
+}
+
+/// A newer version in the archive, whose lists apt has not read, is no
+/// change: the probe refreshes nothing. The preview leaves the root byte
+/// for byte as it was, apt's lists among them.
+#[test]
+fn a_newer_version_whose_lists_apt_has_not_read_is_no_change_and_the_preview_leaves_apt_s_lists_as_they_were()
+ {
+    let machine = ScratchApt::new();
+    let plan = plan_with_the_upgrade(&[("app", "")]);
+    let installed = machine.run(&plan, &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    // The archive gains a version the machine's lists do not hold.
+    machine.publish("lib-a", "2.0");
+    let before = machine.files();
+    let lists = machine.root().join("var/lib/apt/lists");
+    assert!(
+        before.keys().any(|path| path.starts_with(&lists)),
+        "the root holds apt's lists"
+    );
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
+    assert_eq!(
+        machine.files(),
+        before,
+        "the preview read apt's lists as they were, and wrote nothing"
+    );
+}
+
+/// The operation installs the versions its change named, or nothing.
+/// Here the plan holds an apt install beside the upgrade item, and the
+/// archive gains a still newer version after the preview: the install's
+/// `apt-get update` brings it into apt's lists ahead of the upgrade, in
+/// the apply held to the preview's change set. The upgrade's own check
+/// then finds that apt would install another version than was approved,
+/// and runs nothing: the package is at its old version, and the run ends
+/// as failed by that package's name, before the install.
+#[test]
+fn an_upgrade_runs_nothing_where_apt_would_now_install_another_version_than_its_change_named_as_after_the_refresh_of_an_apt_install_in_the_same_plan()
+ {
+    let machine = ScratchApt::new();
+    let first = machine.run(&plan_of(&[("lib-a", "")]), &["--yes"]);
+    assert_eq!(first.code, Some(0), "{first}");
+    machine.publish("lib-a", "2.0");
+    machine.refresh();
+    let dir = machine.scratch.dir.path();
+    let plan = plan_with_the_upgrade(&[("lib-a", ""), ("lib-shared", "")]);
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(
+        answer["answer"]["Change"]["change"],
+        upgrade_of(&[("lib-a:all", Some("1.0"), "2.0")]),
+        "{preview}"
+    );
+    let approved = dir.join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+    // Nobody approved this one, and apt's lists do not hold it yet.
+    machine.publish("lib-a", "3.0");
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(1), "{applied}");
+    let said = failure(&applied);
+    assert!(
+        said.contains(
+            "apt would now install lib-a:all at 3.0, where 2.0 was approved, so nothing was \
+             upgraded"
+        ),
+        "{said}"
+    );
+    let started = started(&applied);
+    assert_eq!(started.len(), 2, "an update, then the upgrade: {applied}");
+    assert!(started[0].contains("Update"), "{applied}");
+    assert!(started[1].contains("\"Upgrade\""), "{applied}");
+    assert_eq!(machine.version("lib-a"), "1.0", "{applied}");
+    assert_eq!(machine.installed(), ["lib-a"], "{applied}");
+}
+
+/// The item's `on_change` fires where a package was upgraded, and not
+/// where nothing waited: the checks a machine's owner runs after an
+/// update hang there.
+#[test]
+fn the_upgrade_item_s_on_change_fires_where_a_package_was_upgraded_and_not_where_nothing_waited() {
+    let machine = ScratchApt::new();
+    let installed = machine.run(&plan_of(&[("lib-a", "")]), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    let fired = machine.scratch.target().join("fired");
+    let plan = format!(
+        "{}{UPGRADE_ITEM}    on_change:\n      - module: \"@operation/command\"\n        params:\n          command: \"touch {}\"\n",
+        plan_of(&[("lib-a", "")]),
+        fired.display()
+    );
+
+    let nothing_waited = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(nothing_waited.code, Some(0), "{nothing_waited}");
+    assert!(!fired.exists(), "{nothing_waited}");
+
+    machine.publish("lib-a", "2.0");
+    machine.refresh();
+    let upgraded = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(upgraded.code, Some(0), "{upgraded}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{upgraded}");
+    assert!(fired.exists(), "{upgraded}");
+}
+
+/// A plan with no upgrade item upgrades nothing. Here apt's lists hold a
+/// newer version of an installed package, and an apply of a plan of apt
+/// items that are each installed already starts no operation: every
+/// version is as it was.
+#[test]
+fn an_apply_of_a_plan_of_apt_items_that_holds_no_upgrade_item_upgrades_nothing_though_apt_s_lists_hold_a_newer_version()
+ {
+    let machine = machine_one_behind();
+
+    let applied = machine.run(&plan_of(&[("app", ""), ("other", "")]), &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(
+        applied.events.last(),
+        Some(&json!({ "RunEnded": { "Succeeded": { "had_changes": false } } })),
+        "{applied}"
+    );
+    assert_eq!(applied.events_named("OperationApplyStart").len(), 0);
+    for package in ["app", "lib-a", "lib-shared", "other"] {
+        assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
+    }
+}
+
+/// On a locked machine a plan with the upgrade item is refused by the
+/// item's name, an apply and a preview alike, before any probe: an
+/// update there is a new lock. The root is byte for byte as it was. A
+/// run that names the rest of the plan is refused nothing.
+#[test]
+fn a_plan_with_the_upgrade_item_is_refused_by_name_on_a_locked_machine_before_any_probe() {
+    let machine = machine_one_behind();
+    let lock = machine.lock(&[
+        ("app", "1.0"),
+        ("lib-a", "1.0"),
+        ("lib-shared", "1.0"),
+        ("other", "1.0"),
+    ]);
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+
+    for mode in ["--yes", "--preview"] {
+        let before = machine.files();
+        let refused = machine.run(&plan, &[mode, "--lock", &lock]);
+
+        assert_eq!(refused.code, Some(1), "{refused}");
+        let ended = refused.events.last().expect("a final event");
+        assert_eq!(
+            ended["RunEnded"]["Failed"]["error"]["kind"], "Plan",
+            "{refused}"
+        );
+        let said = failure(&refused);
+        assert!(
+            said.contains(
+                "upgrade in plan.lusid (apt-upgrade:packages): an upgrade takes each package to \
+                 the newest version apt's lists hold"
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains("an update of a locked machine is a new lock"),
+            "{said}"
+        );
+        assert!(said.contains("Nothing was probed"), "{said}");
+        for event in ["ResourceStatesNodeStart", "OperationApplyStart"] {
+            assert!(refused.events_named(event).is_empty(), "{event}: {refused}");
+        }
+        assert_eq!(machine.files(), before, "{refused}");
+    }
+
+    let rest = machine.run(
+        &plan,
+        &[
+            "--preview",
+            "--lock",
+            &lock,
+            "--select",
+            "app",
+            "--select",
+            "other",
+        ],
+    );
+    assert_eq!(rest.code, Some(0), "{rest}");
 }

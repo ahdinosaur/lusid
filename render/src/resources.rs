@@ -9,6 +9,7 @@ use lusid_resource::{
     Resource, ResourceChange, ResourceParams, ResourceState,
     apt::{AptChange, AptParams, AptResource, AptState},
     apt_repo::{AptRepoChange, AptRepoParams, AptRepoResource, AptRepoState},
+    apt_upgrade::{AptUpgradeChange, AptUpgradeParams, AptUpgradeResource, AptUpgradeState},
     aur::{AurChange, AurParams, AurResource, AurState},
     brew::{BrewChange, BrewParams, BrewResource, BrewState},
     command::{CommandChange, CommandParams, CommandResource, CommandState},
@@ -46,6 +47,11 @@ display_render!(AptRepoParams);
 display_render!(AptRepoResource);
 display_render!(AptRepoState);
 display_render!(AptRepoChange);
+
+display_render!(AptUpgradeParams);
+display_render!(AptUpgradeResource);
+display_render!(AptUpgradeState);
+display_render!(AptUpgradeChange);
 
 display_render!(AurParams);
 display_render!(AurResource);

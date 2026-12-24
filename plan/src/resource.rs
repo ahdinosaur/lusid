@@ -2,13 +2,13 @@
 //! under the `@resource/<id>` namespace (e.g. `@resource/apt`, `@resource/file`).
 //! This module routes a plan item's module string to the matching [`ResourceType`] impl.
 
-use lusid_params::{ParamsContext, ParseParams};
+use lusid_params::{DeclaredParams, ParamsContext, ParseParams};
 use lusid_resource::{
-    ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, aur::Aur, brew::Brew,
-    command::Command, defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
-    flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
-    podman::Podman, registry::Registry, scheduled_task::ScheduledTask, secret::Secret,
-    systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
+    ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, apt_upgrade::AptUpgrade, aur::Aur,
+    brew::Brew, command::Command, defaults::Defaults, directory::Directory, file::File,
+    flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd,
+    pacman::Pacman, podman::Podman, registry::Registry, scheduled_task::ScheduledTask,
+    secret::Secret, systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -40,6 +40,8 @@ pub fn resource_module(
         }
         AptRepo::ID => resource_module_for_resource::<AptRepo>(params, &span, ctx, os)
             .map(ResourceParams::AptRepo),
+        AptUpgrade::ID => resource_module_for_resource::<AptUpgrade>(params, &span, ctx, os)
+            .map(ResourceParams::AptUpgrade),
         Aur::ID => {
             resource_module_for_resource::<Aur>(params, &span, ctx, os).map(ResourceParams::Aur)
         }
@@ -104,6 +106,13 @@ fn place_of_param(params: &Spanned<Value>, param: &str) -> Option<Span> {
     }
 }
 
+/// Whether an item of `R` may hold no param: one of the type's shapes
+/// requires none, and no param's value picks it.
+fn takes_no_required_param<R: ResourceType>() -> bool {
+    let mut shapes = <R::Params as DeclaredParams>::SHAPES.iter();
+    shapes.any(|shape| shape.when.is_none() && shape.required.is_empty())
+}
+
 /// `span` is the module string's, which an item with no params is placed
 /// by. A type that is not for `os` is refused before its params are read:
 /// what they should hold is nothing the plan's author can mend there. A
@@ -124,8 +133,15 @@ fn resource_module_for_resource<R: ResourceType>(
             span: span.clone(),
         });
     }
-    let params_value = params_value
-        .ok_or_else(|| PlanItemToResourceError::MissingParams { span: span.clone() })?;
+    let params_value = match params_value {
+        Some(params_value) => params_value,
+        // An item of a type that takes no required param may leave its
+        // `params` out: it then reads as one with none, at its module.
+        None if takes_no_required_param::<R>() => {
+            Spanned::new(Value::Object(Default::default()), span.clone())
+        }
+        None => return Err(PlanItemToResourceError::MissingParams { span: span.clone() }),
+    };
     // The parse takes the value apart, and a refusal is placed where the
     // item wrote its param.
     let written = params_value.clone();

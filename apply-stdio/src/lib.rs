@@ -279,7 +279,11 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 /// From 76 on an apply that comes to an operation of a package manager's
 /// sends that manager's version list before it and once more as the run
 /// ends, `VersionList`.
-pub const STREAM_VERSION: u32 = 76;
+///
+/// From 77 on an atom, a state and a change may each be an `AptUpgrade`,
+/// an upgrade of every package apt holds, and an apt operation may be an
+/// `Upgrade`.
+pub const STREAM_VERSION: u32 = 77;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

@@ -847,8 +847,9 @@ setup: (params, system) =>
     }
 
     /// Whether a plan that names `module` for `os` is refused as not for
-    /// that system. The item holds no params, so a type that is for the
-    /// system is refused for those instead.
+    /// that system. The item holds no params, and `module` is a type that
+    /// requires one, so a type that is for the system is refused for
+    /// those instead.
     async fn not_for(module: &str, os: Os) -> bool {
         let system = System {
             os,
@@ -856,7 +857,7 @@ setup: (params, system) =>
         };
         let error = planned_on(&[("plan.lusid", &names(module))], None, &system)
             .await
-            .expect_err("an item with no params is a mistake");
+            .expect_err("an item of a type that requires a param holds none");
         match error {
             PlanError::PlanItemToResource(PlanItemToResourceError::NotForSystem { .. }) => true,
             PlanError::PlanItemToResource(PlanItemToResourceError::MissingParams { .. }) => false,
@@ -1602,6 +1603,61 @@ setup: (params, system) =>
             };
             assert!(said.contains(&says), "{params:?}: {said}");
         }
+    }
+
+    /// An `apt-upgrade` item takes no param, so it reads with its
+    /// `params` left out, as one item that names no package. A param is
+    /// refused by its name, at the item, since there is no upgrade of one
+    /// package. For a Mac's entry the type is refused by name. An item of
+    /// a type that requires a param is still refused with none.
+    #[tokio::test]
+    async fn an_apt_upgrade_item_reads_with_no_params_and_is_refused_a_param_and_for_a_mac() {
+        let bare = names("@resource/apt-upgrade");
+        let read = planned_on(&[("plan.lusid", bare.as_str())], None, &scratch_system())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let PlanTree::Branch { children, .. } = read else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        assert_eq!(node.to_string(), "AptUpgrade");
+
+        let one = one_item_plan("@resource/apt-upgrade", &[r#"package: "curl""#]);
+        let error = planned_on(&[("plan.lusid", one.as_str())], None, &scratch_system())
+            .await
+            .expect_err("there is no upgrade of one package");
+        let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(error.inner(), lusid_params::ParseError::UnknownField { key, .. } if key == "package"),
+            "{error}"
+        );
+
+        let error = planned_on(&[("plan.lusid", bare.as_str())], None, &a_mac())
+            .await
+            .expect_err("an apt-upgrade item is for Linux alone");
+        assert_eq!(
+            error.to_string(),
+            "Failed to convert plan item to resource: `@resource/apt-upgrade` is not for macos: it is for linux"
+        );
+
+        let error = planned_on(
+            &[("plan.lusid", names("@resource/apt").as_str())],
+            None,
+            &scratch_system(),
+        )
+        .await
+        .expect_err("an apt item names its package");
+        assert!(
+            matches!(
+                error,
+                PlanError::PlanItemToResource(PlanItemToResourceError::MissingParams { .. })
+            ),
+            "{error}"
+        );
     }
 
     fn winget_plan(params: &[&str]) -> String {

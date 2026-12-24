@@ -39,6 +39,9 @@ use crate::resources::apt::{Apt, AptChange, AptParams, AptResource, AptState};
 use crate::resources::apt_repo::{
     AptRepo, AptRepoChange, AptRepoParams, AptRepoResource, AptRepoState,
 };
+use crate::resources::apt_upgrade::{
+    AptUpgrade, AptUpgradeChange, AptUpgradeParams, AptUpgradeResource, AptUpgradeState,
+};
 use crate::resources::aur::{Aur, AurChange, AurParams, AurResource, AurState};
 use crate::resources::brew::{Brew, BrewChange, BrewParams, BrewResource, BrewState};
 use crate::resources::command::{
@@ -282,6 +285,7 @@ pub trait ResourceType {
 pub enum ResourceParams {
     Apt(AptParams),
     AptRepo(AptRepoParams),
+    AptUpgrade(AptUpgradeParams),
     Aur(AurParams),
     File(FileParams),
     Directory(DirectoryParams),
@@ -310,6 +314,7 @@ impl Display for ResourceParams {
         match self {
             Apt(params) => params.fmt(f),
             AptRepo(params) => params.fmt(f),
+            AptUpgrade(params) => params.fmt(f),
             Aur(params) => params.fmt(f),
             File(params) => params.fmt(f),
             Directory(params) => params.fmt(f),
@@ -349,6 +354,7 @@ impl Display for ResourceParams {
 pub enum Resource {
     Apt(AptResource),
     AptRepo(AptRepoResource),
+    AptUpgrade(AptUpgradeResource),
     Aur(AurResource),
     File(FileResource),
     Directory(DirectoryResource),
@@ -376,6 +382,7 @@ impl Display for Resource {
         match self {
             Apt(apt) => apt.fmt(f),
             AptRepo(apt_repo) => apt_repo.fmt(f),
+            AptUpgrade(apt_upgrade) => apt_upgrade.fmt(f),
             Aur(aur) => aur.fmt(f),
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
@@ -417,6 +424,7 @@ pub struct UnderSudo {
 pub enum ResourceState {
     Apt(AptState),
     AptRepo(AptRepoState),
+    AptUpgrade(AptUpgradeState),
     Aur(AurState),
     File(FileState),
     Directory(DirectoryState),
@@ -444,6 +452,7 @@ impl Display for ResourceState {
         match self {
             Apt(apt) => apt.fmt(f),
             AptRepo(apt_repo) => apt_repo.fmt(f),
+            AptUpgrade(apt_upgrade) => apt_upgrade.fmt(f),
             Aur(aur) => aur.fmt(f),
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
@@ -476,6 +485,9 @@ pub enum ResourceStateError {
 
     #[error("apt-repo state error: {0}")]
     AptRepo(#[from] <AptRepo as ResourceType>::StateError),
+
+    #[error("apt-upgrade state error: {0}")]
+    AptUpgrade(#[from] <AptUpgrade as ResourceType>::StateError),
 
     #[error("aur state error: {0}")]
     Aur(#[from] <Aur as ResourceType>::StateError),
@@ -543,6 +555,7 @@ impl ResourceStateError {
         match self {
             ResourceStateError::Apt(error) => Apt::cannot_probe_yet(error),
             ResourceStateError::AptRepo(error) => AptRepo::cannot_probe_yet(error),
+            ResourceStateError::AptUpgrade(error) => AptUpgrade::cannot_probe_yet(error),
             ResourceStateError::Aur(error) => Aur::cannot_probe_yet(error),
             ResourceStateError::File(error) => File::cannot_probe_yet(error),
             ResourceStateError::Directory(error) => Directory::cannot_probe_yet(error),
@@ -570,6 +583,7 @@ impl ResourceStateError {
 pub enum ResourceChange {
     Apt(AptChange),
     AptRepo(AptRepoChange),
+    AptUpgrade(AptUpgradeChange),
     Aur(AurChange),
     File(FileChange),
     Directory(DirectoryChange),
@@ -597,6 +611,7 @@ impl Display for ResourceChange {
         match self {
             Apt(apt) => apt.fmt(f),
             AptRepo(apt_repo) => apt_repo.fmt(f),
+            AptUpgrade(apt_upgrade) => apt_upgrade.fmt(f),
             Aur(aur) => aur.fmt(f),
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
@@ -626,6 +641,7 @@ impl ResourceChangeTrait for ResourceChange {
         match self {
             Apt(c) => c.kind(),
             AptRepo(c) => c.kind(),
+            AptUpgrade(c) => c.kind(),
             Aur(c) => c.kind(),
             File(c) => c.kind(),
             Directory(c) => c.kind(),
@@ -672,6 +688,7 @@ impl ResourceParams {
         match self {
             ResourceParams::Apt(params) => typed::<Apt>(params, Resource::Apt),
             ResourceParams::AptRepo(params) => typed::<AptRepo>(params, Resource::AptRepo),
+            ResourceParams::AptUpgrade(params) => typed::<AptUpgrade>(params, Resource::AptUpgrade),
             ResourceParams::Aur(params) => typed::<Aur>(params, Resource::Aur),
             ResourceParams::File(params) => typed::<File>(params, Resource::File)
                 .into_iter()
@@ -784,6 +801,15 @@ impl Resource {
                     resource,
                     ResourceState::AptRepo,
                     ResourceStateError::AptRepo,
+                )
+                .await
+            }
+            Resource::AptUpgrade(resource) => {
+                typed::<AptUpgrade>(
+                    ctx,
+                    resource,
+                    ResourceState::AptUpgrade,
+                    ResourceStateError::AptUpgrade,
                 )
                 .await
             }
@@ -951,6 +977,9 @@ impl Resource {
             (Resource::AptRepo(resource), ResourceState::AptRepo(state)) => {
                 typed::<AptRepo>(resource, state, ResourceChange::AptRepo)
             }
+            (Resource::AptUpgrade(resource), ResourceState::AptUpgrade(state)) => {
+                typed::<AptUpgrade>(resource, state, ResourceChange::AptUpgrade)
+            }
             (Resource::Aur(resource), ResourceState::Aur(state)) => {
                 typed::<Aur>(resource, state, ResourceChange::Aur)
             }
@@ -1018,6 +1047,7 @@ impl Resource {
         match self {
             Resource::Apt(resource) => Apt::offline(resource),
             Resource::AptRepo(resource) => AptRepo::offline(resource),
+            Resource::AptUpgrade(resource) => AptUpgrade::offline(resource),
             Resource::Aur(resource) => Aur::offline(resource),
             Resource::File(resource) => File::offline(resource),
             Resource::Directory(resource) => Directory::offline(resource),
@@ -1047,6 +1077,7 @@ impl Resource {
         match self {
             Resource::Apt(resource) => Apt::fetch(resource),
             Resource::AptRepo(resource) => AptRepo::fetch(resource),
+            Resource::AptUpgrade(resource) => AptUpgrade::fetch(resource),
             Resource::Aur(resource) => Aur::fetch(resource),
             Resource::File(resource) => File::fetch(resource),
             Resource::Directory(resource) => Directory::fetch(resource),
@@ -1080,6 +1111,9 @@ impl Resource {
             (Resource::Apt(resource), ResourceState::Apt(state)) => Apt::first(resource, state),
             (Resource::AptRepo(resource), ResourceState::AptRepo(state)) => {
                 AptRepo::first(resource, state)
+            }
+            (Resource::AptUpgrade(resource), ResourceState::AptUpgrade(state)) => {
+                AptUpgrade::first(resource, state)
             }
             (Resource::Aur(resource), ResourceState::Aur(state)) => Aur::first(resource, state),
             (Resource::File(resource), ResourceState::File(state)) => File::first(resource, state),
@@ -1139,6 +1173,7 @@ impl Resource {
         match made.key.resource_type() {
             Apt::ID => Apt::undo(made).map(Resource::Apt),
             AptRepo::ID => AptRepo::undo(made).map(Resource::AptRepo),
+            AptUpgrade::ID => AptUpgrade::undo(made).map(Resource::AptUpgrade),
             Aur::ID => Aur::undo(made).map(Resource::Aur),
             File::ID => File::undo(made).map(Resource::File),
             Directory::ID => Directory::undo(made).map(Resource::Directory),
@@ -1175,6 +1210,7 @@ impl Resource {
         match (self, state) {
             (R::Apt(resource), S::Apt(state)) => Apt::wrote(resource, state),
             (R::AptRepo(resource), S::AptRepo(state)) => AptRepo::wrote(resource, state),
+            (R::AptUpgrade(resource), S::AptUpgrade(state)) => AptUpgrade::wrote(resource, state),
             (R::Aur(resource), S::Aur(state)) => Aur::wrote(resource, state),
             (R::File(resource), S::File(state)) => File::wrote(resource, state),
             (R::Directory(resource), S::Directory(state)) => Directory::wrote(resource, state),
@@ -1316,6 +1352,7 @@ impl Resource {
         match (self, state) {
             (R::Apt(resource), S::Apt(state)) => Apt::left(resource, state),
             (R::AptRepo(resource), S::AptRepo(state)) => AptRepo::left(resource, state),
+            (R::AptUpgrade(resource), S::AptUpgrade(state)) => AptUpgrade::left(resource, state),
             (R::Aur(resource), S::Aur(state)) => Aur::left(resource, state),
             (R::File(resource), S::File(state)) => File::left(resource, state),
             (R::Directory(resource), S::Directory(state)) => Directory::left(resource, state),
@@ -1407,22 +1444,22 @@ impl Resource {
     /// starts. Read from the atom alone, never from the machine, and an
     /// exhaustive `match`, so that a new type says which it is on purpose.
     ///
-    /// A package, a user, a group and an apt repository are probed as the
-    /// worker's user and changed under `sudo`, always. An AUR package is
-    /// one of them: its helper calls `sudo` itself. A unit and a flatpak
-    /// are, but the user's own. An item with `sudo: true` is probed and
-    /// changed under `sudo`. A Homebrew package is neither, though it is
-    /// a package: `brew` runs as the worker's user. A `defaults` item
-    /// with `sudo: true` is a setting of the machine's, read and written
-    /// under `sudo`. A `launchd` job of the machine's is probed as the
-    /// worker's user, since anyone may read the system domain, and
-    /// changed under `sudo`. A user's job starts none. A `registry` value
-    /// under `HKLM` is the machine's side's, for its probe and its
-    /// change, though an administrator's worker on Windows starts no
-    /// `sudo` for either, and so is a `winget` package of the machine's
+    /// A package, a user, a group, an apt repository and an upgrade of
+    /// apt's packages are probed as the worker's user and changed under
+    /// `sudo`, always. An AUR package is one of them: its helper calls
+    /// `sudo` itself. A unit and a flatpak are, but the user's own. An item
+    /// with `sudo: true` is probed and changed under `sudo`. A Homebrew
+    /// package is neither, though it is a package: `brew` runs as the
+    /// worker's user. A `defaults` item with `sudo: true` is a setting of
+    /// the machine's, read and written under `sudo`. A `launchd` job of the
+    /// machine's is probed as the worker's user, since anyone may read the
+    /// system domain, and changed under `sudo`. A user's job starts none. A
+    /// `registry` value under `HKLM` is the machine's side's, for its probe
+    /// and its change, though an administrator's worker on Windows starts
+    /// no `sudo` for either, and so is a `winget` package of the machine's
     /// scope. A `windows-service` is the machine's side's, always. A
-    /// `scheduled-task` at the machine's start is the machine's side's,
-    /// and one at its user's sign-in the user's.
+    /// `scheduled-task` at the machine's start is the machine's side's, and
+    /// one at its user's sign-in the user's.
     pub fn under_sudo(&self) -> UnderSudo {
         let both = |sudo: bool| UnderSudo {
             probe: sudo,
@@ -1435,6 +1472,7 @@ impl Resource {
         match self {
             Resource::Apt(_)
             | Resource::AptRepo(_)
+            | Resource::AptUpgrade(_)
             | Resource::Aur(_)
             | Resource::Pacman(_)
             | Resource::User(_)
@@ -1479,6 +1517,7 @@ impl Resource {
         match self {
             Resource::Apt(resource) => Apt::key(resource, path),
             Resource::AptRepo(resource) => AptRepo::key(resource, path),
+            Resource::AptUpgrade(resource) => AptUpgrade::key(resource, path),
             Resource::Aur(resource) => Aur::key(resource, path),
             Resource::File(resource) => File::key(resource, path),
             Resource::Directory(resource) => Directory::key(resource, path),
@@ -1920,6 +1959,7 @@ pub fn is_key_type(found: &str) -> bool {
     [
         Apt::ID,
         AptRepo::ID,
+        AptUpgrade::ID,
         Aur::ID,
         File::ID,
         Directory::ID,
@@ -1977,6 +2017,7 @@ impl ResourceChange {
         match self {
             Change::Apt(_) => Apt::undo_reach(),
             Change::AptRepo(_) => AptRepo::undo_reach(),
+            Change::AptUpgrade(_) => AptUpgrade::undo_reach(),
             Change::Aur(_) => Aur::undo_reach(),
             Change::File(_) => File::undo_reach(),
             Change::Directory(_) => Directory::undo_reach(),
@@ -2001,15 +2042,16 @@ impl ResourceChange {
 
     /// The change with what it replaces left out, for a type whose change
     /// holds that: a file's write ([`FileChange::less_what_it_replaces`]).
-    /// A change of any other type as it is: each holds what it leaves
-    /// alone. The match names every type, so that a new one says which it
-    /// is.
+    /// A change of any other type as it is, compared whole. An upgrade's
+    /// change is one: a yes was given to each package's old version and
+    /// its new. The match names every type, so that a new one says which
+    /// it is.
     pub fn less_what_it_replaces(&self) -> Self {
         use ResourceChange::*;
         match self {
             File(change) => File(change.less_what_it_replaces()),
-            Apt(_) | AptRepo(_) | Aur(_) | Brew(_) | Defaults(_) | Registry(_) | Winget(_)
-            | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
+            Apt(_) | AptRepo(_) | AptUpgrade(_) | Aur(_) | Brew(_) | Defaults(_) | Registry(_)
+            | Winget(_) | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
             | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
             | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
@@ -2021,6 +2063,7 @@ impl ResourceChange {
         match self {
             ResourceChange::Apt(change) => Apt::operations(change),
             ResourceChange::AptRepo(change) => AptRepo::operations(change),
+            ResourceChange::AptUpgrade(change) => AptUpgrade::operations(change),
             ResourceChange::Aur(change) => Aur::operations(change),
             ResourceChange::File(change) => File::operations(change),
             ResourceChange::Directory(change) => Directory::operations(change),
@@ -2674,6 +2717,7 @@ mod dispatch_tests {
                 "key_path": "/etc/apt/keyrings/docker.asc",
                 "wrote": null,
             } } }),
+            json!({ "AptUpgrade": {} }),
             json!({ "User": { "Absent": { "name": "deploy", "remove_home": false } } }),
             json!({ "Group": { "Absent": { "name": "deploy" } } }),
             json!({ "Systemd": { "name": "nginx.service", "enabled": true, "active": true, "user": false } }),

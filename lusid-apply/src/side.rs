@@ -170,6 +170,7 @@ pub(crate) fn format_machines_side_not_granted(needs: &[NeedsRoot], error: &str)
 #[cfg(test)]
 mod tests {
     use lusid_operation::operations::file::FilePath;
+    use lusid_resource::apt_upgrade::AptUpgradeResource;
     use lusid_resource::file::FileResource;
 
     use super::*;
@@ -190,6 +191,10 @@ mod tests {
      {
         assert_eq!(side_of(&file("/etc/motd", true)), Side::Machine);
         assert_eq!(side_of(&file("/home/ada/.profile", false)), Side::User);
+        // An upgrade of apt's packages runs under `sudo`, whatever its
+        // item says: on a machine with two accounts it is the machine's.
+        let upgrade = Resource::AptUpgrade(AptUpgradeResource {});
+        assert_eq!(side_of(&upgrade), Side::Machine);
 
         let epochs = vec![
             vec![

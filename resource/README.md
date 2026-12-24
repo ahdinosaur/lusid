@@ -55,7 +55,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
    - Give it its place in the table of the [resources reference](../docs/reference/resources.md#offline).
 8. Say what its atom fetches, in `ResourceType::fetch`, with a test beside it that holds the answer for each kind of atom the type makes:
    - It is a pure function of the atom: `Fetch::Nothing` where the atom is made from the plan and the machine alone, and for an atom that wants its thing gone; `Fetch::Pinned` where what it fetches is named by its content or held to a digest, a fingerprint or the machine's lock.
-   - `Fetch::NotPinned` refuses the run on a locked machine, with a `NotPinned` that says why and what would pin the fetch. `Fetch::Floats` is a fetch that nothing pins and no lock refuses yet. A new type that fetches what nothing pins answers `NotPinned`, unless a decision says a locked machine takes it.
+   - `Fetch::NotPinned` refuses the run on a locked machine, with a `NotPinned` that says why and what would pin the fetch. An item that upgrades every package its manager holds answers so, as `apt-upgrade` does with `NotPinned::Upgrade`: an update of a locked machine is a new lock. `Fetch::Floats` is a fetch that nothing pins and no lock refuses yet. A new type that fetches what nothing pins answers `NotPinned`, unless a decision says a locked machine takes it.
    - Give it its place in the table of the [resources reference](../docs/reference/resources.md#what-an-atom-fetches).
 9. Say what lusid did first to the thing its atom manages, in `ResourceType::first`, with a test beside it that holds which probed states read as made:
    - It is a pure function of the atom and its first probe: `Did::Found` where `change` gives none, `Did::Made` where the change starts from nothing, and `Did::Changed` otherwise. `First::thing` holds that rule: the type hands it whether `change` gives none and whether the state is one of those it counts as nothing there.
@@ -77,6 +77,7 @@ Every atom has a key, an [`AtomKey`](./src/key.rs): its resource type, what name
 11. Declare its params in its impl of `DeclaredParams`, beside the parser: `MEANS`, what the type manages, and `SHAPES`, each shape its params take, with a line for every param. This is the type's entry in the catalog:
    - A shape is what one arm of the parser reads: the params it asks for as required, and those it asks for as optional.
    - A shape that a param's value picks, as `state: "present"`, says so with `Shape::when`.
+   - A type that takes no param declares one shape that holds none, as `apt-upgrade` does. An item of a type with such a shape may leave its `params` out (`takes_no_required_param` in `lusid-plan`).
    - The parser asks for every key through the `StructFields` it is handed, and never calls `finish`: `ParseParams::parse_params` does.
 12. Give it its line in `each_type` in [`src/catalog.rs`](./src/catalog.rs), in the order of the ids. That lists it in the catalog and puts it under the test that holds its shapes to its parser.
 13. Give it its section in the [resources reference](../docs/reference/resources.md), which names every param and every state.

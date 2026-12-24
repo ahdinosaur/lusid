@@ -1,5 +1,10 @@
 use std::{
-    collections::BTreeSet, fmt::Display, path::PathBuf, pin::Pin, sync::Arc, time::Duration,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    time::Duration,
 };
 
 use async_trait::async_trait;
@@ -19,6 +24,7 @@ use crate::{Offline, OperationType};
 pub mod lock;
 pub mod locked;
 pub mod pin;
+pub mod upgrade;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptOperation {
@@ -58,12 +64,25 @@ pub enum AptOperation {
     InstallCompared {
         packages: Vec<String>,
     },
+    /// Upgrade every package apt holds, to the versions its lists hold:
+    /// `apt-get upgrade --with-new-pkgs`, which removes no package
+    /// (`upgrade`).
+    ///
+    /// `packages` are those the upgrade was approved to move, each with
+    /// the version it comes to. The operation simulates its command once
+    /// more before it runs it, and runs nothing where apt would now
+    /// install another version of one, add a package they do not hold or
+    /// remove one: apt's lists were read again since the probe, or the
+    /// machine's packages changed.
+    Upgrade {
+        packages: Vec<upgrade::Waiting>,
+    },
 }
 
 impl AptOperation {
     /// The command of an operation that runs one, before `sudo`: an
-    /// update, an install and a removal. A locked machine's operations
-    /// each run more than one, and `locked` has them.
+    /// update, an install, a removal and an upgrade. A locked machine's
+    /// operations each run more than one, and `locked` has them.
     pub fn command(&self) -> Option<Command> {
         let mut cmd = Command::new("apt-get");
         cmd.env("DEBIAN_FRONTEND", "noninteractive");
@@ -84,6 +103,7 @@ impl AptOperation {
                     .args(REMOVES_NO_MORE)
                     .args(packages);
             }
+            AptOperation::Upgrade { .. } => return Some(upgrade::command()),
             AptOperation::Download { .. }
             | AptOperation::Compare
             | AptOperation::InstallCompared { .. } => return None,
@@ -98,6 +118,7 @@ impl AptOperation {
             AptOperation::Update | AptOperation::Download { .. } => &[lock::LISTS],
             AptOperation::Install { .. }
             | AptOperation::Remove { .. }
+            | AptOperation::Upgrade { .. }
             | AptOperation::InstallCompared { .. } => {
                 &[lock::DPKG_FRONTEND, lock::DPKG, lock::ARCHIVES]
             }
@@ -121,6 +142,11 @@ impl Display for AptOperation {
                 write!(f, "Apt::Download(packages = [{}])", packages.join(", "))
             }
             AptOperation::Compare => write!(f, "Apt::Compare"),
+            // The change names each package: an operation's line counts
+            // them.
+            AptOperation::Upgrade { packages } => {
+                write!(f, "Apt::Upgrade({} package(s))", packages.len())
+            }
             AptOperation::InstallCompared { packages } => {
                 write!(
                     f,
@@ -152,6 +178,25 @@ pub enum AptApplyError {
         removes: Vec<String>,
         installs: Vec<String>,
     },
+
+    /// An upgrade would do more than was approved, by a simulation of
+    /// its command made just before it: `moved` are the packages apt
+    /// would install at another version than the approval held, `added`
+    /// those the approval did not hold, and `removes` those it would
+    /// remove. Nothing was upgraded.
+    #[error("{}", upgrade::format_does_more(moved, added, removes))]
+    UpgradeDoesMore {
+        moved: Vec<String>,
+        added: Vec<String>,
+        removes: Vec<String>,
+    },
+
+    /// A line of a simulated upgrade that is no step as apt writes one.
+    #[error(
+        "a line of apt's simulated upgrade could not be read, so what it would install cannot be \
+         held to what was approved, and nothing was upgraded: {line:?}"
+    )]
+    UpgradeUnread { line: String },
 
     /// The locks could not be read off the machine, so the command was not run.
     #[error("failed to read who holds apt's locks: {0}")]
@@ -288,7 +333,8 @@ fn format_differs(files: &[locked::Differs]) -> String {
 
 /// What an `apt-get remove` is told so that it removes no more than it
 /// names and what needs those: no package that is only unused, and no
-/// package's configuration files.
+/// package's configuration files. An upgrade is told it too, so that it
+/// removes none.
 pub const REMOVES_NO_MORE: [&str; 2] = ["--no-auto-remove", "--no-purge"];
 
 /// What a simulated `apt-get` says it would do, read off its stdout.
@@ -407,6 +453,7 @@ impl OperationType for Apt {
         let mut download: BTreeSet<String> = BTreeSet::new();
         let mut compare = false;
         let mut install_compared: BTreeSet<String> = BTreeSet::new();
+        let mut upgraded: BTreeMap<String, upgrade::Waiting> = BTreeMap::new();
 
         for operation in operations {
             match operation {
@@ -425,12 +472,27 @@ impl OperationType for Apt {
                 AptOperation::Download { packages } => download.extend(packages),
                 AptOperation::Compare => compare = true,
                 AptOperation::InstallCompared { packages } => install_compared.extend(packages),
+                AptOperation::Upgrade { packages } => {
+                    for waiting in packages {
+                        upgraded.insert(waiting.package.clone(), waiting);
+                    }
+                }
             }
         }
 
         let mut operations = Vec::new();
         if update {
             operations.push(AptOperation::Update);
+        }
+        // An upgrade comes after an update of the same operation epoch,
+        // as a person runs the two, and before a removal or an install,
+        // so that it meets the packages its probe read. Where the update
+        // brought a newer version than was approved, the upgrade's own
+        // check runs nothing.
+        if !upgraded.is_empty() {
+            operations.push(AptOperation::Upgrade {
+                packages: upgraded.into_values().collect(),
+            })
         }
         // A removal comes before an install of the same operation epoch.
         if !remove.is_empty() {
@@ -567,11 +629,19 @@ async fn run_once(
                 return Err(more);
             }
         }
+        AptOperation::Upgrade { packages } => {
+            let said = upgrade::simulated().run().await?;
+            let now = upgrade::Steps::read(&String::from_utf8_lossy(&said))
+                .map_err(|line| AptApplyError::UpgradeUnread { line })?;
+            if let Some(more) = upgrade::does_more(packages, &now) {
+                return Err(more);
+            }
+        }
         AptOperation::Update | AptOperation::Install { .. } => {}
     }
     let command = operation
         .command()
-        .expect("an update, an install and a removal each run one command");
+        .expect("an update, an install, a removal and an upgrade each run one command");
     streamed(command.sudo(), stdout, stderr).await
 }
 
@@ -687,6 +757,65 @@ mod tests {
         assert_eq!(
             remove.locks(),
             [lock::DPKG_FRONTEND, lock::DPKG, lock::ARCHIVES]
+        );
+
+        // An upgrade installs, so it takes what an install takes, and
+        // never the lists' lock: it reads the lists apt has.
+        let upgrade = AptOperation::Upgrade {
+            packages: Vec::new(),
+        };
+        assert_eq!(
+            upgrade.locks(),
+            [lock::DPKG_FRONTEND, lock::DPKG, lock::ARCHIVES]
+        );
+    }
+
+    /// An upgrade is one command of its operation epoch. It runs after
+    /// that epoch's update, which may bring apt's lists a newer version
+    /// than the upgrade was approved for, and ahead of its removal and
+    /// its install. Its line counts the packages, which its change
+    /// names.
+    #[test]
+    fn an_upgrade_of_an_operation_epoch_is_one_command_that_runs_after_its_update_and_before_its_removal_and_its_install()
+     {
+        let waiting = |package: &str| upgrade::Waiting {
+            package: package.into(),
+            from: Some("1.0".into()),
+            to: "2.0".into(),
+        };
+        let merged = Apt::merge(vec![
+            AptOperation::Install {
+                packages: vec!["git".into()],
+            },
+            AptOperation::Upgrade {
+                packages: vec![waiting("lib-a:all"), waiting("app:all")],
+            },
+            AptOperation::Remove {
+                packages: vec!["curl".into()],
+                takes: vec!["curl".into()],
+            },
+            AptOperation::Upgrade {
+                packages: vec![waiting("lib-a:all")],
+            },
+            AptOperation::Update,
+        ]);
+        let said: Vec<String> = merged.iter().map(AptOperation::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "Apt::Update",
+                "Apt::Upgrade(2 package(s))",
+                "Apt::Remove(packages = [curl])",
+                "Apt::Install(packages = [git])",
+            ]
+        );
+        assert!(matches!(
+            &merged[1],
+            AptOperation::Upgrade { packages } if *packages == [waiting("app:all"), waiting("lib-a:all")]
+        ));
+        assert_eq!(
+            merged[1].command().expect("a command").to_string(),
+            upgrade::command().to_string()
         );
     }
 

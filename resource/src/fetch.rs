@@ -44,6 +44,11 @@ pub enum NotPinned {
     /// A package of a type no lock holds yet: a pacman, an AUR, a
     /// Homebrew or a winget package.
     PackageOfNoLock,
+
+    /// An upgrade of every package apt holds, which takes each to the
+    /// newest version apt's lists hold. A locked machine holds each
+    /// package to its lock's version, and is updated by a new lock.
+    Upgrade,
 }
 
 impl fmt::Display for NotPinned {
@@ -71,6 +76,13 @@ impl fmt::Display for NotPinned {
                 f,
                 "a lock holds no package of its type yet: leave the item out of a locked \
                  machine's plan"
+            ),
+            NotPinned::Upgrade => write!(
+                f,
+                "an upgrade takes each package to the newest version apt's lists hold, and a \
+                 locked machine holds each to its lock's version: an update of a locked machine \
+                 is a new lock. Write the lock again, with `lusid preview <machine> \
+                 --write-lock`, and leave the item out of a locked machine's plan"
             ),
         }
     }

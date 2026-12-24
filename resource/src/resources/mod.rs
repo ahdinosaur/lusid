@@ -1,5 +1,6 @@
 pub mod apt;
 pub mod apt_repo;
+pub mod apt_upgrade;
 pub mod aur;
 pub mod brew;
 pub mod command;

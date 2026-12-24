@@ -22,6 +22,7 @@ A preview and an apply end with the same error, before any probe.
 | --- | --- |
 | `apt` | linux |
 | `apt-repo` | linux |
+| `apt-upgrade` | linux |
 | `aur` | linux |
 | `brew` | macos |
 | `command` | linux, macos |
@@ -107,6 +108,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | --- | --- |
 | `apt` | `apt:<package>`, one for each package. On a [locked machine](#on-a-locked-machine) there is one key more, `apt.lock:packages`, which no item declares. |
 | `apt-repo` | `apt-repo:<name>`. |
+| `apt-upgrade` | `apt-upgrade:packages`, whatever item declares it. The name is the fixed word `packages`: apt holds one set of packages on a machine, and the item acts on all of them. |
 | `aur` | `aur:<package>`, one for each package. |
 | `brew` | `brew:formula/<package>` for a formula and `brew:cask/<package>` for a cask, one for each package. A formula and a cask of one name are two things on one machine, so the kind is in the name. |
 | `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
@@ -172,6 +174,7 @@ What the atoms of each type compare:
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
 | `apt`, `aur`, `brew`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
+| `apt-upgrade` | Nothing: an item takes no param, so two of them always agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `defaults` | `state`, then `type` and `value`. One number as an `int` and as a `float` does not agree. |
@@ -221,6 +224,7 @@ What each type's probe does where what it rests on is not there:
 | --- | --- | --- |
 | `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
+| `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query` or `apt-get` is not on the machine. |
 | `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
@@ -249,7 +253,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 
 | Resource | Offline |
 | --- | --- |
-| `apt`, `apt-repo`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
+| `apt`, `apt-repo`, `apt-upgrade`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
 | `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
@@ -273,6 +277,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 | `apt` | Pinned: a locked machine installs a package at the lock's version, from a file held to the lock's SHA-256. See [On a locked machine](#on-a-locked-machine). |
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
+| `apt-upgrade` | Not pinned: an upgrade takes each package to the newest version apt's lists hold, and a locked machine holds each to its lock's. An update of a locked machine is [a new lock](./lock.md#updating-a-locked-machine). |
 | `aur`, `brew`, `pacman`, `winget` | Not pinned: a lock holds no package of any of them yet. |
 | `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
 
@@ -297,6 +302,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
 | `apt`, `aur`, `brew`, `pacman`, `winget` | The package is not installed, for a `winget` package in its scope. | The package is installed, and the item has `state: "absent"`. |
+| `apt-upgrade` | Never: the packages were there before lusid. | A package waits for an upgrade. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `defaults` | The key is not set, in a domain that is there or in one that is not. | The key holds another value, or a value of another type. The item has `state: "absent"`, and the key is set. |
@@ -342,6 +348,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `brew` | The formula or the cask is uninstalled, and nothing with it. The formulae its install pulled in stay, since the set does not hold them: `brew autoremove` takes those nothing needs. What a cask's application wrote for the user stays: the uninstall is never a `--zap`. Where an installed formula or cask depends on the package, `brew` refuses and the removal fails. A cask whose uninstall needs root fails where `sudo` asks, as its install does. A package pinned with `brew pin` stays, and its entry is dropped all the same: see [`@resource/brew`](#resourcebrew). |
 | `defaults` | The key is deleted with `defaults delete`, under `sudo` where the item had `sudo: true`, whatever value it holds by then. A key that held a value before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the value of before. |
 | `apt-repo` | The sources file and the key file are deleted, where each that is there is still what lusid last wrote. Where either is not, both files are left. |
+| `apt-upgrade` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes an upgrade: lusid never takes a package back to an earlier version. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `launchd` | The job is taken out of its domain with `launchctl bootout`, under `sudo` for the machine's job. A job lusid found loaded is left loaded and forgotten. Its property list is a `file` item's, with that item's own undo. |
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
@@ -564,6 +571,66 @@ A flat repository's suite is an exact path under the URI, ending in `/`, and it 
 ```
 
 `components` on a flat repository is refused, and so is an exact path beside a named suite.
+
+---
+
+## `@resource/apt-upgrade`
+
+Upgrade every package apt holds, as one item of the description.
+
+```yaml
+- module: "@resource/apt-upgrade"
+  id: "upgrade"
+# or, with the checks to run after an update
+- module: "@resource/apt-upgrade"
+  id: "upgrade"
+  on_change:
+    - module: "@operation/command"
+      params: { command: "/usr/local/sbin/after-an-update" }
+```
+
+The item takes no param, so it may leave `params` out.
+
+- **It names no package.** One item acts on every package apt holds. There is no upgrade of one package: a param is refused by its name.
+- **It is one atom**, under the key `apt-upgrade:packages`. Two items are that one atom.
+- **A preview names each package that waits**, with the version that is installed and the version the upgrade installs:
+
+  ```
+  [would change] apt-upgrade:packages AptUpgrade: modified: AptUpgrade::Upgrade(curl:amd64 8.14.1-1 -> 8.14.1-2, libnew:amd64 added at 1.0)
+  ```
+
+  - A package is named as dpkg names it, with its architecture, as in a run's [version lists](./cli.md#the-versions-before-and-after).
+  - A package the upgrade adds, since a new version depends on it, reads `added at`.
+  - The change holds every package, and an apply is held to exactly those versions. The plain log's line names them all and is never cut, and the preview's stream under `--json` holds the whole change.
+  - **Read them there before a yes.** No ask names them all:
+    - The terminal UI's ask after a preview holds the counts, and names no change. The atom's detail shows the change, wrapped. For a change of many packages the detail may not scroll to its last rows.
+    - The ask of an apply under `--step`, and of [a change the preview could not know](./cli.md#a-change-the-preview-could-not-know), names the changes that fit its pane and counts the rest.
+    - The MCP server's ask names the atom's key and the kind of its change. [A result of its tools](./cli.md#a-bounded-result) cuts a text over 4 KiB and says that it did.
+  - Nothing waiting is no change.
+- **The probe refreshes nothing.** It reads dpkg's list of installed packages, then a simulated `apt-get upgrade`, which takes no lock and writes nothing. It runs no `apt-get update` and fetches nothing.
+  - So its answer is as old as the lists apt has. apt does not tell when those were last refreshed, and the probed state says that it cannot tell.
+  - A newer version that apt's lists do not hold yet is no change.
+  - The installed version is the one dpkg's list holds, never one read from what apt printed.
+  - **A package left part configured does not wait.** Where an upgrade failed as dpkg configured a package, the package is at its new version, and the next preview names it no more. `dpkg --configure -a` is yours to run.
+  - **The probe fails, and offers no change, where apt's answer is no upgrade**: where the simulation would remove a package, or would take one back to an older version, as a pin above 1000 asks of apt. It fails too where apt names a package under `all` that dpkg holds under two architectures, since lusid cannot tell which version it replaces. Each message names the package.
+- **The command is `apt-get upgrade --with-new-pkgs`**, never `dist-upgrade`, under `sudo`:
+
+  ```
+  DEBIAN_FRONTEND=noninteractive apt-get -y --no-auto-remove --no-purge -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold upgrade --with-new-pkgs
+  ```
+
+  - **It removes no package.** A package whose new version would need another removed stays at its version, and the change does not name it. The larger upgrade is yours to run by hand.
+  - **It answers no prompt.** A configuration file someone changed stays as it is, and dpkg puts the package's new one beside it, as `<file>.dpkg-dist`.
+  - **It may add a package** that a new version depends on. apt marks such a package as automatically installed. No entry of the [managed set](./lusid-toml.md#set) holds it, so lusid never removes it: `apt autoremove` is yours to run.
+- **It installs the versions the change named, or nothing.** The operation simulates the upgrade once more just before it runs. Where apt would by then install another version of a package, add a package the change did not name or remove one, the operation fails and nothing is upgraded: preview again. Where fewer packages wait than the change named, it goes on, since each version it installs was approved.
+- **Beside an apt item that installs a package**, the upgrade runs after that item's `apt-get update`. Where the update brings apt's lists a newer version than the change named, the upgrade fails as above, and the install after it does not start.
+- **An `apt` item whose package is installed leaves it at its version**, whatever apt's lists hold. So a plan of installed packages with no upgrade item upgrades nothing. An install of a package that is not there is apt's own: it may bring a newer version of a package the new one depends on.
+- **Its `on_change` fires where a package was upgraded**, and not where nothing waited.
+- **The run's record holds dpkg's version list from before the upgrade and the one from after**: see [The versions before and after](./cli.md#the-versions-before-and-after).
+- **On a locked machine the item is refused**, by its name, before anything is probed: an update there is [a new lock](./lock.md#updating-a-locked-machine).
+- **It is the machine's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): apt runs under `sudo`.
+- **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
+- **It waits for apt's locks**, as an [`apt`](#resourceapt) item's install does: `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`.
 
 ---
 
