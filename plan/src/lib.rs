@@ -1660,6 +1660,47 @@ setup: (params, system) =>
         );
     }
 
+    /// A `brew-upgrade` item takes no param, so it reads for a Mac's
+    /// entry with its `params` left out, as one item that names no
+    /// package. A param is refused by its name, at the item, since there
+    /// is no upgrade of one package. For a Linux entry the type is
+    /// refused by name.
+    #[tokio::test]
+    async fn a_brew_upgrade_item_reads_for_a_mac_with_no_params_and_is_refused_a_param_and_for_a_linux_entry()
+     {
+        let bare = names("@resource/brew-upgrade");
+        let read = planned_on(&[("plan.lusid", bare.as_str())], None, &a_mac())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let PlanTree::Branch { children, .. } = read else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        assert_eq!(node.to_string(), "BrewUpgrade");
+
+        let one = one_item_plan("@resource/brew-upgrade", &[r#"package: "xz""#]);
+        let error = planned_on(&[("plan.lusid", one.as_str())], None, &a_mac())
+            .await
+            .expect_err("there is no upgrade of one package");
+        let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(error.inner(), lusid_params::ParseError::UnknownField { key, .. } if key == "package"),
+            "{error}"
+        );
+
+        let error = planned_on(&[("plan.lusid", bare.as_str())], None, &scratch_system())
+            .await
+            .expect_err("a brew-upgrade item is for macOS alone");
+        assert_eq!(
+            error.to_string(),
+            "Failed to convert plan item to resource: `@resource/brew-upgrade` is not for linux: it is for macos"
+        );
+    }
+
     /// An `apt-refresh` item takes no param either, so it reads with its
     /// `params` left out. It names no age and no source: a param is
     /// refused by its name. For a Mac's entry the type is refused by

@@ -24,6 +24,7 @@ thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 url.workspace = true
 
 # The calls that read and change a local account on Windows, with the
@@ -37,5 +38,4 @@ windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Network
 
 [dev-dependencies]
 indexmap.workspace = true
-serde_json.workspace = true
 tempfile = "3"

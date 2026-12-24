@@ -10,7 +10,7 @@ use std::{
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::Mutex;
 use tracing::{info, warn};
 
@@ -18,8 +18,8 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::{Context, Locked};
 
 use self::lock::{Held, LockError, WaitError};
-use crate::spawn::spawn_checked;
-use crate::{Offline, OperationType};
+use crate::spawn::{PIPE, streamed};
+use crate::{Offline, OperationType, Waiting};
 
 pub mod lock;
 pub mod locked;
@@ -84,7 +84,7 @@ pub enum AptOperation {
     /// remove one: apt's lists were read again since the probe, or the
     /// machine's packages changed.
     Upgrade {
-        packages: Vec<upgrade::Waiting>,
+        packages: Vec<Waiting>,
     },
 }
 
@@ -457,9 +457,6 @@ fn format_does_more(removes: &[String], installs: &[String]) -> String {
     )
 }
 
-/// How many bytes of a command's output wait for the worker to read them.
-const PIPE: usize = 64 * 1024;
-
 #[derive(Debug, Clone)]
 pub struct Apt;
 
@@ -480,7 +477,7 @@ impl OperationType for Apt {
         let mut download: BTreeSet<String> = BTreeSet::new();
         let mut compare = false;
         let mut install_compared: BTreeSet<String> = BTreeSet::new();
-        let mut upgraded: BTreeMap<String, upgrade::Waiting> = BTreeMap::new();
+        let mut upgraded: BTreeMap<String, Waiting> = BTreeMap::new();
 
         for operation in operations {
             match operation {
@@ -675,31 +672,7 @@ async fn run_once(
     let command = operation
         .command()
         .expect("an update, a refresh, an install, a removal and an upgrade each run one command");
-    streamed(command.sudo(), stdout, stderr).await
-}
-
-/// Run `command` to its end, its output passed on into `stdout` and
-/// `stderr`. A command that does not exit successfully is an error.
-async fn streamed(
-    command: Command,
-    stdout: &mut DuplexStream,
-    stderr: &mut DuplexStream,
-) -> Result<(), AptApplyError> {
-    let (status, child_stdout, child_stderr) = spawn_checked::<CommandError>(command).await?;
-    let (status, _, _) = tokio::join!(
-        status,
-        pass_on(child_stdout, stdout),
-        pass_on(child_stderr, stderr),
-    );
-    Ok(status?)
-}
-
-/// Pass a command's output on to the operation's stream. A stream the
-/// worker stopped reading is the worker's to report: the command's pipe
-/// is let go then, as it would be were the worker reading it directly,
-/// so the command is never left blocked on a full one.
-async fn pass_on(mut from: impl AsyncRead + Unpin, to: &mut (impl AsyncWrite + Unpin)) {
-    let _ = tokio::io::copy(&mut from, to).await;
+    Ok(streamed(command.sudo(), stdout, stderr).await?)
 }
 
 #[cfg(test)]
@@ -729,19 +702,6 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(err.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_command_s_output_is_let_go_once_the_worker_stops_reading_its_stream() {
-        let (stdout, mut stdout_in) = tokio::io::duplex(16);
-        drop(stdout);
-        let output = vec![b'x'; 1024 * 1024];
-        tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            pass_on(&output[..], &mut stdout_in),
-        )
-        .await
-        .unwrap();
     }
 
     #[test]
@@ -820,7 +780,7 @@ mod tests {
     #[test]
     fn an_upgrade_of_an_operation_epoch_is_one_command_that_runs_after_its_update_and_before_its_removal_and_its_install()
      {
-        let waiting = |package: &str| upgrade::Waiting {
+        let waiting = |package: &str| Waiting {
             package: package.into(),
             from: Some("1.0".into()),
             to: "2.0".into(),
@@ -872,7 +832,7 @@ mod tests {
             merged.iter().map(AptOperation::to_string).collect()
         };
         let upgrade = || AptOperation::Upgrade {
-            packages: vec![upgrade::Waiting {
+            packages: vec![Waiting {
                 package: "lib-a:all".into(),
                 from: Some("1.0".into()),
                 to: "2.0".into(),

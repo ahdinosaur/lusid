@@ -31,9 +31,7 @@
 //! show --no-all-versions` gives as a record of the archive's index
 //! ([`candidates`], [`read_candidates`]).
 
-use std::{collections::BTreeMap, fmt::Display};
-
-use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 use lusid_cmd::Command;
 
@@ -43,32 +41,7 @@ use super::{
     pin::{KEEPS_NO_CACHE, field, records},
     simulation,
 };
-
-/// One package that waits for an upgrade: what a change names, and what
-/// an operation is held to.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Waiting {
-    /// The package, named as dpkg's version list names it, with its
-    /// architecture: `curl:amd64`.
-    pub package: String,
-    /// The version that is installed, as the version list holds it, and
-    /// `None` for a package the upgrade adds.
-    pub from: Option<String>,
-    /// The version the upgrade installs.
-    pub to: String,
-}
-
-/// As a reader of a run's version lists words a package that moved:
-/// `curl:amd64 8.14.1-1 -> 8.14.1-2`, and `libnew:amd64 added at 1.0`.
-impl Display for Waiting {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Waiting { package, from, to } = self;
-        match from {
-            Some(from) => write!(f, "{package} {from} -> {to}"),
-            None => write!(f, "{package} added at {to}"),
-        }
-    }
-}
+use crate::Waiting;
 
 /// What follows `apt-get` in every upgrade, simulated or run.
 const UPGRADE: [&str; 2] = ["upgrade", "--with-new-pkgs"];

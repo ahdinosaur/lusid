@@ -17,10 +17,11 @@ use lusid_system::OsKind;
 use crate::ResourceType;
 use crate::resources::{
     apt::Apt, apt_refresh::AptRefresh, apt_repo::AptRepo, apt_upgrade::AptUpgrade, aur::Aur,
-    brew::Brew, command::Command, defaults::Defaults, directory::Directory, file::File,
-    flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd,
-    pacman::Pacman, podman::Podman, registry::Registry, scheduled_task::ScheduledTask,
-    secret::Secret, systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
+    brew::Brew, brew_upgrade::BrewUpgrade, command::Command, defaults::Defaults,
+    directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
+    group::Group, launchd::Launchd, pacman::Pacman, podman::Podman, registry::Registry,
+    scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd, user::User,
+    windows_service::WindowsService, winget::Winget,
 };
 
 /// One resource type of the catalog.
@@ -55,6 +56,7 @@ fn each_type(each: &mut impl EachType) {
     each.of::<AptUpgrade>();
     each.of::<Aur>();
     each.of::<Brew>();
+    each.of::<BrewUpgrade>();
     each.of::<Command>();
     each.of::<Defaults>();
     each.of::<Directory>();
@@ -364,13 +366,14 @@ mod tests {
             .map(|entry| (entry.resource_type, entry.systems))
             .collect();
 
-        let wanted: [(&str, &[OsKind]); 24] = [
+        let wanted: [(&str, &[OsKind]); 25] = [
             ("apt", &[Linux]),
             ("apt-refresh", &[Linux]),
             ("apt-repo", &[Linux]),
             ("apt-upgrade", &[Linux]),
             ("aur", &[Linux]),
             ("brew", &[Macos]),
+            ("brew-upgrade", &[Macos]),
             ("command", &[Linux, Macos]),
             ("defaults", &[Macos]),
             ("directory", &[Linux, Macos, Windows]),

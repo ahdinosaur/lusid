@@ -63,6 +63,7 @@ A change's kind is its key and how it changes: `added` where the change makes wh
 - A locked machine's own atom is listed as `apt.lock:packages`.
 - A kind at `apt-refresh:lists` as `modified` lets in the refresh of an [`apt-refresh`](./resources.md#resourceapt-refresh) item, which is a change on every run.
 - A kind at `apt-upgrade:packages` as `modified` lets in every upgrade an [`apt-upgrade`](./resources.md#resourceapt-upgrade) item makes: each package it moves and each it adds, whatever their names.
+- A kind at `brew-upgrade:packages` as `modified` lets in every upgrade a [`brew-upgrade`](./resources.md#resourcebrew-upgrade) item makes, whatever the names of its packages.
 
 ## What a run is held to
 

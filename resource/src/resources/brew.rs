@@ -6,7 +6,7 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::brew::{BrewOperation, brew},
+    operations::brew::{BrewOperation, brew, kind, names},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, Shape, StructFields};
 use lusid_system::OsKind;
@@ -117,10 +117,7 @@ impl BrewKind {
 
     /// The kind as a key's name opens with it.
     fn word(self) -> &'static str {
-        match self {
-            BrewKind::Formula => "formula",
-            BrewKind::Cask => "cask",
-        }
+        kind(self.is_cask())
     }
 
     fn plural(self) -> &'static str {
@@ -134,7 +131,7 @@ impl BrewKind {
     /// a package in: its kind, then its name, so that `formula/docker`
     /// and `cask/docker` are two names.
     fn names(self, package: &str) -> String {
-        format!("{}/{package}", self.word())
+        names(self.is_cask(), package)
     }
 }
 
@@ -986,6 +983,7 @@ mod versions_tests {
         let mut environment = command.get_envs();
         environment.sort();
         let quiet = [
+            ("HOMEBREW_FORCE_API_AUTO_UPDATE", None),
             ("HOMEBREW_NO_ANALYTICS", Some("1")),
             ("HOMEBREW_NO_ASK", Some("1")),
             ("HOMEBREW_NO_AUTOREMOVE", Some("1")),

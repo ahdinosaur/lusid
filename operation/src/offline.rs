@@ -59,10 +59,12 @@ pub enum Left {
     /// these where it is, though a newer version waits. In the order of
     /// the names, and never empty.
     ///
-    /// Note(cc): it holds no reason, since apt gives none as data: a
-    /// newer version that would have another package removed, a hold
-    /// and a version that cannot be installed read alike. The trigger
-    /// to add a reason is the first manager that gives one.
+    /// Note(cc): it holds no reason. apt gives none as data: a newer
+    /// version that would have another package removed, a hold and a
+    /// version that cannot be installed read alike. Each package
+    /// Homebrew's item names is a pinned one, so its type says the
+    /// reason. The trigger to add a reason is the first manager that
+    /// gives more than one as data.
     Packages(Vec<LeftPackage>),
 }
 

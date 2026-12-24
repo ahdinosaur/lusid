@@ -2,13 +2,20 @@ use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt::Display, pin::Pin};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+    pin::Pin,
+};
 use thiserror::Error;
-use tokio::process::{ChildStderr, ChildStdout};
+use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream};
 use tracing::info;
 
-use crate::spawn::spawn_checked;
-use crate::{Offline, OperationType};
+use self::upgrade::OutdatedError;
+use crate::spawn::{PIPE, spawn_checked, streamed};
+use crate::{Offline, OperationType, Waiting};
+
+pub mod upgrade;
 
 /// Operations against Homebrew's `brew`, each as the user the worker runs
 /// as and never under `sudo`: Homebrew refuses root
@@ -30,6 +37,17 @@ pub enum BrewOperation {
     /// `Library/Homebrew/cask/uninstall.rb`). A cask goes without
     /// `--zap`, so the files its application wrote for the user stay.
     Uninstall { packages: Vec<String>, cask: bool },
+
+    /// Upgrade every package Homebrew holds that waits and is not
+    /// pinned, formulae and casks (`upgrade`).
+    ///
+    /// `packages` are those the upgrade was approved to move, each with
+    /// the version it comes to. The operation reads what waits once more
+    /// before it starts a `brew upgrade`, and starts none where Homebrew
+    /// would now install another version of one, or move a package they
+    /// do not hold: Homebrew's package data was read again since the
+    /// probe, or the machine's packages changed.
+    Upgrade { packages: Vec<Waiting> },
 }
 
 /// The variables every `brew` lusid starts is given, so that it asks
@@ -67,7 +85,16 @@ pub const QUIET: [(&str, &str); 6] = [
 ];
 
 /// A `brew` with `words` as its arguments, as every probe and operation
-/// starts it: with [`QUIET`], and with no `SUDO_ASKPASS`.
+/// starts it: with [`QUIET`], with no `SUDO_ASKPASS` and with no
+/// `HOMEBREW_FORCE_API_AUTO_UPDATE`.
+///
+/// `HOMEBREW_FORCE_API_AUTO_UPDATE`: "If set, update the Homebrew API
+/// formula or cask data even if `$HOMEBREW_NO_AUTO_UPDATE` is set" (the
+/// manual's "Environment", Homebrew 7.0.11). Left in a person's
+/// environment it would have a probe fetch Homebrew's package data
+/// again, so lusid takes it out. A line of a `brew.env` file is
+/// Homebrew's own to read, over this and over [`QUIET`]
+/// (`export_homebrew_env_file` in `bin/brew`).
 ///
 /// Homebrew starts `sudo` itself for a cask whose installer needs root,
 /// and passes it `-A` where `SUDO_ASKPASS` is set (the manual's
@@ -81,7 +108,10 @@ where
     S: AsRef<std::ffi::OsStr>,
 {
     let mut cmd = Command::new("brew");
-    cmd.envs(QUIET).env_remove("SUDO_ASKPASS").args(words);
+    cmd.envs(QUIET)
+        .env_remove("SUDO_ASKPASS")
+        .env_remove("HOMEBREW_FORCE_API_AUTO_UPDATE")
+        .args(words);
     cmd
 }
 
@@ -90,18 +120,33 @@ fn kind_flag(cask: bool) -> &'static str {
     if cask { "--cask" } else { "--formula" }
 }
 
+/// The word for a package's kind, which opens its name in an atom's key
+/// and in Homebrew's version list.
+pub fn kind(cask: bool) -> &'static str {
+    if cask { "cask" } else { "formula" }
+}
+
+/// `package` named with its kind, so that `formula/docker` and
+/// `cask/docker` are two names.
+pub fn names(cask: bool, package: &str) -> String {
+    format!("{}/{package}", kind(cask))
+}
+
 impl BrewOperation {
-    /// The command the operation runs. The names come after `--`, which
-    /// Homebrew's parser never reads as options (`split_non_options` in
-    /// `Library/Homebrew/cli/parser.rb`).
-    pub fn command(&self) -> Command {
+    /// The command of an operation that runs one: an install and an
+    /// uninstall. The names come after `--`, which Homebrew's parser
+    /// never reads as options (`split_non_options` in
+    /// `Library/Homebrew/cli/parser.rb`). An upgrade reads what waits
+    /// first, and `upgrade` has its commands.
+    pub fn command(&self) -> Option<Command> {
         let (verb, packages, cask) = match self {
             BrewOperation::Install { packages, cask } => ("install", packages, *cask),
             BrewOperation::Uninstall { packages, cask } => ("uninstall", packages, *cask),
+            BrewOperation::Upgrade { .. } => return None,
         };
         let mut cmd = brew([verb, kind_flag(cask), "--"]);
         cmd.args(packages);
-        cmd
+        Some(cmd)
     }
 }
 
@@ -117,6 +162,9 @@ impl Display for BrewOperation {
                 let (kind, packages) = (kind(*cask), packages.join(", "));
                 write!(f, "Brew::Uninstall({kind} = [{packages}])")
             }
+            BrewOperation::Upgrade { packages } => {
+                write!(f, "Brew::Upgrade({} package(s))", packages.len())
+            }
         }
     }
 }
@@ -125,6 +173,23 @@ impl Display for BrewOperation {
 pub enum BrewApplyError {
     #[error(transparent)]
     Command(#[from] CommandError),
+
+    /// An upgrade would do more than was approved, by a reading of what
+    /// waits made just before it: `moved` are the packages Homebrew
+    /// would take to another version than the approval held, and
+    /// `added` those the approval did not hold. Nothing was upgraded.
+    #[error("{}", upgrade::format_does_more(moved, added))]
+    UpgradeDoesMore {
+        moved: Vec<String>,
+        added: Vec<String>,
+    },
+
+    /// The reading of what waits, made just before an upgrade, is none.
+    #[error(
+        "{0}, so what Homebrew would upgrade cannot be held to what was approved, and nothing \
+         was upgraded"
+    )]
+    UpgradeUnread(#[from] OutdatedError),
 }
 
 #[derive(Debug, Clone)]
@@ -142,14 +207,22 @@ impl OperationType for Brew {
     /// for its casks, and so are its uninstalls, which run first. Casks
     /// are uninstalled before formulae, since `brew` refuses to uninstall
     /// a formula an installed cask depends on, and formulae are installed
-    /// before casks.
+    /// before casks. An upgrade is one operation, ahead of them all, so
+    /// that it meets the packages its probe read.
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         let mut install_formulae = BTreeSet::new();
         let mut install_casks = BTreeSet::new();
         let mut uninstall_formulae = BTreeSet::new();
         let mut uninstall_casks = BTreeSet::new();
+        let mut upgraded: BTreeMap<String, Waiting> = BTreeMap::new();
         for operation in operations {
             let (set, packages) = match operation {
+                BrewOperation::Upgrade { packages } => {
+                    for waiting in packages {
+                        upgraded.insert(waiting.package.clone(), waiting);
+                    }
+                    continue;
+                }
                 BrewOperation::Install {
                     packages,
                     cask: false,
@@ -178,26 +251,73 @@ impl OperationType for Brew {
             install(named(install_formulae), false),
             install(named(install_casks), true),
         ];
-        let holds_a_package = |operation: &BrewOperation| {
-            let (BrewOperation::Install { packages, .. }
-            | BrewOperation::Uninstall { packages, .. }) = operation;
-            !packages.is_empty()
+        let holds_a_package = |operation: &BrewOperation| match operation {
+            BrewOperation::Install { packages, .. } | BrewOperation::Uninstall { packages, .. } => {
+                !packages.is_empty()
+            }
+            BrewOperation::Upgrade { packages } => !packages.is_empty(),
         };
-        merged.into_iter().filter(holds_a_package).collect()
+        let upgrade = BrewOperation::Upgrade {
+            packages: upgraded.into_values().collect(),
+        };
+        let merged = std::iter::once(upgrade).chain(merged);
+        merged.filter(holds_a_package).collect()
     }
 
     type ApplyOutput = Pin<Box<dyn Future<Output = Result<(), Self::ApplyError>> + Send + 'static>>;
     type ApplyError = BrewApplyError;
-    type ApplyStdout = ChildStdout;
-    type ApplyStderr = ChildStderr;
+    type ApplyStdout = Pin<Box<dyn AsyncRead + Send + 'static>>;
+    type ApplyStderr = Pin<Box<dyn AsyncRead + Send + 'static>>;
 
+    /// An install and an uninstall are one command, whose own output is
+    /// the operation's. An upgrade runs up to two after a reading, so
+    /// their output is passed on through a pipe of the operation's own.
     async fn apply(
         _ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         info!("[brew] {operation}");
-        spawn_checked(operation.command()).await
+        let packages = match operation {
+            BrewOperation::Upgrade { packages } => packages.clone(),
+            BrewOperation::Install { .. } | BrewOperation::Uninstall { .. } => {
+                let command = operation
+                    .command()
+                    .expect("an install and an uninstall each run one command");
+                let (output, stdout, stderr) = spawn_checked(command).await?;
+                return Ok((output, Box::pin(stdout), Box::pin(stderr)));
+            }
+        };
+        let (stdout, mut stdout_in) = tokio::io::duplex(PIPE);
+        let (stderr, mut stderr_in) = tokio::io::duplex(PIPE);
+        let output = Box::pin(async move {
+            let result = upgrade_what_waits(&packages, &mut stdout_in, &mut stderr_in).await;
+            // End both streams, which the worker reads to their ends. A
+            // stream the worker stopped reading is the worker's to report.
+            let _ = stdout_in.shutdown().await;
+            let _ = stderr_in.shutdown().await;
+            result
+        });
+        Ok((output, Box::pin(stdout), Box::pin(stderr)))
     }
+}
+
+/// Upgrade what waits of `approved`, the packages an upgrade's change
+/// named, each command's output passed on into `stdout` and `stderr`.
+///
+/// It reads what waits once more first, and runs the commands of that
+/// reading (`upgrade::commands`), which are none where it is more than
+/// was approved. A command that fails ends the upgrade, so a failed
+/// upgrade of the formulae starts none of the casks.
+async fn upgrade_what_waits(
+    approved: &[Waiting],
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<(), BrewApplyError> {
+    let now = upgrade::read_outdated(&upgrade::outdated().run().await?)?;
+    for command in upgrade::commands(approved, &now)? {
+        streamed(command, stdout, stderr).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -228,7 +348,10 @@ mod tests {
     #[test]
     fn each_brew_operation_s_command_says_the_kind_of_its_packages_and_names_them_after_the_options()
      {
-        let said = |operation: BrewOperation| operation.command().to_string();
+        let said = |operation: BrewOperation| {
+            let command = operation.command().expect("it runs one command");
+            command.to_string()
+        };
         assert_eq!(
             said(install(&["wget", "jq"], false)),
             "brew install --formula -- wget jq"
@@ -255,6 +378,7 @@ mod tests {
     fn every_brew_is_started_with_the_variables_that_keep_it_from_asking_and_with_no_helper_for_sudo()
      {
         let quiet = [
+            ("HOMEBREW_FORCE_API_AUTO_UPDATE", None),
             ("HOMEBREW_NO_ANALYTICS", Some("1")),
             ("HOMEBREW_NO_ASK", Some("1")),
             ("HOMEBREW_NO_AUTOREMOVE", Some("1")),
@@ -264,41 +388,60 @@ mod tests {
             ("SUDO_ASKPASS", None),
         ]
         .map(|(name, value)| (name.to_owned(), value.map(str::to_owned)));
+        let of = |operation: BrewOperation| operation.command().expect("it runs one command");
         for command in [
             brew(["info", "--json=v2", "--installed"]),
-            install(&["wget"], false).command(),
-            install(&["firefox"], true).command(),
-            uninstall(&["wget"], false).command(),
-            uninstall(&["firefox"], true).command(),
+            of(install(&["wget"], false)),
+            of(install(&["firefox"], true)),
+            of(uninstall(&["wget"], false)),
+            of(uninstall(&["firefox"], true)),
         ] {
             assert_eq!(environment(&command), quiet, "{command}");
+        }
+    }
+
+    fn upgrade(packages: &[(&str, &str)]) -> BrewOperation {
+        let packages = packages.iter().map(|(package, to)| Waiting {
+            package: (*package).to_owned(),
+            from: Some("1.0".to_owned()),
+            to: (*to).to_owned(),
+        });
+        BrewOperation::Upgrade {
+            packages: packages.collect(),
         }
     }
 
     /// The operations of an epoch merge by kind: one uninstall and one
     /// install for the formulae, one of each for the casks, each name
     /// once. The uninstalls come first, a cask's before a formula's it
-    /// may depend on.
+    /// may depend on. The upgrades are one operation that holds each
+    /// package once, ahead of them all, and it has no one command.
     #[test]
-    fn the_brew_operations_of_an_epoch_merge_into_one_of_each_kind_with_the_uninstalls_first() {
+    fn the_brew_operations_of_an_epoch_merge_into_one_of_each_kind_with_the_upgrade_first_and_then_the_uninstalls()
+     {
         let merged = Brew::merge(vec![
             install(&["wget"], false),
+            upgrade(&[("formula/xz", "5.8.5")]),
             install(&["firefox"], true),
             uninstall(&["docker"], true),
             install(&["jq", "wget"], false),
             uninstall(&["docker"], false),
             uninstall(&["htop"], false),
+            upgrade(&[("cask/rustdesk", "1.5.4"), ("formula/xz", "5.8.5")]),
         ]);
         let said: Vec<String> = merged.iter().map(BrewOperation::to_string).collect();
         assert_eq!(
             said,
             [
+                "Brew::Upgrade(2 package(s))",
                 "Brew::Uninstall(casks = [docker])",
                 "Brew::Uninstall(formulae = [docker, htop])",
                 "Brew::Install(formulae = [jq, wget])",
                 "Brew::Install(casks = [firefox])",
             ]
         );
+        assert!(merged[0].command().is_none());
         assert!(Brew::merge(Vec::new()).is_empty());
+        assert!(Brew::merge(vec![upgrade(&[])]).is_empty());
     }
 }

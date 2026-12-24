@@ -25,11 +25,11 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::CommandError;
 use lusid_ctx::Context;
 use lusid_operation::{
-    LeftPackage, Operation,
+    LeftPackage, Operation, Waiting,
     operations::apt::{
         AptOperation,
         pin::SHOWN_AT_ONCE,
-        upgrade::{Steps, Waiting, candidates, read_candidates, simulated},
+        upgrade::{Steps, candidates, read_candidates, simulated},
     },
 };
 use lusid_params::{DeclaredParams, ParseError, Shape, StructFields};
@@ -39,7 +39,7 @@ use crate::{
     AtomKey, ChangeKind, Fetch, First, Left, Made, NotPinned, Offline, ResourceChangeTrait,
     ResourceType, Undo, UndoReach,
     resources::apt::{self, AptStateError, compare_versions},
-    versions::{VersionStep, VersionSteps, Versions, VersionsError},
+    versions::{Refreshed, VersionStep, VersionSteps, Versions, VersionsError},
 };
 
 /// The params of an `apt-upgrade` item: none. The item acts on every
@@ -73,24 +73,6 @@ impl Display for AptUpgradeResource {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "AptUpgrade")
     }
-}
-
-/// When apt's lists were last refreshed: what the probe of an upgrade
-/// says of the lists it read, and the probe of a refresh
-/// (`apt_refresh`) of the lists it would read again.
-///
-/// apt tells no such thing: no page of apt 3.0.4 gives a reading of when
-/// `apt-get update` last ran. A list's `Date` is when its archive last
-/// changed, and a list file's own time is the server's.
-///
-/// Note(cc): one variant, since apt is the one manager with an upgrade
-/// item. The first manager whose own pages give a reading of its last
-/// refresh adds the variant that holds it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Refreshed {
-    /// The package manager does not tell, so the answer may be of any
-    /// age.
-    CannotTell,
 }
 
 /// What an upgrade would move, as apt's lists stand.
@@ -304,17 +286,6 @@ impl Display for AptUpgradeChange {
     }
 }
 
-impl AptUpgrade {
-    /// What the atom wants and an apply leaves, read from `state`, its
-    /// probe: the packages the upgrade does not move, and `None` where
-    /// it leaves none. They are beside the atom's change, and beside no
-    /// change where nothing else waits, so the atom never reads as one
-    /// whose machine is up to date.
-    pub fn leaves(state: &AptUpgradeState) -> Option<Left> {
-        (!state.left.is_empty()).then(|| Left::Packages(state.left.clone()))
-    }
-}
-
 impl AptUpgradeChange {
     /// Each package the change names, with the version installed and
     /// the version the upgrade installs.
@@ -387,6 +358,14 @@ impl ResourceType for AptUpgrade {
     /// No removal comes of the type.
     fn undo_reach() -> UndoReach {
         UndoReach::Beyond
+    }
+
+    /// The packages the upgrade does not move, and `None` where it
+    /// leaves none. They are beside the atom's change, and beside no
+    /// change where nothing else waits, so the atom never reads as one
+    /// whose machine is up to date.
+    fn leaves(state: &Self::State) -> Option<Left> {
+        (!state.left.is_empty()).then(|| Left::Packages(state.left.clone()))
     }
 
     /// One key for the machine: apt holds one set of packages.

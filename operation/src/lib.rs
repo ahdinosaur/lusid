@@ -21,8 +21,10 @@ pub mod openpgp;
 pub mod operations;
 pub mod spawn;
 pub mod sudo;
+pub mod waiting;
 
 pub use crate::offline::{Left, LeftPackage, Offline};
+pub use crate::waiting::Waiting;
 
 use crate::operations::{
     apt::{Apt, AptOperation},

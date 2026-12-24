@@ -24,7 +24,7 @@ use lusid_system::OsKind;
 
 use crate::{
     AtomKey, ChangeKind, Fetch, First, Made, NotPinned, Offline, ResourceChangeTrait, ResourceType,
-    Undo, UndoReach, resources::apt_upgrade::Refreshed,
+    Undo, UndoReach, versions::Refreshed,
 };
 
 /// The params of an `apt-refresh` item: none. The item acts on every

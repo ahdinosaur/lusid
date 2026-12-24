@@ -26,6 +26,7 @@ A preview and an apply end with the same error, before any probe.
 | `apt-upgrade` | linux |
 | `aur` | linux |
 | `brew` | macos |
+| `brew-upgrade` | macos |
 | `command` | linux, macos |
 | `defaults` | macos |
 | `directory` | linux, macos, windows |
@@ -113,6 +114,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `apt-upgrade` | `apt-upgrade:packages`, whatever item declares it. The name is the fixed word `packages`: apt holds one set of packages on a machine, and the item acts on all of them. |
 | `aur` | `aur:<package>`, one for each package. |
 | `brew` | `brew:formula/<package>` for a formula and `brew:cask/<package>` for a cask, one for each package. A formula and a cask of one name are two things on one machine, so the kind is in the name. |
+| `brew-upgrade` | `brew-upgrade:packages`, whatever item declares it. The name is the fixed word `packages`: Homebrew holds one set of packages for the user who owns it, and the item acts on all of them. |
 | `command` | `command:<path>`, the item's path. Nothing on the machine names what a command does, so where it is declared names it. |
 | `defaults` | `defaults@user:<domain>/<key>` for a setting of the run's user, and `defaults:<domain>/<key>` with `sudo: true`, for the machine's. A domain holds no `/`, so the name reads one way. One key name in two domains is two keys, and so is one setting of the user's and of the machine's. |
 | `directory` | `directory:<path>`, then `directory.keep-only:<path>`, `directory.mode:<path>`, `directory.user:<path>` and `directory.group:<path>`, one for each of those fields the item sets. For a Windows entry only the first two: it takes no `mode`, `user` or `group`. |
@@ -176,7 +178,7 @@ What the atoms of each type compare:
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
 | `apt`, `aur`, `brew`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
-| `apt-refresh`, `apt-upgrade` | Nothing: an item takes no param, so two of them always agree. |
+| `apt-refresh`, `apt-upgrade`, `brew-upgrade` | Nothing: an item takes no param, so two of them always agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `defaults` | `state`, then `type` and `value`. One number as an `int` and as a `float` does not agree. |
@@ -230,6 +232,7 @@ What each type's probe does where what it rests on is not there:
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing, then `apt-cache show --no-all-versions` for each installed package, which gives the version apt would install and keeps no cache: a newer one that the upgrade does not install is a package it leaves. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query`, `apt-get` or `apt-cache` is not on the machine. |
 | `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
+| `brew-upgrade` | Runs `brew list --versions --json`, for the versions each package is installed at, then `brew outdated --json=v2`, Homebrew's list of what waits, each as the run's user and never under `sudo`. It runs no `brew update`, so it reads the package data Homebrew has. Nothing waiting is an answer. Output that is not that JSON fails the probe, and so does a package that waits and that the list of installed packages does not hold. | `brew` is not on the machine. |
 | `command` | Runs `is_installed`. A non-zero exit is an answer: not installed. Under `sudo: true` it runs under `sudo`, and a `sudo` that ran nothing fails the probe. | The program `is_installed` names is not on the machine, or `sudo` under `sudo: true`. |
 | `defaults` | Runs `defaults read-type`, then `defaults read` where the key holds a boolean, an integer, a float or a string. A key that is not set is an answer, and so is a domain that is not there. Any other failure of `defaults` fails the probe, and so does output that is no type or no value of its type. With `sudo: true` each runs under `sudo`. | `defaults` is not on the machine, or `sudo` under `sudo: true`. |
 | `directory`, `file`, `secret` | Reads the file system. A path that is not there is an answer, for the thing and for its mode and its owners. Under `sudo: true` each read runs under `sudo`, but on Windows, where an administrator's run reads as itself. | Under `sudo: true`, `sudo` is not on the machine, on Linux and macOS. Otherwise never. |
@@ -258,7 +261,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-refresh`, `apt-repo`, `apt-upgrade`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
+| `aur`, `brew`, `brew-upgrade`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -282,7 +285,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
 | `apt-upgrade` | Not pinned: an upgrade takes each package to the newest version apt's lists hold, and a locked machine holds each to its lock's. An update of a locked machine is [a new lock](./lock.md#updating-a-locked-machine). |
 | `apt-refresh` | Not pinned: a refresh brings apt's lists to what its sources hold now, which no lock holds. A locked machine's install [reads apt's lists again itself](#on-a-locked-machine), in its download. |
-| `aur`, `brew`, `pacman`, `winget` | Not pinned: a lock holds no package of any of them yet. |
+| `aur`, `brew`, `brew-upgrade`, `pacman`, `winget` | Not pinned: a lock holds no package of any of them yet. For `brew-upgrade` that is each package the upgrade would move. |
 | `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
 
 - **An atom that wants its thing gone fetches nothing**, whatever its type. So an item with `state: "absent"` is never refused.
@@ -306,7 +309,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
 | `apt`, `aur`, `brew`, `pacman`, `winget` | The package is not installed, for a `winget` package in its scope. | The package is installed, and the item has `state: "absent"`. |
-| `apt-upgrade` | Never: the packages were there before lusid. | A package waits for an upgrade. |
+| `apt-upgrade`, `brew-upgrade` | Never: the packages were there before lusid. | A package waits for an upgrade. |
 | `apt-refresh` | Never: the lists are apt's own. | Always: the item is a change on every run, so it never reads as found. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
@@ -353,7 +356,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `brew` | The formula or the cask is uninstalled, and nothing with it. The formulae its install pulled in stay, since the set does not hold them: `brew autoremove` takes those nothing needs. What a cask's application wrote for the user stays: the uninstall is never a `--zap`. Where an installed formula or cask depends on the package, `brew` refuses and the removal fails. A cask whose uninstall needs root fails where `sudo` asks, as its install does. A package pinned with `brew pin` stays, and its entry is dropped all the same: see [`@resource/brew`](#resourcebrew). |
 | `defaults` | The key is deleted with `defaults delete`, under `sudo` where the item had `sudo: true`, whatever value it holds by then. A key that held a value before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the value of before. |
 | `apt-repo` | The sources file and the key file are deleted, where each that is there is still what lusid last wrote. Where either is not, both files are left. |
-| `apt-upgrade` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes an upgrade: lusid never takes a package back to an earlier version. |
+| `apt-upgrade`, `brew-upgrade` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes an upgrade: lusid never takes a package back to an earlier version. |
 | `apt-refresh` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes a refresh. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `launchd` | The job is taken out of its domain with `launchctl bootout`, under `sudo` for the machine's job. A job lusid found loaded is left loaded and forgotten. Its property list is a `file` item's, with that item's own undo. |
@@ -783,11 +786,85 @@ Install Homebrew formulae or casks on a Mac, or uninstall them. Homebrew itself 
 - **A package is installed or it is not.** No version is read or held: an installed package that Homebrew calls outdated is as wanted. So an install takes the version Homebrew serves that day, and a [locked machine](#what-an-atom-fetches) refuses the item.
 - **A package is found by any name Homebrew gives it**: a formula's name, its full name with its tap, an alias or an old name, and a cask's token or an old token. So `python` finds `python@3.13` where that is what the alias names. Name one package one way throughout a description: two items that name it by two names have two keys, so they are no [key conflict](#two-items-one-key) where one wants it gone, and an item renamed from one name to the other has lusid uninstall the package it made and install it again. Name a package of a tap the machine does not hold by its full name, as `hashicorp/tap/terraform`: `brew install` then adds the tap. A tap is no resource of its own.
 - **`brew` never runs as root, and never under `sudo`**: Homebrew refuses root. The item is of the user's [side](./lusid-toml.md#side). A run whose worker is root is refused each `brew` item it covers, by name, before any probe.
-- **Same-epoch atoms merge** into one `brew install --formula -- ...` and one `brew install --cask -- ...`, and those that uninstall into one `brew uninstall` of each kind, which run first, the casks' before the formulae's.
-- **Every `brew` asks nothing.** lusid starts each with `HOMEBREW_NO_ASK`, `HOMEBREW_NO_AUTO_UPDATE`, `HOMEBREW_NO_ANALYTICS`, `HOMEBREW_NO_ENV_HINTS`, `HOMEBREW_NO_INSTALL_CLEANUP` and `HOMEBREW_NO_AUTOREMOVE` set, so it asks for no yes, does not update Homebrew first, sends no analytics, and uninstalls the packages named and cleans up no other. An install may still change a package nobody named: Homebrew upgrades an installed formula that depends on what it installs where that one is outdated, and reinstalls one whose linkage broke. Homebrew's formulae are then as fresh as the machine's last `brew update`.
+- **Same-epoch atoms merge** into one `brew install --formula -- ...` and one `brew install --cask -- ...`, and those that uninstall into one `brew uninstall` of each kind, which run first, the casks' before the formulae's. The upgrade of a [`brew-upgrade`](#resourcebrew-upgrade) item of the same epoch runs ahead of them all.
+- **Every `brew` asks nothing.** lusid starts each with `HOMEBREW_NO_ASK`, `HOMEBREW_NO_AUTO_UPDATE`, `HOMEBREW_NO_ANALYTICS`, `HOMEBREW_NO_ENV_HINTS`, `HOMEBREW_NO_INSTALL_CLEANUP` and `HOMEBREW_NO_AUTOREMOVE` set, so it asks for no yes, does not update Homebrew first, sends no analytics, and uninstalls the packages named and cleans up no other. It takes `HOMEBREW_FORCE_API_AUTO_UPDATE` out of each one's environment, which would have Homebrew fetch its package data again all the same. A line of a `brew.env` file is Homebrew's own to read, over each of these. An install may still change a package nobody named: Homebrew upgrades an installed formula that depends on what it installs where that one is outdated, and reinstalls one whose linkage broke. Homebrew's formulae are then as fresh as the machine's last `brew update`.
 - **A cask whose installer needs root asks `sudo` itself, and lusid hands it no password.** Some casks run a `.pkg` installer, which Homebrew starts under `sudo`. The run has no terminal, and lusid takes `SUDO_ASKPASS` out of `brew`'s environment and names its own helper to no `brew`, so that `sudo` fails where it wants a password, and the install with it. Such a cask needs a `sudo` that asks the user nothing, as a hosted runner's does, or an install by hand before the run, which lusid then finds. Its uninstall runs under `sudo` too, so `state: "absent"` and the removal of one lusid installed need the same. Not verified on a Mac: what `sudo` does there with no terminal where Touch ID is set up for it.
-- **An apply that installs or uninstalls a package leaves Homebrew's version list in its record**, once from before its first `brew` operation and once from after its last: every formula and every cask Homebrew holds, each with its version. See [The versions before and after](./cli.md#the-versions-before-and-after). The list is read with `brew list --versions --json`, which lists Homebrew's own directories, and downloads and sends nothing. It needs two things of the Mac: a Homebrew from 5.1.13 on, the first whose `brew list` takes `--json`, and a `jq`, which Homebrew looks for on the `PATH` and then among its own formulae. macOS 26.6.2 has one at `/usr/bin/jq`. On a Mac that lacks either, such an apply fails by `brew`'s own words before it installs or uninstalls anything. A preview reads no list.
+- **An apply that installs or uninstalls a package leaves Homebrew's version list in its record**, once from before its first `brew` operation and once from after its last: every formula and every cask Homebrew holds, each with its version. See [The versions before and after](./cli.md#the-versions-before-and-after). The list is read with `brew list --versions --json`, which lists Homebrew's own directories, and downloads and sends nothing. It needs two things of the Mac: a Homebrew from 5.1.13 on, the first whose `brew list` takes `--json`, and a `jq`, which Homebrew looks for on the `PATH` and then among its own formulae. macOS 26.6.2 has one at `/usr/bin/jq`. On a Mac that lacks either, such an apply fails by `brew`'s own words before it installs or uninstalls anything. A preview reads no list, but for the probe of a [`brew-upgrade`](#resourcebrew-upgrade) item.
 - **An uninstall takes the package alone.** With `state: "absent"` a formula goes with `brew uninstall --formula`, and a cask with `brew uninstall --cask`, never with `--zap`, `--force` or `--ignore-dependencies`. Where an installed formula or cask depends on it, `brew` refuses, uninstalls none of the packages the command names, and the run fails there. A package pinned with `brew pin` is not uninstalled, and `brew` exits as if it were: the run reads the uninstall as done. An item with `state: "absent"` finds the package still there at its next probe. The removal of a package lusid installed drops its entry all the same, so the package stays and lusid tracks it no longer. Unpin it first. Not verified on a Mac.
+
+---
+
+## `@resource/brew-upgrade`
+
+Upgrade every package Homebrew holds on a Mac, its formulae and its casks, as one item of the description.
+
+```yaml
+- module: "@resource/brew-upgrade"
+  id: "upgrade"
+```
+
+The item takes no param, so it may leave `params` out.
+
+- **It names no package.** One item acts on every package Homebrew holds. There is no upgrade of one package: a param is refused by its name.
+- **It is one atom**, under the key `brew-upgrade:packages`. Two items are that one atom.
+- **A preview names each package that waits**, with the version that is installed and the version the upgrade installs:
+
+  ```
+  [would change] brew-upgrade:packages BrewUpgrade: modified: BrewUpgrade::Upgrade(cask/rustdesk 1.4.9 -> 1.5.4, formula/xz 5.8.3 5.8.4 -> 5.8.5)
+  ```
+
+  - A package is named with its kind and by Homebrew's own name, with no tap, as in a run's [version lists](./cli.md#the-versions-before-and-after): `formula/xz`, `cask/rustdesk`.
+  - The installed version is every version Homebrew holds of the package, as the version list has it: `5.8.3 5.8.4` for a formula that is there at two.
+  - The version to come is Homebrew's word. Homebrew orders two versions by a scheme of its own, so the one that waits may read as the older: `formula/openssl@3 3.6.4 -> 3.5.10`. lusid compares no two versions of Homebrew's.
+  - The change holds every package, and an apply is held to exactly those versions. The plain log's line names them all and is never cut. No ask names them all: read them [as an `apt-upgrade` item's](#resourceapt-upgrade), before a yes.
+  - Nothing waiting is no change.
+- **What waits is what `brew outdated --json=v2` names**, asked with no `--greedy`:
+  - A formula waits where Homebrew counts none of its installed versions as current: none is the version its package data holds or a newer one, or that one is installed and not linked. Such a formula reads with one version on both sides, as `5.8.5 -> 5.8.5`.
+  - **A cask whose version is `latest` never waits.** Homebrew can tell one that is behind only by downloading it.
+  - **A cask that updates itself waits only where Homebrew finds its application older than the version its package data holds.** Where the application has updated itself, nothing waits, though Homebrew's record of the cask still holds the version it installed. A Homebrew told `HOMEBREW_NO_UPGRADE_AUTO_UPDATES_CASKS` names no such cask.
+  - **Some packages wait by this reading that `brew upgrade` does not then take to the version named.** A cask Homebrew has disabled is skipped with a warning, so its item is a change on every run and its `on_change` fires each time. A formula Homebrew has disabled, a cask whose installer is manual and a cask whose new version asks for another macOS or architecture than the Mac's each fail the upgrade, by Homebrew's own words: Homebrew goes on with the other packages of that command, so the run is part done, and where it was the formulae's command the casks' is not started. A formula installed by an alias that has come to name another formula may be upgraded to that other one. Each is read in Homebrew's source, and on no Mac, and the list may not be whole. Such a package is yours to uninstall, to pin or to upgrade by hand. Homebrew's manual says of a pin that other packages which depend on newer versions of a pinned formula might not install or run correctly.
+  - lusid takes `HOMEBREW_UPGRADE_GREEDY` and `HOMEBREW_UPGRADE_GREEDY_CASKS` out of the environment of the `brew` that reads and of each that upgrades, so a probe downloads no cask, whatever shell started the run, and the upgrade is of what the probe named. A line of a `brew.env` file is Homebrew's own to read, and still counts.
+- **A pinned package is left, and named**, with the version it stays at and the version that waits. Each package the item names as left is one someone pinned with `brew pin`. `brew unpin <package>` has the next apply upgrade it.
+
+  ```
+  [would leave] brew-upgrade:packages BrewUpgrade: not upgraded: formula/terraform stays at 1.10.2, where 1.10.3 waits
+  ```
+
+  - The packages left stand beside the change and are no part of it, as [an `apt-upgrade` item's](#resourceapt-upgrade) are: an item that changes nothing and leaves a package reads `[left]` and never `[ok]`, its `on_change` does not fire, and an apply held to a preview stops where it would leave another package than the preview named.
+- **The probe refreshes nothing.** It runs `brew list --versions --json`, for the versions installed, then `brew outdated --json=v2`, each as the run's user. It runs no `brew update`, and lusid's `brew` updates nothing by itself: lusid takes `HOMEBREW_FORCE_API_AUTO_UPDATE` out of its environment too. See [A refresh on a Mac](#a-refresh-on-a-mac).
+  - So its answer is as old as the package data Homebrew has. Homebrew gives no reading of when that was last refreshed as data, and the probed state says that it cannot tell.
+  - Where Homebrew's cache holds no package data at all, Homebrew downloads it before it answers.
+  - The probe needs what [the version list](#resourcebrew) needs: a Homebrew from 5.1.13 on, and a `jq`. On a Mac that lacks either, the item's probe fails by `brew`'s own words.
+  - A package that waits and that the version list does not hold fails the probe by its name: lusid shows no installed version it has to guess.
+- **The commands are `brew upgrade --formula -- <formulae>`, then `brew upgrade --cask -- <casks>`**, as the run's user, each naming the packages that wait, with the variables [every `brew` of lusid's](#resourcebrew) is given. A package is named by its own name, with no tap: Homebrew finds an installed formula by it, and a full name would have Homebrew add the formula to the trust store of the user, which is theirs to write. Neither is given `--greedy` or `--force`, and a kind with nothing to upgrade starts no command.
+  - **It removes no package.** Homebrew cleans up nothing after it and removes no dependency nothing needs. So the version a formula had stays beside its new one, and the version list after reads `5.8.3 5.8.4 5.8.5`. `brew cleanup` is yours to run.
+  - **It answers no prompt.**
+  - **It may install a package no change names**: a formula or a cask that a new version depends on and Homebrew does not hold yet. Homebrew gives no reading of those as data, so a preview cannot name them. The run's version list from after holds each.
+  - **It may reinstall a formula at its own version**: Homebrew's manual says it reinstalls an installed formula that depends on an upgraded one where the upgrade broke its linkage. A package that depends on an upgraded one and is itself behind is upgraded too, and is one the change names, since it waits.
+  - **It may quit a running application.** Homebrew quits the application of a cask it upgrades where the cask says to, and opens it again after. It does so where the run's user is signed in at the Mac's desktop, a run over SSH among them. A preview names the cask, and nothing says whether its application runs.
+  - **A cask whose installer needs root fails where `sudo` asks**, as [a `brew` item's install](#resourcebrew) does: lusid hands no `brew` a password.
+- **It installs the versions the change named, or nothing.** The operation reads what waits once more just before its first `brew upgrade`. Where Homebrew would by then install another version of a package, or a package waits that the change did not name, the operation fails and nothing is upgraded: preview again. Where fewer packages wait than the change named, or someone has pinned one, it upgrades those that still wait, since each version it installs was approved.
+- **An apply held to a preview stops at a newer version, and names the package**, as [an `apt-upgrade` item's](#resourceapt-upgrade) does: [Approving an apply](./cli.md#approving-an-apply) says what each approval holds an upgrade to.
+- **Its `on_change` fires where the upgrade ran and ended well**, and not where nothing waited.
+- **The run's record holds Homebrew's version list from before the upgrade and the one from after**: see [The versions before and after](./cli.md#the-versions-before-and-after).
+- **On a locked machine the item is refused**, by its name, before anything is probed: a lock holds no package of Homebrew's.
+- **It is the user's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): `brew` never runs as root, and never under `sudo`. A run whose worker is root is refused the item, by name, before any probe. On a Mac with two accounts it is applied by the run of the account that owns Homebrew.
+- **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
+
+### A refresh on a Mac
+
+Homebrew's refresh is `brew update`. It fetches Homebrew's package data, and with it the newest version of Homebrew itself, and then makes whatever migration that version needs.
+
+- **No item of lusid's runs it yet.** So a Mac's upgrade item names what the Mac's last `brew update` brought, and no version newer than that.
+- **Run it by hand before the preview**, as the user who owns Homebrew:
+
+  ```sh
+  brew update
+  lusid apply <machine>
+  ```
+
+- **lusid's own `brew` never refreshes.** A `brew` a person runs does: Homebrew updates itself before an install or an upgrade of theirs, once a day by default.
+- **The upgrade item answers from the package data Homebrew has**, whatever refreshed it, as [an `apt-upgrade` item answers from apt's lists](#behind-a-refresh).
 
 ---
 

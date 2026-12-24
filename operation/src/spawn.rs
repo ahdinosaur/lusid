@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::process::ExitStatus;
 
 use lusid_cmd::{Command, CommandError, CommandOutput};
+use tokio::io::{AsyncRead, AsyncWrite, DuplexStream};
 use tokio::process::{ChildStderr, ChildStdout};
 
 /// The future an operation returns for its command.
@@ -61,4 +62,53 @@ where
     drop(stdin);
     let future: CommandFuture<E> = Box::pin(async move { read(status.await?) });
     Ok((future, stdout, stderr))
+}
+
+/// How many bytes of a command's output wait for the worker to read
+/// them, in an operation that runs more than one command and passes
+/// each one's output on.
+pub(crate) const PIPE: usize = 64 * 1024;
+
+/// Run `command` to its end, its output passed on into `stdout` and
+/// `stderr`: one command of an operation that runs several, as an apt
+/// operation and an upgrade of Homebrew's do. A command that does not
+/// exit successfully is an error.
+pub(crate) async fn streamed(
+    command: Command,
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<(), CommandError> {
+    let (status, child_stdout, child_stderr) = spawn_checked::<CommandError>(command).await?;
+    let (status, _, _) = tokio::join!(
+        status,
+        pass_on(child_stdout, stdout),
+        pass_on(child_stderr, stderr),
+    );
+    status
+}
+
+/// Pass a command's output on to the operation's stream. A stream the
+/// worker stopped reading is the worker's to report: the command's pipe
+/// is let go then, as it would be were the worker reading it directly,
+/// so the command is never left blocked on a full one.
+async fn pass_on(mut from: impl AsyncRead + Unpin, to: &mut (impl AsyncWrite + Unpin)) {
+    let _ = tokio::io::copy(&mut from, to).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_command_s_output_is_let_go_once_the_worker_stops_reading_its_stream() {
+        let (stdout, mut stdout_in) = tokio::io::duplex(16);
+        drop(stdout);
+        let output = vec![b'x'; 1024 * 1024];
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            pass_on(&output[..], &mut stdout_in),
+        )
+        .await
+        .unwrap();
+    }
 }

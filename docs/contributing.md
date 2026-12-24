@@ -174,7 +174,7 @@ ssh <mac> 'cd <scratch>/lusid && RUSTFLAGS=-Dwarnings just build-here && RUSTFLA
 - `<mac>` is the Mac as `ssh` names it, and `<scratch>` a directory there of the run's own, removed once the work is done.
 - The copy is the checkout as it stands, uncommitted work included, so a fix is tried on the Mac before it is committed.
 - `RUSTFLAGS=-Dwarnings` fails the build on a warning of the compiler's, as CI does on Linux.
-- The Mac holds the toolchain `rust-toolchain.toml` pins, `just`, `cargo-nextest` and Homebrew, from 5.1.13 on and with a `jq` it finds, as [`@resource/brew`](./reference/resources.md#resourcebrew) says. One test reads the Mac's own Homebrew for its version list, with `brew list --versions --json` and `brew list --versions`: it installs nothing, and fails by `brew`'s name on a Mac without it. A Mac whose `stable` is the pinned release, with no toolchain of that name, runs both recipes under `RUSTUP_TOOLCHAIN=stable`, so that rustup installs nothing there.
+- The Mac holds the toolchain `rust-toolchain.toml` pins, `just`, `cargo-nextest` and Homebrew, from 5.1.13 on and with a `jq` it finds, as [`@resource/brew`](./reference/resources.md#resourcebrew) says. Two tests read the Mac's own Homebrew, one for its version list and one for what waits, with `brew list --versions --json`, `brew list --versions` and `brew outdated --json=v2`: they install and upgrade nothing, and fail by `brew`'s name on a Mac without it. A Mac whose `stable` is the pinned release, with no toolchain of that name, runs both recipes under `RUSTUP_TOOLCHAIN=stable`, so that rustup installs nothing there.
 - `just test --no-fail-fast` runs every test past the first that fails, which lists every failure of a first run.
 
 A green run proves that `lusid` and its worker build for a Mac with no warning of the compiler's, and that every test built there passes on that Mac. It applies no plan to it, and the tests leave nothing under the user's `~/Library/Application Support/lusid` or `~/Library/Caches/lusid`.
@@ -244,7 +244,9 @@ A green run proves that `lusid` and its worker build for Windows with no warning
 
 ### The macos example
 
-[`examples/macos`](../examples/macos/) is one description of a Mac that uses each resource type that is for macOS alone, `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item. The suite proves the probes of `brew`, `defaults`, `launchd` and `user` over recorded readings, on any system. The example is what runs their probes and their operations on a real Mac, so a change to one of them is proven there.
+[`examples/macos`](../examples/macos/) is one description of a Mac that uses each resource type that is for macOS alone but [`brew-upgrade`](./reference/resources.md#resourcebrew-upgrade), so `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item. The suite proves the probes of `brew`, `defaults`, `launchd` and `user` over recorded readings, on any system. The example is what runs their probes and their operations on a real Mac, so a change to one of them is proven there.
+
+A `brew-upgrade` item stays out of the example: an apply of it would upgrade every package the Mac's Homebrew holds. A change to its probe is proven by `just test` on a Mac, where one test reads that Mac's own Homebrew for what waits, and by a preview of a plan that holds the item, which changes nothing: `lusid preview <machine>` names each package `brew outdated --json=v2` names there. A change to its operation is proven only by an apply of such a plan, on a Mac whose owner wants every package upgraded.
 
 `lusid check` reads the example in the suite, on every system. On a Mac, after `just build-here`, four recipes apply it and take it back. Each calls `./target/release/lusid` and no `cargo`:
 

@@ -35,6 +35,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/apt-upgrade` | Upgrade every package apt holds, with each package's old version and its new shown first. |
 | `@resource/aur` | Install AUR packages on Arch (via an AUR helper), or remove them. |
 | `@resource/brew` | Install or uninstall Homebrew formulae and casks on a Mac. |
+| `@resource/brew-upgrade` | Upgrade every formula and cask Homebrew holds on a Mac, with each package's old version and its new shown first. |
 | `@resource/command` | Idempotent shell commands with an `is_installed` probe. |
 | `@resource/defaults` | Keep one setting of macOS: one key of one domain, at one value. |
 | `@resource/directory` | Create / source / link directories on the target. |

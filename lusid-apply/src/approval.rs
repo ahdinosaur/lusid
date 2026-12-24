@@ -488,8 +488,8 @@ fn read_handlers<'tree>(
 
 #[cfg(test)]
 mod tests {
+    use lusid_operation::Waiting;
     use lusid_operation::operations::{
-        apt::upgrade::Waiting,
         file::{FileMode, FileOwner, FilePath, FileSource, FileUser},
         registry::{Hive, Place, RegistryData},
     };
@@ -497,6 +497,7 @@ mod tests {
         LeftPackage, ResourceChangeTrait, ResourceType,
         apt::AptChange,
         apt_upgrade::AptUpgradeChange,
+        brew_upgrade::BrewUpgradeChange,
         directory::DirectoryChange,
         file::{Content, FileChange},
         registry::{Registry, RegistryResource, RegistryState},
@@ -716,6 +717,52 @@ mod tests {
         assert_eq!(
             named(held.difference(&key(), Some(&one_less), None, false)).0,
             ["curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)"]
+        );
+    }
+
+    /// An apply held to a change set that holds an upgrade of
+    /// Homebrew's packages stops where a newer version has come since,
+    /// and names the package with the version found and the version
+    /// approved: the change gives its packages by the one seam every
+    /// upgrade's does.
+    #[test]
+    fn an_apply_held_to_an_upgrade_of_homebrew_s_stops_where_a_newer_version_has_appeared_and_names_the_package()
+     {
+        let brew = |packages: &[(&str, &str, &str)]| {
+            let packages = packages.iter().map(|(package, from, to)| Waiting {
+                package: (*package).to_owned(),
+                from: Some((*from).to_owned()),
+                to: (*to).to_owned(),
+            });
+            ResourceChange::BrewUpgrade(BrewUpgradeChange::Upgrade {
+                packages: packages.collect(),
+            })
+        };
+        let xz = ("formula/xz", "5.8.3 5.8.4", "5.8.5");
+        let rustdesk = ("cask/rustdesk", "1.4.9", "1.5.4");
+        let held = approved(brew(&[rustdesk, xz]), false);
+
+        assert_eq!(
+            held.difference(&key(), Some(&brew(&[rustdesk, xz])), None, false),
+            None
+        );
+        let newer = brew(&[rustdesk, ("formula/xz", "5.8.3 5.8.4", "5.8.6")]);
+        assert_eq!(
+            named(held.difference(&key(), Some(&newer), None, false)),
+            (
+                vec!["formula/xz 5.8.3 5.8.4 -> 5.8.6 (approved: 5.8.3 5.8.4 -> 5.8.5)".to_owned()],
+                false
+            )
+        );
+        // A package someone pinned since is one the upgrade now leaves.
+        let left = leaves("formula/xz", "5.8.3 5.8.4", "5.8.5");
+        let pinned = held.difference(&key(), Some(&brew(&[rustdesk])), Some(&left), false);
+        assert_eq!(
+            named(pinned).0,
+            [
+                "formula/xz stays at 5.8.3 5.8.4, where 5.8.5 waits (approved: 5.8.3 5.8.4 -> \
+                 5.8.5)"
+            ]
         );
     }
 

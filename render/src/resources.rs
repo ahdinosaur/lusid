@@ -13,6 +13,7 @@ use lusid_resource::{
     apt_upgrade::{AptUpgradeChange, AptUpgradeParams, AptUpgradeResource, AptUpgradeState},
     aur::{AurChange, AurParams, AurResource, AurState},
     brew::{BrewChange, BrewParams, BrewResource, BrewState},
+    brew_upgrade::{BrewUpgradeChange, BrewUpgradeParams, BrewUpgradeResource, BrewUpgradeState},
     command::{CommandChange, CommandParams, CommandResource, CommandState},
     defaults::{DefaultsChange, DefaultsParams, DefaultsResource, DefaultsState},
     directory::{DirectoryChange, DirectoryParams, DirectoryResource, DirectoryState},
@@ -87,6 +88,11 @@ display_render!(BrewState);
 display_render!(FlatpakState);
 display_render!(BrewChange);
 display_render!(FlatpakChange);
+
+display_render!(BrewUpgradeParams);
+display_render!(BrewUpgradeResource);
+display_render!(BrewUpgradeState);
+display_render!(BrewUpgradeChange);
 
 display_render!(DefaultsParams);
 display_render!(RegistryParams);

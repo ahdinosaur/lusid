@@ -5,11 +5,11 @@
 use lusid_params::{DeclaredParams, ParamsContext, ParseParams};
 use lusid_resource::{
     ResourceParams, ResourceType, apt::Apt, apt_refresh::AptRefresh, apt_repo::AptRepo,
-    apt_upgrade::AptUpgrade, aur::Aur, brew::Brew, command::Command, defaults::Defaults,
-    directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
-    group::Group, launchd::Launchd, pacman::Pacman, podman::Podman, registry::Registry,
-    scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd, user::User,
-    windows_service::WindowsService, winget::Winget,
+    apt_upgrade::AptUpgrade, aur::Aur, brew::Brew, brew_upgrade::BrewUpgrade, command::Command,
+    defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
+    flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
+    podman::Podman, registry::Registry, scheduled_task::ScheduledTask, secret::Secret,
+    systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -51,6 +51,8 @@ pub fn resource_module(
         Brew::ID => {
             resource_module_for_resource::<Brew>(params, &span, ctx, os).map(ResourceParams::Brew)
         }
+        BrewUpgrade::ID => resource_module_for_resource::<BrewUpgrade>(params, &span, ctx, os)
+            .map(ResourceParams::BrewUpgrade),
         Defaults::ID => resource_module_for_resource::<Defaults>(params, &span, ctx, os)
             .map(ResourceParams::Defaults),
         Launchd::ID => resource_module_for_resource::<Launchd>(params, &span, ctx, os)

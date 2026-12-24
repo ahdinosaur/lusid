@@ -300,7 +300,11 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 ///
 /// From 82 on a version list may be winget's: the `manager` of a
 /// `VersionList` may be `Winget`.
-pub const STREAM_VERSION: u32 = 82;
+///
+/// From 83 on an atom, a state and a change may each be a `BrewUpgrade`,
+/// an upgrade of every package Homebrew holds, and a brew operation may
+/// be an `Upgrade`.
+pub const STREAM_VERSION: u32 = 83;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -516,9 +520,10 @@ pub enum AppUpdate {
     /// event and no change is not as the plan wants it.
     ///
     /// Note(cc): the name says offline, and an upgrade's packages are
-    /// left on a live machine too. The trigger to rename it, with
-    /// `left_offline` of an answer and of a leaf, is the second package
-    /// manager's upgrade item, or the operator's word.
+    /// left on a live machine too, apt's and Homebrew's. A rename, with
+    /// `left_offline` of an answer and of a leaf, touches every reader
+    /// and raises the stream's version. The trigger is the operator's
+    /// word.
     ResourceLeftOffline {
         atom: AtomKey,
         left: Left,

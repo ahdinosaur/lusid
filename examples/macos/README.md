@@ -1,6 +1,6 @@
 # lusid macos example
 
-One Mac, applied twice from one description: the user's side by the user, and the machine's side by an administrator. It uses each resource type lusid has for macOS alone, `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`, under names that say they are lusid's example, and a second plan takes it all back.
+One Mac, applied twice from one description: the user's side by the user, and the machine's side by an administrator. It uses each resource type lusid has for macOS alone but [`brew-upgrade`](../../docs/reference/resources.md#resourcebrew-upgrade), which would upgrade every package the Mac's Homebrew holds: `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`, under names that say they are lusid's example, and a second plan takes it all back.
 
 ## What it changes
 

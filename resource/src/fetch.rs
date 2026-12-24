@@ -42,7 +42,9 @@ pub enum NotPinned {
     KeyWithNoFingerprints,
 
     /// A package of a type no lock holds yet: a pacman, an AUR, a
-    /// Homebrew or a winget package.
+    /// Homebrew or a winget package. An upgrade of every package
+    /// Homebrew holds answers so too: a lock written again holds none of
+    /// them, so no new lock updates them.
     PackageOfNoLock,
 
     /// An upgrade of every package apt holds, which takes each to the

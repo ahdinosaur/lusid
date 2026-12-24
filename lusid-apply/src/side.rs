@@ -146,9 +146,9 @@ pub(crate) fn format_never_as_root(refused: &[NeverAsRoot]) -> String {
     let named: Vec<String> = refused.iter().map(NeverAsRoot::to_string).collect();
     format!(
         "this run's worker is root, and the plan holds what never runs as root: {}. Nothing \
-         was probed. Homebrew refuses root, so a `brew` item is applied by a run as the user \
-         who owns Homebrew: start lusid as that user, or name the rest of the plan with \
-         `--select`",
+         was probed. Homebrew refuses root, so a `brew` item and a `brew-upgrade` item are \
+         applied by a run as the user who owns Homebrew: start lusid as that user, or name \
+         the rest of the plan with `--select`",
         named.join("; ")
     )
 }
@@ -172,6 +172,7 @@ mod tests {
     use lusid_operation::operations::file::FilePath;
     use lusid_resource::apt_refresh::AptRefreshResource;
     use lusid_resource::apt_upgrade::AptUpgradeResource;
+    use lusid_resource::brew_upgrade::BrewUpgradeResource;
     use lusid_resource::file::FileResource;
 
     use super::*;
@@ -199,6 +200,11 @@ mod tests {
         // And so does the refresh of apt's lists.
         let refresh = Resource::AptRefresh(AptRefreshResource {});
         assert_eq!(side_of(&refresh), Side::Machine);
+        // An upgrade of Homebrew's packages starts no `sudo`: on a Mac
+        // with two accounts it is the user's, of the account that owns
+        // Homebrew.
+        let upgrade = Resource::BrewUpgrade(BrewUpgradeResource {});
+        assert_eq!(side_of(&upgrade), Side::User);
 
         let epochs = vec![
             vec![

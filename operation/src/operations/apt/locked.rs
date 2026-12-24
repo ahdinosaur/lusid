@@ -438,7 +438,7 @@ pub(super) async fn download(
     let mut fetch = Command::new("apt-get");
     fetch.current_dir(&downloaded).arg("download");
     fetch.args(files.iter().map(named));
-    streamed(fetch, stdout, stderr).await
+    Ok(streamed(fetch, stdout, stderr).await?)
 }
 
 /// Hold every file the download left in `dir` to the SHA-256 its lock
