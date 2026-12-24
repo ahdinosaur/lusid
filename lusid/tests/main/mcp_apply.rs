@@ -636,7 +636,15 @@ fn with_the_target_changed_after_the_preview_the_run_ends_as_not_as_approved_and
     let moved = key_of("directory", &target.join("d-0000"));
     assert_eq!(
         ended["differences"],
-        json!([{ "atom": moved, "difference": "Change", "predicted": false, "item": null }]),
+        json!([{
+            "atom": moved,
+            "difference": "Change",
+            "predicted": false,
+            "item": null,
+            "package": null,
+            "approved": null,
+            "found": null,
+        }]),
         "{ended}: {run}"
     );
     // The run stopped before any change: neither directory was made.

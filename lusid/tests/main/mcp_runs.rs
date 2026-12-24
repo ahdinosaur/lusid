@@ -1214,6 +1214,9 @@ fn for_a_run_that_ended_as_not_as_approved_the_last_result_of_the_events_tool_ho
             "difference": "NoChange",
             "predicted": false,
             "item": null,
+            "package": null,
+            "approved": null,
+            "found": null,
         }]),
         "{ended}"
     );

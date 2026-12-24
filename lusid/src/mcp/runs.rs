@@ -30,13 +30,13 @@ use tokio::io::AsyncWrite;
 use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
-    ListCheck, ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding,
-    RunErrorKind, RunName, Sequenced, Side, Taken, ToldBy, Unapproved, VersionList, WhyLeft,
-    WrittenLock, fold_owed,
+    ListCheck, ListedRun, OutputStream, PackageDifference, Phase, RecordNotRead, Removal,
+    RemovalCame, RunEnding, RunErrorKind, RunName, Sequenced, Side, Taken, ToldBy, Unapproved,
+    VersionList, WhyLeft, WrittenLock, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
-use lusid_resource::{AtomKey, ChangeKind, ResourceChangeTrait};
+use lusid_resource::{AtomKey, ChangeKind, ResourceChangeTrait, VersionStep};
 
 use super::bound::{self, Cut};
 use super::{Counts, Shortened, UnnamedShown, counts, ending_word, shorten, with_place};
@@ -263,7 +263,8 @@ struct Ended {
     shortened: Vec<Shortened>,
 }
 
-/// One atom that a run found other than its change set approved.
+/// One atom that a run found other than its change set approved, or
+/// one package of an upgrade that it found so.
 #[derive(Debug, PartialEq, Eq, Serialize)]
 struct DifferenceEntry<'ending> {
     /// The atom's key.
@@ -279,9 +280,26 @@ struct DifferenceEntry<'ending> {
     /// The item whose handlers the atom fires where no approval covers
     /// it, for a difference of handlers.
     item: Option<&'ending PlanPath>,
+
+    /// For a difference of an upgrade, the package the entry is of, as
+    /// its manager names it.
+    package: Option<&'ending str>,
+
+    /// What the approved upgrade named for that package, the version
+    /// installed and the version to install. `None` where it did not
+    /// name the package, and for any other difference.
+    approved: Option<&'ending VersionStep>,
+
+    /// What the upgrade the run found names for that package. `None`
+    /// where the package waits no longer, and for any other difference.
+    found: Option<&'ending VersionStep>,
 }
 
-fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
+/// The entries of one difference: one, but for an upgrade's, which is
+/// an entry for each of its packages. So no entry is longer than a
+/// package's name and four versions make it, and a list that is cut is
+/// cut at a whole package.
+fn difference_entries<'ending>(unapproved: &'ending Unapproved) -> Vec<DifferenceEntry<'ending>> {
     let (difference, item) = match &unapproved.difference {
         Difference::Change { .. } => ("Change", None),
         Difference::NoChange {} => ("NoChange", None),
@@ -291,12 +309,20 @@ fn difference_entry(unapproved: &Unapproved) -> DifferenceEntry<'_> {
         Difference::Removal {} => ("Removal", None),
         Difference::NoRemoval {} => ("NoRemoval", None),
         Difference::OtherRemoval {} => ("OtherRemoval", None),
+        Difference::OtherUpgrade { .. } => ("OtherUpgrade", None),
     };
-    DifferenceEntry {
+    let entry = |package: Option<&'ending PackageDifference>| DifferenceEntry {
         atom: &unapproved.atom,
         difference,
         predicted: unapproved.difference.predicted(),
         item,
+        package: package.map(|package| package.package.as_str()),
+        approved: package.and_then(|package| package.approved.as_ref()),
+        found: package.and_then(|package| package.found.as_ref()),
+    };
+    match unapproved.packages() {
+        [] => vec![entry(None)],
+        packages => packages.iter().map(Some).map(entry).collect(),
     }
 }
 
@@ -337,7 +363,8 @@ fn ended(
             ask, differences, ..
         } => (None, Some(ask_word(*ask)), differences.as_slice()),
     };
-    let found: Vec<DifferenceEntry> = found.iter().map(difference_entry).collect();
+    let found = Unapproved::upgrades_last(found);
+    let found: Vec<DifferenceEntry> = found.into_iter().flat_map(difference_entries).collect();
     // The two lists are within the one bound together, so that the events
     // beside them have room for an entry: the differences leave room for
     // the brackets of an empty `owed`.
@@ -2458,6 +2485,9 @@ mod tests {
                 "difference": difference,
                 "predicted": predicted,
                 "item": item,
+                "package": null,
+                "approved": null,
+                "found": null,
             })
         };
         assert_eq!(
@@ -2628,6 +2658,136 @@ mod tests {
             cut["shortened"],
             json!([{ "field": "message", "bytes": long.len() }])
         );
+    }
+
+    /// An upgrade that stopped as not as approved gives an entry for
+    /// each package that is not as approved, with the versions approved
+    /// and the versions found: one at a newer version than approved, one
+    /// that waits now and was not approved, and one that waits no
+    /// longer.
+    #[test]
+    fn a_stopped_upgrade_s_differences_are_an_entry_for_each_package_with_the_versions_approved_and_found()
+     {
+        let step = |from: &str, to: &str| VersionStep {
+            from: Some(from.to_owned()),
+            to: to.to_owned(),
+        };
+        let package = |name: &str, approved, found| PackageDifference {
+            package: name.to_owned(),
+            approved,
+            found,
+        };
+        let upgrade = Unapproved {
+            atom: AtomKey::new("apt-upgrade", "packages"),
+            difference: Difference::OtherUpgrade {
+                predicted: false,
+                packages: vec![
+                    package(
+                        "curl:amd64",
+                        Some(step("8.14.1-1", "8.14.1-2")),
+                        Some(step("8.14.1-1", "8.14.1-3")),
+                    ),
+                    package("jq:amd64", None, Some(step("1.7", "1.8"))),
+                    package("tar:amd64", Some(step("1.35", "1.36")), None),
+                ],
+            },
+        };
+        let message = "resource epoch 1 of 1 is not as its change set approved";
+
+        let ended = ended_as(RunEnding::Failed {
+            error: RunError {
+                kind: RunErrorKind::NotAsApproved {
+                    resource_epoch: 0,
+                    differences: vec![upgrade],
+                },
+                message: message.to_owned(),
+            },
+        });
+
+        let entry = |package: &str, approved: Value, found: Value| {
+            json!({
+                "atom": "apt-upgrade:packages",
+                "difference": "OtherUpgrade",
+                "predicted": false,
+                "item": null,
+                "package": package,
+                "approved": approved,
+                "found": found,
+            })
+        };
+        assert_eq!(
+            ended["differences"],
+            json!([
+                entry(
+                    "curl:amd64",
+                    json!({ "from": "8.14.1-1", "to": "8.14.1-2" }),
+                    json!({ "from": "8.14.1-1", "to": "8.14.1-3" }),
+                ),
+                entry(
+                    "jq:amd64",
+                    Value::Null,
+                    json!({ "from": "1.7", "to": "1.8" })
+                ),
+                entry(
+                    "tar:amd64",
+                    json!({ "from": "1.35", "to": "1.36" }),
+                    Value::Null
+                ),
+            ])
+        );
+        assert_eq!(ended["differences_cut"], Value::Null);
+        assert_eq!(ended["kind"], "not-as-approved");
+    }
+
+    /// An upgrade that differs in more packages than the bound holds is
+    /// cut at a whole package, and says how many of how many it holds.
+    #[test]
+    fn a_stopped_upgrade_of_more_packages_than_the_bound_holds_is_cut_at_a_whole_package_and_says_so()
+     {
+        let packages = (0..500).map(|at| PackageDifference {
+            package: format!("package-{at:05}:amd64"),
+            approved: None,
+            found: Some(VersionStep {
+                from: Some("1.0".to_owned()),
+                to: "2.0".to_owned(),
+            }),
+        });
+        let upgrade = Unapproved {
+            atom: AtomKey::new("apt-upgrade", "packages"),
+            difference: Difference::OtherUpgrade {
+                predicted: false,
+                packages: packages.collect(),
+            },
+        };
+        // Another atom's difference follows the upgrade's on the stream,
+        // and stands ahead of its packages in the result, so the cut
+        // never takes it.
+        let other = Unapproved {
+            atom: key("/etc/motd"),
+            difference: Difference::NoChange {},
+        };
+        let kind = RunErrorKind::NotAsApproved {
+            resource_epoch: 0,
+            differences: vec![upgrade, other],
+        };
+        let events = [
+            AppUpdate::StreamVersion { version: 21 },
+            failed(kind, "not as approved"),
+        ];
+
+        let ended = read(&events, 0).expect("a result")["ended"].clone();
+
+        let differences = ended["differences"].as_array().expect("an array");
+        let returned = differences.len();
+        assert!(1 < returned && returned < 501, "{returned}");
+        assert_eq!(differences[0]["atom"], "file:/etc/motd");
+        assert_eq!(differences[1]["package"], "package-00000:amd64");
+        assert_eq!(
+            ended["differences_cut"],
+            json!({ "returned": returned, "total": 501 })
+        );
+        let bytes = serde_json::to_string(&ended["differences"]).expect("encode");
+        assert!(bytes.len() <= bound::MAX_ITEM_BYTES, "{}", bytes.len());
     }
 
     /// A run that ends as not as approved for `count` atoms.

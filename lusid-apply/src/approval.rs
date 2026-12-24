@@ -30,13 +30,18 @@
 //! writes. A removal of a file or of an empty directory writes no file, so
 //! where those are all the run does first, the write is held whole, as an
 //! answer that is no prediction is ([`Approved::difference`]).
+//!
+//! An upgrade that is not as approved says which packages are not
+//! ([`of_an_upgrade`]): the stop names each with the versions approved
+//! and the versions found.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use thiserror::Error;
 
 use lusid_apply_stdio::{
-    Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, RemovedChange, Side, written_alike,
+    Answer, AtomAnswer, ChangeSet, Difference, FiredHandler, PackageDifference, RemovedChange,
+    Side, written_alike,
 };
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
@@ -277,6 +282,9 @@ impl Approved {
     /// the bytes the file holds, so the write is held whole, and one that
     /// replaces other bytes than approved is a difference that holds no
     /// mark of a prediction: it is the machine that changed.
+    ///
+    /// A difference of an upgrade names each package that is not as
+    /// approved ([`of_an_upgrade`]).
     pub(crate) fn difference(
         &self,
         key: &AtomKey,
@@ -290,7 +298,7 @@ impl Approved {
         let predicted = approved.follows_a_change;
         let may_follow_a_write =
             predicted && (after_an_epoch_s_write || self.removes_beyond_a_path);
-        match (&approved.answer, found) {
+        let difference = match (&approved.answer, found) {
             (Answer::Failed { .. }, _) => {
                 unreachable!("a change set that holds a failed probe approves no run")
             }
@@ -307,7 +315,12 @@ impl Approved {
             (Answer::Unknown { .. }, Some(_)) => Some(Difference::WasUnknown {}),
             (Answer::Change { .. }, None) => Some(Difference::NoChange {}),
             (Answer::Change { .. }, Some(_)) => Some(Difference::OtherChange { predicted }),
-        }
+        }?;
+        let approved = match &approved.answer {
+            Answer::Change { change, .. } => Some(change),
+            Answer::NoChange {} | Answer::Unknown { .. } | Answer::Failed { .. } => None,
+        };
+        Some(of_an_upgrade(difference, approved, found))
     }
 
     /// Whether the change set holds `fired`, an item's handlers as an
@@ -347,6 +360,54 @@ impl Approved {
     pub(crate) fn holds_as_owed(&self, item: &PlanPath) -> bool {
         let held = self.handlers.get(item);
         held.is_some_and(|held| held.owed.is_some())
+    }
+}
+
+/// `difference`, how the change `found` differs from the change
+/// `approved`, with each package named where either is an upgrade: the
+/// difference is then a [`Difference::OtherUpgrade`], which keeps its
+/// mark and holds each package the two do not name alike. No change is
+/// an upgrade of no package, so where no upgrade was approved it holds
+/// every package that waits, and where nothing waits now, every package
+/// that was approved.
+///
+/// Any other difference is as it was: one of a change that is no
+/// upgrade, and one of an atom the preview could not probe, which is
+/// asked about with the change itself.
+///
+/// It reads [`ResourceChange::upgrades`] alone, so a new package
+/// manager's upgrade is named here once its change gives its packages
+/// there.
+fn of_an_upgrade(
+    difference: Difference,
+    approved: Option<&ResourceChange>,
+    found: Option<&ResourceChange>,
+) -> Difference {
+    let predicted = match difference {
+        Difference::Change { predicted } | Difference::OtherChange { predicted } => predicted,
+        Difference::NoChange {} => false,
+        // Every other difference, by name, so that the compiler asks
+        // where a new one goes.
+        Difference::WasUnknown {}
+        | Difference::Handlers { .. }
+        | Difference::Removal {}
+        | Difference::NoRemoval {}
+        | Difference::OtherRemoval {}
+        | Difference::OtherUpgrade { .. } => return difference,
+    };
+    let approved = approved.and_then(ResourceChange::upgrades);
+    let found = found.and_then(ResourceChange::upgrades);
+    let packages =
+        PackageDifference::between(&approved.unwrap_or_default(), &found.unwrap_or_default());
+    // Neither change is an upgrade, or two upgrades name every package
+    // alike and differ in something that is no package's: the
+    // difference says it as it is.
+    if packages.is_empty() {
+        return difference;
+    }
+    Difference::OtherUpgrade {
+        predicted,
+        packages,
     }
 }
 
@@ -393,12 +454,14 @@ fn read_handlers<'tree>(
 #[cfg(test)]
 mod tests {
     use lusid_operation::operations::{
+        apt::upgrade::Waiting,
         file::{FileMode, FileOwner, FilePath, FileSource, FileUser},
         registry::{Hive, Place, RegistryData},
     };
     use lusid_resource::{
         ResourceChangeTrait, ResourceType,
         apt::AptChange,
+        apt_upgrade::AptUpgradeChange,
         directory::DirectoryChange,
         file::{Content, FileChange},
         registry::{Registry, RegistryResource, RegistryState},
@@ -469,16 +532,23 @@ mod tests {
         follows_a_change: bool,
         removals: Vec<RemovedChange>,
     ) -> Approved {
+        let answer = Answer::Change {
+            kind: change.kind(),
+            change,
+        };
+        answered(answer, follows_a_change, removals)
+    }
+
+    /// An approval whose one answer is `answer` for the atom of
+    /// [`key`], as a prediction or not, and that holds `removals`.
+    fn answered(answer: Answer, follows_a_change: bool, removals: Vec<RemovedChange>) -> Approved {
         let answer = AtomAnswer {
             atom: key(),
             paths: Vec::new(),
             resource_type: "file".to_string(),
             follows_a_change,
             pulled_in: false,
-            answer: Answer::Change {
-                kind: change.kind(),
-                change,
-            },
+            answer,
             left_offline: None,
         };
         let removes_beyond_a_path = removes_beyond_a_path(removals.iter());
@@ -546,6 +616,122 @@ mod tests {
         assert_eq!(
             held.difference(&key(), Some(&found), false),
             Some(Difference::OtherChange { predicted: true })
+        );
+    }
+
+    /// An upgrade of `packages`, each a name, the version installed and
+    /// the version to install.
+    fn upgrade(packages: &[(&str, Option<&str>, &str)]) -> ResourceChange {
+        let packages = packages.iter().map(|(package, from, to)| Waiting {
+            package: (*package).to_owned(),
+            from: from.map(str::to_owned),
+            to: (*to).to_owned(),
+        });
+        ResourceChange::AptUpgrade(AptUpgradeChange::Upgrade {
+            packages: packages.collect(),
+        })
+    }
+
+    /// The packages a difference names, each in words, with its mark.
+    fn named(difference: Option<Difference>) -> (Vec<String>, bool) {
+        let Some(Difference::OtherUpgrade {
+            predicted,
+            packages,
+        }) = difference
+        else {
+            panic!("no difference of an upgrade: {difference:?}");
+        };
+        let named = packages.iter().map(PackageDifference::to_string);
+        (named.collect(), predicted)
+    }
+
+    /// An apply held to an upgrade's change stops where apt would now
+    /// install another version than was approved, and names the package
+    /// with both. An upgrade to the approved versions is no difference.
+    /// A package that waits now and was not approved is one, and so is
+    /// one that was approved and waits no longer.
+    #[test]
+    fn an_upgrade_to_another_version_than_approved_is_a_difference_that_names_the_package_one_to_the_approved_versions_is_none_and_a_package_that_waits_now_and_was_not_approved_is_one()
+     {
+        let curl = ("curl:amd64", Some("8.14.1-1"), "8.14.1-2");
+        let jq = ("jq:amd64", Some("1.7"), "1.8");
+        let held = approved(upgrade(&[curl, jq]), false);
+
+        assert_eq!(
+            held.difference(&key(), Some(&upgrade(&[curl, jq])), false),
+            None
+        );
+
+        let newer = upgrade(&[("curl:amd64", Some("8.14.1-1"), "8.14.1-3"), jq]);
+        assert_eq!(
+            named(held.difference(&key(), Some(&newer), false)),
+            (
+                vec!["curl:amd64 8.14.1-1 -> 8.14.1-3 (approved: 8.14.1-1 -> 8.14.1-2)".to_owned()],
+                false
+            )
+        );
+
+        let one_more = upgrade(&[curl, jq, ("lib-new:all", None, "1.0")]);
+        assert_eq!(
+            named(held.difference(&key(), Some(&one_more), false)).0,
+            ["lib-new:all added at 1.0 (not approved)"]
+        );
+
+        let one_less = upgrade(&[jq]);
+        assert_eq!(
+            named(held.difference(&key(), Some(&one_less), false)).0,
+            ["curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)"]
+        );
+    }
+
+    /// Where the preview found nothing waiting, an upgrade the apply
+    /// finds names every package that waits as not approved. Where one
+    /// was approved and nothing waits now, it names every package that
+    /// was approved, but as a prediction, whose change that is not
+    /// needed is as approved. The mark is the one the difference would
+    /// have held with no package named.
+    #[test]
+    fn an_upgrade_where_none_was_approved_names_each_package_that_waits_and_none_where_one_was_names_each_that_was_approved()
+     {
+        let curl = ("curl:amd64", Some("8.14.1-1"), "8.14.1-2");
+        let none_approved =
+            |follows_a_change| answered(Answer::NoChange {}, follows_a_change, Vec::new());
+
+        for predicted in [false, true] {
+            let found = upgrade(&[curl]);
+            let difference = none_approved(predicted).difference(&key(), Some(&found), false);
+            assert_eq!(
+                named(difference),
+                (
+                    vec!["curl:amd64 8.14.1-1 -> 8.14.1-2 (not approved)".to_owned()],
+                    predicted
+                )
+            );
+        }
+
+        let held = approved(upgrade(&[curl]), false);
+        assert_eq!(
+            named(held.difference(&key(), None, false)),
+            (
+                vec!["curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)".to_owned()],
+                false
+            )
+        );
+        let held = approved(upgrade(&[curl]), true);
+        assert_eq!(held.difference(&key(), None, false), None);
+
+        // An upgrade the preview could not probe is asked about as any
+        // unknown is, and names no package here.
+        let unknown = answered(
+            Answer::Unknown {
+                waits_on: Vec::new(),
+            },
+            true,
+            Vec::new(),
+        );
+        assert_eq!(
+            unknown.difference(&key(), Some(&upgrade(&[curl])), false),
+            Some(Difference::WasUnknown {})
         );
     }
 

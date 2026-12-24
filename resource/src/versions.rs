@@ -29,6 +29,36 @@ use crate::resources::{
 /// architecture, as `curl:amd64`.
 pub type Versions = BTreeMap<String, String>;
 
+/// What an upgrade's change names for one package: the version that is
+/// installed and the version the upgrade installs.
+///
+/// Its `Display` is in the words of a version list's reader:
+/// `8.14.1-1 -> 8.14.1-2`, and `added at 1.0` for a package the upgrade
+/// adds.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionStep {
+    /// The version that is installed, and `None` for a package the
+    /// upgrade adds.
+    pub from: Option<String>,
+
+    /// The version the upgrade installs.
+    pub to: String,
+}
+
+impl Display for VersionStep {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let VersionStep { from, to } = self;
+        match from {
+            Some(from) => write!(f, "{from} -> {to}"),
+            None => write!(f, "added at {to}"),
+        }
+    }
+}
+
+/// The packages of one upgrade's change: each package's name, as its
+/// manager names it, with what the change names for it.
+pub type VersionSteps = BTreeMap<String, VersionStep>;
+
 /// A package manager lusid reads a version list of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum PackageManager {

@@ -132,7 +132,7 @@ pub use reader::{StreamError, StreamReader};
 pub use runs::{Ended, ListedRun, Runs};
 pub use side::{Side, SideError};
 pub use started::{NoLaterName, RunKind, RunName, RunNameError, RunStart, RunStartError};
-pub use unapproved::{Difference, Unapproved};
+pub use unapproved::{Difference, PackageDifference, Unapproved};
 pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMoved, Versions};
 
 /// The version of the stream this crate writes and reads. Every stream
@@ -283,7 +283,10 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 /// From 77 on an atom, a state and a change may each be an `AptUpgrade`,
 /// an upgrade of every package apt holds, and an apt operation may be an
 /// `Upgrade`.
-pub const STREAM_VERSION: u32 = 77;
+///
+/// From 78 on a difference of a run that is not as approved may be an
+/// `OtherUpgrade`: an upgrade, with each package that is not as approved.
+pub const STREAM_VERSION: u32 = 78;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

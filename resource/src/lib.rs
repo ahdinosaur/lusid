@@ -11,7 +11,7 @@ pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::refused::Refused;
 pub use crate::resources::*;
 pub use crate::undo::{Made, Undo, UndoReach, WhyLeft, Wrote};
-pub use crate::versions::{PackageManager, Versions, VersionsError};
+pub use crate::versions::{PackageManager, VersionStep, VersionSteps, Versions, VersionsError};
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
@@ -2037,6 +2037,26 @@ impl ResourceChange {
             Change::Systemd(_) => Systemd::undo_reach(),
             Change::User(_) => User::undo_reach(),
             Change::Group(_) => Group::undo_reach(),
+        }
+    }
+
+    /// The packages an upgrade's change names, each with the version
+    /// installed and the version the upgrade installs. `None` for a
+    /// change that is no upgrade.
+    ///
+    /// An apply held to a change set reads it to name each package that
+    /// is not as approved, where an upgrade stops. The match names every
+    /// type, so that a new one says which it is: a package manager's
+    /// upgrade item gives its packages here, and its stop then names
+    /// them with no code of its own.
+    pub fn upgrades(&self) -> Option<VersionSteps> {
+        use ResourceChange::*;
+        match self {
+            AptUpgrade(change) => Some(change.steps()),
+            Apt(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | Defaults(_) | Registry(_)
+            | Winget(_) | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
+            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
+            | Systemd(_) | User(_) | Group(_) => None,
         }
     }
 

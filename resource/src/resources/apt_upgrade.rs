@@ -32,7 +32,7 @@ use crate::{
     AtomKey, ChangeKind, Fetch, First, Made, NotPinned, Offline, ResourceChangeTrait, ResourceType,
     Undo, UndoReach,
     resources::apt::{self, AptStateError, compare_versions},
-    versions::{Versions, VersionsError},
+    versions::{VersionStep, VersionSteps, Versions, VersionsError},
 };
 
 /// The params of an `apt-upgrade` item: none. The item acts on every
@@ -239,6 +239,22 @@ impl Display for AptUpgradeChange {
         let AptUpgradeChange::Upgrade { packages } = self;
         let named: Vec<String> = packages.iter().map(Waiting::to_string).collect();
         write!(f, "AptUpgrade::Upgrade({})", named.join(", "))
+    }
+}
+
+impl AptUpgradeChange {
+    /// Each package the change names, with the version installed and
+    /// the version the upgrade installs.
+    pub fn steps(&self) -> VersionSteps {
+        let AptUpgradeChange::Upgrade { packages } = self;
+        let steps = packages.iter().map(|Waiting { package, from, to }| {
+            let step = VersionStep {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            (package.clone(), step)
+        });
+        steps.collect()
     }
 }
 
@@ -609,6 +625,14 @@ Inst libc6-doc (2.41-13 localhost [all])
                 { "package": "lib-new:all", "from": null, "to": "1.0" },
             ] } } })
         );
+        // What a stop reads to name a package that is not as approved.
+        let steps = crate::ResourceChange::AptUpgrade(change.clone()).upgrades();
+        let steps: Vec<String> = steps
+            .expect("an upgrade's change names its packages")
+            .iter()
+            .map(|(package, step)| format!("{package} {step}"))
+            .collect();
+        assert_eq!(steps, ["app:all 1.0 -> 2.0", "lib-new:all added at 1.0"]);
         let operations = leaves(AptUpgrade::operations(change));
         let [Operation::Apt(AptOperation::Upgrade { packages })] = &operations[..] else {
             panic!("an upgrade is one operation of apt's: {operations:?}");

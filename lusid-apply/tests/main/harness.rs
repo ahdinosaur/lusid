@@ -86,6 +86,13 @@ pub(crate) enum Say {
     /// `nth`, counted from 0.
     YesToAsk(usize),
 
+    /// A yes that holds that token, written once this `sh` script has
+    /// run to its end: what happens on the machine between an ask and
+    /// its answer.
+    // Used by tests that rest on Linux alone.
+    #[cfg(target_os = "linux")]
+    YesOnceRan(String),
+
     /// This line as it stands, whatever the ask's token is.
     // Used by tests that rest on Unix alone.
     #[cfg(unix)]
@@ -2407,6 +2414,17 @@ fn wait_on(mut command: Command, answers: &[Say]) -> Output {
                             Say::Yes => answer_line(asked, "apply"),
                             Say::No => answer_line(asked, "abort"),
                             Say::YesToAsk(nth) => answer_line(&tokens[*nth], "apply"),
+                            #[cfg(target_os = "linux")]
+                            Say::YesOnceRan(script) => {
+                                let ran = Command::new("/bin/sh").args(["-c", script]).output();
+                                let ran = ran.await.expect("start the script");
+                                assert!(
+                                    ran.status.success(),
+                                    "`{script}` failed: {}",
+                                    String::from_utf8_lossy(&ran.stderr)
+                                );
+                                answer_line(asked, "apply")
+                            }
                             #[cfg(unix)]
                             Say::Line(line) => line.clone(),
                             #[cfg(unix)]

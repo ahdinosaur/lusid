@@ -3585,8 +3585,15 @@ impl<V: DevVms> Server<V> {
             `differences` holds what a run held to a change set found other than was approved, \
             for a run that is not as approved and for an `unknown` ask: \
             for each its `atom`, by its key, its `difference`, `Change`, `NoChange`, `OtherChange`, \
-            `WasUnknown` or `Handlers`, and `predicted`, whether the difference is a \
-            prediction's, null where the difference has no such mark. \
+            `OtherUpgrade`, `WasUnknown` or `Handlers`, and `predicted`, whether the difference \
+            is a prediction's, null where the difference has no such mark. \
+            An upgrade that is not as approved, `OtherUpgrade`, is one entry for each package \
+            that is not as approved: its `package`, and under `approved` and `found` what the \
+            approved upgrade and the upgrade the run found name for it, `from`, the version \
+            installed, null for a package the upgrade adds, and `to`, the version to install. \
+            `approved` is null for a package that waits now and was not approved, and `found` \
+            for one that waits no longer. An upgrade's entries stand after every other \
+            difference's. \
             A difference of no prediction means the machine or the plan \
             changed since the preview. A `Handlers` difference has the `item` whose \
             `on_change` the atom fires where no approval covers it: the change set does not \

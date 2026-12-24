@@ -30,7 +30,9 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::harness::{Run, Scratch, built_worker, records, run_worker_with_programs, sets_dir};
+use crate::harness::{
+    Run, Say, Scratch, built_worker, records, run_worker_with_programs_answering, sets_dir,
+};
 use crate::pinned::GRANTS;
 use crate::preview::change_set;
 use crate::set::set_file;
@@ -213,14 +215,41 @@ impl ScratchApt {
         );
     }
 
-    /// Run the worker over `plan` on this machine.
+    /// Run the worker over `plan` on this machine, its stdin closed.
     fn run(&self, plan: &str, args: &[&str]) -> Run {
+        self.run_answering(plan, args, &[])
+    }
+
+    /// [`Self::run`], answered with `answers`, one at each ask.
+    fn run_answering(&self, plan: &str, args: &[&str], answers: &[Say]) -> Run {
         let programs: Vec<(&str, &str)> = self
             .programs
             .iter()
             .map(|(name, script)| (*name, script.as_str()))
             .collect();
-        run_worker_with_programs(self.scratch.dir.path(), plan, args, &programs)
+        let dir = self.scratch.dir.path();
+        run_worker_with_programs_answering(dir, plan, args, &programs, answers)
+    }
+
+    /// The `sh` script that puts `name` at `version` in the archive and
+    /// has the machine's apt read the index again, as
+    /// [`Self::publish`] and [`Self::refresh`] do, for a run of the
+    /// worker to have run in its middle. Until it runs, the archive's
+    /// index is as it was.
+    fn publishes_later(&self, name: &str, version: &str) -> String {
+        let dir = self.scratch.dir.path();
+        let index = dir.join("archive/Packages");
+        let later = dir.join("archive/Packages.later");
+        let held = fs::read(&index).expect("read the archive's index");
+        self.publish(name, version);
+        fs::rename(&index, &later).expect("keep the later index");
+        fs::write(&index, held).expect("write the archive's index as it was");
+        format!(
+            "cp '{}' '{}' && '{}' update",
+            later.display(),
+            index.display(),
+            dir.join("bin/apt-get").display()
+        )
     }
 
     /// What dpkg says of each package it knows in the root: its name and
@@ -1662,6 +1691,120 @@ fn an_upgrade_runs_nothing_where_apt_would_now_install_another_version_than_its_
     assert!(started[1].contains("\"Upgrade\""), "{applied}");
     assert_eq!(machine.version("lib-a"), "1.0", "{applied}");
     assert_eq!(machine.installed(), ["lib-a"], "{applied}");
+}
+
+/// A yes held to its versions. With a newer version put into apt's lists
+/// between the preview and the apply, the apply held to the preview's
+/// change set stops before the upgrade, as not as approved: it starts
+/// no operation and installs nothing. The final event names each package
+/// that is not as approved, with the versions approved and the versions
+/// found: the one whose newer version came, and one that waits now and
+/// was in no approved upgrade. The worker's message, which the plain
+/// log's final line holds, names both too.
+#[test]
+fn an_apply_held_to_an_upgrade_s_change_set_stops_where_a_newer_version_has_come_since_installs_nothing_and_names_the_package_with_the_version_approved_and_the_version_found()
+ {
+    let machine = machine_one_behind();
+    let dir = machine.scratch.dir.path();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let approved = dir.join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+    // Nobody approved either of these.
+    machine.publish("lib-a", "3.0");
+    machine.publish_with("other", "2.0", "Depends: lib-shared", None);
+    machine.refresh();
+    let before = machine.files();
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(3), "{applied}");
+    let ended = applied.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "NotAsApproved", "{applied}");
+    assert_eq!(error["resource_epoch"], 0, "{applied}");
+    assert_eq!(
+        error["differences"],
+        json!([{
+            "atom": UPGRADE_KEY,
+            "difference": { "OtherUpgrade": { "predicted": false, "packages": [
+                {
+                    "package": "lib-a:all",
+                    "approved": { "from": "1.0", "to": "2.0" },
+                    "found": { "from": "1.0", "to": "3.0" },
+                },
+                {
+                    "package": "other:all",
+                    "approved": null,
+                    "found": { "from": "1.0", "to": "2.0" },
+                },
+            ] } },
+        }]),
+        "{applied}"
+    );
+    // The plain log's final line holds this message whole: its test in
+    // `lusid/src/tui/plain.rs` reads the same text.
+    assert_eq!(
+        failure(&applied),
+        "resource epoch 1 of 1 is not as its change set approved: apt-upgrade:packages would \
+         upgrade other than was approved: lib-a:all 1.0 -> 3.0 (approved: 1.0 -> 2.0), other:all \
+         1.0 -> 2.0 (not approved). Where a difference is of no prediction, nothing the run did \
+         before it probed that atom can have caused it, so the machine or the plan has changed \
+         since the preview. No operation of that epoch was run; no earlier epochs ran. Preview \
+         again, and apply that change set.",
+        "{applied}"
+    );
+    assert!(started(&applied).is_empty(), "{applied}");
+    assert_eq!(machine.files(), before, "the apply wrote nothing");
+    for package in ["app", "lib-a", "lib-shared", "other"] {
+        assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
+    }
+}
+
+/// An apply that asks before its epoch holds an upgrade to the versions
+/// the ask's probe read, by the operation's own check. Here a newer
+/// version comes into apt's lists once the run has asked and before its
+/// yes: the upgrade then finds that apt would install another version
+/// than its change named, and runs nothing. The package is at its old
+/// version, and the run ends as failed by the package's name.
+#[test]
+fn an_apply_that_asks_before_its_epoch_runs_no_upgrade_where_a_newer_version_came_into_apt_s_lists_after_the_ask_s_probe()
+ {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let newer_comes = machine.publishes_later("lib-a", "3.0");
+
+    let applied = machine.run_answering(&plan, &["--answers"], &[Say::YesOnceRan(newer_comes)]);
+
+    assert_eq!(applied.code, Some(1), "{applied}");
+    let asks = applied.events_named("EpochReady");
+    let [ask] = &asks[..] else {
+        panic!("one ask: {applied}");
+    };
+    assert_eq!(
+        ask["summary"]["change_labels"],
+        json!([{
+            "atom": UPGRADE_KEY,
+            "kind": "Modified",
+            "summary": "AptUpgrade::Upgrade(lib-a:all 1.0 -> 2.0)",
+        }]),
+        "what the ask showed: {applied}"
+    );
+    let said = failure(&applied);
+    assert!(
+        said.contains(
+            "apt would now install lib-a:all at 3.0, where 2.0 was approved, so nothing was \
+             upgraded"
+        ),
+        "{said}"
+    );
+    let started = started(&applied);
+    assert_eq!(started.len(), 1, "the upgrade alone: {applied}");
+    assert!(started[0].contains("\"Upgrade\""), "{applied}");
+    assert_eq!(machine.version("lib-a"), "1.0", "{applied}");
+    let all = ["app", "lib-a", "lib-shared", "other"];
+    assert_eq!(machine.installed(), all, "{applied}");
 }
 
 /// The item's `on_change` fires where a package was upgraded, and not

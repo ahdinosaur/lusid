@@ -1284,8 +1284,8 @@ mod tests {
     use super::*;
     use lusid_apply_stdio::{
         AbortedAt, AbortedBy, AppUpdate, AskToken, AtomAnswer, ChangeLabel, ChangeSet, Covered,
-        Difference, Dropped, DroppedWhy, Ended, FiredHandler, RunError, RunKind, RunName, RunStart,
-        SourcePosition, SourceSpan, Unapproved,
+        Difference, Dropped, DroppedWhy, Ended, FiredHandler, PackageDifference, RunError, RunKind,
+        RunName, RunStart, SourcePosition, SourceSpan, Unapproved,
     };
     use lusid_operation::Operation;
     use lusid_operation::operations::file::FilePath;
@@ -2361,6 +2361,65 @@ mod tests {
         )
         .unwrap();
         assert_eq!(line, "run succeeded: 1 change(s)");
+    }
+
+    /// The final line of an upgrade that stopped is the worker's
+    /// message, whole: it names each package that is not as approved,
+    /// with the versions found and the versions approved. The message
+    /// here is the one the worker writes over the scratch archive, where
+    /// a newer version came into apt's lists after the preview: the
+    /// worker's own test of that stop holds the same text
+    /// (`lusid-apply/tests/main/apt.rs`).
+    #[test]
+    fn the_final_line_of_an_upgrade_that_stopped_names_each_package_with_the_versions_approved_and_found()
+     {
+        let step = |to: &str| lusid_resource::VersionStep {
+            from: Some("1.0".to_owned()),
+            to: to.to_owned(),
+        };
+        let differences = vec![Unapproved {
+            atom: AtomKey::new("apt-upgrade", "packages"),
+            difference: Difference::OtherUpgrade {
+                predicted: false,
+                packages: vec![
+                    PackageDifference {
+                        package: "lib-a:all".to_owned(),
+                        approved: Some(step("2.0")),
+                        found: Some(step("3.0")),
+                    },
+                    PackageDifference {
+                        package: "other:all".to_owned(),
+                        approved: None,
+                        found: Some(step("2.0")),
+                    },
+                ],
+            },
+        }];
+        const WRITTEN: &str = "resource epoch 1 of 1 is not as its change set approved: \
+            apt-upgrade:packages would upgrade other than was approved: \
+            lib-a:all 1.0 -> 3.0 (approved: 1.0 -> 2.0), other:all 1.0 -> 2.0 (not approved). \
+            Where a difference is of no prediction, nothing the run did before it probed that \
+            atom can have caused it, so the machine or the plan has changed since the preview. \
+            No operation of that epoch was run; no earlier epochs ran. Preview again, and apply \
+            that change set.";
+        // The worker's message names the differences in these words.
+        assert!(WRITTEN.contains(&Unapproved::named(&differences)));
+
+        let line = digest(
+            &ended(RunEnding::Failed {
+                error: RunError {
+                    kind: RunErrorKind::NotAsApproved {
+                        resource_epoch: 0,
+                        differences,
+                    },
+                    message: WRITTEN.to_owned(),
+                },
+            }),
+            &AppView::default(),
+        )
+        .unwrap();
+
+        assert_eq!(line, format!("run failed (not-as-approved): {WRITTEN}"));
     }
 
     /// A run that needs approval is no failure: its line says so, with

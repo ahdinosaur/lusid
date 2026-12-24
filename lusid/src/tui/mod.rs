@@ -2978,10 +2978,14 @@ impl<'a> Stop<'a> {
     /// columns wide inside, and at most `most` rows tall.
     ///
     /// A refusal is the worker's reason, whole. The other two name the
-    /// epoch, then each difference, with its mark where it has one. Where
-    /// they do not all fit the pane, it names as many as fit and counts
-    /// the rest, so that it never drops one unsaid. A stop at the run's
-    /// removals names no epoch: they are ahead of the first.
+    /// epoch, then each difference, with its mark where it has one, and
+    /// under an upgrade's each package that is not as approved, with the
+    /// versions found and the versions approved. An upgrade's
+    /// difference stands after every other. Where they do not all fit
+    /// the pane, it names as many as fit and counts the rest,
+    /// differences and packages alike, so that it never drops one
+    /// unsaid. A stop at the run's removals names no epoch: they are
+    /// ahead of the first.
     ///
     /// A difference of no prediction says what that means: nothing the
     /// run did before it probed the atom can have caused it, so the
@@ -3011,14 +3015,19 @@ impl<'a> Stop<'a> {
                 of_total(total),
             ),
         });
-        let named = differences.iter().map(|unapproved| {
-            let mut named = vec![bullet_line(&unapproved.to_string())];
+        let ordered = Unapproved::upgrades_last(differences);
+        let named = ordered.into_iter().flat_map(|unapproved| {
+            let mut named = vec![bullet_line(&unapproved.head())];
             if unapproved.difference.predicted() == Some(false) {
                 named.push(status_line(
                     "      no prediction: the machine or the plan has changed since the preview",
                 ));
             }
-            named
+            // An upgrade's packages are each an item under it, so that
+            // as many as fit are named and the rest counted.
+            let packages = unapproved.packages().iter();
+            let packages = packages.map(|package| vec![Line::from(format!("      {package}"))]);
+            std::iter::once(named).chain(packages)
         });
         fit_items(head, named.collect(), 0, width, most)
     }
@@ -5893,13 +5902,13 @@ mod tests {
 
     use lusid_apply_stdio::{
         AbortedAt, AbortedBy, AppUpdate, AtomAnswer, ChangeSet, ConflictPlace, Difference,
-        FiredHandler, RunError, RunKind, RunName, RunStart, STREAM_VERSION, Sequenced,
-        SourcePosition, SourceSpan, ToldBy, Unapproved,
+        FiredHandler, PackageDifference, RunError, RunKind, RunName, RunStart, STREAM_VERSION,
+        Sequenced, SourcePosition, SourceSpan, ToldBy, Unapproved,
     };
     use lusid_operation::operations::file::FilePath;
     use lusid_plan::{Atom, PlanId, PlanMeta, PlanNodeId, PlanTree, SubItemScope};
     use lusid_resource::{
-        Resource, ResourceState,
+        Resource, ResourceState, VersionStep,
         file::{FileResource, FileState},
     };
     use ratatui::backend::{Backend, ClearType, TestBackend, WindowSize};
@@ -13548,6 +13557,79 @@ mod tests {
                 assert!(shown.contains(said), "{said:?}:\n{shown}");
             }
         }
+    }
+
+    /// The pane of an upgrade that stopped names each package that is
+    /// not as approved on a line of its own under the difference, with
+    /// the versions found and the versions approved. Where they do not
+    /// all fit, it names as many as fit and counts the rest.
+    #[test]
+    fn a_stop_s_pane_names_each_package_of_an_upgrade_that_is_not_as_approved_with_the_versions_approved_and_found()
+     {
+        let step = |from: &str, to: &str| VersionStep {
+            from: Some(from.to_owned()),
+            to: to.to_owned(),
+        };
+        let upgrade = |packages| Unapproved {
+            atom: AtomKey::new("apt-upgrade", "packages"),
+            difference: Difference::OtherUpgrade {
+                predicted: false,
+                packages,
+            },
+        };
+        let differences = [upgrade(vec![
+            PackageDifference {
+                package: "curl:amd64".to_owned(),
+                approved: Some(step("8.14.1-1", "8.14.1-2")),
+                found: Some(step("8.14.1-1", "8.14.1-3")),
+            },
+            PackageDifference {
+                package: "jq:amd64".to_owned(),
+                approved: None,
+                found: Some(step("1.7", "1.8")),
+            },
+        ])];
+        let stop = Stop::NotAsApproved {
+            resource_epoch: 0,
+            differences: &differences,
+        };
+
+        let text = stop.text(Some(1), 200, 10).to_string();
+
+        assert_eq!(
+            text,
+            "epoch 1 of 1 is not as approved, and no operation of it was run:\n  \
+             • apt-upgrade:packages would upgrade other than was approved\n      \
+             no prediction: the machine or the plan has changed since the preview\n      \
+             curl:amd64 8.14.1-1 -> 8.14.1-3 (approved: 8.14.1-1 -> 8.14.1-2)\n      \
+             jq:amd64 1.7 -> 1.8 (not approved)"
+        );
+
+        // Forty packages and another atom's difference after them, in
+        // a pane of ten rows: the line that names the epoch, the other
+        // atom's, the upgrade's two, five packages, and the count. The
+        // other atom's stands ahead of the upgrade's, so the packages
+        // do not crowd it out.
+        let many = (0..40).map(|n| PackageDifference {
+            package: format!("p{n:02}:all"),
+            approved: None,
+            found: Some(step("1", "2")),
+        });
+        let other = unapproved("/etc/motd", Difference::WasUnknown {});
+        let differences = [upgrade(many.collect()), other];
+        let stop = Stop::NotAsApproved {
+            resource_epoch: 0,
+            differences: &differences,
+        };
+        let text = stop.text(Some(1), 200, 10).to_string();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(
+            lines[1],
+            "  • file:/etc/motd would change, which the preview could not know"
+        );
+        assert_eq!(text.matches("(not approved)").count(), 5, "{text}");
+        assert!(text.contains("p04:all 1 -> 2 (not approved)"), "{text}");
+        assert!(text.ends_with("  and 35 more"), "{text}");
     }
 
     /// An apply held to a change set that stopped at its removals says
