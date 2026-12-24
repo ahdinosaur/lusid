@@ -17,6 +17,7 @@ use tracing::debug;
 
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+    versions::{PackageManager, Versions, VersionsError, listed as listed_by},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -617,18 +618,25 @@ const INSTALLED_FORMAT: &str = "${Package}\t${Version}\t${Architecture}\t${db:St
 /// Every package dpkg holds as installed. It reads dpkg's own database
 /// and nothing of apt's, so it fetches nothing.
 pub async fn installed() -> Result<Vec<Installed>, AptStateError> {
+    read_installed(&known().await?)
+}
+
+/// What `dpkg-query` writes of every package dpkg knows, a line each,
+/// as [`INSTALLED_FORMAT`] has it.
+async fn known() -> Result<String, AptStateError> {
     let stdout = Command::new("dpkg-query")
         .args(["-W", "-f", INSTALLED_FORMAT])
         .run()
         .await?;
-    read_installed(&String::from_utf8_lossy(&stdout))
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
-/// Read what [`installed`] has `dpkg-query` write. A package dpkg knows
-/// and does not hold as installed, as one removed whose configuration
-/// stays, is left out.
-fn read_installed(listed: &str) -> Result<Vec<Installed>, AptStateError> {
-    let mut installed = Vec::new();
+/// Read what [`known`] has `dpkg-query` write: each package whose status
+/// `kept` takes, in dpkg's order. A line that is not the four fields is
+/// refused, and so is a package that is kept and has no name, no version
+/// or no architecture.
+fn read_known(listed: &str, kept: impl Fn(&str) -> bool) -> Result<Vec<Installed>, AptStateError> {
+    let mut packages = Vec::new();
     for line in listed.lines() {
         let fields: Vec<&str> = line.split('\t').collect();
         let [package, version, arch, status] = fields[..] else {
@@ -636,15 +644,57 @@ fn read_installed(listed: &str) -> Result<Vec<Installed>, AptStateError> {
                 line: line.to_owned(),
             });
         };
-        if status == "installed" {
-            installed.push(Installed {
+        if kept(status) {
+            if package.is_empty() || version.is_empty() || arch.is_empty() {
+                return Err(AptStateError::ParseInstalled {
+                    line: line.to_owned(),
+                });
+            }
+            packages.push(Installed {
                 package: package.to_owned(),
                 version: version.to_owned(),
                 arch: arch.to_owned(),
             });
         }
     }
-    Ok(installed)
+    Ok(packages)
+}
+
+/// Read what [`installed`] has `dpkg-query` write. A package dpkg knows
+/// and does not hold as installed, as one removed whose configuration
+/// stays, is left out.
+fn read_installed(listed: &str) -> Result<Vec<Installed>, AptStateError> {
+    read_known(listed, |status| status == "installed")
+}
+
+/// dpkg's version list: every package dpkg holds at a version and has
+/// not removed, with that version, each named with its architecture, as `curl:amd64`, since
+/// dpkg holds one name once for each architecture. It is the query a
+/// locked machine is held by ([`installed`]), read for more states.
+pub(crate) async fn versions() -> Result<Versions, VersionsError> {
+    let known = known().await.map_err(VersionsError::Apt)?;
+    read_versions(&known)
+}
+
+/// Read what [`known`] has `dpkg-query` write as a version list. It
+/// holds every package dpkg holds at a version and has not removed, at
+/// that version: one that is installed, and one an install or an
+/// upgrade left part done, as `unpacked` or `half-configured`. So a
+/// package that a failed upgrade left so is in the list at the version
+/// dpkg holds for it, and is not read as gone. A package whose configuration
+/// alone is left is on the machine no longer, and is left out.
+fn read_versions(listed: &str) -> Result<Versions, VersionsError> {
+    let not_removed = |status: &str| !matches!(status, "config-files" | "not-installed");
+    let packages = read_known(listed, not_removed).map_err(VersionsError::Apt)?;
+    let packages = packages.into_iter().map(|installed| {
+        let Installed {
+            package,
+            version,
+            arch,
+        } = installed;
+        (format!("{package}:{arch}"), version)
+    });
+    listed_by(PackageManager::Apt, packages)
 }
 
 /// What a locked machine's atom finds of `held`, its packages: an error
@@ -1441,6 +1491,103 @@ mod lock_tests {
             read_installed("curl 8.14.1-2\n"),
             Err(AptStateError::ParseInstalled { .. })
         ));
+    }
+
+    /// What `dpkg-query` wrote on a Debian 13 machine, cut to four of its
+    /// lines, with two more written here: `libc6` of a second
+    /// architecture, and a package whose configuration alone is left. It
+    /// reads as a version list: each package dpkg holds on the machine,
+    /// named with its architecture, with its version. The package whose
+    /// configuration is left is no part of it, and the package of two
+    /// architectures is there once for each.
+    #[test]
+    fn a_recorded_dpkg_list_reads_as_a_version_list_and_a_line_that_is_no_package_and_version_fails_the_reading_by_name()
+     {
+        let recorded = "7zip\t25.01+dfsg-1~deb13u2\tamd64\tinstalled\n\
+                        adduser\t3.152\tall\tinstalled\n\
+                        libc6\t2.41-12+deb13u5\tamd64\tinstalled\n\
+                        libc6\t2.41-12+deb13u5\ti386\tinstalled\n\
+                        old\t1.0\tall\tconfig-files\n\
+                        tzdata\t2026f-0+deb13u1\tall\tinstalled\n";
+
+        let versions = read_versions(recorded).expect("the list reads");
+
+        let held: Vec<(&str, &str)> = versions
+            .iter()
+            .map(|(package, version)| (package.as_str(), version.as_str()))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("7zip:amd64", "25.01+dfsg-1~deb13u2"),
+                ("adduser:all", "3.152"),
+                ("libc6:amd64", "2.41-12+deb13u5"),
+                ("libc6:i386", "2.41-12+deb13u5"),
+                ("tzdata:all", "2026f-0+deb13u1"),
+            ]
+        );
+
+        // A line that is not the four fields, and a package held as
+        // installed at no version: each fails the reading, by dpkg's
+        // name and with the line.
+        for line in ["curl 8.14.1-2", "curl\t\tamd64\tinstalled"] {
+            let error = read_versions(&format!("adduser\t3.152\tall\tinstalled\n{line}\n"))
+                .expect_err("the reading fails");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "dpkg's list of installed packages could not be read: \
+                     failed to parse a line of dpkg's packages: {line:?}"
+                )
+            );
+        }
+    }
+
+    /// What `dpkg-query` 1.22.22 wrote over a scratch database that holds
+    /// a package in each state dpkg has. A package purged, `not-installed`,
+    /// is in that database too, and `dpkg-query` wrote no line of it. The
+    /// version list holds each package dpkg has not removed, the ones an
+    /// install or an upgrade left part done among them, so such
+    /// a package is not read as gone. The lock's
+    /// reading holds the one that is installed, as before.
+    #[test]
+    fn a_version_list_holds_a_package_an_upgrade_left_part_done_and_none_whose_configuration_alone_is_left()
+     {
+        let recorded = "p-config-files\t2.0\tall\tconfig-files\n\
+                        p-half-configured\t2.0\tall\thalf-configured\n\
+                        p-half-installed\t2.0\tall\thalf-installed\n\
+                        p-installed\t2.0\tall\tinstalled\n\
+                        p-triggers-awaited\t2.0\tall\ttriggers-awaited\n\
+                        p-triggers-pending\t2.0\tall\ttriggers-pending\n\
+                        p-unpacked\t2.0\tall\tunpacked\n";
+
+        let versions = read_versions(recorded).expect("the list reads");
+
+        let held: Vec<&str> = versions.keys().map(String::as_str).collect();
+        assert_eq!(
+            held,
+            [
+                "p-half-configured:all",
+                "p-half-installed:all",
+                "p-installed:all",
+                "p-triggers-awaited:all",
+                "p-triggers-pending:all",
+                "p-unpacked:all",
+            ]
+        );
+        // `dpkg-query` writes no line of a purged package. A line of one
+        // would hold no version, and would be no line of a version list.
+        let purged = "p-not-installed\t\tall\tnot-installed\n";
+        assert!(read_versions(purged).expect("it reads").is_empty());
+
+        let locked = read_installed(recorded).expect("the list reads");
+        assert_eq!(
+            locked,
+            [Installed {
+                arch: "all".into(),
+                ..installed("p-installed", "2.0")
+            }]
+        );
     }
 
     /// An atom told what the lock holds keeps its package's key, and the

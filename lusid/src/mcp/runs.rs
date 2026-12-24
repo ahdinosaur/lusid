@@ -31,7 +31,8 @@ use lusid_apply::Gone;
 use lusid_apply_stdio::{
     AbortedBy, AnotherPlan, AppUpdate, Carried, CarriedOn, Difference, Dropped, EpochAsk,
     ListCheck, ListedRun, OutputStream, Phase, RecordNotRead, Removal, RemovalCame, RunEnding,
-    RunErrorKind, RunName, Sequenced, Side, ToldBy, Unapproved, WhyLeft, WrittenLock, fold_owed,
+    RunErrorKind, RunName, Sequenced, Side, Taken, ToldBy, Unapproved, VersionList, WhyLeft,
+    WrittenLock, fold_owed,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::{DiffOptions, Render, render_change};
@@ -555,6 +556,15 @@ enum EventEntry {
         why: Option<&'static str>,
     },
 
+    /// A package manager's version list, `apt`'s or `pacman`'s, taken
+    /// `before` the run's first package change or `after` its last. The
+    /// list is left out: how many packages it holds.
+    VersionList {
+        manager: &'static str,
+        taken: &'static str,
+        packages_total: usize,
+    },
+
     /// The run was told to stop, and by what: `cancel` or `signal`.
     RunToldToStop {
         by: &'static str,
@@ -859,6 +869,18 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
                 why,
             }
         }
+        AppUpdate::VersionList(VersionList {
+            manager,
+            taken,
+            packages,
+        }) => EventEntry::VersionList {
+            manager: manager.word(),
+            taken: match taken {
+                Taken::Before => "before",
+                Taken::After => "after",
+            },
+            packages_total: packages.len(),
+        },
         AppUpdate::RunToldToStop { by } => EventEntry::RunToldToStop { by: told_word(by) },
         AppUpdate::OperationsLeftOffline {
             resource_epoch,
@@ -1984,6 +2006,41 @@ mod tests {
                 "set": "wormfarm",
                 "named": "plans/web.lusid",
                 "plan": "plans/db.lusid",
+                "shortened": [],
+            })
+        );
+    }
+
+    /// The events tool returns a version list as an entry that names its
+    /// manager, says when it was taken and counts its packages, and
+    /// holds no package of it: a list is as long as the machine's
+    /// packages are many, and a result is bounded.
+    #[test]
+    fn the_entry_of_a_version_list_counts_its_packages_and_holds_none_of_them() {
+        let record = [
+            AppUpdate::StreamVersion { version: 76 },
+            AppUpdate::VersionList(VersionList {
+                manager: lusid_apply_stdio::PackageManager::Apt,
+                taken: Taken::After,
+                packages: [("adduser:all", "3.152"), ("curl:amd64", "8.14.1-2")]
+                    .into_iter()
+                    .map(|(package, version)| (package.to_owned(), version.to_owned()))
+                    .collect(),
+            }),
+            AppUpdate::RunEnded(RunEnding::Succeeded { had_changes: true }),
+        ];
+
+        let whole = read(&record, 0).expect("a result");
+
+        assert_eq!(
+            whole["events"][1],
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "event": "VersionList",
+                "manager": "apt",
+                "taken": "after",
+                "packages_total": 2,
                 "shortened": [],
             })
         );

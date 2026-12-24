@@ -18,6 +18,7 @@ use tracing::debug;
 use super::apt::named_by_a_removal;
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+    versions::{PackageManager, Versions, VersionsError, listed as listed_by},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +287,10 @@ pub enum PacmanStateError {
 
     #[error("failed to determine package status: {output}")]
     ParseStatus { output: String },
+
+    /// A line of pacman's list of packages is not a name and a version.
+    #[error("failed to parse a line of pacman's packages: {line:?}")]
+    ParseInstalled { line: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -353,6 +358,56 @@ pub(crate) async fn is_installed(package: &str) -> Result<bool, PacmanStateError
             },
         )
         .await?
+}
+
+/// pacman's version list: every package its database holds as installed
+/// with its version, a package an AUR helper built among them. `pacman
+/// -Q` reads the database and writes nothing.
+pub(crate) async fn versions() -> Result<Versions, VersionsError> {
+    let mut command = Command::new("pacman");
+    command.arg("-Q");
+    let failed = |error: CommandError| VersionsError::Pacman(error.into());
+    let outcome = command.outcome().await.map_err(failed)?;
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    match listing(outcome.status.success(), &stdout, &stderr) {
+        Some(listed) => read_versions(listed),
+        None => Err(failed(CommandError::Failure {
+            command: command.to_string(),
+            stderr: stderr.into_owned(),
+        })),
+    }
+}
+
+/// What `pacman -Q` listed, from how it exited and what it wrote, and
+/// `None` where it failed. pacman 7.0.0, run over a database that holds
+/// no package, wrote nothing to either stream and exited 1: that is a
+/// list of no package, and no failure.
+fn listing<'a>(succeeded: bool, stdout: &'a str, stderr: &str) -> Option<&'a str> {
+    match (succeeded, stdout.is_empty() && stderr.is_empty()) {
+        (true, _) | (false, true) => Some(stdout),
+        (false, false) => None,
+    }
+}
+
+/// Read what `pacman -Q` wrote: a line for each package, its name and
+/// its version with a space between.
+fn read_versions(listed: &str) -> Result<Versions, VersionsError> {
+    let packages = listed
+        .lines()
+        .map(|line| {
+            let fields: Vec<&str> = line.split(' ').collect();
+            match fields[..] {
+                [package, version] if !package.is_empty() && !version.is_empty() => {
+                    Ok((package.to_owned(), version.to_owned()))
+                }
+                _ => Err(VersionsError::Pacman(PacmanStateError::ParseInstalled {
+                    line: line.to_owned(),
+                })),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    listed_by(PackageManager::Pacman, packages)
 }
 
 /// The undo of a package pacman holds that lusid installed: its key's
@@ -867,5 +922,70 @@ mod removal_tests {
             named_by_a_removal("app", &with, &unneeded),
             ["app", "lib-a"]
         );
+    }
+}
+
+#[cfg(test)]
+mod versions_tests {
+    use super::*;
+
+    /// What `pacman -Q` printed, with pacman 7.0.0 run as a user over a
+    /// scratch root whose database holds these four packages, reads as
+    /// a version list: each package with its version, an epoch and a
+    /// release among it, and a package an AUR helper built as any other.
+    #[test]
+    fn a_recorded_pacman_list_reads_as_a_version_list_and_a_line_that_is_no_package_and_version_fails_the_reading_by_name()
+     {
+        let recorded = "acl 2.3.2-1\n\
+                        gcc-libs 15.2.1+r22+gc4e96a094636-1\n\
+                        paru 2.1.0-1\n\
+                        vi 1:070224-6\n";
+
+        let versions = read_versions(recorded).expect("the list reads");
+
+        let held: Vec<(&str, &str)> = versions
+            .iter()
+            .map(|(package, version)| (package.as_str(), version.as_str()))
+            .collect();
+        assert_eq!(
+            held,
+            [
+                ("acl", "2.3.2-1"),
+                ("gcc-libs", "15.2.1+r22+gc4e96a094636-1"),
+                ("paru", "2.1.0-1"),
+                ("vi", "1:070224-6"),
+            ]
+        );
+
+        // Over a database that holds no package that pacman wrote
+        // nothing and exited 1, which reads as a list of no package. A
+        // failure that says why is one.
+        let nothing = listing(false, "", "").expect("a list of no package");
+        assert!(read_versions(nothing).expect("it reads").is_empty());
+        assert_eq!(listing(true, recorded, ""), Some(recorded));
+        assert_eq!(
+            listing(false, "", "error: failed to initialize alpm library"),
+            None
+        );
+        assert_eq!(listing(false, recorded, ""), None);
+
+        // A name with no version, a line of three words and pacman's own
+        // warning: each fails the reading, by pacman's name and with the
+        // line.
+        for line in [
+            "acl",
+            "acl 2.3.2-1 [installed]",
+            "warning: database file for 'core' does not exist",
+        ] {
+            let error =
+                read_versions(&format!("vi 1:070224-6\n{line}\n")).expect_err("the reading fails");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "pacman's list of installed packages could not be read: \
+                     failed to parse a line of pacman's packages: {line:?}"
+                )
+            );
+        }
     }
 }

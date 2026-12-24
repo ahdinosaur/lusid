@@ -1536,12 +1536,17 @@ const AUR_PACKAGE: &str = r#"  - module: "@resource/aur"
 
 /// A `pacman` on a machine where a package is installed once `installed`
 /// is there: `-Q` answers as pacman does, and any other call installs.
+/// `-Q` alone lists every package, which is the one of [`AUR_PACKAGE`]
+/// once it is installed. Before that it prints nothing and exits 1, as
+/// pacman 7.0.0 did over a database that holds no package.
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
 fn pacman_over(installed: &Path) -> String {
     format!(
         "#!/bin/sh
-if [ \"$1\" = -Q ]; then
+if [ \"$*\" = -Q ]; then
+  if [ -e '{installed}' ]; then echo 'lusid-test-package 1.0-1'; else exit 1; fi
+elif [ \"$1\" = -Q ]; then
   if [ -e '{installed}' ]; then echo \"$2 1.0-1\"; else echo \"error: package '$2' was not found\" >&2; exit 1; fi
 else
   : > '{installed}'

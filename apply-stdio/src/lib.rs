@@ -121,6 +121,7 @@ mod runs;
 mod side;
 mod started;
 mod unapproved;
+mod versions;
 
 pub use change_set::{
     Answer, AtomAnswer, AtomDiff, ChangeSet, ChangeSetDiff, ChangeSetError, Differs, FiredHandler,
@@ -132,6 +133,7 @@ pub use runs::{Ended, ListedRun, Runs};
 pub use side::{Side, SideError};
 pub use started::{NoLaterName, RunKind, RunName, RunNameError, RunStart, RunStartError};
 pub use unapproved::{Difference, Unapproved};
+pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMoved, Versions};
 
 /// The version of the stream this crate writes and reads. Every stream
 /// opens with it, as [`AppUpdate::StreamVersion`], and a [`StreamReader`]
@@ -273,7 +275,11 @@ pub use unapproved::{Difference, Unapproved};
 ///
 /// From 75 on an atom, a state, a change and an operation may each be a
 /// `ScheduledTask`: one task of a Windows machine's Task Scheduler.
-pub const STREAM_VERSION: u32 = 75;
+///
+/// From 76 on an apply that comes to an operation of a package manager's
+/// sends that manager's version list before it and once more as the run
+/// ends, `VersionList`.
+pub const STREAM_VERSION: u32 = 76;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -796,6 +802,36 @@ pub enum AppUpdate {
     /// A preview that fails sends none.
     ChangeSet(ChangeSet),
 
+    /// Every package one package manager holds as installed, each with
+    /// its version, as the machine gave it: a version list. An apply
+    /// sends two of a manager, and only where it comes to an operation of
+    /// that manager's, as an install, an upgrade or a removal of a
+    /// package of apt's or of pacman's:
+    ///
+    /// - one taken [`Taken::Before`], just ahead of the start event of
+    ///   the first such operation, so before the run's first package
+    ///   change;
+    /// - one taken [`Taken::After`], once the run starts nothing more
+    ///   and ahead of its final event, so after its last package
+    ///   change, however the run ends: succeeded, failed, aborted or
+    ///   left with an ask nobody answered.
+    ///
+    /// So an apply that finds every package as wanted sends none, a
+    /// preview never sends one, and a run that removes a package sends
+    /// both. A run whose first such operation changes no package, as one
+    /// that fails, sends two lists that are equal. A list
+    /// that cannot be read before the operation ends the run as
+    /// [`RunEnding::Failed`] with nothing of the operation started. One
+    /// that cannot be read after ends a run that had succeeded the same
+    /// way, and leaves any other ending as it is: that record holds the
+    /// list before alone, and the worker's log says why.
+    ///
+    /// Nothing here is read from what an operation printed: each list
+    /// is the manager's own query of its database. A reader shows a
+    /// person the packages that differ between the two, never a whole
+    /// list ([`VersionLists::words`]).
+    VersionList(VersionList),
+
     /// The run was told to stop, by a cancel or by a signal: `by` says
     /// which. Written once, for the first of them, as the run takes it,
     /// wherever the run stands: while probes or an operation are out, at
@@ -850,7 +886,7 @@ pub enum RunEnding {
     /// before the first operation of that epoch. It is no failure and no
     /// abort. Epochs applied before it stay applied.
     ///
-    /// `ask` is which ask it was, and the [`AppUpdate::EpochReady`] just
+    /// `ask` is which ask it was, and the last [`AppUpdate::EpochReady`]
     /// before this event shows what it asked.
     ///
     /// - [`EpochAsk::Unknown`], in a run that applies a change set: an
@@ -2519,6 +2555,11 @@ pub struct AppView {
     /// than the run's own: `Some` once
     /// [`AppUpdate::SetNamesAnotherPlan`] is folded.
     pub set_names_another_plan: Option<AnotherPlan>,
+    /// What the run's version lists say of each package manager, as far
+    /// as they are folded: an entry for each manager a
+    /// [`AppUpdate::VersionList`] named. No whole list is kept once the
+    /// manager's list after is folded.
+    pub version_lists: BTreeMap<PackageManager, VersionLists>,
     /// What the run's managed set holds that the plan stopped naming:
     /// `Some` once [`AppUpdate::SetHoldsUnnamed`] is folded. Its keys are
     /// of no atom of the tree, and are kept here, beside it.
@@ -2954,6 +2995,12 @@ impl AppView {
 
             // As what the set holds unnamed: a removed key is in no tree.
             Removal(removal) => self.removals.push(removal),
+
+            VersionList(list) => {
+                let held = self.version_lists.get(&list.manager);
+                let folded = VersionLists::fold(held, &list);
+                self.version_lists.insert(list.manager, folded);
+            }
 
             // The first word counts: the worker writes one.
             RunToldToStop { by } => {
@@ -3857,10 +3904,83 @@ mod tests {
                 index: (0, 0),
                 stdout: b"RunEnded".to_vec(),
             },
+            // A version list is as long as the machine's packages are
+            // many, and a part is bounded: it is in a part only where
+            // the part's window holds it, or as the record's last line.
+            version_list(Taken::After, &[("curl:amd64", "8.14.1-2")]),
         ] {
             assert!(!says_how_a_run_ended(&line(event.clone())), "{event:?}");
         }
         assert!(!says_how_a_run_ended(b"{\"seq\":7"), "a torn line");
+    }
+
+    fn version_list(taken: Taken, packages: &[(&str, &str)]) -> AppUpdate {
+        AppUpdate::VersionList(VersionList {
+            manager: PackageManager::Apt,
+            taken,
+            packages: packages
+                .iter()
+                .map(|(package, version)| ((*package).to_owned(), (*version).to_owned()))
+                .collect(),
+        })
+    }
+
+    /// The view keeps a manager's list before until its list after is
+    /// folded, and from then on the packages that moved and no list.
+    #[test]
+    fn the_view_holds_what_moved_between_a_manager_s_two_version_lists_and_no_whole_list() {
+        let before = version_list(Taken::Before, &[("curl:amd64", "8.1"), ("same:all", "2")]);
+        let after = version_list(Taken::After, &[("curl:amd64", "8.2"), ("same:all", "2")]);
+
+        let view = AppView::default().update(before).unwrap();
+        assert!(matches!(
+            view.version_lists.get(&PackageManager::Apt),
+            Some(VersionLists::Before(before)) if before.len() == 2
+        ));
+
+        let view = view.update(after).unwrap();
+        assert_eq!(
+            view.version_lists.get(&PackageManager::Apt),
+            Some(&VersionLists::Both {
+                packages_total: 2,
+                moved: vec![VersionMoved::Changed {
+                    package: "curl:amd64".to_owned(),
+                    from: "8.1".to_owned(),
+                    to: "8.2".to_owned(),
+                }],
+            })
+        );
+    }
+
+    /// The event on the wire: one object under the event's name, with
+    /// the packages in the order of their names whatever order they
+    /// were given in. A reader of the version before knows no such
+    /// event.
+    #[test]
+    fn a_version_list_event_is_one_object_under_its_name_and_the_version_rose() {
+        const { assert!(STREAM_VERSION >= 76) };
+        let written = version_list(
+            Taken::Before,
+            &[("curl:amd64", "8.14.1-2"), ("adduser:all", "3.152")],
+        );
+
+        let line = serde_json::to_string(&written).unwrap();
+
+        assert_eq!(
+            line,
+            r#"{"VersionList":{"manager":"Apt","taken":"Before","packages":{"adduser:all":"3.152","curl:amd64":"8.14.1-2"}}}"#
+        );
+        let read: AppUpdate = serde_json::from_str(&line).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), line);
+        let pacman = r#"{"VersionList":{"manager":"Pacman","taken":"After","packages":{"vi":"1:070224-6"}}}"#;
+        assert!(matches!(
+            serde_json::from_str::<AppUpdate>(pacman).unwrap(),
+            AppUpdate::VersionList(VersionList {
+                manager: PackageManager::Pacman,
+                taken: Taken::After,
+                ..
+            })
+        ));
     }
 
     #[test]

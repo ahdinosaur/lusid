@@ -16,7 +16,7 @@ use lusid_apply_stdio::{
     AbortedAt, Answer, AppUpdate, AppView, AtomAnswer, Carried, CarriedOn, ChangeKind, ChangeSet,
     Covered, EpochAsk, EpochSummary, FiredHandler, LeafState, ListedRun, OutputStream, Phase,
     RecordNotRead, RunEnding, RunErrorKind, RunKind, RunName, Side, StreamError, StreamReader,
-    ToldBy,
+    ToldBy, VersionLists,
 };
 use lusid_plan::{PlanPath, SelectionName};
 use lusid_render::Render;
@@ -346,6 +346,17 @@ pub(crate) fn digest(update: &AppUpdate, app: &AppView) -> Option<String> {
             not_read,
         } => carried_in_lines(items, of_other_plans, not_read.as_ref()),
         AppUpdate::SetNamesAnotherPlan(another) => Some(format!("[set] {}", another.words())),
+        // The list itself is the record's. The log counts its packages,
+        // and at the list after names each package that moved.
+        AppUpdate::VersionList(list) => {
+            let held = app.version_lists.get(&list.manager);
+            let lines = VersionLists::fold(held, list).words(list.manager);
+            let lines: Vec<String> = lines
+                .iter()
+                .map(|line| format!("[versions] {line}"))
+                .collect();
+            Some(lines.join("\n"))
+        }
         // The lock itself is its starter's to write, and to name: the
         // line says that it was read, and how much it could not pin.
         AppUpdate::LockWritten(written) => Some(format!(
@@ -2595,6 +2606,67 @@ mod tests {
                 "[told to stop] by a signal to its worker: the run starts nothing more once what it has out has ended"
             )
         );
+    }
+
+    /// The plain log names each package whose version differs between a
+    /// manager's two lists, with both versions, and each package added
+    /// or gone, under a line that counts the packages. It prints no
+    /// whole list: a package that is as it was is named nowhere.
+    #[test]
+    fn the_plain_log_names_each_package_whose_version_differs_between_the_two_lists_with_both_versions_and_prints_no_whole_list()
+     {
+        let list = |taken, packages: &[(&str, &str)]| {
+            AppUpdate::VersionList(lusid_apply_stdio::VersionList {
+                manager: lusid_apply_stdio::PackageManager::Apt,
+                taken,
+                packages: packages
+                    .iter()
+                    .map(|(package, version)| ((*package).to_owned(), (*version).to_owned()))
+                    .collect(),
+            })
+        };
+        let before = list(
+            lusid_apply_stdio::Taken::Before,
+            &[
+                ("adduser:all", "3.152"),
+                ("curl:amd64", "8.14.1-2+deb13u1"),
+                ("old:all", "1.0"),
+                ("tzdata:all", "2026f-0+deb13u1"),
+            ],
+        );
+        let after = list(
+            lusid_apply_stdio::Taken::After,
+            &[
+                ("adduser:all", "3.152"),
+                ("curl:amd64", "8.14.1-2+deb13u2"),
+                ("lib-a:all", "1.0"),
+                ("tzdata:all", "2026f-0+deb13u1"),
+            ],
+        );
+        let app = AppView::default();
+
+        let first = digest(&before, &app).expect("a line");
+        let app = app.update(before).expect("the list is folded");
+        let second = digest(&after, &app).expect("lines");
+
+        assert_eq!(
+            first,
+            "[versions] apt: 4 package(s) installed before the run's first package change"
+        );
+        assert_eq!(
+            second.lines().collect::<Vec<_>>(),
+            [
+                "[versions] apt: 4 package(s) installed as the run ended, and 3 differ from \
+                 before its first package change",
+                "[versions] apt: curl:amd64 8.14.1-2+deb13u1 -> 8.14.1-2+deb13u2",
+                "[versions] apt: lib-a:all added at 1.0",
+                "[versions] apt: old:all gone, was at 1.0",
+            ]
+        );
+        for unmoved in ["adduser", "tzdata"] {
+            assert!(!first.contains(unmoved), "{first}");
+            assert!(!second.contains(unmoved), "{second}");
+        }
     }
 
     /// The plain log says in a line of its own that the run's set names

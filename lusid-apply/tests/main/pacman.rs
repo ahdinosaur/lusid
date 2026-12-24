@@ -20,6 +20,7 @@ use std::{
 
 use serde_json::{Value, json};
 
+use crate::apt::version_lists;
 use crate::harness::{Run, Scratch, run_worker_with_programs, sets_dir};
 use crate::pinned::GRANTS;
 use crate::preview::{answer, change_set};
@@ -31,6 +32,9 @@ use crate::set::set_file;
 ///
 /// - `-Q <package>` prints the package and its version, or fails with
 ///   `error: package '<package>' was not found`.
+/// - `-Q` alone prints every installed package and its version, in the
+///   order of the names. Where none is installed it prints nothing and
+///   exits 1, as that pacman did over a database that holds no package.
 /// - `-S` adds its targets and what they depend on, and with `--print`
 ///   prints those names instead, what a target depends on before it.
 /// - `-R` removes its targets alone, and fails where an installed
@@ -68,6 +72,11 @@ done
 
 case $op in
   -Q)
+    if [ -z "$targets" ]; then
+      none=1
+      for p in $(ls "$db"); do echo "$p 1.0-1"; none=0; done
+      exit $none
+    fi
     for t in $targets; do
       installed "$t" || { echo "error: package '$t' was not found" >&2; exit 1; }
       echo "$t 1.0-1"
@@ -230,7 +239,7 @@ fn refusal(run: &Run) -> &str {
 
 /// Whether a call of the stand-in changes nothing: a query, or a print.
 fn only_reads(call: &str) -> bool {
-    call.starts_with("-Q ") || call.contains(" --print ")
+    call == "-Q" || call.starts_with("-Q ") || call.contains(" --print ")
 }
 
 /// An apply installs `app` and `other`, and the set's entry for each
@@ -416,4 +425,51 @@ fn a_pacman_item_s_word_takes_a_package_that_requires_its_own_and_shows_it() {
         ["-R --noconfirm --color=never -- lib-shared other"]
     );
     assert!(machine.installed().is_empty(), "{removed}");
+}
+
+/// An apply that installs a package leaves two version lists in its
+/// record, as `pacman -Q` gave each: one from before its first operation
+/// of pacman's, the upgrade an install starts with, and one from after
+/// its last. On a machine that holds no package the list before holds
+/// none. An apply that finds each package installed starts no operation
+/// of pacman's, and takes no list.
+#[test]
+fn the_stand_in_s_install_leaves_a_record_with_a_version_list_before_and_one_after() {
+    let machine = ScratchPacman::holding(&["lib-shared"]);
+    let plan = plan_of(&[("pacman", "app", "")]);
+
+    let installed = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(installed.code, Some(0), "{installed}");
+    let lists = version_lists(machine.dir());
+    let before = json!({
+        "manager": "Pacman",
+        "taken": "Before",
+        "packages": { "lib-shared": "1.0-1" },
+    });
+    let after = json!({
+        "manager": "Pacman",
+        "taken": "After",
+        "packages": { "app": "1.0-1", "lib-a": "1.0-1", "lib-shared": "1.0-1" },
+    });
+    assert_eq!(lists, [before, after.clone()], "{installed}");
+    // The list before is in the record ahead of the upgrade, and no
+    // later call of the stand-in changes a package after the list after.
+    let calls = machine.calls();
+    let bare = |call: &&String| call.as_str() == "-Q";
+    let first_list = calls.iter().position(|call| call == "-Q").expect("a list");
+    let upgrade = calls.iter().position(|call| call.starts_with("-Syu"));
+    assert!(Some(first_list) < upgrade, "{calls:?}");
+    assert_eq!(calls.iter().filter(bare).count(), 2, "{calls:?}");
+    assert_eq!(calls.last().map(String::as_str), Some("-Q"), "{calls:?}");
+
+    let again = machine.run(&plan, &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert_eq!(version_lists(machine.dir()), [] as [Value; 0], "{again}");
+
+    let empty = ScratchPacman::holding(&[]);
+    let installed = empty.run(&plan, &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    let none = json!({ "manager": "Pacman", "taken": "Before", "packages": {} });
+    assert_eq!(version_lists(empty.dir()), [none, after], "{installed}");
 }

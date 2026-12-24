@@ -259,6 +259,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 - An `on_change` operation answers too: see the [operations reference](./operations.md#offline).
 - Offline, every command the worker starts has `SYSTEMD_OFFLINE=1` and `SYSTEMD_IN_CHROOT=1` in its environment, and none runs under `sudo`: an item's `sudo: true` changes nothing there, since the worker is root in the root.
 - A plan is not told whether its machine is booted: `system` holds no such fact, and one plan reads to one tree either way.
+- An apply that changes a package of apt's offline takes its two [version lists](./cli.md#the-versions-before-and-after) as on a live machine: `dpkg-query` reads the root's own database, and needs nothing that runs.
 
 ---
 
@@ -1069,6 +1070,8 @@ Install Arch Linux packages, or remove them.
 | `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
 
 Same-epoch atoms merge into a single `pacman -S ...` invocation, and those that remove into a single `pacman -R ...`, which runs first.
+
+**An install upgrades the machine.** Ahead of its `pacman -S`, an install runs `pacman -Syu`, which upgrades every package the machine holds. So a run that installs one package may move many, and its record holds each: [the version lists](./cli.md#the-versions-before-and-after) from before and after name every package whose version moved. A run that finds each package installed upgrades nothing.
 
 With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
 

@@ -11,6 +11,7 @@ pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::refused::Refused;
 pub use crate::resources::*;
 pub use crate::undo::{Made, Undo, UndoReach, WhyLeft, Wrote};
+pub use crate::versions::{PackageManager, Versions, VersionsError};
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
@@ -32,6 +33,7 @@ pub mod probe;
 pub mod refused;
 mod resources;
 pub mod undo;
+pub mod versions;
 
 use crate::resources::apt::{Apt, AptChange, AptParams, AptResource, AptState};
 use crate::resources::apt_repo::{

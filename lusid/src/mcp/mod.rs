@@ -3629,6 +3629,11 @@ impl<V: DevVms> Server<V> {
             `LockWritten` says that a preview that writes its machine's lock read the lock \
             off the machine: `no_instant` lists each source of apt's it holds at no instant, \
             and `in_no_index` each package it does not hold. No tool here starts such a run. \
+            `VersionList` says that the run read a package manager's version list, \
+            every installed package with its version: its `manager`, `apt` or `pacman`, \
+            whether it was `taken` `before` the run's first package change or `after` its last, \
+            and `packages_total`, how many packages it holds. The list itself is left out, \
+            and the run's record holds it. \
             `SetNamesAnotherPlan` says that the machine's managed set `set` was last written \
             by the plan file `named`, another than the run's own `plan`: \
             two descriptions were given one set's name, or the plan file moved. \

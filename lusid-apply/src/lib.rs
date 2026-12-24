@@ -51,9 +51,9 @@ use std::sync::LazyLock;
 use jiff::Timestamp;
 use lusid_apply_stdio::{
     AbortedAt, AbortedBy, AppUpdate, Carried, ChangeSet, ConflictPlace, Difference, EpochAsk,
-    ListCheck, OffTheList, OutputStream, RunEnding, RunError, RunErrorKind, RunKind, RunName,
-    RunStart, STREAM_VERSION, Sequenced, SessionPart, SourcePosition, SourceSpan, ToldBy,
-    Unapproved,
+    ListCheck, OffTheList, OutputStream, PackageManager, RunEnding, RunError, RunErrorKind,
+    RunKind, RunName, RunStart, STREAM_VERSION, Sequenced, SessionPart, SourcePosition, SourceSpan,
+    ToldBy, Unapproved,
 };
 use lusid_causality::{EpochError, compute_epochs, compute_requirements};
 use lusid_ctx::{Context, ContextError, Paths, PathsError};
@@ -68,7 +68,7 @@ use lusid_plan::{
 pub use lusid_resource::HostSource;
 use lusid_resource::{
     AtomKey, HostPathValidationError, Resource, ResourceParams, ResourceStateError, ResourceType,
-    Wrote,
+    VersionsError, Wrote,
     apt::{Differs, format_ahead, installed},
     apt_repo::AptRepo,
 };
@@ -132,6 +132,7 @@ use crate::side::{
 };
 pub use crate::sources::{Source, SourcesError};
 pub use crate::staged::{Holder, Project, Staged, StagedError, held_line, staged_for};
+use crate::versions::Lists;
 
 mod alone;
 mod answers;
@@ -157,6 +158,7 @@ mod set;
 mod side;
 mod sources;
 mod staged;
+mod versions;
 
 /// Inputs for [`apply`]. `root_path` is the project's directory as this
 /// machine holds it, absolute and spelled one way; `plan_id` is the name of
@@ -720,6 +722,34 @@ pub enum ApplyError {
     /// probe. An item a selection leaves out raises none.
     #[error("{}", format_refused_offline(refused))]
     RefusedOffline { refused: Vec<RefusedOffline> },
+
+    /// A package manager's version list could not be read just ahead of
+    /// the first operation of that manager's the run was to start. The
+    /// operation was not started: epochs applied before it stay applied.
+    #[error(
+        "{error}: no operation of {manager}'s was started, since the run's record would hold no \
+         versions from before it"
+    )]
+    VersionListBefore {
+        manager: PackageManager,
+        #[source]
+        error: VersionsError,
+    },
+
+    /// A package manager's version list could not be read as the run
+    /// ended. What the run changed stays changed, and its record holds
+    /// the list from before alone. It is the error of a run that had
+    /// succeeded, and a warning in the log of one that ended otherwise,
+    /// so its text holds of both.
+    #[error(
+        "{error}: what the run changed stays changed, and its record holds {manager}'s \
+         versions from before its first package change and none from after its last"
+    )]
+    VersionListAfter {
+        manager: PackageManager,
+        #[source]
+        error: VersionsError,
+    },
 
     /// The run is a user's own ([`Side::User`]), which starts no `sudo`,
     /// and it was asked for what needs root: `needs`, never empty, each
@@ -1557,6 +1587,8 @@ fn error_ending(
         | ApplyError::Lock(_)
         | ApplyError::List(_)
         | ApplyError::AheadOfLock { .. }
+        | ApplyError::VersionListBefore { .. }
+        | ApplyError::VersionListAfter { .. }
         | ApplyError::Record(_) => RunErrorKind::Environment,
 
         ApplyError::Plan(error) => plan_error_kind(error, root, plan_id, read_source),
@@ -2595,6 +2627,8 @@ async fn run(
             set: &set,
             offline,
             sends: false,
+            // A first pass starts no operation, so it takes no list.
+            lists: &mut Lists::default(),
         };
         match drive(pass, opening, driven, &mut stops).await? {
             Ending::Succeeded { .. } => {
@@ -2604,6 +2638,9 @@ async fn run(
         }
     }
     let keeps = keeps && ended_in_its_first_pass.is_none();
+    // The version lists the run takes: none until it starts an
+    // operation of a package manager's.
+    let mut lists = Lists::default();
     // An apply is the one writer of the machine's sets from here to the
     // end of the run: itself, or the start of itself as root that it
     // holds.
@@ -2621,10 +2658,20 @@ async fn run(
         set: &set,
         offline,
         sends: true,
+        lists: &mut lists,
     };
     let ending = match ended_in_its_first_pass {
         Some(ending) => Ok(ending),
         None => drive(run, opening, driven, &mut stops).await,
+    };
+    // The run starts nothing more, however it ended: the versions from
+    // after its last package change go into its record, ahead of the
+    // final event. A list that cannot be taken fails a run that had
+    // succeeded, and leaves any other ending as it is.
+    let succeeded = matches!(ending, Ok(Ending::Succeeded { .. }));
+    let ending = match lists.take_after(succeeded).await {
+        Ok(()) => ending,
+        Err(error) => Err(error),
     };
     // Whatever ended the run, its set takes a writer again before the
     // final event is written: the start that held it as root has ended.
@@ -3474,6 +3521,7 @@ async fn drive(
         set,
         offline,
         sends,
+        lists,
     } = driven;
     // What lusid wrote of each secret's file this apply probed and has
     // not recorded yet: made as the atom is probed, and handed to the
@@ -3603,6 +3651,12 @@ async fn drive(
                 operation,
                 started,
             } => {
+                // The versions from before the run's first package
+                // change are in its record ahead of that change. The
+                // list is read ahead of the look for a cancel, so that
+                // nothing stands between that look and the operation's
+                // start but the start event.
+                lists.take_before(&operation).await?;
                 if let Some(by) = stops.asked().await {
                     effects.extend(run.step(Input::Canceled { by }));
                     continue;
@@ -3716,6 +3770,9 @@ struct Driven<'a> {
     /// alone: the apply's own run sends each atom's events as it probes
     /// the atom again.
     sends: bool,
+    /// The version lists the run has taken, which the driver takes
+    /// ahead of an operation.
+    lists: &'a mut Lists,
 }
 
 /// What the first pass of a listed machine's apply with no change set
@@ -4263,6 +4320,10 @@ mod tests {
 
         let span = || Span::new(SourceId::empty(), 0, 0);
         let io_error = || std::io::Error::other("pipe closed");
+        let twice = || VersionsError::Twice {
+            manager: PackageManager::Apt,
+            package: "curl:amd64".to_owned(),
+        };
         let root = Path::new("/project");
         let plan_id = PlanId::Path(PathBuf::from("plan.lusid"));
         let redactor = &redactor_of(&["hunter2hunter2"]);
@@ -4410,6 +4471,20 @@ mod tests {
             ),
             (
                 ApplyError::ReadOperationStdio(io_error()),
+                RunErrorKind::Environment,
+            ),
+            (
+                ApplyError::VersionListBefore {
+                    manager: PackageManager::Apt,
+                    error: twice(),
+                },
+                RunErrorKind::Environment,
+            ),
+            (
+                ApplyError::VersionListAfter {
+                    manager: PackageManager::Apt,
+                    error: twice(),
+                },
                 RunErrorKind::Environment,
             ),
             (

@@ -30,7 +30,7 @@ use std::{
 
 use serde_json::{Value, json};
 
-use crate::harness::{Run, Scratch, run_worker_with_programs, sets_dir};
+use crate::harness::{Run, Scratch, built_worker, records, run_worker_with_programs, sets_dir};
 use crate::pinned::GRANTS;
 use crate::preview::change_set;
 use crate::set::set_file;
@@ -152,6 +152,59 @@ impl ScratchApt {
 
     fn root(&self) -> PathBuf {
         self.scratch.dir.path().join("root")
+    }
+
+    /// Have the worker's `dpkg-query` cancel the run that asks it for
+    /// the list of every package, the first time it is asked, and then
+    /// answer as this machine's own does. It names the run as the newest
+    /// record the worker's state directory holds, and writes the cancel
+    /// with the built worker, as `lusid runs <machine> <run> --cancel`
+    /// does. So the cancel is written while the list is read.
+    fn list_cancels_the_run(&mut self) {
+        let asked = self.scratch.dir.path().join("list-asked");
+        let (_, script) = self
+            .programs
+            .iter_mut()
+            .find(|(name, _)| *name == "dpkg-query")
+            .expect("the stand-in");
+        let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
+        *script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1 $2\" = \"-W -f\" ] && [ ! -e '{asked}' ]; then\n\
+             : > '{asked}'\n\
+             run=$(ls \"$XDG_STATE_HOME/lusid/runs\" | sed -n 's/\\.jsonl$//p' | tail -n 1)\n\
+             '{worker}' --cancel-run \"$run\" || exit 9\n\
+             fi\n\
+             {real}",
+            asked = asked.display(),
+            worker = Path::new(&built_worker()).display(),
+        );
+    }
+
+    /// Have the worker's `dpkg-query` fail each time it is asked for
+    /// the list of every package, from the `nth` time on, counted from
+    /// 1, as one that finds dpkg's database locked. Every other call
+    /// goes to this machine's own, as before.
+    fn list_fails_from(&mut self, nth: usize) {
+        let asked = self.scratch.dir.path().join("lists-asked");
+        let (_, script) = self
+            .programs
+            .iter_mut()
+            .find(|(name, _)| *name == "dpkg-query")
+            .expect("the stand-in");
+        let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
+        *script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1 $2\" = \"-W -f\" ]; then\n\
+             echo asked >> '{asked}'\n\
+             if [ \"$(wc -l < '{asked}')\" -ge {nth} ]; then\n\
+             echo 'dpkg-query: error: dpkg database is locked' >&2\n\
+             exit 2\n\
+             fi\n\
+             fi\n\
+             {real}",
+            asked = asked.display(),
+        );
     }
 
     /// Run the worker over `plan` on this machine.
@@ -1059,4 +1112,239 @@ fn a_preview_that_writes_the_lock_fails_by_name_where_the_plan_names_a_package_n
     let said = failure(&wrote);
     assert!(said.contains("no lock was written"), "{said}");
     assert!(said.contains("nowhere"), "{said}");
+}
+
+/// The version lists the newest record under `dir` holds, each as its
+/// event holds it, in the record's order.
+pub(crate) fn version_lists(dir: &Path) -> Vec<Value> {
+    let (_, record) = records(dir).pop().expect("a run left a record");
+    record
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).expect("a line of a record is JSON"))
+        .filter_map(|line| line["event"].get("VersionList").cloned())
+        .collect()
+}
+
+/// The names of a run's events, in order.
+fn names_of(run: &Run) -> Vec<&str> {
+    let events = run.events.iter().filter_map(Value::as_object);
+    let names = events.filter_map(|event| event.keys().next());
+    names.map(String::as_str).collect()
+}
+
+/// An apply that installs `app`, on a machine that holds `other`, leaves
+/// two version lists of dpkg's in its record, as data: one from before
+/// its first operation of apt's, and one from after its last, just ahead
+/// of the final event. They differ in the packages the install added,
+/// `app` and `lib-a`, and in no other. An apply that then finds each
+/// package installed starts no operation of apt's, and takes no list.
+#[test]
+fn an_apply_that_installs_a_package_leaves_a_version_list_before_and_one_after_in_its_record_which_differ_in_the_packages_the_install_added_and_in_no_other()
+ {
+    let machine = ScratchApt::new();
+    let dir = machine.scratch.dir.path();
+    let first = machine.run(&plan_of(&[("other", "")]), &["--yes"]);
+    assert_eq!(first.code, Some(0), "{first}");
+    // The root held no package, so the list before holds none.
+    let none = json!({ "manager": "Apt", "taken": "Before", "packages": {} });
+    let held = json!({ "lib-shared:all": "1.0", "other:all": "1.0" });
+    let after = json!({ "manager": "Apt", "taken": "After", "packages": held });
+    assert_eq!(version_lists(dir), [none, after], "{first}");
+
+    let both = plan_of(&[("app", ""), ("other", "")]);
+    let installed = machine.run(&both, &["--yes"]);
+
+    assert_eq!(installed.code, Some(0), "{installed}");
+    let before = json!({ "manager": "Apt", "taken": "Before", "packages": held });
+    let after = json!({ "manager": "Apt", "taken": "After", "packages": {
+        "app:all": "1.0",
+        "lib-a:all": "1.0",
+        "lib-shared:all": "1.0",
+        "other:all": "1.0",
+    } });
+    assert_eq!(version_lists(dir), [before, after], "{installed}");
+    // The record's lists are the stream's, and stand where they were
+    // taken: one ahead of the first operation's start, and one behind
+    // the last operation's end, with the final event alone after it.
+    let names = names_of(&installed);
+    let lists: Vec<usize> = (0..names.len())
+        .filter(|at| names[*at] == "VersionList")
+        .collect();
+    let first_start = names.iter().position(|name| *name == "OperationApplyStart");
+    let last_end = names
+        .iter()
+        .rposition(|name| *name == "OperationApplyComplete");
+    let [before_at, after_at] = lists[..] else {
+        panic!("two lists: {installed}");
+    };
+    assert_eq!(Some(before_at + 1), first_start, "{installed}");
+    assert!(last_end < Some(after_at), "{installed}");
+    assert_eq!(names[after_at + 1..], ["RunEnded"], "{installed}");
+
+    let again = machine.run(&both, &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert_eq!(version_lists(dir), [] as [Value; 0], "{again}");
+}
+
+/// A preview changes nothing, so its record holds no version list,
+/// whatever its change set would install.
+#[test]
+fn a_preview_s_record_holds_no_version_list() {
+    let machine = ScratchApt::new();
+
+    let preview = machine.run(&plan_of(&[("app", "")]), &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let changes = change_set(&preview)["answers"].as_array().expect("answers");
+    assert!(
+        changes
+            .iter()
+            .any(|answer| answer["answer"].get("Change").is_some()),
+        "the preview would install: {preview}"
+    );
+    let lists = version_lists(machine.scratch.dir.path());
+    assert_eq!(lists, [] as [Value; 0], "{preview}");
+    assert_eq!(preview.events_named("VersionList").len(), 0, "{preview}");
+}
+
+/// A run that fails after a package changed leaves both lists in its
+/// record: the list after is taken however the run ends. Here the
+/// install of `app` succeeds, and a later epoch's file is wanted in a
+/// directory that is not there.
+#[test]
+fn a_run_that_fails_after_a_package_changed_leaves_the_version_list_from_before_and_the_one_from_after_in_its_record()
+ {
+    let machine = ScratchApt::new();
+    let dir = machine.scratch.dir.path();
+    let refused = dir.join("not-there").join("refused");
+    let plan = format!(
+        "{}  - module: \"@resource/file\"\n    id: \"refused\"\n    requires: [\"app\"]\n    params:\n      state: \"present\"\n      path: \"{}\"\n",
+        plan_of(&[("app", "")]),
+        refused.display()
+    );
+
+    let failed = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(failed.code, Some(1), "{failed}");
+    let ended = failed.events.last().expect("a final event");
+    assert_eq!(
+        ended["RunEnded"]["Failed"]["error"]["kind"], "Operation",
+        "{failed}"
+    );
+    assert_eq!(
+        machine.installed(),
+        ["app", "lib-a", "lib-shared"],
+        "{failed}"
+    );
+    let none = json!({ "manager": "Apt", "taken": "Before", "packages": {} });
+    let after = json!({ "manager": "Apt", "taken": "After", "packages": {
+        "app:all": "1.0",
+        "lib-a:all": "1.0",
+        "lib-shared:all": "1.0",
+    } });
+    assert_eq!(version_lists(dir), [none, after], "{failed}");
+    let names = names_of(&failed);
+    assert_eq!(names[names.len() - 2..], ["VersionList", "RunEnded"]);
+}
+
+/// A run whose list before cannot be read starts no operation of apt's:
+/// it ends as failed by dpkg's name, with nothing installed and no list
+/// in its record. A run whose list after cannot be read, and that had
+/// succeeded, ends as failed too: the package is installed, and the
+/// record holds the list from before alone.
+#[test]
+fn a_version_list_that_cannot_be_read_fails_the_run_by_name_before_the_first_operation_of_its_manager_s_and_after_the_last()
+ {
+    let plan = plan_of(&[("lib-a", "")]);
+    let message = |run: &Run| {
+        let ended = run.events.last().expect("a final event");
+        let error = &ended["RunEnded"]["Failed"]["error"];
+        assert_eq!(error["kind"], "Environment", "{run}");
+        error["message"].as_str().expect("a message").to_owned()
+    };
+    let names = "dpkg's list of installed packages could not be read: command failed: dpkg-query";
+
+    let mut machine = ScratchApt::new();
+    machine.list_fails_from(1);
+    let refused = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(refused.code, Some(2), "{refused}");
+    let said = message(&refused);
+    assert!(said.starts_with(names), "{refused}");
+    assert!(said.contains("dpkg database is locked"), "{refused}");
+    assert!(
+        said.ends_with("no operation of apt's was started, since the run's record would hold no versions from before it"),
+        "{refused}"
+    );
+    assert_eq!(refused.events_named("OperationApplyStart").len(), 0);
+    assert_eq!(machine.installed(), [] as [&str; 0], "{refused}");
+    let dir = machine.scratch.dir.path();
+    assert_eq!(version_lists(dir), [] as [Value; 0], "{refused}");
+
+    let mut machine = ScratchApt::new();
+    machine.list_fails_from(2);
+    let failed = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(failed.code, Some(2), "{failed}");
+    let said = message(&failed);
+    assert!(said.starts_with(names), "{failed}");
+    assert!(
+        said.ends_with("its record holds apt's versions from before its first package change and none from after its last"),
+        "{failed}"
+    );
+    assert_eq!(machine.installed(), ["lib-a"], "{failed}");
+    let none = json!({ "manager": "Apt", "taken": "Before", "packages": {} });
+    let dir = machine.scratch.dir.path();
+    assert_eq!(version_lists(dir), [none], "{failed}");
+}
+
+/// A cancel that is written while the list before is read stops the run
+/// before the operation that list stands ahead of: the driver looks for
+/// a cancel once the list is read, and starts nothing after that look
+/// but the operation. The run ends as aborted with nothing installed,
+/// and its record holds both lists, which are equal.
+#[test]
+fn a_cancel_written_while_the_version_list_before_is_read_stops_the_run_before_the_operation() {
+    let mut machine = ScratchApt::new();
+    machine.list_cancels_the_run();
+
+    let canceled = machine.run(&plan_of(&[("lib-a", "")]), &["--yes"]);
+
+    assert_eq!(canceled.code, Some(130), "{canceled}");
+    let ended = canceled.events.last().expect("a final event");
+    assert_eq!(ended["RunEnded"]["Aborted"]["by"], "Cancel", "{canceled}");
+    assert_eq!(
+        canceled.events_named("OperationApplyStart").len(),
+        0,
+        "{canceled}"
+    );
+    assert_eq!(machine.installed(), [] as [&str; 0], "{canceled}");
+    let none = |taken: &str| json!({ "manager": "Apt", "taken": taken, "packages": {} });
+    let dir = machine.scratch.dir.path();
+    assert_eq!(
+        version_lists(dir),
+        [none("Before"), none("After")],
+        "{canceled}"
+    );
+}
+
+/// A run told it is offline takes both lists as a live one does: the
+/// reading is `dpkg-query`'s own read of the database of the root the
+/// worker was started inside, which needs no machine that is booted.
+#[test]
+fn a_run_told_it_is_offline_takes_a_version_list_before_and_one_after_as_a_live_run_does() {
+    let machine = ScratchApt::new();
+
+    let built = machine.run(&plan_of(&[("lib-a", "")]), &["--offline", "--yes"]);
+
+    assert_eq!(built.code, Some(0), "{built}");
+    assert_eq!(machine.installed(), ["lib-a"], "{built}");
+    let none = json!({ "manager": "Apt", "taken": "Before", "packages": {} });
+    let after = json!({
+        "manager": "Apt",
+        "taken": "After",
+        "packages": { "lib-a:all": "1.0" },
+    });
+    let dir = machine.scratch.dir.path();
+    assert_eq!(version_lists(dir), [none, after], "{built}");
 }

@@ -80,8 +80,9 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use lusid_apply_stdio::{
     ASK_LIMIT, AbortedAt, AckAction, Answer, AppUpdate, AppView, AppViewError, AskAnswer, AskToken,
     AtomAnswer, ChangeSet, ChangeSetDiff, Differs, EpochAsk, EpochSummary, FiredHandler, LINE_MAX,
-    LeafState, OperationView, OutputStream, Phase, RemovedChange, ResourcesNode, RunEnding,
-    RunError, RunErrorKind, RunKind, Side, StreamError, StreamReader, SudoPassword, Unapproved,
+    LeafState, OperationView, OutputStream, PackageManager, Phase, RemovedChange, ResourcesNode,
+    RunEnding, RunError, RunErrorKind, RunKind, Side, StreamError, StreamReader, SudoPassword,
+    Unapproved, VersionLists,
 };
 use lusid_cmd::CommandError;
 use lusid_plan::{PlanMeta, PlanNodeId, PlanPath, SelectionName};
@@ -1791,6 +1792,7 @@ impl TuiApp {
             | AppUpdate::EpochReady { .. }
             | AppUpdate::SudoAsks { .. }
             | AppUpdate::RunToldToStop { .. }
+            | AppUpdate::VersionList(_)
             | AppUpdate::ChangeSet(_)
             | AppUpdate::ResourceApplyFailed { .. }
             | AppUpdate::RunEnded(_) => None,
@@ -2664,6 +2666,10 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         .map(Line::from)
         .collect();
     let of_the_set = (!of_the_set.is_empty()).then(|| (SET_PANE, Text::from(of_the_set), quarter));
+    // Below what is owed, from a package manager's list after on: the
+    // packages whose versions the run moved.
+    let versions = versions_text(&view.version_lists, inner_width, quarter.saturating_sub(2))
+        .map(|text| (VERSIONS_PANE, text, quarter));
     let sized = |(title, text, most): (&'static str, Text<'static>, usize)| {
         let height = wrapped_rows(&text, inner_width) + 2;
         (title, text, height.min(most) as u16)
@@ -2671,6 +2677,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
     let of_the_set = of_the_set.map(sized);
     let pane = pane.map(sized);
     let owed = owed.map(sized);
+    let versions = versions.map(sized);
     let height_of = |pane: &Option<(_, _, u16)>| pane.as_ref().map_or(0, |(_, _, height)| *height);
     let layout = Layout::default()
         .direction(Direction::Vertical)
@@ -2681,6 +2688,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
                 Constraint::Length(height_of(&of_the_set)), // what the run read of its set
                 Constraint::Length(height_of(&pane)), // a stop, an ask, or a preview's change set
                 Constraint::Length(height_of(&owed)), // what the run leaves owed
+                Constraint::Length(height_of(&versions)), // the versions the run moved
                 Constraint::Min(3),                   // body
                 Constraint::Length(1),                // footer hints / filter prompt
             ]
@@ -2694,6 +2702,7 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         (of_the_set, layout[2]),
         (pane, layout[3]),
         (owed, layout[4]),
+        (versions, layout[5]),
     ] {
         if let Some((title, text, _)) = pane {
             let widget = Paragraph::new(text)
@@ -2702,13 +2711,13 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
             frame.render_widget(widget, area);
         }
     }
-    let body = layout[5];
+    let body = layout[6];
     match app.page {
         UiPage::Tree => draw_tree_page(frame, body, app),
         UiPage::Epochs => draw_epochs_page(frame, body, app),
         UiPage::Stderr => draw_stderr_page(frame, body, app),
     }
-    draw_footer(frame, layout[6], app);
+    draw_footer(frame, layout[7], app);
     if app.show_help {
         draw_help_overlay(frame, body, app);
     }
@@ -3071,6 +3080,36 @@ fn owed_text(owed: &[PlanPath], width: u16, most: usize) -> Text<'static> {
     let head = Line::from("the run leaves the on_change of these items owed:");
     let items = owed.iter().map(|item| vec![bullet_line(&item.to_string())]);
     fit_items(head, items.collect(), 0, width, most)
+}
+
+/// What the run's version lists say, as the pane below what is owed
+/// holds it: for each package manager whose list after is folded, how
+/// many packages it holds, then each package whose version the run
+/// moved, as many as fit a pane `width` columns wide inside and at most
+/// `most` rows tall, then a count of the rest. Never a whole list. The
+/// plain log's `[versions]` lines name every one. `None` until a
+/// manager's list after is folded.
+fn versions_text(
+    lists: &BTreeMap<PackageManager, VersionLists>,
+    width: u16,
+    most: usize,
+) -> Option<Text<'static>> {
+    let ended: Vec<_> = lists
+        .iter()
+        .filter(|(_, lists)| !matches!(lists, VersionLists::Before(_)))
+        .collect();
+    // Each manager takes its share of the pane's rows.
+    let most = most / ended.len().max(1);
+    let lines: Vec<Line<'static>> = ended
+        .into_iter()
+        .flat_map(|(manager, lists)| {
+            let head = lists.head(*manager);
+            let moved = lists.moved().iter();
+            let items = moved.map(|moved| vec![bullet_line(&moved.words())]);
+            fit_items(Line::from(head), items.collect(), 0, width, most).lines
+        })
+        .collect();
+    (!lines.is_empty()).then(|| Text::from(lines))
 }
 
 /// What a yes to the ask before a cancel does, as the pane above the pages
@@ -3623,6 +3662,10 @@ const SET_PANE: &str = "set";
 /// The title of the pane that names what a run leaves owed, as the plain
 /// log's `[left owed]` line does.
 const LEFT_OWED: &str = "left owed";
+
+/// The title of the pane that names the packages whose versions a run
+/// moved, as the plain log's `[versions]` lines do.
+const VERSIONS_PANE: &str = "versions";
 
 /// Whether `outcome` is a worker whose end was not reported: the session to
 /// its machine closed with no exit status, as a lost connection does. That
@@ -11584,6 +11627,78 @@ mod tests {
         }));
         let shown = draw_screen(&mut app_after_run("apply web", none));
         assert!(!shown.contains("was last written by"), "{shown}");
+    }
+
+    /// A run that took a package manager's two version lists has a pane
+    /// that names each package whose version it moved, with both
+    /// versions, from the list after on. It names no package that is as
+    /// it was, and a run in flight that holds the list before alone has
+    /// no such pane. Where more moved than the pane holds, it counts
+    /// the rest.
+    #[test]
+    fn a_run_that_took_both_version_lists_has_a_pane_that_names_each_package_it_moved_and_no_whole_list()
+     {
+        let list = |taken, packages: Vec<(String, &str)>| {
+            AppUpdate::VersionList(lusid_apply_stdio::VersionList {
+                manager: PackageManager::Apt,
+                taken,
+                packages: packages
+                    .into_iter()
+                    .map(|(package, version)| (package, version.to_owned()))
+                    .collect(),
+            })
+        };
+        let held = |curl: &'static str| {
+            vec![
+                ("adduser:all".to_owned(), "3.152"),
+                ("curl:amd64".to_owned(), curl),
+            ]
+        };
+        let mut events = web_apply_begins();
+        events.push(list(lusid_apply_stdio::Taken::Before, held("8.14.1-2")));
+
+        let mut app = TuiApp::new("apply web".into());
+        for line in &stream_of(events.clone()) {
+            app.read_line(line).expect("the line is folded");
+        }
+        let shown = draw_screen(&mut app);
+        assert!(!shown.contains("package(s) installed"), "{shown}");
+
+        let mut moved = held("8.14.1-3");
+        moved.push(("lib-a:all".to_owned(), "1.0"));
+        let mut ended = events.clone();
+        ended.push(list(lusid_apply_stdio::Taken::After, moved));
+        ended.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let shown = draw_screen(&mut app_after_run("apply web", ended));
+        assert!(shown.contains("versions"), "{shown}");
+        assert!(
+            shown.contains("apt: 3 package(s) installed as the run ended, and 2 differ"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("• curl:amd64 8.14.1-2 -> 8.14.1-3"),
+            "{shown}"
+        );
+        assert!(shown.contains("• lib-a:all added at 1.0"), "{shown}");
+        assert!(!shown.contains("adduser"), "{shown}");
+
+        // More packages than a quarter of the screen holds: the pane
+        // names as many as fit, and counts the rest.
+        let many: Vec<(String, &str)> = (0..40)
+            .map(|n| (format!("lib-{n:02}:all"), "1.0"))
+            .chain(held("8.14.1-2"))
+            .collect();
+        let mut ended = events;
+        ended.push(list(lusid_apply_stdio::Taken::After, many));
+        ended.push(AppUpdate::RunEnded(RunEnding::Succeeded {
+            had_changes: true,
+        }));
+        let shown = draw_screen(&mut app_after_run("apply web", ended));
+        assert!(shown.contains("• lib-00:all added at 1.0"), "{shown}");
+        assert!(shown.contains("more"), "{shown}");
+        assert!(!shown.contains("lib-39:all"), "{shown}");
     }
 
     /// A run whose set holds a thing that is left, a thing lusid made of
