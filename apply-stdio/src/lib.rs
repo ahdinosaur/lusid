@@ -289,7 +289,12 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 ///
 /// From 79 on an atom, a state and a change may each be an `AptRefresh`,
 /// a refresh of apt's lists, and an apt operation may be a `Refresh`.
-pub const STREAM_VERSION: u32 = 79;
+///
+/// From 80 on what a run leaves of an atom may be `Packages`, those an
+/// upgrade leaves where they are, on a live machine too; a package of an
+/// `OtherUpgrade` says whether it is `left`; and an `AptUpgrade` state
+/// holds the packages left.
+pub const STREAM_VERSION: u32 = 80;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -496,13 +501,18 @@ pub enum AppUpdate {
         change: Option<ResourceChange>,
     },
 
-    /// What the atom whose key `atom` is wants that the run leaves, since
-    /// its machine is not booted: a unit wanted running, which nothing
-    /// can start there. Sent after the atom's probe and before its
-    /// `ResourceChangesNode`, whose change holds nothing of that part, by
-    /// a run that was told its machine is not booted, an apply and a
-    /// preview alike. An atom with this event and no change is not as the
-    /// plan wants it.
+    /// What the atom whose key `atom` is wants that the run leaves: on
+    /// a machine that is not booted, a unit wanted running, which
+    /// nothing can start there, and on any machine the packages an
+    /// upgrade item leaves where they are. Sent after the atom's probe
+    /// and before its `ResourceChangesNode`, whose change holds nothing
+    /// of that part, by an apply and a preview alike. An atom with this
+    /// event and no change is not as the plan wants it.
+    ///
+    /// Note(cc): the name says offline, and an upgrade's packages are
+    /// left on a live machine too. The trigger to rename it, with
+    /// `left_offline` of an answer and of a leaf, is the second package
+    /// manager's upgrade item, or the operator's word.
     ResourceLeftOffline {
         atom: AtomKey,
         left: Left,
@@ -2293,9 +2303,10 @@ pub enum ResourcesNode {
         paths: Vec<PlanPath>,
         state: LeafState,
         /// What the atom wants that the run leaves, since its machine is
-        /// not booted: `Some` once an
-        /// [`AppUpdate::ResourceLeftOffline`] names the atom. A leaf that
-        /// is `NoChange` with something left is not as the plan wants it.
+        /// not booted or since its upgrade leaves a package: `Some`
+        /// once an [`AppUpdate::ResourceLeftOffline`] names the atom. A
+        /// leaf that is `NoChange` with something left is not as the
+        /// plan wants it.
         left_offline: Option<Left>,
     },
 }
@@ -3196,12 +3207,12 @@ impl AppView {
         self.resources.as_ref()?.index_of(key)
     }
 
-    /// What the atom `key` names wants that the run leaves, since its
-    /// machine is not booted, and `None` for an atom with nothing left.
-    pub fn left_offline_of_atom(&self, key: &AtomKey) -> Option<Left> {
+    /// What the atom `key` names wants that the run leaves, and `None`
+    /// for an atom with nothing left.
+    pub fn left_offline_of_atom(&self, key: &AtomKey) -> Option<&Left> {
         let resources = self.resources.as_ref()?;
         match resources.nodes.get(resources.index_of(key)?)?.as_ref()? {
-            ResourcesNode::Leaf { left_offline, .. } => *left_offline,
+            ResourcesNode::Leaf { left_offline, .. } => left_offline.as_ref(),
             ResourcesNode::Branch { .. } => None,
         }
     }
@@ -3681,7 +3692,7 @@ mod tests {
                     change,
                 })
                 .unwrap();
-            assert_eq!(v.left_offline_of_atom(&key("/a")), Some(Left::Start));
+            assert_eq!(v.left_offline_of_atom(&key("/a")), Some(&Left::Start));
             assert_eq!(v.left_offline_of_atom(&key("/b")), None);
             assert_eq!(
                 matches!(leaf_state(&v, 1), LeafState::Changed { .. }),

@@ -671,10 +671,11 @@ fn left_owed_line(app: &AppView) -> Option<String> {
 /// an apply before left owed are shown as owed: the line names the run
 /// that left them, and the atoms they would run for.
 ///
-/// A preview of a machine that is not booted says what an apply would
-/// leave: an atom has a `[would leave]` line after its own, or by itself
-/// where it would not change, and a `[would fire]` line says which of its
-/// operations are nothing to do there.
+/// A preview says what an apply would leave of an atom, on a machine
+/// that is not booted and of an upgrade item on any machine: the atom
+/// has a `[would leave]` line after its own, or by itself where it would
+/// not change. On a machine that is not booted a `[would fire]` line
+/// says which of its operations are nothing to do there.
 ///
 /// The change set of a selection counts the atoms it covers. What that
 /// part is, the run's `[selection]` line said before its first probe
@@ -970,7 +971,7 @@ pub(super) fn applied_offline_words(summary: &EpochSummary) -> String {
 /// The `[would leave]` line of an atom a preview's change set says an
 /// apply would leave something of, and none for any other atom.
 fn would_leave_line(answer: &AtomAnswer, app: &AppView) -> Option<String> {
-    let left = answer.left_offline?;
+    let left = answer.left_offline.as_ref()?;
     Some(format!(
         "[would leave] {}: {left}",
         atom_name(app, &answer.atom)
@@ -1638,6 +1639,60 @@ mod tests {
                 "[change] file:/a FilePresent(/a): Apt::Install(nginx)",
                 format!("[left] file:/a FilePresent(/a): {NOT_STARTED}").as_str(),
             ]
+        );
+    }
+
+    /// A preview of an upgrade item that changes nothing and leaves a
+    /// package does not read as no change alone: the atom's line is
+    /// `[left]`, never `[ok]`, and names the package with the version it
+    /// stays at and the version that waits, and the change set's line
+    /// for it is `[would leave]`. The reader asks nothing of the atom's
+    /// type, so the atom here is a file's.
+    #[test]
+    fn digest_of_an_upgrade_that_changes_nothing_and_leaves_a_package_names_the_package_and_never_says_ok()
+     {
+        const LEFT: &str = "not upgraded: lib-shared:all stays at 1.0, where 2.0 waits";
+        let left = lusid_resource::Left::Packages(vec![lusid_resource::LeftPackage {
+            package: "lib-shared:all".into(),
+            at: "1.0".into(),
+            waits: "2.0".into(),
+        }]);
+        let tree = PlanTree::Branch {
+            meta: PlanMeta::default(),
+            children: vec![resource_leaf("/a")],
+        };
+        let app = folded(vec![
+            AppUpdate::ResourcesStart {},
+            AppUpdate::ResourcesNode { tree },
+            AppUpdate::ResourceStatesNodeStart { atom: key("/a") },
+            AppUpdate::ResourceStatesNodeComplete {
+                atom: key("/a"),
+                state: ResourceState::File(FileState::Absent),
+            },
+            AppUpdate::ResourceLeftOffline {
+                atom: key("/a"),
+                left: left.clone(),
+            },
+        ]);
+
+        let no_change = AppUpdate::ResourceChangesNode {
+            atom: key("/a"),
+            change: None,
+        };
+        assert_eq!(
+            digest(&no_change, &app).unwrap(),
+            format!("[left] file:/a FilePresent(/a): no change, {LEFT}")
+        );
+
+        let answer = AtomAnswer {
+            left_offline: Some(left),
+            ..answer("/a", false, None)
+        };
+        let change_set = ChangeSet::new(vec![answer], Vec::new());
+        let lines = digest(&AppUpdate::ChangeSet(change_set), &three_leaf_view()).unwrap();
+        assert_eq!(
+            lines.lines().skip(1).collect::<Vec<_>>(),
+            [format!("[would leave] file:/a FilePresent(/a): {LEFT}")]
         );
     }
 
@@ -2376,6 +2431,7 @@ mod tests {
         let step = |to: &str| lusid_resource::VersionStep {
             from: Some("1.0".to_owned()),
             to: to.to_owned(),
+            left: false,
         };
         let differences = vec![Unapproved {
             atom: AtomKey::new("apt-upgrade", "packages"),

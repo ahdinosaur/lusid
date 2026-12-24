@@ -95,9 +95,10 @@ pub enum PinError {
 }
 
 /// What has apt keep no cache of the lists it read, which it writes
-/// under `/var/cache/apt` where its user may write there. So a reading
-/// for a lock leaves nothing on the machine but apt's own lists.
-const KEEPS_NO_CACHE: [&str; 4] = [
+/// under `/var/cache/apt` where its user may write there. So a reading,
+/// for a lock or for an upgrade's candidates, leaves nothing on the
+/// machine but apt's own lists.
+pub(super) const KEEPS_NO_CACHE: [&str; 4] = [
     "-o",
     "Dir::Cache::pkgcache=",
     "-o",
@@ -153,18 +154,28 @@ fn after(installed: &[At], steps: &[Unpacked]) -> Vec<At> {
     held.into_iter().map(at).collect()
 }
 
+/// The records of `shown`, what `apt-cache show` printed: one for each
+/// version it shows, a blank line between them.
+pub(super) fn records(shown: &str) -> impl Iterator<Item = &str> {
+    shown.split("\n\n")
+}
+
+/// What `record`, one record of `apt-cache show`, holds under the field
+/// `name`, written with its colon as `Version:`. `None` where the
+/// record has no such field.
+pub(super) fn field<'record>(record: &'record str, name: &str) -> Option<&'record str> {
+    let mut values = record.lines().filter_map(|line| line.strip_prefix(name));
+    values.next().map(str::trim)
+}
+
 /// Each package of `shown`, what `apt-cache show` printed, that its
 /// paragraph gives a SHA-256 for, with that digest. A paragraph with
 /// none, as dpkg's own status has for an installed package, gives
 /// nothing. `Err` holds a package two paragraphs give two digests for.
 fn digests(shown: &str) -> Result<BTreeMap<At, String>, PinError> {
     let mut read: BTreeMap<At, String> = BTreeMap::new();
-    for paragraph in shown.split("\n\n") {
-        let field = |name: &str| {
-            let lines = paragraph.lines();
-            let mut values = lines.filter_map(|line| line.strip_prefix(name));
-            values.next().map(|value| value.trim().to_owned())
-        };
+    for paragraph in records(shown) {
+        let field = |name: &str| field(paragraph, name).map(str::to_owned);
         let fields = (
             field("Package:"),
             field("Version:"),
@@ -214,7 +225,7 @@ fn held(packages: Vec<At>, digests: &BTreeMap<At, String>) -> WouldHold {
 
 /// How many packages one `apt-cache show` is asked of, so that no
 /// command line outgrows what the kernel takes.
-const SHOWN_AT_ONCE: usize = 500;
+pub const SHOWN_AT_ONCE: usize = 500;
 
 /// What the machine's lock would hold, read from apt's lists as they
 /// stand: every package of `installed`, what dpkg holds, at the version

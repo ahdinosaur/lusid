@@ -1,6 +1,7 @@
 //! What a resource type or an operation does on a machine that is not
 //! booted: a root, a directory that holds a root file system with no
-//! machine booted from it.
+//! machine booted from it. And what a run leaves of an atom ([`Left`]),
+//! there or on a live machine.
 
 use std::fmt;
 
@@ -13,7 +14,7 @@ use serde::{Deserialize, Serialize};
 /// off the machine. The worker is told that its machine is offline, and
 /// asks each atom its run covers, and each `on_change` operation those
 /// atoms can fire, before any probe.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Offline {
     /// It applies as on a live machine: its probe and its operations read
     /// and write files, or run a program that needs nothing running.
@@ -36,19 +37,59 @@ pub enum Offline {
     PlanError,
 }
 
-/// What an atom wants that a machine that is not booted cannot be given,
-/// so that the run leaves it: no change is made for it, and the atom is
-/// not as wanted either. A run says so beside the atom, in its events and
-/// in a preview's change set.
+/// What an atom wants and its run does not give it, so that the run
+/// leaves it: no change is made for it, and the atom is not as wanted
+/// either. A run says so beside the atom, in its events and in a
+/// preview's change set, and no reader shows such an atom as one that is
+/// as wanted.
 ///
-/// On the wire it is its name, as `"Start"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// A machine that is not booted leaves what needs one that runs
+/// ([`Offline::InPart`]), read off the atom alone. An upgrade leaves the
+/// packages its probe found waiting that it does not move.
+///
+/// On the wire a case that holds nothing is its name, as `"Start"`, and
+/// the packages are `{"Packages":[{"package":"lib-shared:all","at":"1.0","waits":"2.0"}]}`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Left {
     /// A unit is wanted running. Nothing can start where no machine is
     /// booted, so whether the unit runs is neither read nor changed.
     Start,
+
+    /// An upgrade of every package its manager holds leaves each of
+    /// these where it is, though a newer version waits. In the order of
+    /// the names, and never empty.
+    ///
+    /// Note(cc): it holds no reason, since apt gives none as data: a
+    /// newer version that would have another package removed, a hold
+    /// and a version that cannot be installed read alike. The trigger
+    /// to add a reason is the first manager that gives one.
+    Packages(Vec<LeftPackage>),
 }
 
+/// One package an upgrade leaves where it is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeftPackage {
+    /// The package, as its manager's version list names it:
+    /// `lib-shared:all`.
+    pub package: String,
+
+    /// The version it stays at, which is the one installed.
+    pub at: String,
+
+    /// The version that waits for it.
+    pub waits: String,
+}
+
+/// `lib-shared:all stays at 1.0, where 2.0 waits`.
+impl fmt::Display for LeftPackage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let LeftPackage { package, at, waits } = self;
+        write!(f, "{package} stays at {at}, where {waits} waits")
+    }
+}
+
+/// One line that names every package, as an upgrade's change does: the
+/// type cuts none.
 impl fmt::Display for Left {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -56,6 +97,10 @@ impl fmt::Display for Left {
                 f,
                 "not started: nothing can start on a machine that is not booted"
             ),
+            Left::Packages(packages) => {
+                let named: Vec<String> = packages.iter().map(LeftPackage::to_string).collect();
+                write!(f, "not upgraded: {}", named.join(", "))
+            }
         }
     }
 }

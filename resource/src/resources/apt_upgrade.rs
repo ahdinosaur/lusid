@@ -6,9 +6,15 @@
 //! change. `operation/src/operations/apt/upgrade.rs` has the command.
 //!
 //! The probe asks apt what waits, by a simulation, and refreshes
-//! nothing: its answer is as old as the lists apt has.
+//! nothing: its answer is as old as the lists apt has. Each installed
+//! package's candidate, the version apt would install, names each
+//! package the upgrade leaves where it is ([`AptUpgrade::leaves`]).
 
-use std::{cmp::Ordering, fmt::Display};
+use std::{
+    cmp::Ordering,
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+};
 
 use async_trait::async_trait;
 use rimu::Spanned;
@@ -19,18 +25,19 @@ use lusid_causality::{CausalityMeta, CausalityTree};
 use lusid_cmd::CommandError;
 use lusid_ctx::Context;
 use lusid_operation::{
-    Operation,
+    LeftPackage, Operation,
     operations::apt::{
         AptOperation,
-        upgrade::{Steps, Waiting, simulated},
+        pin::SHOWN_AT_ONCE,
+        upgrade::{Steps, Waiting, candidates, read_candidates, simulated},
     },
 };
 use lusid_params::{DeclaredParams, ParseError, Shape, StructFields};
 use lusid_system::OsKind;
 
 use crate::{
-    AtomKey, ChangeKind, Fetch, First, Made, NotPinned, Offline, ResourceChangeTrait, ResourceType,
-    Undo, UndoReach,
+    AtomKey, ChangeKind, Fetch, First, Left, Made, NotPinned, Offline, ResourceChangeTrait,
+    ResourceType, Undo, UndoReach,
     resources::apt::{self, AptStateError, compare_versions},
     versions::{VersionStep, VersionSteps, Versions, VersionsError},
 };
@@ -57,8 +64,8 @@ impl Display for AptUpgradeParams {
 }
 
 /// The one atom of an `apt-upgrade` item: every package apt holds is at
-/// the version apt's lists hold, but one that only a larger upgrade
-/// would move. It holds nothing, so two of them always agree.
+/// the version apt's lists hold, but one that apt keeps back. It holds
+/// nothing, so two of them always agree.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AptUpgradeResource {}
 
@@ -91,6 +98,10 @@ pub enum Refreshed {
 pub struct AptUpgradeState {
     /// Each package that waits, in the order of the names.
     pub waits: Vec<Waiting>,
+    /// Each installed package the upgrade leaves where it is, though a
+    /// newer version waits: apt keeps it back. In the order of the
+    /// names.
+    pub left: Vec<LeftPackage>,
     /// How old that answer is.
     pub refreshed: Refreshed,
 }
@@ -100,8 +111,9 @@ impl Display for AptUpgradeState {
         let Refreshed::CannotTell = self.refreshed;
         write!(
             f,
-            "AptUpgrade::Waiting({} package(s), by apt's lists as they are: apt does not tell when they were last refreshed)",
-            self.waits.len()
+            "AptUpgrade::Waiting({} package(s), and {} left where they are, by apt's lists as they are: apt does not tell when they were last refreshed)",
+            self.waits.len(),
+            self.left.len()
         )
     }
 }
@@ -139,6 +151,11 @@ pub enum AptUpgradeStateError {
     )]
     TakesBack { packages: Vec<String> },
 
+    /// A record of a package's candidate names no package, no version
+    /// or no architecture. `record` is its first line.
+    #[error("a record of apt's candidates, from `apt-cache show`, could not be read: {record:?}")]
+    UnreadCandidate { record: String },
+
     /// The simulation names `package` under `all`, and dpkg holds that
     /// name under each architecture of `held`: lusid cannot tell which
     /// version the upgrade replaces, and shows no version it has to
@@ -150,36 +167,43 @@ pub enum AptUpgradeStateError {
     Replaces { package: String, held: Vec<String> },
 }
 
+/// Each package of `versions`, dpkg's version list, that a new version
+/// of `package` would take the place of, `package` named with its
+/// architecture: the list's name with its version. None for a package
+/// the list does not hold.
+///
+/// A package may move between `all` and an architecture of the machine's
+/// from one version to the next. So where the list holds none of that
+/// name and architecture, it is each package of the name the list holds
+/// under `all`, or under any architecture where the new version is
+/// `all`'s.
+fn held_as<'held>(versions: &'held Versions, package: &str) -> Vec<(&'held String, &'held String)> {
+    if let Some(held) = versions.get_key_value(package) {
+        return vec![held];
+    }
+    let Some((name, arch)) = package.rsplit_once(':') else {
+        return Vec::new();
+    };
+    let of_the_name = versions.iter().filter(|(held, _)| {
+        let of_the_name = held.rsplit_once(':');
+        of_the_name
+            .is_some_and(|(held, held_arch)| held == name && (arch == "all" || held_arch == "all"))
+    });
+    of_the_name.collect()
+}
+
 /// The version `versions`, dpkg's version list, holds `package` at,
 /// `package` named with its architecture. `None` for a package the list
 /// does not hold: one the upgrade adds.
 ///
-/// A package may move between `all` and an architecture of the machine's
-/// from one version to the next. So where the list holds none of that
-/// name and architecture, the old version is that of the package of the
-/// name the list holds under `all`, or under an architecture where the
-/// new version is `all`'s. Where the list holds two such, neither is
-/// taken: the reading fails by the package's name.
+/// Where the list holds two packages the new version could replace
+/// ([`held_as`]), neither is taken: the reading fails by the package's
+/// name.
 fn installed_at(
     versions: &Versions,
     package: &str,
 ) -> Result<Option<String>, AptUpgradeStateError> {
-    if let Some(version) = versions.get(package) {
-        return Ok(Some(version.clone()));
-    }
-    let Some((name, arch)) = package.rsplit_once(':') else {
-        return Ok(None);
-    };
-    let moved: Vec<(&String, &String)> = versions
-        .iter()
-        .filter(|(held, _)| {
-            let of_the_name = held.rsplit_once(':');
-            of_the_name.is_some_and(|(held, held_arch)| {
-                held == name && (arch == "all" || held_arch == "all")
-            })
-        })
-        .collect();
-    match &moved[..] {
+    match &held_as(versions, package)[..] {
         [] => Ok(None),
         [(_, version)] => Ok(Some((*version).clone())),
         many => Err(AptUpgradeStateError::Replaces {
@@ -189,8 +213,15 @@ fn installed_at(
     }
 }
 
-/// The packages that wait, read from `simulated`, what a simulated
-/// upgrade printed, and `versions`, dpkg's version list: each package
+/// The steps of `simulated`, what a simulation of apt's printed. A line
+/// of it that opens as a step and reads as none fails the probe by the
+/// line.
+fn steps(simulated: &str) -> Result<Steps, AptUpgradeStateError> {
+    Steps::read(simulated).map_err(|line| AptUpgradeStateError::Unread { line })
+}
+
+/// The packages that wait, read from `upgrade`, the steps of a
+/// simulated upgrade, and `versions`, dpkg's version list: each package
 /// the upgrade would unpack, with the version the list holds it at and
 /// the version apt would install, in the order of the names.
 ///
@@ -198,14 +229,14 @@ fn installed_at(
 /// brackets, which no page of apt's documents. A simulation that would
 /// remove a package, or take one back to an older version, is refused:
 /// an upgrade does neither.
-fn waits(simulated: &str, versions: &Versions) -> Result<Vec<Waiting>, AptUpgradeStateError> {
-    let Steps { installs, removes } =
-        Steps::read(simulated).map_err(|line| AptUpgradeStateError::Unread { line })?;
+fn waits(upgrade: &Steps, versions: &Versions) -> Result<Vec<Waiting>, AptUpgradeStateError> {
+    let Steps { installs, removes } = upgrade;
     if !removes.is_empty() {
-        return Err(AptUpgradeStateError::Removes { packages: removes });
+        let packages = removes.clone();
+        return Err(AptUpgradeStateError::Removes { packages });
     }
     let mut waits = Vec::new();
-    for (package, to) in installs {
+    for (package, to) in installs.clone() {
         let from = installed_at(versions, &package)?;
         waits.push(Waiting { package, from, to });
     }
@@ -226,6 +257,35 @@ fn waits(simulated: &str, versions: &Versions) -> Result<Vec<Waiting>, AptUpgrad
     Ok(waits)
 }
 
+/// The packages the upgrade leaves, read from `upgrade`, the steps of
+/// a simulated upgrade, `candidates`, each installed package with the
+/// version apt would install, and `versions`, dpkg's version list: each
+/// installed package whose candidate is newer than the version the list
+/// holds it at and that the upgrade would not unpack, named as the list
+/// names it, with both versions, in the order of the names.
+///
+/// That is a package apt keeps back, whatever its reason: its newer
+/// version would have another package removed, someone holds it, or the
+/// newer version cannot be installed. A package with no candidate, or
+/// with one that is no newer, has nothing waiting. Nothing is replaced
+/// here, so a candidate under `all` of a name the list holds under two
+/// architectures leaves both, and guesses at neither.
+fn left(upgrade: &Steps, candidates: &[(String, String)], versions: &Versions) -> Vec<LeftPackage> {
+    let moved: BTreeSet<&String> = upgrade.installs.iter().map(|(name, _)| name).collect();
+    // By the list's name: two of its names may have one candidate.
+    let mut left = BTreeMap::new();
+    let unmoved = candidates.iter().filter(|(name, _)| !moved.contains(name));
+    for (candidate, waits) in unmoved {
+        let held = held_as(versions, candidate).into_iter();
+        let behind = held.filter(|(_, at)| compare_versions(at, waits) == Ordering::Less);
+        for (package, at) in behind {
+            let (package, at, waits) = (package.clone(), at.clone(), waits.clone());
+            left.insert(package.clone(), LeftPackage { package, at, waits });
+        }
+    }
+    left.into_values().collect()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptUpgradeChange {
     /// Upgrade `packages`, each to the version it names, and no other:
@@ -244,6 +304,17 @@ impl Display for AptUpgradeChange {
     }
 }
 
+impl AptUpgrade {
+    /// What the atom wants and an apply leaves, read from `state`, its
+    /// probe: the packages the upgrade does not move, and `None` where
+    /// it leaves none. They are beside the atom's change, and beside no
+    /// change where nothing else waits, so the atom never reads as one
+    /// whose machine is up to date.
+    pub fn leaves(state: &AptUpgradeState) -> Option<Left> {
+        (!state.left.is_empty()).then(|| Left::Packages(state.left.clone()))
+    }
+}
+
 impl AptUpgradeChange {
     /// Each package the change names, with the version installed and
     /// the version the upgrade installs.
@@ -253,6 +324,7 @@ impl AptUpgradeChange {
             let step = VersionStep {
                 from: from.clone(),
                 to: to.clone(),
+                left: false,
             };
             (package.clone(), step)
         });
@@ -325,7 +397,7 @@ impl ResourceType for AptUpgrade {
     type State = AptUpgradeState;
     type StateError = AptUpgradeStateError;
 
-    /// The probe starts `dpkg-query` and `apt-get`.
+    /// The probe starts `dpkg-query`, `apt-get` and `apt-cache`.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         match error {
             AptUpgradeStateError::Command(error)
@@ -334,25 +406,39 @@ impl ResourceType for AptUpgrade {
             }
             AptUpgradeStateError::Versions(_)
             | AptUpgradeStateError::Unread { .. }
+            | AptUpgradeStateError::UnreadCandidate { .. }
             | AptUpgradeStateError::Removes { .. }
             | AptUpgradeStateError::TakesBack { .. }
             | AptUpgradeStateError::Replaces { .. } => false,
         }
     }
 
-    /// What an upgrade would move: dpkg's version list, then a
-    /// simulation of the upgrade, which takes no lock and writes nothing
-    /// ([`simulated`]). It runs no `apt-get update` and fetches nothing,
-    /// so it reads the lists apt has, and says that apt does not tell
-    /// how old those are.
+    /// What an upgrade would move, and what it would leave: dpkg's
+    /// version list, then a simulation of the upgrade, which takes no
+    /// lock and writes nothing ([`simulated`]), then the candidate of
+    /// each package the list holds ([`candidates`]), which keeps no
+    /// cache. It runs no `apt-get update` and fetches nothing, so it
+    /// reads the lists apt has, and says that apt does not tell how old
+    /// those are.
     async fn state(
         _ctx: &mut Context,
         _resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
         let versions = apt::versions().await?;
-        let said = simulated().run().await?;
+        let upgrade = steps(&String::from_utf8_lossy(&simulated().run().await?))?;
+        let names: Vec<String> = versions.keys().cloned().collect();
+        let mut would_install = Vec::new();
+        // In parts, so that no command line outgrows what the kernel
+        // takes.
+        for some in names.chunks(SHOWN_AT_ONCE) {
+            let shown = candidates(some).run().await?;
+            let read = read_candidates(&String::from_utf8_lossy(&shown));
+            let read = read.map_err(|record| AptUpgradeStateError::UnreadCandidate { record })?;
+            would_install.extend(read);
+        }
         Ok(AptUpgradeState {
-            waits: waits(&String::from_utf8_lossy(&said), &versions)?,
+            waits: waits(&upgrade, &versions)?,
+            left: left(&upgrade, &would_install, &versions),
             refreshed: Refreshed::CannotTell,
         })
     }
@@ -366,7 +452,8 @@ impl ResourceType for AptUpgrade {
     }
 
     /// One operation, of apt's own family, so a run takes dpkg's version
-    /// list before it and after. No update comes with it.
+    /// list before it and after. No update comes with it, and nothing is
+    /// made for a package the upgrade leaves.
     fn operations(change: Self::Change) -> Vec<CausalityTree<Operation>> {
         let AptUpgradeChange::Upgrade { packages } = change;
         vec![CausalityTree::leaf(
@@ -419,8 +506,30 @@ mod tests {
     fn state(waits: Vec<Waiting>) -> AptUpgradeState {
         AptUpgradeState {
             waits,
+            left: Vec::new(),
             refreshed: Refreshed::CannotTell,
         }
+    }
+
+    /// [`super::waits`], over what a simulated upgrade printed.
+    fn read_waits(
+        simulated: &str,
+        versions: &Versions,
+    ) -> Result<Vec<Waiting>, AptUpgradeStateError> {
+        super::waits(&steps(simulated)?, versions)
+    }
+
+    /// [`super::left`], over what a simulated upgrade and `apt-cache
+    /// show --no-all-versions` printed.
+    fn read_left(
+        upgrade: &str,
+        shown: &str,
+        versions: &Versions,
+    ) -> Result<Vec<LeftPackage>, AptUpgradeStateError> {
+        let candidates = read_candidates(shown);
+        let candidates =
+            candidates.map_err(|record| AptUpgradeStateError::UnreadCandidate { record })?;
+        Ok(super::left(&steps(upgrade)?, &candidates, versions))
     }
 
     /// The item takes no param, so it names no package, and makes one
@@ -505,7 +614,7 @@ Conf app (2.0 localhost [all])
             ("other:all", "1.0"),
         ]);
 
-        let waits = waits(SIMULATED, &held).expect("it reads");
+        let waits = read_waits(SIMULATED, &held).expect("it reads");
 
         assert_eq!(
             waits,
@@ -518,7 +627,7 @@ Conf app (2.0 localhost [all])
 
         let nothing = "Reading package lists...\nCalculating upgrade...\n\
                        0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n";
-        assert_eq!(super::waits(nothing, &held).expect("it reads"), []);
+        assert_eq!(read_waits(nothing, &held).expect("it reads"), []);
     }
 
     /// The old version is the version list's, whatever apt prints in the
@@ -541,7 +650,7 @@ Inst tool [1.0] (2.0 localhost [amd64])
 Inst libc6-doc (2.41-13 localhost [all])
 ";
 
-        let waits = waits(simulated, &held).expect("it reads");
+        let waits = read_waits(simulated, &held).expect("it reads");
 
         assert_eq!(
             waits,
@@ -556,7 +665,7 @@ Inst libc6-doc (2.41-13 localhost [all])
         // neither is taken for its old version, and the package is not
         // read as one the upgrade adds. The probe fails by its name.
         let to_all = "Inst libc6 [2.41-11] (2.42-1 localhost [all])\n";
-        let error = super::waits(to_all, &held).expect_err("two packages of the name are held");
+        let error = read_waits(to_all, &held).expect_err("two packages of the name are held");
         assert_eq!(
             error.to_string(),
             "apt's simulated upgrade names libc6:all, and dpkg holds that name as libc6:amd64 \
@@ -573,7 +682,7 @@ Inst libc6-doc (2.41-13 localhost [all])
      {
         let held = versions(&[("lib-a:all", "1.0")]);
         let removes = "Remv lib-a [1.0]\nInst lib-shared [1.0] (2.0 localhost [all])\n";
-        let error = waits(removes, &held).expect_err("the probe fails");
+        let error = read_waits(removes, &held).expect_err("the probe fails");
         assert_eq!(
             error.to_string(),
             "apt's simulated upgrade would remove lib-a, and an upgrade is to remove no package, so none is offered"
@@ -583,19 +692,193 @@ Inst libc6-doc (2.41-13 localhost [all])
         // Read off apt 3.0.4, with `lib-a` pinned to 0.5 at 1001.
         let takes_back =
             "Inst lib-a [1.0] (0.5 localhost [all])\nConf lib-a (0.5 localhost [all])\n";
-        let error = waits(takes_back, &held).expect_err("the probe fails");
+        let error = read_waits(takes_back, &held).expect_err("the probe fails");
         assert_eq!(
             error.to_string(),
             "apt's simulated upgrade would take lib-a:all 1.0 -> 0.5 back to an older version, and an upgrade is to take no package back, so none is offered. A pin of apt's above 1000 asks for that: `apt-cache policy <package>` shows it"
         );
         assert!(!AptUpgrade::cannot_probe_yet(&error));
 
-        let error = waits("Inst lib-a\n", &held).expect_err("the probe fails");
+        let error = read_waits("Inst lib-a\n", &held).expect_err("the probe fails");
         assert_eq!(
             error.to_string(),
             "a line of apt's simulated upgrade could not be read: \"Inst lib-a\""
         );
         assert!(!AptUpgrade::cannot_probe_yet(&error));
+    }
+
+    /// What `apt-get -s --no-auto-remove --no-purge upgrade
+    /// --with-new-pkgs` printed, with apt 3.0.4 of Debian 13, over a
+    /// scratch root that holds `app`, `lib-a`, `lib-shared` and `other`
+    /// at 1.0, and an archive that holds 2.0 of `other` and of
+    /// `lib-shared`, which conflicts with `lib-a`: apt names the package
+    /// it keeps back in its prose alone. The lines ahead of "Calculating
+    /// upgrade..." are left out.
+    const UPGRADE_THAT_LEAVES_ONE: &str = "\
+Calculating upgrade...
+The following packages have been kept back:
+  lib-shared
+The following packages will be upgraded:
+  other
+1 upgraded, 0 newly installed, 0 to remove and 1 not upgraded.
+Inst other [1.0] (2.0 localhost [all])
+Conf other (2.0 localhost [all])
+";
+
+    /// What `apt-cache show --no-all-versions app:all lib-a:all
+    /// lib-shared:all other:all` printed there: the record of the
+    /// version apt would install of each, which for `lib-shared` and
+    /// `other` is the newer one. The empty `Description-md5` line of
+    /// each record is left out.
+    const CANDIDATES: &str = "\
+Package: app
+Version: 1.0
+Architecture: all
+Maintainer: A Test <test@example.invalid>
+Description: a package of the scratch archive
+Depends: lib-a, lib-shared
+Filename: ./app_1.0_all.deb
+Size: 764
+SHA256: e7b90ed3ee712741f720d14ce719e3656feb45dd3b41da5ede3780aabe05690c
+
+Package: lib-a
+Version: 1.0
+Architecture: all
+Maintainer: A Test <test@example.invalid>
+Description: a package of the scratch archive
+Filename: ./lib-a_1.0_all.deb
+Size: 752
+SHA256: a255359f2c1724c287a290ba9ca15ce464bd412cb534499773c6837440e707c4
+
+Package: lib-shared
+Version: 2.0
+Architecture: all
+Maintainer: A Test <test@example.invalid>
+Description: a package of the scratch archive
+Conflicts: lib-a
+Filename: ./lib-shared_2.0_all.deb
+Size: 768
+SHA256: f84120b96b6d651687c25de29d9c25035140cce735181f70e41b93381c9c90bf
+
+Package: other
+Version: 2.0
+Architecture: all
+Maintainer: A Test <test@example.invalid>
+Description: a package of the scratch archive
+Depends: lib-shared
+Filename: ./other_2.0_all.deb
+Size: 764
+SHA256: 4c528252790e3915388d1b42b7b671f42ef69f3a0e3c1d4a200299a5851202dc
+
+";
+
+    /// The reading of which packages an upgrade leaves is a function of
+    /// what the simulation and `apt-cache show` printed and of dpkg's
+    /// version list: each installed package whose candidate is newer
+    /// than the list's version and that the upgrade would not unpack,
+    /// with the version it stays at and the version that waits. Where
+    /// every newer candidate is one the upgrade unpacks, none is left.
+    /// A record that cannot be read fails the probe by its first line,
+    /// as a line of the simulation that reads as no step does.
+    #[test]
+    fn the_probe_s_reading_names_each_package_the_upgrade_leaves_with_the_version_it_stays_at_and_the_version_that_waits()
+     {
+        let held = versions(&[
+            ("app:all", "1.0"),
+            ("lib-a:all", "1.0"),
+            ("lib-shared:all", "1.0"),
+            ("other:all", "1.0"),
+        ]);
+        let record = |package: &str, version: &str| {
+            format!("Package: {package}\nVersion: {version}\nArchitecture: all\n\n")
+        };
+
+        // None left: no candidate is newer, and then each newer one is
+        // a package the upgrade unpacks.
+        let nothing = "Calculating upgrade...\n\
+                       0 upgraded, 0 newly installed, 0 to remove and 0 not upgraded.\n";
+        let as_installed = record("app", "1.0") + &record("lib-a", "1.0");
+        assert_eq!(
+            read_left(nothing, &as_installed, &held).expect("it reads"),
+            []
+        );
+        let moves_other = "Inst other [1.0] (2.0 localhost [all])\n";
+        let other_waits = record("other", "2.0") + &record("lib-a", "1.0");
+        assert_eq!(
+            read_left(moves_other, &other_waits, &held).expect("it reads"),
+            []
+        );
+
+        // One left, and the upgrade's own package is not among them.
+        let one = read_left(UPGRADE_THAT_LEAVES_ONE, CANDIDATES, &held);
+        let lib_shared = LeftPackage {
+            package: "lib-shared:all".to_owned(),
+            at: "1.0".to_owned(),
+            waits: "2.0".to_owned(),
+        };
+        assert_eq!(one.expect("it reads"), std::slice::from_ref(&lib_shared));
+        let leaves_one = AptUpgradeState {
+            left: vec![lib_shared.clone()],
+            ..state(Vec::new())
+        };
+        assert_eq!(
+            AptUpgrade::leaves(&leaves_one),
+            Some(Left::Packages(vec![lib_shared]))
+        );
+        assert_eq!(AptUpgrade::leaves(&state(Vec::new())), None);
+
+        // A candidate that is older, as a pin above 1000 gives, is no
+        // version that waits. A package dpkg does not hold as installed
+        // is left nowhere. The names come in their order.
+        let shown = record("other", "2.0")
+            + &record("lib-shared", "0.5")
+            + &record("lib-new", "1.0")
+            + &record("app", "1.1");
+        let named = read_left(nothing, &shown, &held).expect("it reads");
+        let named: Vec<String> = named.iter().map(LeftPackage::to_string).collect();
+        assert_eq!(
+            named,
+            [
+                "app:all stays at 1.0, where 1.1 waits",
+                "other:all stays at 1.0, where 2.0 waits"
+            ]
+        );
+
+        // A candidate under `all` of a name dpkg holds under two
+        // architectures leaves both, each named as dpkg names it, and a
+        // package that moves between `all` and an architecture is left
+        // under the name it is installed by. Two names with one
+        // candidate are each named once.
+        let two = versions(&[
+            ("libc6:amd64", "2.41-11"),
+            ("libc6:i386", "2.41-12"),
+            ("tool:all", "1.0"),
+        ]);
+        let shown = record("libc6", "2.42-1") + &record("libc6", "2.42-1");
+        let shown = shown + "Package: tool\nVersion: 2.0\nArchitecture: amd64\n\n";
+        let named = read_left(nothing, &shown, &two).expect("it reads");
+        let named: Vec<String> = named.iter().map(LeftPackage::to_string).collect();
+        assert_eq!(
+            named,
+            [
+                "libc6:amd64 stays at 2.41-11, where 2.42-1 waits",
+                "libc6:i386 stays at 2.41-12, where 2.42-1 waits",
+                "tool:all stays at 1.0, where 2.0 waits"
+            ]
+        );
+
+        let no_version = "Package: lib-shared\nArchitecture: all\n";
+        let error = read_left(nothing, no_version, &held).expect_err("the probe fails");
+        assert_eq!(
+            error.to_string(),
+            "a record of apt's candidates, from `apt-cache show`, could not be read: \"Package: lib-shared\""
+        );
+        assert!(!AptUpgrade::cannot_probe_yet(&error));
+        let error = read_left("Inst lib-shared\n", CANDIDATES, &held).expect_err("the probe fails");
+        assert_eq!(
+            error.to_string(),
+            "a line of apt's simulated upgrade could not be read: \"Inst lib-shared\""
+        );
     }
 
     /// Nothing waiting is no change. A change names each package with
@@ -653,7 +936,7 @@ Inst libc6-doc (2.41-13 localhost [all])
         let state = state(vec![waiting("app:all", Some("1.0"), "2.0")]);
         assert_eq!(
             state.to_string(),
-            "AptUpgrade::Waiting(1 package(s), by apt's lists as they are: apt does not tell when they were last refreshed)"
+            "AptUpgrade::Waiting(1 package(s), and 0 left where they are, by apt's lists as they are: apt does not tell when they were last refreshed)"
         );
         assert_eq!(
             serde_json::to_value(&state).expect("encode")["refreshed"],

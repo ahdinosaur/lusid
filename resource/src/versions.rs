@@ -14,7 +14,7 @@
 use std::collections::BTreeMap;
 use std::fmt::Display;
 
-use lusid_operation::Operation;
+use lusid_operation::{Left, LeftPackage, Operation};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -29,35 +29,62 @@ use crate::resources::{
 /// architecture, as `curl:amd64`.
 pub type Versions = BTreeMap<String, String>;
 
-/// What an upgrade's change names for one package: the version that is
-/// installed and the version the upgrade installs.
+/// What an upgrade names for one package: the version that is
+/// installed and the version that waits, and whether the upgrade moves
+/// the package there or leaves it where it is.
 ///
 /// Its `Display` is in the words of a version list's reader:
-/// `8.14.1-1 -> 8.14.1-2`, and `added at 1.0` for a package the upgrade
-/// adds.
+/// `8.14.1-1 -> 8.14.1-2`, `added at 1.0` for a package the upgrade
+/// adds, and `stays at 1.0, where 2.0 waits` for one it leaves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VersionStep {
     /// The version that is installed, and `None` for a package the
     /// upgrade adds.
     pub from: Option<String>,
 
-    /// The version the upgrade installs.
+    /// The version the upgrade installs, or the one that waits for a
+    /// package it leaves.
     pub to: String,
+
+    /// Whether the upgrade leaves the package at `from`, which is then
+    /// always there: nothing is left of a package that is not
+    /// installed.
+    pub left: bool,
 }
 
 impl Display for VersionStep {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let VersionStep { from, to } = self;
-        match from {
-            Some(from) => write!(f, "{from} -> {to}"),
-            None => write!(f, "added at {to}"),
+        let VersionStep { from, to, left } = self;
+        match (from, left) {
+            (Some(from), true) => write!(f, "stays at {from}, where {to} waits"),
+            (Some(from), false) => write!(f, "{from} -> {to}"),
+            (None, _) => write!(f, "added at {to}"),
         }
     }
 }
 
-/// The packages of one upgrade's change: each package's name, as its
-/// manager names it, with what the change names for it.
+/// The packages of one upgrade: each package's name, as its manager
+/// names it, with what the upgrade names for it.
 pub type VersionSteps = BTreeMap<String, VersionStep>;
+
+/// The packages `left` names, what a run leaves of an atom: each
+/// package an upgrade leaves where it is, as a step it does not take.
+/// None for anything else a run leaves, and for nothing left.
+pub fn left_steps(left: Option<&Left>) -> VersionSteps {
+    let packages = match left {
+        Some(Left::Packages(packages)) => &packages[..],
+        Some(Left::Start) | None => &[],
+    };
+    let steps = packages.iter().map(|LeftPackage { package, at, waits }| {
+        let step = VersionStep {
+            from: Some(at.clone()),
+            to: waits.clone(),
+            left: true,
+        };
+        (package.clone(), step)
+    });
+    steps.collect()
+}
 
 /// A package manager lusid reads a version list of.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -2693,9 +2693,10 @@ impl Run {
                             AtomAnswer::unknown(self.atom_at(atom), follows_a_change, waits_on)
                         }
                     };
-                    // What an apply would leave of the atom is read off the
-                    // atom alone, so it is known though the atom's state is
-                    // not.
+                    // What a machine that is not booted leaves of the
+                    // atom is read off the atom alone, so it is known
+                    // though the atom's state is not. What an upgrade
+                    // leaves is read off its state, and is not.
                     let answer = AtomAnswer {
                         left_offline: self.left_offline(&resource),
                         ..answer
@@ -2708,7 +2709,12 @@ impl Run {
             };
             let key = self.key_of(atom);
             let change = resource.change(&state);
-            let left = self.left_offline(&resource);
+            // What the run leaves of the atom: what a machine that is
+            // not booted cannot give it, or what its probe found that
+            // its change does not move.
+            let left = self
+                .left_offline(&resource)
+                .or_else(|| resource.leaves(&state));
             if !matches!(self.writes, Writes::Off) {
                 let entry = self.entry_of(atom, &resource, &state);
                 self.to_record.push(entry);
@@ -2724,7 +2730,7 @@ impl Run {
                     approved_changes |= approved.holds_a_change(&key);
                     let after_a_write = self.wrote_in_an_epoch;
                     if let Some(difference) =
-                        approved.difference(&key, change.as_ref(), after_a_write)
+                        approved.difference(&key, change.as_ref(), left.as_ref(), after_a_write)
                     {
                         if let Difference::WasUnknown {} = difference {
                             unknown.insert(atom);
@@ -2737,7 +2743,7 @@ impl Run {
                 }
                 Writes::Off => {
                     let answer = AtomAnswer {
-                        left_offline: left,
+                        left_offline: left.clone(),
                         ..AtomAnswer::new(self.atom_at(atom), follows_a_change, change.clone())
                     };
                     self.answers.push(self.marked(atom, answer));
@@ -3202,9 +3208,10 @@ impl Run {
         }
     }
 
-    /// What the atom `resource` wants that this run leaves: on a machine
-    /// that is not booted, what its type says an atom that applies in
-    /// part is left without. On a live machine, nothing.
+    /// What the atom `resource` wants that this run leaves since its
+    /// machine is not booted: what its type says an atom that applies in
+    /// part is left without. On a live machine, nothing. What an atom's
+    /// state says the run leaves is [`Resource::leaves`]'s to give.
     fn left_offline(&self, resource: &Resource) -> Option<Left> {
         match (self.machine, resource.offline()) {
             (Machine::Offline, Offline::InPart { left }) => left,

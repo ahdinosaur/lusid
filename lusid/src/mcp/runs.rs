@@ -286,8 +286,9 @@ struct DifferenceEntry<'ending> {
     package: Option<&'ending str>,
 
     /// What the approved upgrade named for that package, the version
-    /// installed and the version to install. `None` where it did not
-    /// name the package, and for any other difference.
+    /// installed and the version to install, and whether the upgrade
+    /// leaves the package where it is. `None` where it did not name
+    /// the package, and for any other difference.
     approved: Option<&'ending VersionStep>,
 
     /// What the upgrade the run found names for that package. `None`
@@ -504,8 +505,9 @@ enum EventEntry {
         change: Option<String>,
     },
 
-    /// What the atom wants that the run leaves, since its machine is not
-    /// booted, as the plain log says it.
+    /// What the atom wants that the run leaves, as the plain log says
+    /// it: what a machine that is not booted cannot give it, or the
+    /// packages an upgrade item leaves where they are.
     ResourceLeftOffline {
         atom: AtomKey,
         left: String,
@@ -843,9 +845,10 @@ fn event_entry(seq: u64, event: AppUpdate, shortened: &mut Vec<Shortened>) -> Ev
             });
             EventEntry::ResourceChangesNode { atom, kind, change }
         }
+        // An upgrade's packages are as many as the machine's.
         AppUpdate::ResourceLeftOffline { atom, left } => EventEntry::ResourceLeftOffline {
             atom,
-            left: left.to_string(),
+            left: shorten("left", &left.to_string(), shortened),
         },
         AppUpdate::OperationsNode { atom, operations } => EventEntry::OperationsNode {
             atom,
@@ -2671,6 +2674,7 @@ mod tests {
         let step = |from: &str, to: &str| VersionStep {
             from: Some(from.to_owned()),
             to: to.to_owned(),
+            left: false,
         };
         let package = |name: &str, approved, found| PackageDifference {
             package: name.to_owned(),
@@ -2720,17 +2724,17 @@ mod tests {
             json!([
                 entry(
                     "curl:amd64",
-                    json!({ "from": "8.14.1-1", "to": "8.14.1-2" }),
-                    json!({ "from": "8.14.1-1", "to": "8.14.1-3" }),
+                    json!({ "from": "8.14.1-1", "to": "8.14.1-2", "left": false }),
+                    json!({ "from": "8.14.1-1", "to": "8.14.1-3", "left": false }),
                 ),
                 entry(
                     "jq:amd64",
                     Value::Null,
-                    json!({ "from": "1.7", "to": "1.8" })
+                    json!({ "from": "1.7", "to": "1.8", "left": false })
                 ),
                 entry(
                     "tar:amd64",
-                    json!({ "from": "1.35", "to": "1.36" }),
+                    json!({ "from": "1.35", "to": "1.36", "left": false }),
                     Value::Null
                 ),
             ])
@@ -2750,6 +2754,7 @@ mod tests {
             found: Some(VersionStep {
                 from: Some("1.0".to_owned()),
                 to: "2.0".to_owned(),
+                left: false,
             }),
         });
         let upgrade = Unapproved {
@@ -2972,6 +2977,41 @@ mod tests {
                 "atom": "file:/srv/a",
                 "error": long[..bound::MAX_TEXT_BYTES],
                 "shortened": [{ "field": "error", "bytes": long.len() }],
+            })
+        );
+    }
+
+    /// What an upgrade leaves is as long as the machine's packages, so
+    /// its entry is cut as any text is, and says so.
+    #[test]
+    fn the_entry_of_the_packages_an_upgrade_leaves_is_cut_to_the_bound_and_says_so() {
+        let packages = (0..500).map(|at| lusid_resource::LeftPackage {
+            package: format!("package-{at:05}:amd64"),
+            at: "1.0".to_owned(),
+            waits: "2.0".to_owned(),
+        });
+        let left = lusid_resource::Left::Packages(packages.collect());
+        let whole = left.to_string();
+        let events = [
+            AppUpdate::StreamVersion { version: 21 },
+            AppUpdate::ResourceLeftOffline {
+                atom: AtomKey::new("apt-upgrade", "packages"),
+                left,
+            },
+        ];
+
+        let result = read(&events, 0).expect("a result");
+
+        assert!(whole.len() > bound::MAX_TEXT_BYTES);
+        assert_eq!(
+            result["events"][1],
+            json!({
+                "seq": 1,
+                "at": AT_SHOWN,
+                "event": "ResourceLeftOffline",
+                "atom": "apt-upgrade:packages",
+                "left": whole[..bound::MAX_TEXT_BYTES],
+                "shortened": [{ "field": "left", "bytes": whole.len() }],
             })
         );
     }

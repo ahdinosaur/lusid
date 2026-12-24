@@ -22,7 +22,7 @@ pub mod operations;
 pub mod spawn;
 pub mod sudo;
 
-pub use crate::offline::{Left, Offline};
+pub use crate::offline::{Left, LeftPackage, Offline};
 
 use crate::operations::{
     apt::{Apt, AptOperation},

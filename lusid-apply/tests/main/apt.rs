@@ -1560,48 +1560,253 @@ fn a_second_apply_of_the_upgrade_item_changes_nothing_and_its_preview_says_so() 
     assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
 }
 
-/// An upgrade that would have to remove a package leaves it. Here the
-/// newer `lib-shared` conflicts with `lib-a`, which is installed and
-/// which `app` needs: a larger upgrade would remove both. apt keeps
-/// `lib-shared` back, so the change names `other` alone, whose own
-/// newer version waits. The apply leaves `lib-shared` at its version,
-/// and removes nothing.
-#[test]
-fn an_upgrade_that_would_have_to_remove_a_package_leaves_it_installed_at_its_version_and_removes_nothing()
- {
+/// What a run leaves of the upgrade item's atom where the upgrade leaves
+/// each of `packages` where it is, as a change set and an event hold
+/// it: a name with its architecture, the version it stays at, and the
+/// version that waits.
+fn left_of(packages: &[(&str, &str, &str)]) -> Value {
+    let packages: Vec<Value> = packages
+        .iter()
+        .map(|(package, at, waits)| json!({ "package": package, "at": at, "waits": waits }))
+        .collect();
+    json!({ "Packages": packages })
+}
+
+/// A machine that holds `app` and `other`, with what each needs, each
+/// at 1.0, and whose apt's lists hold 2.0 of `other` and of
+/// `lib-shared`. The newer `lib-shared` conflicts with `lib-a`, which
+/// is installed and which `app` needs: its install would remove both,
+/// so apt keeps `lib-shared` back.
+fn machine_whose_upgrade_leaves_one() -> ScratchApt {
     let machine = ScratchApt::new();
-    let apt_items = [("app", ""), ("other", "")];
-    let installed = machine.run(&plan_of(&apt_items), &["--yes"]);
+    let installed = machine.run(&plan_of(&[("app", ""), ("other", "")]), &["--yes"]);
     assert_eq!(installed.code, Some(0), "{installed}");
     machine.publish_with("other", "2.0", "Depends: lib-shared", None);
     machine.publish_with("lib-shared", "2.0", "Conflicts: lib-a", None);
     machine.refresh();
+    machine
+}
+
+/// An upgrade that would have to remove a package leaves it, and the
+/// preview and the run each name it with the version it stays at and
+/// the version that waits. The change names `other` alone, whose own
+/// newer version waits, and `lib-shared` is beside it as left, in the
+/// preview's change set and in an event of the preview and of the
+/// apply. The apply leaves `lib-shared` at its version, and removes
+/// nothing. The preview's reading of each package's candidate writes
+/// nothing either.
+#[test]
+fn an_upgrade_that_would_have_to_remove_a_package_leaves_it_and_the_preview_and_the_run_each_name_it_with_the_version_it_stays_at_and_the_version_that_waits()
+ {
+    let machine = machine_whose_upgrade_leaves_one();
     let all = ["app", "lib-a", "lib-shared", "other"];
     assert_eq!(machine.installed(), all);
-    let plan = plan_with_the_upgrade(&apt_items);
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let left = left_of(&[("lib-shared:all", "1.0", "2.0")]);
+    let names_what_is_left = json!({ "atom": UPGRADE_KEY, "left": left });
+    let before = machine.files();
 
     let preview = machine.run(&plan, &["--preview"]);
     assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(machine.files(), before, "the preview wrote nothing");
     let answer = answer_of(change_set(&preview), UPGRADE_KEY);
     assert_eq!(
         answer["answer"]["Change"]["change"],
         upgrade_of(&[("other:all", Some("1.0"), "2.0")]),
         "{preview}"
     );
+    assert_eq!(answer["left_offline"], left, "{preview}");
+    assert_eq!(
+        preview.events_named("ResourceLeftOffline"),
+        [&names_what_is_left],
+        "{preview}"
+    );
 
     let applied = machine.run(&plan, &["--yes"]);
 
     assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(
+        applied.events_named("ResourceLeftOffline"),
+        [&names_what_is_left],
+        "{applied}"
+    );
     assert_eq!(machine.installed(), all, "{applied}");
     assert_eq!(machine.version("other"), "2.0", "{applied}");
     for package in ["app", "lib-a", "lib-shared"] {
         assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
     }
-    // What is left waits for a larger upgrade, and is no change.
+}
+
+/// A preview of an upgrade item that changes nothing and leaves a
+/// package says so: its atom would not change, and is not as wanted
+/// either, since the package it leaves is beside that answer, in the
+/// change set and in an event. An apply there starts nothing, and names
+/// the package too.
+#[test]
+fn a_preview_of_an_upgrade_item_that_changes_nothing_and_leaves_a_package_names_the_package_beside_no_change()
+ {
+    let machine = machine_whose_upgrade_leaves_one();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let upgraded = machine.run(&plan, &["--yes"]);
+    assert_eq!(upgraded.code, Some(0), "{upgraded}");
+    let left = left_of(&[("lib-shared:all", "1.0", "2.0")]);
+    let names_what_is_left = json!({ "atom": UPGRADE_KEY, "left": left });
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
+    assert_eq!(answer["left_offline"], left, "{preview}");
+    assert_eq!(
+        preview.events_named("ResourceLeftOffline"),
+        [&names_what_is_left],
+        "{preview}"
+    );
+    // An atom that is as wanted has nothing beside its answer.
+    let as_wanted = answer_of(change_set(&preview), "apt:app");
+    assert_eq!(as_wanted["left_offline"], Value::Null, "{preview}");
+
+    let applied = machine.run(&plan, &["--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert!(started(&applied).is_empty(), "{applied}");
+    assert_eq!(
+        applied.events_named("ResourceLeftOffline"),
+        [&names_what_is_left],
+        "{applied}"
+    );
+}
+
+impl ScratchApt {
+    /// Put `package` on hold, as `apt-mark hold` does: no upgrade of
+    /// apt's then moves it.
+    fn holds(&self, package: &str) {
+        let (_, apt_mark) = self
+            .programs
+            .iter()
+            .find(|(name, _)| *name == "apt-mark")
+            .expect("the stand-in");
+        ran(Command::new("/bin/sh").args(["-c", apt_mark, "apt-mark", "hold", package]));
+    }
+}
+
+/// A package apt keeps back for another reason is named too, though no
+/// simulation of apt's gives it a line. Here someone holds `lib-a`,
+/// whose newer version waits: a preview names it as left, beside no
+/// change, and nothing is upgraded. And a newer `lib-shared` that
+/// conflicts with `lib-a` is kept back with it, where a larger upgrade
+/// would remove `lib-a` and name it nowhere: both are named.
+#[test]
+fn a_package_apt_keeps_back_that_no_simulation_names_as_one_on_hold_is_named_as_left_with_both_versions()
+ {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    machine.holds("lib-a");
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
+    assert_eq!(
+        answer["left_offline"],
+        left_of(&[("lib-a:all", "1.0", "2.0")]),
+        "{preview}"
+    );
+
+    let machine = machine_one_behind();
+    machine.publish_with("lib-shared", "2.0", "Conflicts: lib-a", None);
+    machine.refresh();
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{preview}");
+    assert_eq!(
+        answer["left_offline"],
+        left_of(&[
+            ("lib-a:all", "1.0", "2.0"),
+            ("lib-shared:all", "1.0", "2.0")
+        ]),
+        "{preview}"
+    );
+    let applied = machine.run(&plan, &["--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert!(started(&applied).is_empty(), "{applied}");
+    for package in ["lib-a", "lib-shared"] {
+        assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
+    }
+}
+
+/// The packages an upgrade leaves are in the change set, so an apply
+/// is held to them too. Here the preview found one package waiting and
+/// none left. A newer `lib-shared` then comes into apt's lists, which
+/// conflicts with `other`, so apt keeps it back. The upgrade the apply
+/// finds is the approved one, and the apply stops all the same: it
+/// would leave a package the preview did not name. The stop names that
+/// package, with the version it stays at and the version that waits,
+/// and nothing is upgraded.
+#[test]
+fn an_apply_held_to_an_upgrade_s_change_set_stops_where_a_package_has_come_to_be_left_since_and_names_it()
+ {
+    let machine = machine_one_behind();
+    let dir = machine.scratch.dir.path();
+    let plan = plan_with_the_upgrade(&[("app", ""), ("other", "")]);
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(answer["left_offline"], Value::Null, "{preview}");
+    let approved = dir.join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+    machine.publish_with("lib-shared", "2.0", "Conflicts: other", None);
+    machine.refresh();
+    let before = machine.files();
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(3), "{applied}");
+    let ended = applied.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "NotAsApproved", "{applied}");
+    let found = &applied.events_named("ResourceChangesNode")[2]["change"];
+    assert_eq!(
+        *found,
+        upgrade_of(&[("lib-a:all", Some("1.0"), "2.0")]),
+        "the upgrade found is the approved one: {applied}"
+    );
+    assert_eq!(
+        error["differences"],
+        json!([{
+            "atom": UPGRADE_KEY,
+            "difference": { "OtherUpgrade": { "predicted": false, "packages": [{
+                "package": "lib-shared:all",
+                "approved": null,
+                "found": { "from": "1.0", "to": "2.0", "left": true },
+            }] } },
+        }]),
+        "{applied}"
+    );
+    let failure = failure(&applied);
+    assert!(
+        failure.contains(
+            "apt-upgrade:packages would upgrade other than was approved: lib-shared:all stays \
+             at 1.0, where 2.0 waits (not approved)."
+        ),
+        "{failure}"
+    );
+    assert!(started(&applied).is_empty(), "{applied}");
+    assert_eq!(machine.files(), before, "the apply wrote nothing");
+    for package in ["app", "lib-a", "lib-shared", "other"] {
+        assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
+    }
+
+    // A second preview names the package, and its apply upgrades.
     let again = machine.run(&plan, &["--preview"]);
     assert_eq!(again.code, Some(0), "{again}");
-    let answer = answer_of(change_set(&again), UPGRADE_KEY);
-    assert_eq!(answer["answer"], json!({ "NoChange": {} }), "{again}");
+    fs::write(&approved, change_set(&again).to_string()).expect("write the change set");
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{applied}");
+    assert_eq!(machine.version("lib-shared"), "1.0", "{applied}");
 }
 
 /// A configuration file someone changed is as it was after its
@@ -1755,13 +1960,13 @@ fn an_apply_held_to_an_upgrade_s_change_set_stops_where_a_newer_version_has_come
             "difference": { "OtherUpgrade": { "predicted": false, "packages": [
                 {
                     "package": "lib-a:all",
-                    "approved": { "from": "1.0", "to": "2.0" },
-                    "found": { "from": "1.0", "to": "3.0" },
+                    "approved": { "from": "1.0", "to": "2.0", "left": false },
+                    "found": { "from": "1.0", "to": "3.0", "left": false },
                 },
                 {
                     "package": "other:all",
                     "approved": null,
-                    "found": { "from": "1.0", "to": "2.0" },
+                    "found": { "from": "1.0", "to": "2.0", "left": false },
                 },
             ] } },
         }]),
@@ -2131,8 +2336,8 @@ fn an_apply_held_to_a_change_set_stops_after_its_refresh_where_the_refresh_broug
             "atom": UPGRADE_KEY,
             "difference": { "OtherUpgrade": { "predicted": true, "packages": [{
                 "package": "lib-a:all",
-                "approved": { "from": "1.0", "to": "2.0" },
-                "found": { "from": "1.0", "to": "3.0" },
+                "approved": { "from": "1.0", "to": "2.0", "left": false },
+                "found": { "from": "1.0", "to": "3.0", "left": false },
             }] } },
         }]),
         "{stopped}"

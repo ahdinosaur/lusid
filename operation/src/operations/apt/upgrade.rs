@@ -20,6 +20,16 @@
 //!
 //! It refreshes nothing: no `apt-get update` runs for it, so it reads
 //! the lists apt has.
+//!
+//! A package apt keeps back has no line in a simulation: apt 3.0.4
+//! names it only in its prose, under "The following packages have been
+//! kept back:". A simulated `dist-upgrade` gives a line to some of them
+//! and not to all: it keeps a package back too where it rates what the
+//! upgrade would remove above it, and where someone holds the package.
+//! So the packages an upgrade leaves are read off each installed
+//! package's candidate, the version apt would install, which `apt-cache
+//! show --no-all-versions` gives as a record of the archive's index
+//! ([`candidates`], [`read_candidates`]).
 
 use std::{collections::BTreeMap, fmt::Display};
 
@@ -27,7 +37,12 @@ use serde::{Deserialize, Serialize};
 
 use lusid_cmd::Command;
 
-use super::{AptApplyError, REMOVES_NO_MORE, Simulated, locked::unpacks, simulation};
+use super::{
+    AptApplyError, REMOVES_NO_MORE, Simulated,
+    locked::unpacks,
+    pin::{KEEPS_NO_CACHE, field, records},
+    simulation,
+};
 
 /// One package that waits for an upgrade: what a change names, and what
 /// an operation is held to.
@@ -77,6 +92,40 @@ pub fn simulated() -> Command {
     let mut command = simulation();
     command.args(REMOVES_NO_MORE).args(UPGRADE);
     command
+}
+
+/// The `apt-cache` that prints the candidate of each of `packages`,
+/// each named as dpkg's version list names one: the record of the
+/// version apt would install, as the archive's index or dpkg's status
+/// holds it. It reads apt's lists, fetches nothing and keeps no cache.
+///
+/// Read in `apt-cache(8)` of apt 3.0.4, under `--all-versions`: "If
+/// --no-all-versions is specified, only the candidate version will be
+/// displayed (the one which would be selected for installation)". Run
+/// over a scratch root, it printed the record of the pinned version for
+/// a package with a pin, and took a name with `:all` as dpkg writes it.
+pub fn candidates(packages: &[String]) -> Command {
+    let mut command = Command::new("apt-cache");
+    command.args(KEEPS_NO_CACHE);
+    command.args(["show", "--no-all-versions"]).args(packages);
+    command
+}
+
+/// Each package of `shown`, what [`candidates`] printed, with its
+/// candidate's version: the package named with its architecture, as
+/// dpkg's version list names one. `Err` holds the first line of a
+/// record that names no package, no version or no architecture.
+pub fn read_candidates(shown: &str) -> Result<Vec<(String, String)>, String> {
+    let mut read = Vec::new();
+    for record in records(shown).filter(|record| !record.trim().is_empty()) {
+        let field = |name: &str| field(record, name);
+        let fields = (field("Package:"), field("Version:"), field("Architecture:"));
+        let (Some(package), Some(version), Some(arch)) = fields else {
+            return Err(record.trim().lines().next().unwrap_or_default().to_owned());
+        };
+        read.push((format!("{package}:{arch}"), version.to_owned()));
+    }
+    Ok(read)
 }
 
 /// The `apt-get` that upgrades, before `sudo`. It answers no prompt:
@@ -275,6 +324,36 @@ Calculating upgrade...
         );
     }
 
+    /// The reading of the candidates names each package with its
+    /// architecture, as dpkg's version list names one, and the version
+    /// apt would install. Nothing printed is no candidate. A record
+    /// that names no version is the error, by its first line.
+    #[test]
+    fn the_reading_of_the_candidates_gives_each_package_with_its_architecture_and_the_version_apt_would_install()
+     {
+        // Two records as apt writes them, a blank line between: the
+        // fields are read by name, wherever a record holds them.
+        let shown = "Package: lib-a\nVersion: 1.0\nArchitecture: all\nSize: 752\n\n\
+                     Package: lib-shared\nVersion: 2.0\nArchitecture: all\nConflicts: lib-a\n\n";
+        assert_eq!(
+            read_candidates(shown).expect("it reads"),
+            [step("lib-a:all", "1.0"), step("lib-shared:all", "2.0")]
+        );
+        assert_eq!(read_candidates("").expect("it reads"), []);
+
+        let foreign = "Package: libc6\nArchitecture: i386\nVersion: 2.41-12+deb13u1\n";
+        assert_eq!(
+            read_candidates(foreign).expect("it reads"),
+            [step("libc6:i386", "2.41-12+deb13u1")]
+        );
+
+        assert_eq!(
+            read_candidates("Package: lib-a\nArchitecture: all\n"),
+            Err("Package: lib-a".to_owned()),
+            "a record with no version is refused"
+        );
+    }
+
     /// The upgrade is `upgrade --with-new-pkgs`, never `dist-upgrade`.
     /// It is told to take no unused package and no configuration,
     /// whatever the machine's own apt configuration says, and its run
@@ -288,6 +367,13 @@ Calculating upgrade...
             "apt-get -s -o 'Debug::NoLocking=true' -o 'Dir::Cache::pkgcache=' -o \
              'Dir::Cache::srcpkgcache=' -o 'Dir::Log::Planner=' --no-auto-remove --no-purge \
              upgrade --with-new-pkgs"
+        );
+        // The candidates are read with no cache kept.
+        let packages = ["lib-a:all".to_owned(), "curl:amd64".to_owned()];
+        assert_eq!(
+            candidates(&packages).to_string(),
+            "apt-cache -o 'Dir::Cache::pkgcache=' -o 'Dir::Cache::srcpkgcache=' show \
+             --no-all-versions lib-a:all curl:amd64"
         );
         let command = command();
         assert_eq!(

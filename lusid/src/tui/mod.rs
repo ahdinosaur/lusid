@@ -3315,7 +3315,7 @@ impl<'a> Found<'a> {
         }
         // What an apply would leave of the atom, as its `[would leave]`
         // line of the plain log says it.
-        if let Some(left) = answer.left_offline {
+        if let Some(left) = &answer.left_offline {
             words.push_str(&format!(", left {left}"));
         }
         words
@@ -4139,7 +4139,7 @@ fn walk_for_rows(
             ..
         } => {
             let found = Found::of(leaf_state, ctx.change_set, key);
-            let badge = badge_for_leaf(leaf_state, *left_offline);
+            let badge = badge_for_leaf(leaf_state, left_offline.as_ref());
             if !ctx.state.show_unchanged && badge == Badge::Ok {
                 return;
             }
@@ -4364,7 +4364,15 @@ fn detail_for_node(
             left_offline,
         } => {
             let found = Found::of(state, change_set, key);
-            detail_for_leaf(key, paths, state, *left_offline, found, palette, diff_opts)
+            detail_for_leaf(
+                key,
+                paths,
+                state,
+                left_offline.as_ref(),
+                found,
+                palette,
+                diff_opts,
+            )
         }
     }
 }
@@ -4461,13 +4469,12 @@ fn detail_for_branch(
 /// the run has taken it. The names are the ones the stream and the plain
 /// log give the atom, and hold from run to run. `found` is what a preview's
 /// change set says of the atom, once it is in, or that the run leaves the
-/// atom out. `left_offline` is what the run leaves of the atom, since its
-/// machine is not booted.
+/// atom out. `left_offline` is what the run leaves of the atom.
 fn detail_for_leaf(
     key: &AtomKey,
     paths: &[PlanPath],
     state: &LeafState,
-    left_offline: Option<Left>,
+    left_offline: Option<&Left>,
     found: Option<Found<'_>>,
     palette: &RenderPalette,
     diff_opts: DiffOptions,
@@ -5149,7 +5156,15 @@ fn detail_for_epochs_cursor(
                     left_offline,
                 }) => {
                     let found = Found::of(state, view.change_set.as_ref(), key);
-                    detail_for_leaf(key, paths, state, *left_offline, found, palette, diff_opts)
+                    detail_for_leaf(
+                        key,
+                        paths,
+                        state,
+                        left_offline.as_ref(),
+                        found,
+                        palette,
+                        diff_opts,
+                    )
                 }
                 _ => Text::from("(no atom)"),
             }
@@ -5396,7 +5411,7 @@ fn atom_badge_and_label(
             left_offline,
             ..
         } => Some((
-            badge_for_leaf(state, *left_offline),
+            badge_for_leaf(state, left_offline.as_ref()),
             state.resource().render().to_plain_string(),
         )),
         ResourcesNode::Branch { .. } => None,
@@ -5419,7 +5434,7 @@ fn rollup_for_atoms(
             ..
         }) = resources.nodes.get(idx).and_then(Option::as_ref)
         {
-            let b = badge_for_leaf(state, *left_offline);
+            let b = badge_for_leaf(state, left_offline.as_ref());
             acc = if saw_any { rollup(acc, b) } else { b };
             saw_any = true;
         }
@@ -5803,7 +5818,7 @@ fn is_branch(view: &AppView, arena_index: usize) -> bool {
 /// The badge of an atom, from how far the run has taken it. An atom with
 /// no change of which the run leaves something, `left_offline`, is not as
 /// wanted, and is not badged as one that is.
-fn badge_for_leaf(state: &LeafState, left_offline: Option<Left>) -> Badge {
+fn badge_for_leaf(state: &LeafState, left_offline: Option<&Left>) -> Badge {
     match state {
         LeafState::NoChange { .. } if left_offline.is_some() => Badge::LeftOffline,
         // A probe the run's end left unanswered gave no state: the atom is
@@ -5855,7 +5870,7 @@ fn build_badge_by_branch(
         else {
             continue;
         };
-        let badge = badge_for_leaf(state, *left_offline);
+        let badge = badge_for_leaf(state, left_offline.as_ref());
         for_each_branch_counting(resources, idx, parent_of, item_branch, |branch_idx| {
             out.entry(branch_idx)
                 .and_modify(|b| *b = rollup(*b, badge))
@@ -13569,6 +13584,7 @@ mod tests {
         let step = |from: &str, to: &str| VersionStep {
             from: Some(from.to_owned()),
             to: to.to_owned(),
+            left: false,
         };
         let upgrade = |packages| Unapproved {
             atom: AtomKey::new("apt-upgrade", "packages"),

@@ -155,11 +155,14 @@ pub struct AtomAnswer {
     /// not know.
     pub answer: Answer,
 
-    /// What the atom wants that an apply would leave, where the preview
-    /// was told its machine is not booted: a unit wanted running, which
-    /// nothing can start there. It stands beside the answer, which says
-    /// nothing of that part: an atom with no change and something left is
-    /// not as the plan wants it. `None` on a machine that is booted.
+    /// What the atom wants that an apply would leave: where the preview
+    /// was told its machine is not booted, a unit wanted running, which
+    /// nothing can start there, and on any machine the packages an
+    /// upgrade item leaves where they are. It stands beside the answer,
+    /// which says nothing of that part: an atom with no change and
+    /// something left is not as the plan wants it. `None` for an atom
+    /// of which nothing is left. An apply held to the change set is
+    /// held to the packages it names.
     pub left_offline: Option<Left>,
 }
 
@@ -550,8 +553,10 @@ impl AtomAnswer {
 ///   [written alike](written_alike): no change, unknown and waiting on
 ///   the same atoms, a probe that failed with the same message, or the
 ///   same change to the last field, as an apply held to a change set
-///   compares them, and where the same is left offline, which such an
-///   apply does not compare: what is left of an atom makes no operation.
+///   compares them, and where the same is left of the atom. Such an
+///   apply compares the packages an upgrade leaves, and nothing else of
+///   it: what a machine that is not booted leaves is read off the atom
+///   alone.
 ///   The bytes a file's write replaces are compared here always: an
 ///   apply alone leaves them out, of a predicted write that something
 ///   the run does first can have written.

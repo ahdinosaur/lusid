@@ -545,13 +545,15 @@ enum PreviewEntry {
         /// diff of its text. `None` unless the atom would change.
         change: Option<String>,
 
-        /// What an apply would leave of the atom, where the preview's
-        /// machine is not booted, as lusid says it to a person: a unit
-        /// wanted running, which nothing can start there. `None` for an
-        /// atom with nothing left, and on a machine that is booted.
+        /// What an apply would leave of the atom, as lusid says it to a
+        /// person: where the preview's machine is not booted, a unit
+        /// wanted running, which nothing can start there, and on any
+        /// machine the packages an upgrade item leaves where they are.
+        /// `None` for an atom with nothing left.
         left_offline: Option<String>,
 
-        /// The `change`, where it was cut to fit [`bound::MAX_TEXT_BYTES`].
+        /// Each of `change`, `error` and `left_offline` that was cut to
+        /// fit [`bound::MAX_TEXT_BYTES`].
         shortened: Vec<Shortened>,
     },
 
@@ -2310,6 +2312,11 @@ fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
         Answer::Failed { error } => Some(shorten("error", error, &mut shortened)),
         _ => None,
     };
+    // An upgrade's packages are as many as the machine's, so what is
+    // left is held to the bound as the change is.
+    let left_offline = answer.left_offline.as_ref();
+    let left_offline =
+        left_offline.map(|left| shorten("left_offline", &left.to_string(), &mut shortened));
     PreviewEntry::Atom {
         key: answer.atom.clone(),
         paths: answer.paths.clone(),
@@ -2321,7 +2328,7 @@ fn atom_entry(answer: &AtomAnswer) -> PreviewEntry {
         error,
         kind,
         change,
-        left_offline: answer.left_offline.map(|left| left.to_string()),
+        left_offline,
         shortened,
     }
 }
@@ -2932,10 +2939,13 @@ impl<V: DevVms> Server<V> {
             of an earlier epoch. The answer is then a prediction, which that change may alter. \
             `pulled_in` is true where no name of `select` names the atom, \
             which is covered because a selected atom requires it. \
-            `left_offline` is what an atom wants that an apply would leave on a machine \
-            that is not booted, and null for any other atom: an atom that holds one is not \
+            `left_offline` is what an atom wants that an apply would leave, and null for \
+            an atom with nothing left: what cannot be given on a machine that is not booted, \
+            and on any machine the packages an upgrade item leaves where they are, each with \
+            the version it stays at and the version that waits: moving one is a person's, \
+            by hand. An atom that holds one is not \
             as the plan wants it, whatever its `answer`. A handler's `left_offline` holds \
-            those of its `operations` that are nothing to do on such a machine. \
+            those of its `operations` that are nothing to do on a machine that is not booted. \
             An entry whose `entry` is `handler` is a plan item whose `on_change` handlers \
             would fire: its `item`, the item's path, the `atoms` it would run for, \
             by their keys, and its `operations` as lusid shows them to a person, \
@@ -3590,7 +3600,8 @@ impl<V: DevVms> Server<V> {
             An upgrade that is not as approved, `OtherUpgrade`, is one entry for each package \
             that is not as approved: its `package`, and under `approved` and `found` what the \
             approved upgrade and the upgrade the run found name for it, `from`, the version \
-            installed, null for a package the upgrade adds, and `to`, the version to install. \
+            installed, null for a package the upgrade adds, `to`, the version to install, \
+            and `left`, true for a package the upgrade leaves at `from` while `to` waits. \
             `approved` is null for a package that waits now and was not approved, and `found` \
             for one that waits no longer. An upgrade's entries stand after every other \
             difference's. \
@@ -3620,8 +3631,9 @@ impl<V: DevVms> Server<V> {
             `OperationsApplyEpochAdded` holds the `operations` an epoch runs, a line for each: \
             its name, then the operation as lusid shows it to a person. \
             `ResourceLeftOffline` holds under `left` what an atom wants that the run leaves, \
+            since the machine is not booted or since an upgrade leaves the packages it names, \
             and `OperationsLeftOffline` the `on_change` `operations` an epoch starts none of, \
-            each since the machine is not booted. \
+            since the machine is not booted. \
             `UnknownsAppliedOffline` holds the `atoms` an epoch changes with no approval, \
             since the machine is not booted and the preview could not know those changes. \
             `OperationApplyComplete` holds the `error` of an operation that failed, or null. \
@@ -4432,6 +4444,40 @@ mod tests {
                 pair("file:/srv/a", ""),
             ]
         );
+    }
+
+    /// What an upgrade item leaves is as long as the machine's
+    /// packages: the preview's entry cuts it as it cuts a change.
+    #[test]
+    fn an_atom_s_entry_cuts_the_packages_an_upgrade_leaves_and_says_so() {
+        let packages = (0..500).map(|at| lusid_resource::LeftPackage {
+            package: format!("package-{at:05}:amd64"),
+            at: "1.0".to_owned(),
+            waits: "2.0".to_owned(),
+        });
+        let left = lusid_resource::Left::Packages(packages.collect());
+        let whole = left.to_string();
+        let answer = AtomAnswer {
+            left_offline: Some(left),
+            ..AtomAnswer::new(&absent("/srv/a", "a"), false, None)
+        };
+
+        let PreviewEntry::Atom {
+            left_offline,
+            shortened,
+            ..
+        } = atom_entry(&answer)
+        else {
+            panic!("an answer makes an atom's entry");
+        };
+
+        assert_eq!(
+            left_offline.as_deref(),
+            Some(&whole[..bound::MAX_TEXT_BYTES])
+        );
+        let bytes = whole.len();
+        let field = "left_offline";
+        assert_eq!(shortened, [Shortened { field, bytes }]);
     }
 
     #[test]

@@ -11,14 +11,16 @@ pub use crate::key::{AtomKey, AtomKeyError, Scope};
 pub use crate::refused::Refused;
 pub use crate::resources::*;
 pub use crate::undo::{Made, Undo, UndoReach, WhyLeft, Wrote};
-pub use crate::versions::{PackageManager, VersionStep, VersionSteps, Versions, VersionsError};
+pub use crate::versions::{
+    PackageManager, VersionStep, VersionSteps, Versions, VersionsError, left_steps,
+};
 
 use async_trait::async_trait;
 use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::Operation;
-pub use lusid_operation::{Left, Offline};
+pub use lusid_operation::{Left, LeftPackage, Offline};
 use lusid_params::{DeclaredParams, SourceName, in_a_file};
 use lusid_system::OsKind;
 use rimu::Span;
@@ -1416,6 +1418,24 @@ impl Resource {
             (R::User(resource), S::User(state)) => User::left(resource, state),
             (R::Group(resource), S::Group(state)) => Group::left(resource, state),
             _ => panic!("Unmatched resource and state"),
+        }
+    }
+
+    /// What this atom wants and an apply leaves, read from `state`, the
+    /// atom's probe: the packages an upgrade item finds waiting and
+    /// does not move ([`AptUpgrade::leaves`]). `None` for every other
+    /// atom, and where the upgrade leaves none. What a machine that is
+    /// not booted leaves is read off the atom alone ([`Self::offline`]).
+    ///
+    /// Note(cc): apt's is the one upgrade item, so this asks no other
+    /// type. A second manager's upgrade item makes it a method of
+    /// [`ResourceType`].
+    pub fn leaves(&self, state: &ResourceState) -> Option<Left> {
+        match (self, state) {
+            (Resource::AptUpgrade(_), ResourceState::AptUpgrade(state)) => {
+                AptUpgrade::leaves(state)
+            }
+            _ => None,
         }
     }
 

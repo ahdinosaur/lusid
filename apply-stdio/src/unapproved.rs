@@ -92,13 +92,14 @@ pub enum Difference {
     /// The run would remove the thing another way than was approved.
     OtherRemoval {},
 
-    /// The atom is an upgrade, and what it would move is not what was
-    /// approved. `packages` holds each package that is not as approved,
-    /// and is never empty: one whose versions are not the approved
-    /// ones, one that waits now and was not approved, and one that was
-    /// approved and waits no longer. Where no upgrade was approved it
-    /// holds every package that waits, and where nothing waits now,
-    /// every package that was approved.
+    /// The atom is an upgrade, and what it would move or leave is not
+    /// what was approved. `packages` holds each package that is not as
+    /// approved, and is never empty: one whose versions are not the
+    /// approved ones, one the upgrade would leave where it was approved
+    /// to move it or the other way, one that waits now and was not
+    /// approved, and one that was approved and waits no longer. Where
+    /// no upgrade was approved it holds every package that waits, and
+    /// where nothing waits now, every package that was approved.
     ///
     /// An upgrade whose packages are not the approved ones is this, and
     /// never a [`Change`](Difference::Change), a
@@ -119,7 +120,7 @@ pub enum Difference {
 /// On the wire:
 ///
 /// ```json
-/// {"package":"curl:amd64","approved":{"from":"8.14.1-1","to":"8.14.1-2"},"found":{"from":"8.14.1-1","to":"8.14.1-3"}}
+/// {"package":"curl:amd64","approved":{"from":"8.14.1-1","to":"8.14.1-2","left":false},"found":{"from":"8.14.1-1","to":"8.14.1-3","left":false}}
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackageDifference {
@@ -127,7 +128,8 @@ pub struct PackageDifference {
     pub package: String,
 
     /// What the approved upgrade named for the package: the version
-    /// installed and the version to install. `None` where it did not
+    /// installed and the version to install, or, for a package it
+    /// would leave, the version that waits. `None` where it did not
     /// name the package.
     pub approved: Option<VersionStep>,
 
@@ -159,8 +161,10 @@ impl PackageDifference {
 
 /// The package with the versions found, then the versions approved:
 /// `curl:amd64 8.14.1-1 -> 8.14.1-3 (approved: 8.14.1-1 -> 8.14.1-2)`,
-/// `jq:amd64 1.7 -> 1.8 (not approved)`, and
-/// `curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)`.
+/// `jq:amd64 1.7 -> 1.8 (not approved)`,
+/// `curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)`, and,
+/// for a package the upgrade has come to leave,
+/// `tar:amd64 stays at 1.35, where 1.36 waits (not approved)`.
 impl fmt::Display for PackageDifference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let package = &self.package;
@@ -362,6 +366,7 @@ mod tests {
             let step = VersionStep {
                 from: from.map(str::to_owned),
                 to: (*to).to_owned(),
+                left: false,
             };
             ((*package).to_owned(), step)
         });
@@ -412,6 +417,40 @@ mod tests {
             added[0].to_string(),
             "lib-new:all added at 1.0 (not approved)"
         );
+
+        // A package the upgrade leaves where it is differs from one it
+        // moves, though the versions are the same: one it has come to
+        // leave, one it was to leave and would now move, one it leaves
+        // that no approved upgrade named, and one it was to leave that
+        // waits no longer. One left as approved is no difference.
+        let left = |mut steps: VersionSteps| {
+            steps.values_mut().for_each(|step| step.left = true);
+            steps
+        };
+        let moves = steps(&[("tar:amd64", Some("1.35"), "1.36")]);
+        let leaves = left(moves.clone());
+        let differ = |approved: &VersionSteps, found: &VersionSteps| {
+            let differ = PackageDifference::between(approved, found);
+            let differ: Vec<String> = differ.iter().map(PackageDifference::to_string).collect();
+            differ.join("; ")
+        };
+        assert_eq!(
+            differ(&moves, &leaves),
+            "tar:amd64 stays at 1.35, where 1.36 waits (approved: 1.35 -> 1.36)"
+        );
+        assert_eq!(
+            differ(&leaves, &moves),
+            "tar:amd64 1.35 -> 1.36 (approved: stays at 1.35, where 1.36 waits)"
+        );
+        assert_eq!(
+            differ(&steps(&[]), &leaves),
+            "tar:amd64 stays at 1.35, where 1.36 waits (not approved)"
+        );
+        assert_eq!(
+            differ(&leaves, &steps(&[])),
+            "tar:amd64 waits no longer (approved: stays at 1.35, where 1.36 waits)"
+        );
+        assert_eq!(differ(&leaves, &leaves), "");
     }
 
     /// An upgrade's difference says its packages after its words and
@@ -453,13 +492,13 @@ mod tests {
                 "difference": { "OtherUpgrade": { "predicted": false, "packages": [
                     {
                         "package": "curl:amd64",
-                        "approved": { "from": "8.14.1-1", "to": "8.14.1-2" },
-                        "found": { "from": "8.14.1-1", "to": "8.14.1-3" },
+                        "approved": { "from": "8.14.1-1", "to": "8.14.1-2", "left": false },
+                        "found": { "from": "8.14.1-1", "to": "8.14.1-3", "left": false },
                     },
                     {
                         "package": "jq:amd64",
                         "approved": null,
-                        "found": { "from": "1.7", "to": "1.8" },
+                        "found": { "from": "1.7", "to": "1.8", "left": false },
                     },
                 ] } },
             })

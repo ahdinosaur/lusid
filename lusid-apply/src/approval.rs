@@ -45,7 +45,7 @@ use lusid_apply_stdio::{
 };
 use lusid_operation::Operation;
 use lusid_plan::{Atom, NothingNamed, PlanPath, PlanTree, Selected, item_leaves};
-use lusid_resource::{AtomKey, ResourceChange, UndoReach};
+use lusid_resource::{AtomKey, Left, ResourceChange, UndoReach, VersionSteps, left_steps};
 use lusid_tree::Tree;
 
 use crate::side::Sided;
@@ -283,12 +283,19 @@ impl Approved {
     /// replaces other bytes than approved is a difference that holds no
     /// mark of a prediction: it is the machine that changed.
     ///
-    /// A difference of an upgrade names each package that is not as
+    /// An upgrade is held to the packages it leaves too: `left` is what
+    /// the apply would leave of the atom, and where its packages are
+    /// not those the change set holds beside the answer, that is a
+    /// difference though the two changes are the same. A predicted
+    /// upgrade that is not needed goes on as any such change does, where
+    /// the packages left are those approved, or none is left. A
+    /// difference of an upgrade names each package that is not as
     /// approved ([`of_an_upgrade`]).
     pub(crate) fn difference(
         &self,
         key: &AtomKey,
         found: Option<&ResourceChange>,
+        left: Option<&Left>,
         after_an_epoch_s_write: bool,
     ) -> Option<Difference> {
         let approved = self
@@ -315,12 +322,40 @@ impl Approved {
             (Answer::Unknown { .. }, Some(_)) => Some(Difference::WasUnknown {}),
             (Answer::Change { .. }, None) => Some(Difference::NoChange {}),
             (Answer::Change { .. }, Some(_)) => Some(Difference::OtherChange { predicted }),
-        }?;
+        };
+        // What the preview could not probe, it could not read the
+        // packages of: nothing was approved to hold them to.
+        let (approved_left, left) = match &approved.answer {
+            Answer::Unknown { .. } => (VersionSteps::new(), VersionSteps::new()),
+            _ => (left_steps(approved.left_offline.as_ref()), left_steps(left)),
+        };
+        // A prediction that finds nothing waiting at all was not
+        // needed, whatever it named as left: an earlier change of the
+        // run, or a person, brought the machine there.
+        let nothing_waits = predicted && found.is_none() && left.is_empty();
+        let difference = match difference {
+            Some(difference) => difference,
+            None if approved_left == left || nothing_waits => return None,
+            // The changes are the same, and the packages left are not.
+            None => Difference::OtherChange { predicted },
+        };
         let approved = match &approved.answer {
             Answer::Change { change, .. } => Some(change),
             Answer::NoChange {} | Answer::Unknown { .. } | Answer::Failed { .. } => None,
         };
-        Some(of_an_upgrade(difference, approved, found))
+        let named = |change: Option<&ResourceChange>, mut left: VersionSteps| {
+            left.extend(
+                change
+                    .and_then(ResourceChange::upgrades)
+                    .unwrap_or_default(),
+            );
+            left
+        };
+        Some(of_an_upgrade(
+            difference,
+            &named(approved, approved_left),
+            &named(found, left),
+        ))
     }
 
     /// Whether the change set holds `fired`, an item's handlers as an
@@ -363,25 +398,28 @@ impl Approved {
     }
 }
 
-/// `difference`, how the change `found` differs from the change
-/// `approved`, with each package named where either is an upgrade: the
-/// difference is then a [`Difference::OtherUpgrade`], which keeps its
-/// mark and holds each package the two do not name alike. No change is
-/// an upgrade of no package, so where no upgrade was approved it holds
-/// every package that waits, and where nothing waits now, every package
-/// that was approved.
+/// `difference`, how what an apply found for an atom differs from what
+/// was approved, with each package named where either is an upgrade.
+/// `approved` and `found` are the packages each names: those its
+/// change moves ([`ResourceChange::upgrades`]) and those it leaves
+/// beside the change. The difference is then a
+/// [`Difference::OtherUpgrade`], which keeps its mark and holds each
+/// package the two do not name alike. No change is an upgrade of no
+/// package, so where no upgrade was approved it holds every package
+/// that waits, and where nothing waits now, every package that was
+/// approved.
 ///
 /// Any other difference is as it was: one of a change that is no
 /// upgrade, and one of an atom the preview could not probe, which is
 /// asked about with the change itself.
 ///
-/// It reads [`ResourceChange::upgrades`] alone, so a new package
-/// manager's upgrade is named here once its change gives its packages
-/// there.
+/// A new package manager's upgrade is named here once its change gives
+/// its packages in [`ResourceChange::upgrades`], and its state what it
+/// leaves.
 fn of_an_upgrade(
     difference: Difference,
-    approved: Option<&ResourceChange>,
-    found: Option<&ResourceChange>,
+    approved: &VersionSteps,
+    found: &VersionSteps,
 ) -> Difference {
     let predicted = match difference {
         Difference::Change { predicted } | Difference::OtherChange { predicted } => predicted,
@@ -395,13 +433,10 @@ fn of_an_upgrade(
         | Difference::OtherRemoval {}
         | Difference::OtherUpgrade { .. } => return difference,
     };
-    let approved = approved.and_then(ResourceChange::upgrades);
-    let found = found.and_then(ResourceChange::upgrades);
-    let packages =
-        PackageDifference::between(&approved.unwrap_or_default(), &found.unwrap_or_default());
-    // Neither change is an upgrade, or two upgrades name every package
-    // alike and differ in something that is no package's: the
-    // difference says it as it is.
+    let packages = PackageDifference::between(approved, found);
+    // Neither is an upgrade, or two upgrades name every package alike
+    // and differ in something that is no package's: the difference
+    // says it as it is.
     if packages.is_empty() {
         return difference;
     }
@@ -459,7 +494,7 @@ mod tests {
         registry::{Hive, Place, RegistryData},
     };
     use lusid_resource::{
-        ResourceChangeTrait, ResourceType,
+        LeftPackage, ResourceChangeTrait, ResourceType,
         apt::AptChange,
         apt_upgrade::AptUpgradeChange,
         directory::DirectoryChange,
@@ -570,7 +605,7 @@ mod tests {
         let found = write(Some("package"), "mine", "www-data");
 
         assert_eq!(
-            approved.difference(&key(), Some(&found), true),
+            approved.difference(&key(), Some(&found), None, true),
             Some(Difference::OtherChange { predicted: true })
         );
     }
@@ -591,16 +626,16 @@ mod tests {
         with_a_package.push(of_a_package());
 
         let held = approved_with(change(), true, with_a_package);
-        assert_eq!(held.difference(&key(), Some(&found), false), None);
+        assert_eq!(held.difference(&key(), Some(&found), None, false), None);
 
         let held = approved_with(change(), true, paths_alone());
         assert_eq!(
-            held.difference(&key(), Some(&found), false),
+            held.difference(&key(), Some(&found), None, false),
             Some(Difference::OtherChange { predicted: false })
         );
         // After a change of an earlier epoch, the same write is as
         // approved, whatever the removals.
-        assert_eq!(held.difference(&key(), Some(&found), true), None);
+        assert_eq!(held.difference(&key(), Some(&found), None, true), None);
     }
 
     /// The mark is read as it was by every other arm: after removals of
@@ -611,10 +646,10 @@ mod tests {
      {
         let held = approved_with(write(Some("old"), "mine", "root"), true, vec![of_a_file()]);
 
-        assert_eq!(held.difference(&key(), None, false), None);
+        assert_eq!(held.difference(&key(), None, None, false), None);
         let found = write(Some("old"), "theirs", "root");
         assert_eq!(
-            held.difference(&key(), Some(&found), false),
+            held.difference(&key(), Some(&found), None, false),
             Some(Difference::OtherChange { predicted: true })
         );
     }
@@ -658,13 +693,13 @@ mod tests {
         let held = approved(upgrade(&[curl, jq]), false);
 
         assert_eq!(
-            held.difference(&key(), Some(&upgrade(&[curl, jq])), false),
+            held.difference(&key(), Some(&upgrade(&[curl, jq])), None, false),
             None
         );
 
         let newer = upgrade(&[("curl:amd64", Some("8.14.1-1"), "8.14.1-3"), jq]);
         assert_eq!(
-            named(held.difference(&key(), Some(&newer), false)),
+            named(held.difference(&key(), Some(&newer), None, false)),
             (
                 vec!["curl:amd64 8.14.1-1 -> 8.14.1-3 (approved: 8.14.1-1 -> 8.14.1-2)".to_owned()],
                 false
@@ -673,13 +708,13 @@ mod tests {
 
         let one_more = upgrade(&[curl, jq, ("lib-new:all", None, "1.0")]);
         assert_eq!(
-            named(held.difference(&key(), Some(&one_more), false)).0,
+            named(held.difference(&key(), Some(&one_more), None, false)).0,
             ["lib-new:all added at 1.0 (not approved)"]
         );
 
         let one_less = upgrade(&[jq]);
         assert_eq!(
-            named(held.difference(&key(), Some(&one_less), false)).0,
+            named(held.difference(&key(), Some(&one_less), None, false)).0,
             ["curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)"]
         );
     }
@@ -699,7 +734,7 @@ mod tests {
 
         for predicted in [false, true] {
             let found = upgrade(&[curl]);
-            let difference = none_approved(predicted).difference(&key(), Some(&found), false);
+            let difference = none_approved(predicted).difference(&key(), Some(&found), None, false);
             assert_eq!(
                 named(difference),
                 (
@@ -711,14 +746,14 @@ mod tests {
 
         let held = approved(upgrade(&[curl]), false);
         assert_eq!(
-            named(held.difference(&key(), None, false)),
+            named(held.difference(&key(), None, None, false)),
             (
                 vec!["curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)".to_owned()],
                 false
             )
         );
         let held = approved(upgrade(&[curl]), true);
-        assert_eq!(held.difference(&key(), None, false), None);
+        assert_eq!(held.difference(&key(), None, None, false), None);
 
         // An upgrade the preview could not probe is asked about as any
         // unknown is, and names no package here.
@@ -730,8 +765,121 @@ mod tests {
             Vec::new(),
         );
         assert_eq!(
-            unknown.difference(&key(), Some(&upgrade(&[curl])), false),
+            unknown.difference(&key(), Some(&upgrade(&[curl])), None, false),
             Some(Difference::WasUnknown {})
+        );
+    }
+
+    /// What an apply would leave of an upgrade's atom where the upgrade
+    /// leaves `package` at `at` while `waits` waits.
+    fn leaves(package: &str, at: &str, waits: &str) -> Left {
+        Left::Packages(vec![LeftPackage {
+            package: package.to_owned(),
+            at: at.to_owned(),
+            waits: waits.to_owned(),
+        }])
+    }
+
+    /// An apply is held to the packages an upgrade leaves, which the
+    /// change set holds beside the answer. A package that has come to
+    /// be left since the preview is a difference that names it, though
+    /// the upgrade found is the one approved, and though none was
+    /// approved and none is found. So is one that was left and is not
+    /// now, and one the upgrade was approved to move and now leaves.
+    /// The packages left as approved are no difference. An atom the
+    /// preview could not probe held none to compare.
+    #[test]
+    fn an_upgrade_that_leaves_other_packages_than_were_approved_is_a_difference_that_names_each_though_the_change_is_the_one_approved()
+     {
+        let curl = ("curl:amd64", Some("8.14.1-1"), "8.14.1-2");
+        let tar = leaves("tar:amd64", "1.35", "1.36");
+        let comes_to_be_left = "tar:amd64 stays at 1.35, where 1.36 waits (not approved)";
+        let with_left = |mut approved: Approved, left: &Left| {
+            let answer = approved.answers.get_mut(&key()).expect("the answer");
+            answer.left_offline = Some(left.clone());
+            approved
+        };
+
+        // The approved upgrade, and a package it has come to leave.
+        let held = approved(upgrade(&[curl]), false);
+        let found = upgrade(&[curl]);
+        assert_eq!(
+            named(held.difference(&key(), Some(&found), Some(&tar), false)),
+            (vec![comes_to_be_left.to_owned()], false)
+        );
+        // Nothing waited and nothing waits, as a prediction or not.
+        for predicted in [false, true] {
+            let held = answered(Answer::NoChange {}, predicted, Vec::new());
+            assert_eq!(
+                named(held.difference(&key(), None, Some(&tar), false)),
+                (vec![comes_to_be_left.to_owned()], predicted)
+            );
+        }
+
+        // Left as approved, beside the approved upgrade and beside none.
+        let held = with_left(approved(upgrade(&[curl]), false), &tar);
+        assert_eq!(
+            held.difference(&key(), Some(&found), Some(&tar), false),
+            None
+        );
+        let none = with_left(answered(Answer::NoChange {}, false, Vec::new()), &tar);
+        assert_eq!(none.difference(&key(), None, Some(&tar), false), None);
+        // It was left, and is not now: at another version, or not at all.
+        let newer = leaves("tar:amd64", "1.35", "1.37");
+        assert_eq!(
+            named(held.difference(&key(), Some(&found), Some(&newer), false)).0,
+            [
+                "tar:amd64 stays at 1.35, where 1.37 waits (approved: stays at 1.35, where 1.36 waits)"
+            ]
+        );
+        assert_eq!(
+            named(none.difference(&key(), None, None, false)).0,
+            ["tar:amd64 waits no longer (approved: stays at 1.35, where 1.36 waits)"]
+        );
+
+        // Approved to move, and left now: one package, named once.
+        let moves_tar = approved(upgrade(&[("tar:amd64", Some("1.35"), "1.36")]), false);
+        assert_eq!(
+            named(moves_tar.difference(&key(), None, Some(&tar), false)).0,
+            ["tar:amd64 stays at 1.35, where 1.36 waits (approved: 1.35 -> 1.36)"]
+        );
+        // A predicted upgrade that is not needed is as approved, and
+        // so is one that named a package as left and finds nothing
+        // waiting at all. One that leaves another package than approved
+        // is not, and neither is an answer that was no prediction.
+        let predicted = approved(upgrade(&[curl]), true);
+        assert_eq!(predicted.difference(&key(), None, None, false), None);
+        let predicted_left = with_left(approved(upgrade(&[curl]), true), &tar);
+        assert_eq!(predicted_left.difference(&key(), None, None, false), None);
+        // It goes on too where the package left is still the one named.
+        let still_left = predicted_left.difference(&key(), None, Some(&tar), false);
+        assert_eq!(still_left, None);
+        let predicted_none = with_left(answered(Answer::NoChange {}, true, Vec::new()), &tar);
+        assert_eq!(predicted_none.difference(&key(), None, None, false), None);
+        assert_eq!(
+            named(predicted.difference(&key(), None, Some(&tar), false)),
+            (
+                vec![
+                    "curl:amd64 waits no longer (approved: 8.14.1-1 -> 8.14.1-2)".to_owned(),
+                    comes_to_be_left.to_owned()
+                ],
+                true
+            )
+        );
+
+        // The preview could not probe the atom: nothing was approved
+        // to hold what it leaves to.
+        let unknown = Answer::Unknown {
+            waits_on: Vec::new(),
+        };
+        let unknown = answered(unknown, true, Vec::new());
+        assert_eq!(unknown.difference(&key(), None, Some(&tar), false), None);
+        // What a machine that is not booted leaves names no package,
+        // and is read off the atom alone: it is no difference.
+        let offline = answered(Answer::NoChange {}, false, Vec::new());
+        assert_eq!(
+            offline.difference(&key(), None, Some(&Left::Start), false),
+            None
         );
     }
 
@@ -759,10 +907,10 @@ mod tests {
         let held = approved(change(2, RegistryState::NoKey), true);
 
         let found = change(2, RegistryState::NotSet);
-        assert_eq!(held.difference(&key(), Some(&found), true), None);
+        assert_eq!(held.difference(&key(), Some(&found), None, true), None);
         let other = change(3, RegistryState::NotSet);
         assert_eq!(
-            held.difference(&key(), Some(&other), true),
+            held.difference(&key(), Some(&other), None, true),
             Some(Difference::OtherChange { predicted: true })
         );
     }
