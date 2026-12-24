@@ -504,19 +504,25 @@ impl HeldPassword {
     /// It holds a copy of its own, so that the end of the hold zeroes it
     /// whatever else holds the text, as the run's redactor does.
     pub(crate) fn hold(password: &str) -> Result<Self, HoldError> {
-        Self::hold_on(OsKind::BUILT_FOR, &std::env::temp_dir(), password)
+        Self::hold_on(OsKind::BUILT_FOR, &std::env::temp_dir(), password, PS_LIMIT)
     }
 
     /// As [`HeldPassword::hold`], at the place a worker built for `os`
-    /// answers at, with `temp` the directory for temporary files.
-    fn hold_on(os: OsKind, temp: &Path, password: &str) -> Result<Self, HoldError> {
+    /// answers at, with `temp` the directory for temporary files, and
+    /// `ps_limit` how long a `ps` may take to say who a helper is.
+    fn hold_on(
+        os: OsKind,
+        temp: &Path,
+        password: &str,
+        ps_limit: Duration,
+    ) -> Result<Self, HoldError> {
         let mut random = [0; 16];
         getrandom::fill(&mut random).map_err(HoldError::NoName)?;
         let random: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
         let Listening { listener, place } =
             Listening::on(os, temp, &random).map_err(HoldError::NoPlace)?;
         let password = Arc::new(Mutex::new(Some(Zeroizing::new(password.to_owned()))));
-        let answering = tokio::spawn(answer(os, listener, Arc::clone(&password)));
+        let answering = tokio::spawn(answer(os, listener, Arc::clone(&password), ps_limit));
         lusid_cmd::sudo_s_helper_asks_the_run_at(Some(place.name.clone()));
         Ok(Self {
             password,
@@ -717,12 +723,14 @@ const ACCEPT_AGAIN: Duration = Duration::from_millis(100);
 
 /// Answer each helper that connects to `listener` for as long as
 /// `password` holds one, as [`HeldPassword`] says. `os` is the system the
-/// worker was built for, which says how a peer is known.
+/// worker was built for, which says how a peer is known, and `ps_limit`
+/// is [`process_on`]'s.
 #[cfg(unix)]
 async fn answer(
     os: OsKind,
     listener: UnixListener,
     password: Arc<Mutex<Option<Zeroizing<String>>>>,
+    ps_limit: Duration,
 ) {
     let mut answered = HashSet::new();
     loop {
@@ -736,7 +744,7 @@ async fn answer(
                 continue;
             }
         };
-        let Some(sudo) = sudo_of(os, &helper).await else {
+        let Some(sudo) = sudo_of(os, &helper, ps_limit).await else {
             debug!(
                 "a peer that is no helper of this user's sudo asked for the password: given nothing"
             );
@@ -780,16 +788,16 @@ struct Sudo {
 
 /// The `sudo` whose helper `helper` is: the parent of the process at the
 /// other end. `None` for a peer of another user, and where the system
-/// does not say who the peer is. `os` says how the system is asked
-/// ([`process_on`]).
+/// does not say who the peer is. `os` and `ps_limit` say how the system
+/// is asked ([`process_on`]).
 #[cfg(unix)]
-async fn sudo_of(os: OsKind, helper: &UnixStream) -> Option<Sudo> {
+async fn sudo_of(os: OsKind, helper: &UnixStream, ps_limit: Duration) -> Option<Sudo> {
     let peer = helper.peer_cred().ok()?;
     if peer.uid() != nix::unistd::Uid::effective().as_raw() {
         return None;
     }
-    let pid = process_on(os, peer.pid()?).await?.parent;
-    let started = process_on(os, pid).await.map(|sudo| sudo.started);
+    let pid = process_on(os, peer.pid()?, ps_limit).await?.parent;
+    let started = process_on(os, pid, ps_limit).await.map(|sudo| sudo.started);
     Some(Sudo { pid, started })
 }
 
@@ -805,15 +813,16 @@ struct Process {
 
 /// The process `pid`, as a worker built for `os` asks the system:
 /// `/proc/<pid>/stat` on Linux, and `ps` on macOS, which has no `/proc`.
-/// `None` where the system shows no such process.
+/// `None` where the system shows no such process, and where `ps` has not
+/// ended after `ps_limit`, which Linux's case never reads.
 ///
 /// A worker built for Windows listens at no place ([`Listening::on`]),
 /// so no helper reaches this for one.
 #[cfg(unix)]
-async fn process_on(os: OsKind, pid: i32) -> Option<Process> {
+async fn process_on(os: OsKind, pid: i32, ps_limit: Duration) -> Option<Process> {
     match os {
         OsKind::Linux => read_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?),
-        OsKind::Macos => by_ps(pid).await,
+        OsKind::Macos => by_ps(pid, ps_limit).await,
         // No case yet, so the process is not known, and its helper is
         // given no password.
         OsKind::Windows => None,
@@ -853,10 +862,10 @@ fn stat_field(stat: &str, number: usize) -> Option<&str> {
 #[cfg(unix)]
 const PS: &str = "/bin/ps";
 
-/// How long `ps` may take to say one process. It reads the one and ends,
-/// so only a `ps` that hangs meets this. Its peer is given nothing, the
-/// helpers that asked meanwhile have waited behind it, and the `ps` is
-/// left to end by itself.
+/// How long a run lets `ps` take to say one process. It reads the one and
+/// ends, so what meets this is a `ps` that hangs, or a machine so busy
+/// that it starves one. The peer is given nothing, the helpers that asked
+/// meanwhile have waited behind it, and the `ps` is left to end by itself.
 #[cfg(unix)]
 const PS_LIMIT: Duration = Duration::from_secs(10);
 
@@ -870,22 +879,30 @@ const PS_LIMIT: Duration = Duration::from_secs(10);
 /// A `ps` that says nothing of the process is logged with why: its peer
 /// is given no password, and the step under that `sudo` fails.
 #[cfg(unix)]
-async fn by_ps(pid: i32) -> Option<Process> {
+async fn by_ps(pid: i32, limit: Duration) -> Option<Process> {
     let mut ps = Command::new(PS);
     ps.args(["-o", "ppid=", "-o", "lstart=", "-p"])
         .arg(pid.to_string())
         .env("LC_ALL", "C")
         .env("TZ", "UTC");
-    let why = match tokio::time::timeout(PS_LIMIT, ps.run()).await {
-        Ok(Ok(said)) => match read_ps(&String::from_utf8_lossy(&said)) {
-            Some(process) => return Some(process),
-            None => "what it printed is no parent's id and a start".to_owned(),
-        },
-        Ok(Err(error)) => error.to_string(),
-        Err(_) => format!("it did not end within {} seconds", PS_LIMIT.as_secs()),
-    };
-    warn!(pid, %why, "`{PS}` did not say the parent and the start of a process, so the run cannot tell whose helper asks");
-    None
+    said_within(limit, ps)
+        .await
+        .inspect_err(|why| {
+            warn!(pid, %why, "`{PS}` did not say the parent and the start of a process, so the run cannot tell whose helper asks");
+        })
+        .ok()
+}
+
+/// The process `ps` says, or why it said none: it failed, it printed
+/// something else, or it had not ended after `limit`.
+#[cfg(unix)]
+async fn said_within(limit: Duration, mut ps: Command) -> Result<Process, String> {
+    match tokio::time::timeout(limit, ps.run()).await {
+        Ok(Ok(said)) => read_ps(&String::from_utf8_lossy(&said))
+            .ok_or_else(|| "what it printed is no parent's id and a start".to_owned()),
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => Err(format!("it did not end within {limit:?}")),
+    }
 }
 
 /// What `ps` printed of one process: its parent's id, then when it
@@ -1086,6 +1103,13 @@ mod tests {
         ));
     }
 
+    /// How long a test waits before it fails as hung, and what it gives a
+    /// `ps` in place of [`PS_LIMIT`]. On a machine so starved that a `ps`
+    /// took over ten seconds, the longest test here took under ninety.
+    // Used by tests that rest on Unix alone.
+    #[cfg(unix)]
+    const BUDGET: Duration = Duration::from_secs(300);
+
     fn own_binary() -> PathBuf {
         std::fs::canonicalize(std::env::current_exe().expect("this program's path"))
             .expect("this program is there")
@@ -1139,7 +1163,7 @@ mod tests {
             };
             (String::from_utf8(printed).expect("UTF-8"), code)
         });
-        tokio::time::timeout(Duration::from_secs(30), asked)
+        tokio::time::timeout(BUDGET, asked)
             .await
             .expect("the run answers or closes at once")
             .expect("the helper's part ran")
@@ -1159,7 +1183,7 @@ mod tests {
         os: OsKind,
     ) {
         let temp = tempfile::tempdir().expect("a scratch directory");
-        let hold = |password: &str| HeldPassword::hold_on(os, temp.path(), password);
+        let hold = |password: &str| HeldPassword::hold_on(os, temp.path(), password, BUDGET);
 
         let held = hold("hunter2").expect("hold it");
         assert_eq!(
@@ -1233,7 +1257,8 @@ mod tests {
     async fn the_socket_of_a_run_for_macos_is_in_a_directory_only_the_run_s_user_can_enter_and_nothing_of_it_is_left_once_the_hold_is_dropped()
      {
         let temp = tempfile::tempdir().expect("a scratch directory");
-        let held = HeldPassword::hold_on(OsKind::Macos, temp.path(), "hunter2").expect("hold it");
+        let held =
+            HeldPassword::hold_on(OsKind::Macos, temp.path(), "hunter2", BUDGET).expect("hold it");
 
         let socket = PathBuf::from(held.place());
         let dir = socket.parent().expect("the socket is in a directory");
@@ -1265,7 +1290,8 @@ mod tests {
     async fn a_run_for_macos_whose_socket_s_directory_is_swapped_removes_its_own_socket_and_leaves_what_stands_at_the_path()
      {
         let temp = tempfile::tempdir().expect("a scratch directory");
-        let held = HeldPassword::hold_on(OsKind::Macos, temp.path(), "hunter2").expect("hold it");
+        let held =
+            HeldPassword::hold_on(OsKind::Macos, temp.path(), "hunter2", BUDGET).expect("hold it");
         let socket = PathBuf::from(held.place());
         let dir = socket.parent().expect("the socket is in a directory");
         let moved = temp.path().join("moved");
@@ -1288,7 +1314,7 @@ mod tests {
         let temp = tempfile::tempdir().expect("a scratch directory");
         let long = temp.path().join("x".repeat(120));
         std::fs::create_dir(&long).expect("make it");
-        let Err(error) = HeldPassword::hold_on(OsKind::Macos, &long, "hunter2") else {
+        let Err(error) = HeldPassword::hold_on(OsKind::Macos, &long, "hunter2", BUDGET) else {
             panic!("a socket was made at a path no address holds");
         };
         assert!(matches!(error, HoldError::NoPlace(_)), "{error}");
@@ -1408,12 +1434,15 @@ mod tests {
     #[tokio::test]
     async fn a_worker_for_linux_reads_a_process_s_parent_and_its_start_from_proc_the_same_each_time_and_nothing_of_a_process_that_is_not_there()
      {
-        let own = process_on(OsKind::Linux, own_pid())
+        let own = process_on(OsKind::Linux, own_pid(), BUDGET)
             .await
             .expect("this process runs");
         assert_eq!(own.parent, own_parent());
-        assert_eq!(process_on(OsKind::Linux, own_pid()).await, Some(own));
-        assert_eq!(process_on(OsKind::Linux, NO_PROCESS).await, None);
+        assert_eq!(
+            process_on(OsKind::Linux, own_pid(), BUDGET).await,
+            Some(own)
+        );
+        assert_eq!(process_on(OsKind::Linux, NO_PROCESS, BUDGET).await, None);
     }
 
     // Rests on `ps` and a process's parent read by its id, which Unix alone
@@ -1422,11 +1451,29 @@ mod tests {
     #[tokio::test]
     async fn a_worker_for_macos_reads_a_process_s_parent_and_its_start_from_ps_the_same_each_time_and_nothing_of_a_process_that_is_not_there()
      {
-        let own = process_on(OsKind::Macos, own_pid())
+        let own = process_on(OsKind::Macos, own_pid(), BUDGET)
             .await
             .expect("this process runs");
         assert_eq!(own.parent, own_parent());
-        assert_eq!(process_on(OsKind::Macos, own_pid()).await, Some(own));
-        assert_eq!(process_on(OsKind::Macos, NO_PROCESS).await, None);
+        assert_eq!(
+            process_on(OsKind::Macos, own_pid(), BUDGET).await,
+            Some(own)
+        );
+        assert_eq!(process_on(OsKind::Macos, NO_PROCESS, BUDGET).await, None);
+    }
+
+    /// `cat` stands in for a `ps` that hangs: it reads the stdin the run
+    /// holds open, so it ends only once the run has given it up.
+    // Rests on `cat`, which Unix alone has.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_ps_that_hangs_is_given_up_at_its_limit_and_says_no_process() {
+        let said = said_within(Duration::from_millis(1), Command::new("cat"));
+        assert_eq!(
+            tokio::time::timeout(BUDGET, said)
+                .await
+                .expect("it is given up"),
+            Err("it did not end within 1ms".to_owned())
+        );
     }
 }
