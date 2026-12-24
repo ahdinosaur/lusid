@@ -42,14 +42,19 @@ use crate::set::set_file;
 /// fetched them, with a file for each package they hold a version of,
 /// and `ignored`, a file of the packages `pacman.conf` has pacman
 /// ignore. A file of `sync` holds the version on its first line, and
-/// then a line `replaces <package>` where the package replaces one.
+/// then a line `replaces <package>` where the package replaces one, and
+/// a line `conflicts <package>` where it conflicts with one.
 ///
 /// - `-Q <package>` prints the package and its version, or fails with
 ///   `error: package '<package>' was not found`.
 /// - `-Q` alone prints every installed package and its version, in the
 ///   order of the names. Where none is installed it prints nothing and
 ///   exits 1, as that pacman did over a database that holds no package.
-///   `-Qq` prints the names alone.
+///   `-Qq` prints the names alone, and `-Qq -- <package>` that name, or
+///   fails as `-Q <package>` does.
+/// - `-T -- <package>` prints each package that is not installed and
+///   exits 127, and prints nothing and exits 0 where each is. It reads
+///   a name alone: no version, and nothing a package provides.
 /// - `-Qqu` prints the name of each installed package the databases
 ///   hold another version of, an ignored one among them, and prints
 ///   nothing and exits 1 where there is none.
@@ -61,6 +66,8 @@ use crate::set::set_file;
 ///   each package it would install instead, by `--print-format`: the
 ///   name, the version for `%v`, and what the package replaces for
 ///   `%R`, after a space that is there where it replaces nothing too.
+///   For `%H` it prints ` / `, what the package conflicts with, and
+///   ` / ` again, before what it provides, which is nothing here.
 /// - `-S --nodeps --nodeps --print` prints each target with the version
 ///   the databases hold, an ignored one too.
 /// - `-S` adds its targets and what they depend on, and with `--print`
@@ -115,6 +122,11 @@ case $op in
       echo "$t $(version_of "$t")"
     done ;;
   -Qq)
+    for t in $targets; do
+      installed "$t" || { echo "error: package '$t' was not found" >&2; exit 1; }
+      echo "$t"
+    done
+    [ -z "$targets" ] || exit 0
     none=1
     for p in $(ls "$db"); do echo "$p"; none=0; done
     exit $none ;;
@@ -125,6 +137,10 @@ case $op in
       if [ -n "$held" ] && [ "$held" != "$(version_of "$p")" ]; then echo "$p"; none=0; fi
     done
     exit $none ;;
+  -T)
+    unmet=0
+    for t in $targets; do installed "$t" || { echo "$t"; unmet=127; }; done
+    exit $unmet ;;
   -Syu) ;;
   -Su)
     ignored="$ignored $(cat "${db%/*}/ignored" 2>/dev/null | tr '\n' ' ')"
@@ -139,6 +155,7 @@ case $op in
       line=$1
       case $format in *%v*) line="$line $2" ;; esac
       case $format in *%R*) line="$line $3" ;; esac
+      case $format in *%H*) line="$line / $(sed -n 's/^conflicts //p' "$sync/$1") / " ;; esac
       echo "$line"
     }
     replaced=
@@ -291,6 +308,13 @@ impl ScratchPacman {
             .expect("write the databases' package");
     }
 
+    /// [`Self::publish`], of a package that conflicts with `other`.
+    fn publish_conflicting(&self, package: &str, version: &str, other: &str) {
+        let held = format!("{version}\nconflicts {other}\n");
+        fs::write(self.dir().join("sync").join(package), held)
+            .expect("write the databases' package");
+    }
+
     /// The `sh` script that has the databases hold `package` at
     /// `version`, as [`Self::publish`] does, for a run of the worker to
     /// have run in its middle.
@@ -380,7 +404,8 @@ fn refusal(run: &Run) -> &str {
 
 /// Whether a call of the stand-in changes nothing: a query, or a print.
 fn only_reads(call: &str) -> bool {
-    call == "-Q" || call.starts_with("-Q ") || call.contains(" --print ")
+    let queries = call == "-Q" || call.starts_with("-Q ") || call.starts_with("-T ");
+    queries || call.contains(" --print ")
 }
 
 /// An apply installs `app` and `other`, and the set's entry for each
@@ -694,7 +719,7 @@ fn a_preview_of_the_pacman_upgrade_item_names_the_package_held_one_behind_with_i
         calls,
         [
             "-Q",
-            "-Su --noconfirm --print --print-format %n %v %R",
+            "-Su --noconfirm --print --print-format %n %v %R / %H / %P",
             "-Qqu"
         ],
         "{preview}"
@@ -739,7 +764,10 @@ fn the_stand_in_s_upgrade_leaves_a_record_with_a_version_list_before_and_one_aft
         .expect("the upgrade");
     assert_eq!(
         calls[upgrade - 2..upgrade],
-        ["-Qq", "-Su --noconfirm --print --print-format %n %v %R"],
+        [
+            "-Qq",
+            "-Su --noconfirm --print --print-format %n %v %R / %H / %P"
+        ],
         "{calls:?}"
     );
     let entry = machine.entry(UPGRADE_KEY).expect("the set holds the atom");
@@ -827,6 +855,52 @@ fn a_package_whose_upgrade_would_replace_it_is_left_where_it_is_and_the_preview_
     assert_eq!(machine.installed(), ["app", "lib-a", "other"], "{applied}");
     assert_eq!(machine.version("app"), "1.1-1", "{applied}");
     assert_eq!(machine.version("other"), "1.0-1", "{applied}");
+}
+
+/// A conflict that waits fails the probe, and no change is offered.
+/// With a new version of `app` that conflicts with `other`, which the
+/// machine holds, pacman's print names the upgrade all the same, and
+/// its `pacman -Su --noconfirm` would fail with nothing changed. So the
+/// preview's answer for the item's atom is a failed probe that names
+/// both packages, and it changes nothing. An apply ends at that probe,
+/// and starts no `pacman` that changes a package.
+#[test]
+fn a_preview_of_a_machine_where_a_conflict_waits_names_both_packages_and_offers_no_change() {
+    let machine = machine_one_behind();
+    machine.publish_conflicting("app", "1.1-1", "other");
+    let plan = plan_with_the_upgrade();
+    let before = machine.database();
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(1), "{preview}");
+    let found = answer(change_set(&preview), UPGRADE_KEY);
+    let said = found["answer"]["Failed"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the probe failed: {preview}"));
+    let names_both = "app 1.1-1 conflicts with other, which the machine holds";
+    assert!(said.contains(names_both), "{preview}");
+    assert_eq!(machine.database(), before, "the preview wrote nothing");
+    assert_eq!(
+        machine.calls(),
+        [
+            "-Q",
+            "-Su --noconfirm --print --print-format %n %v %R / %H / %P",
+            "-T -- other",
+            "-Qq -- other"
+        ],
+        "{preview}"
+    );
+
+    let applied = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(applied.code, Some(1), "{applied}");
+    let ended = applied.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "Probe", "{applied}");
+    assert_eq!(error["atom"], UPGRADE_KEY, "{applied}");
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{applied}");
+    assert_eq!(machine.database(), before, "the apply wrote nothing");
 }
 
 /// A package `pacman.conf` has pacman ignore is left too, and named

@@ -202,6 +202,11 @@ pub enum PacmanApplyError {
          upgraded"
     )]
     UpgradeUnread(#[from] NotAList),
+
+    /// The print made just before an upgrade names two packages that
+    /// conflict, so pacman would fail on it. Nothing was upgraded.
+    #[error("{0}")]
+    UpgradeConflicts(#[from] upgrade::Conflicts),
 }
 
 impl From<upgrade::ReadError> for PacmanApplyError {
@@ -209,6 +214,7 @@ impl From<upgrade::ReadError> for PacmanApplyError {
         match error {
             upgrade::ReadError::Command(error) => Self::Command(error),
             upgrade::ReadError::NotAList(error) => Self::UpgradeUnread(error),
+            upgrade::ReadError::Conflicts(conflicts) => Self::UpgradeConflicts(conflicts),
         }
     }
 }

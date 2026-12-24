@@ -188,7 +188,7 @@ Yours by hand:
 
 - **A package another one replaces**, named as left: `sudo pacman -Su` asks before it replaces. Do it soon, since Arch supports no machine that is upgraded in part.
 - **A package `pacman.conf` holds back**, named as left.
-- **An upgrade pacman says conflicts.** The preview does not show it, and the apply fails with nothing changed: `sudo pacman -Su`.
+- **An upgrade pacman says conflicts.** The preview fails and names the two packages, and nothing is upgraded until the conflict is gone. Where its words say the machine holds one of them, `sudo pacman -Su` asks whether to remove it. [The reference](../reference/resources.md#resourcepacman-upgrade) has the conflicts a preview does not show: the apply then fails with nothing changed.
 - **AUR packages.** No item upgrades one, and none is named: use your helper.
 - **A configuration file you changed**: the new one is `<file>.pacnew`.
 

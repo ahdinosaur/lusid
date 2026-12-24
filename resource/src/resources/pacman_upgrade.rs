@@ -12,7 +12,8 @@
 //! database: its answer is as old as the databases pacman has. A
 //! package the upgrade would replace, and one `pacman.conf` has pacman
 //! ignore, is one the upgrade leaves where it is
-//! ([`PacmanUpgrade::leaves`]).
+//! ([`PacmanUpgrade::leaves`]). A package the upgrade installs that
+//! conflicts with another fails the probe by both names.
 
 use std::collections::BTreeSet;
 use std::fmt::Display;
@@ -29,7 +30,9 @@ use lusid_operation::{
     LeftPackage, LeftReason, Operation, Waiting,
     operations::pacman::{
         PacmanOperation,
-        upgrade::{NotAList, Printed, ReadError, Reading, out_of_date, read, versions_to_come},
+        upgrade::{
+            Conflicts, NotAList, Printed, ReadError, Reading, out_of_date, read, versions_to_come,
+        },
     },
 };
 use lusid_params::{DeclaredParams, ParseError, Shape, StructFields};
@@ -126,6 +129,11 @@ pub enum PacmanUpgradeStateError {
          Preview again"
     )]
     NoVersion { package: String },
+
+    /// pacman cannot make the upgrade: a package it would install
+    /// conflicts with another, and it removes none for that.
+    #[error("{0}")]
+    Conflicts(#[from] Conflicts),
 }
 
 impl From<ReadError> for PacmanUpgradeStateError {
@@ -133,6 +141,7 @@ impl From<ReadError> for PacmanUpgradeStateError {
         match error {
             ReadError::Command(error) => Self::Command(error),
             ReadError::NotAList(error) => Self::NotAList(error),
+            ReadError::Conflicts(conflicts) => Self::Conflicts(conflicts),
         }
     }
 }
@@ -324,7 +333,8 @@ impl ResourceType for PacmanUpgrade {
             )) => error.program_not_found(),
             PacmanUpgradeStateError::Versions(_)
             | PacmanUpgradeStateError::NotAList(_)
-            | PacmanUpgradeStateError::NoVersion { .. } => false,
+            | PacmanUpgradeStateError::NoVersion { .. }
+            | PacmanUpgradeStateError::Conflicts(_) => false,
         }
     }
 
@@ -332,7 +342,9 @@ impl ResourceType for PacmanUpgrade {
     /// version list, its print of the upgrade ([`read`]), and the names
     /// it counts as out of date, each as the worker's user and never
     /// under `sudo`. Where `pacman.conf` holds a package back, one more
-    /// print names the version that waits for it. No `pacman -Sy` runs,
+    /// print names the version that waits for it. A conflict among
+    /// what the print names fails the probe by both packages: pacman
+    /// would fail on it, so it is no change to offer. No `pacman -Sy` runs,
     /// so it reads the databases pacman has, and says that pacman does
     /// not tell how old they are.
     async fn state(
@@ -430,7 +442,7 @@ mod tests {
         Printed {
             package: package.to_owned(),
             version: version.to_owned(),
-            replaces: Vec::new(),
+            ..Printed::default()
         }
     }
 
