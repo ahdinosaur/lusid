@@ -159,7 +159,7 @@ Every preview and apply of a locked machine is refused, before anything is probe
   - A `deb-src` entry is a source as a `deb` one is.
   - The message names each source by its archive and suite. The two roads out: write the source into the lock, or take it off the machine.
   - It is the machine's error and not the plan's: the run ends with the kind `Environment`.
-- **A fetch of the plan that is not pinned**: a git item whose `version` is no commit's full id, an apt-repo item with no `key_fingerprints`, a pacman, an aur or a brew item that installs, and an [apt-upgrade item](#updating-a-locked-machine). [What an atom fetches](./resources.md#what-an-atom-fetches) has each resource type's answer. The message names each item, and it is a plan error.
+- **A fetch of the plan that is not pinned**: a git item whose `version` is no commit's full id, an apt-repo item with no `key_fingerprints`, a pacman, an aur or a brew item that installs, and an [apt-upgrade or an apt-refresh item](#updating-a-locked-machine). [What an atom fetches](./resources.md#what-an-atom-fetches) has each resource type's answer. The message names each item, and it is a plan error.
 - **A source an apt-repo item adds is on the machine from the apply that adds it.** That apply is not refused for it: the source is read before the item is applied. The next run is, unless the lock holds the source. Until then, every package is held to the lock all the same, so nothing the lock does not hold is installed from it.
 
 A machine whose entry names no lock is refused none of these.
@@ -176,7 +176,8 @@ A locked machine is updated by a new lock, never by an item of its plan.
   this machine is locked, and the plan holds a fetch that is not pinned: upgrade in plans/web.lusid (apt-upgrade:packages): an upgrade takes each package to the newest version apt's lists hold, and a locked machine holds each to its lock's version: an update of a locked machine is a new lock. Write the lock again, with `lusid preview <machine> --write-lock`, and leave the item out of a locked machine's plan. Nothing was probed. Pin each fetch as its line says, or leave its item to another run: name the rest of the plan with `--select`
   ```
 
-- **A machine that floats takes the item.** One description may serve both: keep the item in a plan file that only the floating machines' entries name.
+- **An [`apt-refresh`](./resources.md#resourceapt-refresh) item is refused** the same way: no lock holds what a refresh brings. A locked install [reads apt's lists again itself](#what-a-locked-install-is-held-to), in its download, and holds each package to the lock whatever the lists say.
+- **A machine that floats takes both items.** One description may serve both: keep them in a plan file that only the floating machines' entries name.
 
 ## What a lock does not hold yet
 

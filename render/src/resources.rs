@@ -8,6 +8,7 @@ use crate::display_render;
 use lusid_resource::{
     Resource, ResourceChange, ResourceParams, ResourceState,
     apt::{AptChange, AptParams, AptResource, AptState},
+    apt_refresh::{AptRefreshChange, AptRefreshParams, AptRefreshResource, AptRefreshState},
     apt_repo::{AptRepoChange, AptRepoParams, AptRepoResource, AptRepoState},
     apt_upgrade::{AptUpgradeChange, AptUpgradeParams, AptUpgradeResource, AptUpgradeState},
     aur::{AurChange, AurParams, AurResource, AurState},
@@ -42,6 +43,11 @@ display_render!(AptParams);
 display_render!(AptResource);
 display_render!(AptState);
 display_render!(AptChange);
+
+display_render!(AptRefreshParams);
+display_render!(AptRefreshResource);
+display_render!(AptRefreshState);
+display_render!(AptRefreshChange);
 
 display_render!(AptRepoParams);
 display_render!(AptRepoResource);

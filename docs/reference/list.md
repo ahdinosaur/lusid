@@ -61,6 +61,7 @@ A change's kind is its key and how it changes: `added` where the change makes wh
 - Every change of a `systemd` unit is `modified`, and a unit has one key for its enabling and its starting. So a kind at a unit's key lets both change, either way.
 - A kind at `apt:<package>` as `added` lets in what apt pulls in with the package.
 - A locked machine's own atom is listed as `apt.lock:packages`.
+- A kind at `apt-refresh:lists` as `modified` lets in the refresh of an [`apt-refresh`](./resources.md#resourceapt-refresh) item, which is a change on every run.
 - A kind at `apt-upgrade:packages` as `modified` lets in every upgrade an [`apt-upgrade`](./resources.md#resourceapt-upgrade) item makes: each package it moves and each it adds, whatever their names.
 
 ## What a run is held to

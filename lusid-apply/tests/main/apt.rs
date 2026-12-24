@@ -220,6 +220,24 @@ impl ScratchApt {
         self.run_answering(plan, args, &[])
     }
 
+    /// Give the machine's apt a second source, which refuses every
+    /// connection: a port of this machine that nothing listens on. apt
+    /// counts a source it cannot reach as a transient error, and is
+    /// told to try it once.
+    fn has_a_source_that_refuses(&self) {
+        let free = std::net::TcpListener::bind("127.0.0.1:0").expect("a free port");
+        let port = free.local_addr().expect("the port").port();
+        drop(free);
+        let path = self.root().join("etc/apt/sources.list");
+        let mut sources = fs::read_to_string(&path).expect("read the sources");
+        sources.push_str(&format!("deb [trusted=yes] http://127.0.0.1:{port}/ ./\n"));
+        fs::write(&path, sources).expect("write the sources");
+        let path = self.scratch.dir.path().join("apt.conf");
+        let mut conf = fs::read_to_string(&path).expect("read apt's configuration");
+        conf.push_str("Acquire::Retries \"0\";\n");
+        fs::write(&path, conf).expect("write apt's configuration");
+    }
+
     /// [`Self::run`], answered with `answers`, one at each ask.
     fn run_answering(&self, plan: &str, args: &[&str], answers: &[Say]) -> Run {
         let programs: Vec<(&str, &str)> = self
@@ -1398,6 +1416,16 @@ fn a_run_told_it_is_offline_takes_a_version_list_before_and_one_after_as_a_live_
     assert_eq!(version_lists(dir), [none, after], "{built}");
 }
 
+/// Whether `files`, a root's, hold a list apt read from the archive's
+/// index: a file apt names for the index it holds, and not the
+/// directories every scratch root is made with.
+fn holds_a_list(files: &BTreeMap<PathBuf, Vec<u8>>) -> bool {
+    files.iter().any(|(path, holds)| {
+        let name = path.file_name().map(|name| name.to_string_lossy());
+        name.is_some_and(|name| name.ends_with("_Packages")) && !holds.is_empty()
+    })
+}
+
 /// The item that upgrades every package apt holds, as a plan's lines,
 /// under the id `upgrade`.
 const UPGRADE_ITEM: &str = "  - module: \"@resource/apt-upgrade\"\n    id: \"upgrade\"\n";
@@ -1625,11 +1653,7 @@ fn a_newer_version_whose_lists_apt_has_not_read_is_no_change_and_the_preview_lea
     // The archive gains a version the machine's lists do not hold.
     machine.publish("lib-a", "2.0");
     let before = machine.files();
-    let lists = machine.root().join("var/lib/apt/lists");
-    assert!(
-        before.keys().any(|path| path.starts_with(&lists)),
-        "the root holds apt's lists"
-    );
+    assert!(holds_a_list(&before), "the root holds apt's lists");
 
     let preview = machine.run(&plan, &["--preview"]);
 
@@ -1915,5 +1939,372 @@ fn a_plan_with_the_upgrade_item_is_refused_by_name_on_a_locked_machine_before_an
             "other",
         ],
     );
+    assert_eq!(rest.code, Some(0), "{rest}");
+}
+
+/// The item that refreshes apt's lists, as a plan's lines, under the id
+/// `refresh`.
+const REFRESH_ITEM: &str = "  - module: \"@resource/apt-refresh\"\n    id: \"refresh\"\n";
+
+/// The key of the refresh item's one atom.
+const REFRESH_KEY: &str = "apt-refresh:lists";
+
+/// The one operation a refresh starts, as the stream holds it.
+const REFRESH: &str = r#"{"Apt":"Refresh"}"#;
+
+/// The refresh's change, as a change set holds it.
+fn refresh() -> Value {
+    json!({ "AptRefresh": "Refresh" })
+}
+
+/// [`plan_of`], with the refresh item after its apt items, and then the
+/// upgrade item, which requires the refresh: so an apply probes the
+/// upgrade once apt's lists are read again.
+fn plan_with_the_refresh_then_the_upgrade(packages: &[(&str, &str)]) -> String {
+    format!(
+        "{}{REFRESH_ITEM}{UPGRADE_ITEM}    requires: [\"refresh\"]\n",
+        plan_of(packages)
+    )
+}
+
+/// A refresh is a change that a preview shows and does not make. Here
+/// the archive holds a newer version than apt's lists do, and a preview
+/// of a plan with the refresh item answers that the item's atom would
+/// change, as on every run: nothing says what a refresh would bring
+/// without refreshing. The root is byte for byte as it was, apt's lists
+/// among them.
+#[test]
+fn a_preview_of_a_plan_with_the_refresh_item_shows_the_refresh_as_a_change_and_leaves_apt_s_lists_byte_for_byte_as_they_were()
+ {
+    let machine = ScratchApt::new();
+    let apt_items = [("lib-a", "")];
+    let installed = machine.run(&plan_of(&apt_items), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    machine.publish("lib-a", "2.0");
+    let before = machine.files();
+    assert!(holds_a_list(&before), "the root holds apt's lists");
+    let plan = format!("{}{REFRESH_ITEM}", plan_of(&apt_items));
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let answer = answer_of(change_set(&preview), REFRESH_KEY);
+    assert_eq!(answer["answer"]["Change"]["kind"], "Modified", "{preview}");
+    assert_eq!(answer["answer"]["Change"]["change"], refresh(), "{preview}");
+    assert_eq!(
+        machine.files(),
+        before,
+        "the preview refreshed nothing, and wrote nothing"
+    );
+}
+
+/// An apply of the refresh item reads the archive's index again, with
+/// one update of apt's and no other operation. A version published
+/// since apt last read the index is then in apt's lists: a preview of
+/// the upgrade item names it. The refresh installs and upgrades no
+/// package: the two version lists of the run's record are equal. A
+/// second apply refreshes again, since the item is a change on every
+/// run.
+#[test]
+fn an_apply_of_the_refresh_item_reads_the_archive_s_index_again_so_that_a_version_published_since_is_in_apt_s_lists_and_installs_and_upgrades_no_package()
+ {
+    let machine = ScratchApt::new();
+    let apt_items = [("app", ""), ("other", "")];
+    let installed = machine.run(&plan_of(&apt_items), &["--yes"]);
+    assert_eq!(installed.code, Some(0), "{installed}");
+    machine.publish("lib-a", "2.0");
+    let upgrade_plan = plan_with_the_upgrade(&apt_items);
+    let stale = machine.run(&upgrade_plan, &["--preview"]);
+    assert_eq!(
+        answer_of(change_set(&stale), UPGRADE_KEY)["answer"],
+        json!({ "NoChange": {} }),
+        "apt's lists do not hold the newer version yet: {stale}"
+    );
+    let plan = format!("{}{REFRESH_ITEM}", plan_of(&apt_items));
+
+    let applied = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let ran = started(&applied);
+    assert_eq!(ran, [REFRESH], "{applied}");
+    let all = ["app", "lib-a", "lib-shared", "other"];
+    assert_eq!(machine.installed(), all, "{applied}");
+    for package in all {
+        assert_eq!(machine.version(package), "1.0", "{package}: {applied}");
+    }
+    let held = json!({
+        "app:all": "1.0",
+        "lib-a:all": "1.0",
+        "lib-shared:all": "1.0",
+        "other:all": "1.0",
+    });
+    let before = json!({ "manager": "Apt", "taken": "Before", "packages": held });
+    let after = json!({ "manager": "Apt", "taken": "After", "packages": held });
+    let dir = machine.scratch.dir.path();
+    assert_eq!(version_lists(dir), [before, after], "{applied}");
+    let entry = machine.entry(REFRESH_KEY).expect("the set holds the atom");
+    assert_eq!(entry["first"], json!({ "thing": "changed" }), "{applied}");
+
+    let fresh = machine.run(&upgrade_plan, &["--preview"]);
+    assert_eq!(
+        answer_of(change_set(&fresh), UPGRADE_KEY)["answer"]["Change"]["change"],
+        upgrade_of(&[("lib-a:all", Some("1.0"), "2.0")]),
+        "apt's lists hold the newer version now: {fresh}"
+    );
+
+    let again = machine.run(&plan, &["--yes"]);
+    assert_eq!(again.code, Some(0), "{again}");
+    assert_eq!(started(&again), [REFRESH], "{again}");
+}
+
+/// A machine one package behind by apt's lists, whose archive has since
+/// gained a still newer version of that package, which apt's lists do
+/// not hold: what a refresh would bring.
+fn machine_whose_refresh_brings_a_newer_version() -> ScratchApt {
+    let machine = machine_one_behind();
+    machine.publish("lib-a", "3.0");
+    machine
+}
+
+/// What the upgrade item answers in a preview, behind a refresh that has
+/// not run: the upgrade apt's lists hold as they are, as any atom behind
+/// a change answers, marked as a prediction that follows a change. It is
+/// not unknown for the refresh: its probe can be made. Here the lists
+/// hold 2.0 of a package and the archive 3.0, and the preview names 2.0.
+/// It refreshes nothing: the root is byte for byte as it was.
+#[test]
+fn a_preview_of_the_upgrade_item_behind_a_refresh_that_has_not_run_names_the_versions_apt_s_lists_hold_as_they_are_as_a_prediction_that_follows_a_change()
+ {
+    let machine = machine_whose_refresh_brings_a_newer_version();
+    let plan = plan_with_the_refresh_then_the_upgrade(&[("app", ""), ("other", "")]);
+    let before = machine.files();
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let refreshed = answer_of(change_set(&preview), REFRESH_KEY);
+    assert_eq!(
+        refreshed["answer"]["Change"]["change"],
+        refresh(),
+        "{preview}"
+    );
+    assert_eq!(refreshed["follows_a_change"], false, "{preview}");
+    let upgrade = answer_of(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(
+        upgrade["answer"]["Change"]["change"],
+        upgrade_of(&[("lib-a:all", Some("1.0"), "2.0")]),
+        "{preview}"
+    );
+    assert_eq!(upgrade["follows_a_change"], true, "{preview}");
+    assert_eq!(machine.files(), before, "the preview wrote nothing");
+}
+
+/// An apply held to that preview's change set refreshes, as approved,
+/// and then probes the upgrade again. Where the refresh brought a newer
+/// version than the change set names, the run stops there as not as
+/// approved: it starts no upgrade and installs no version nobody
+/// approved, and names the package with the version approved and the
+/// version found, as a prediction's difference. A second preview then
+/// names the newer version, and the apply held to it refreshes again,
+/// which brings nothing more, and upgrades to the version approved.
+#[test]
+fn an_apply_held_to_a_change_set_stops_after_its_refresh_where_the_refresh_brought_a_newer_version_than_was_approved_installs_none_and_a_second_preview_s_apply_upgrades()
+ {
+    let machine = machine_whose_refresh_brings_a_newer_version();
+    let dir = machine.scratch.dir.path();
+    let plan = plan_with_the_refresh_then_the_upgrade(&[("app", ""), ("other", "")]);
+    let approved = dir.join("change-set.json");
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+
+    let stopped = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(stopped.code, Some(3), "{stopped}");
+    let ended = stopped.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "NotAsApproved", "{stopped}");
+    assert_eq!(error["resource_epoch"], 1, "{stopped}");
+    assert_eq!(
+        error["differences"],
+        json!([{
+            "atom": UPGRADE_KEY,
+            "difference": { "OtherUpgrade": { "predicted": true, "packages": [{
+                "package": "lib-a:all",
+                "approved": { "from": "1.0", "to": "2.0" },
+                "found": { "from": "1.0", "to": "3.0" },
+            }] } },
+        }]),
+        "{stopped}"
+    );
+    assert_eq!(started(&stopped), [REFRESH], "{stopped}");
+    for package in ["app", "lib-a", "lib-shared", "other"] {
+        assert_eq!(machine.version(package), "1.0", "{package}: {stopped}");
+    }
+
+    let second = machine.run(&plan, &["--preview"]);
+    assert_eq!(second.code, Some(0), "{second}");
+    assert_eq!(
+        answer_of(change_set(&second), UPGRADE_KEY)["answer"]["Change"]["change"],
+        upgrade_of(&[("lib-a:all", Some("1.0"), "3.0")]),
+        "{second}"
+    );
+    fs::write(&approved, change_set(&second).to_string()).expect("write the change set");
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let ran = started(&applied);
+    assert_eq!(ran.len(), 2, "a refresh, then the upgrade: {applied}");
+    assert_eq!(ran[0], REFRESH, "{applied}");
+    assert!(ran[1].contains("\"Upgrade\""), "{applied}");
+    assert_eq!(machine.version("lib-a"), "3.0", "{applied}");
+}
+
+/// The plan's author orders the two items. An upgrade item that requires
+/// the refresh is probed once the refresh has run, so an apply under
+/// `--yes` upgrades to what the refresh brought. One that requires
+/// nothing is probed beside the refresh, from apt's lists as they were.
+/// Where those held nothing waiting, that apply refreshes and upgrades
+/// nothing. Where they held an older version than the refresh brings,
+/// the upgrade's own check runs nothing, and the run fails by the
+/// package's name.
+#[test]
+fn an_upgrade_item_that_requires_the_refresh_upgrades_under_yes_to_what_the_refresh_brought_and_one_that_requires_nothing_reads_the_lists_as_they_were()
+ {
+    let apt_items = [("lib-a", "")];
+    let behind = || {
+        let machine = ScratchApt::new();
+        let installed = machine.run(&plan_of(&apt_items), &["--yes"]);
+        assert_eq!(installed.code, Some(0), "{installed}");
+        machine.publish("lib-a", "2.0");
+        machine
+    };
+
+    let machine = behind();
+    let unordered = format!("{}{REFRESH_ITEM}{UPGRADE_ITEM}", plan_of(&apt_items));
+    let applied = machine.run(&unordered, &["--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(started(&applied), [REFRESH], "{applied}");
+    assert_eq!(machine.version("lib-a"), "1.0", "{applied}");
+
+    let machine = behind();
+    machine.refresh();
+    machine.publish("lib-a", "3.0");
+    let failed = machine.run(&unordered, &["--yes"]);
+    assert_eq!(failed.code, Some(1), "{failed}");
+    let said = failure(&failed);
+    assert!(
+        said.contains("apt would now install lib-a:all at 3.0, where 2.0 was approved"),
+        "{said}"
+    );
+    assert_eq!(machine.version("lib-a"), "1.0", "{failed}");
+
+    let machine = behind();
+    let ordered = plan_with_the_refresh_then_the_upgrade(&apt_items);
+    let applied = machine.run(&ordered, &["--yes"]);
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let ran = started(&applied);
+    assert_eq!(ran.len(), 2, "a refresh, then the upgrade: {applied}");
+    assert_eq!(ran[0], REFRESH, "{applied}");
+    assert!(ran[1].contains("\"Upgrade\""), "{applied}");
+    assert_eq!(machine.version("lib-a"), "2.0", "{applied}");
+}
+
+/// A refresh beside an apt item that installs a package, in one epoch,
+/// is one update of apt's ahead of the install: the item's and the
+/// install's own are one command, the refresh's.
+#[test]
+fn a_refresh_beside_an_apt_install_of_the_same_epoch_is_one_update_ahead_of_the_install() {
+    let machine = ScratchApt::new();
+    let plan = format!("{}{REFRESH_ITEM}", plan_of(&[("lib-a", "")]));
+
+    let applied = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    let ran = started(&applied);
+    assert_eq!(ran.len(), 2, "one update, then the install: {applied}");
+    assert_eq!(ran[0], REFRESH, "{applied}");
+    assert!(ran[1].contains("\"Install\""), "{applied}");
+    assert_eq!(machine.installed(), ["lib-a"], "{applied}");
+}
+
+/// A refresh that could not read a source fails, and the upgrade behind
+/// it does not start: it never reads as refreshed from lists that are
+/// as they were. Here the machine has a second source, which refuses the
+/// connection. An apt install's own update takes such a source as apt
+/// does, with a warning, and the install goes on. The refresh item's
+/// fails the run, by apt's own exit, and no package is upgraded.
+#[test]
+fn a_refresh_that_could_not_read_a_source_fails_the_run_and_starts_no_upgrade_where_an_install_s_own_update_goes_on()
+ {
+    let machine = ScratchApt::new();
+    machine.has_a_source_that_refuses();
+    let apt_items = [("lib-a", "")];
+    let installed = machine.run(&plan_of(&apt_items), &["--yes"]);
+    assert_eq!(
+        installed.code,
+        Some(0),
+        "an install's own update: {installed}"
+    );
+    assert_eq!(machine.installed(), ["lib-a"], "{installed}");
+    machine.publish("lib-a", "2.0");
+
+    let failed = machine.run(
+        &plan_with_the_refresh_then_the_upgrade(&apt_items),
+        &["--yes"],
+    );
+
+    assert_eq!(failed.code, Some(1), "{failed}");
+    let ended = failed.events.last().expect("a final event");
+    assert_eq!(
+        ended["RunEnded"]["Failed"]["error"]["kind"], "Operation",
+        "{failed}"
+    );
+    let said = failure(&failed);
+    assert!(
+        said.contains("apt-get update '--error-on=any' (exit status: 100)"),
+        "{said}"
+    );
+    assert_eq!(started(&failed), [REFRESH], "{failed}");
+    assert_eq!(machine.version("lib-a"), "1.0", "{failed}");
+}
+
+/// On a locked machine a plan with the refresh item is refused by the
+/// item's name, an apply and a preview alike, before any probe: a
+/// locked install reads apt's lists again itself, and what a refresh
+/// brings is held to no lock. The root is byte for byte as it was.
+#[test]
+fn a_plan_with_the_refresh_item_is_refused_by_name_on_a_locked_machine_before_any_probe() {
+    let machine = ScratchApt::new();
+    let lock = machine.lock(&[("lib-a", "1.0")]);
+    let plan = format!("{}{REFRESH_ITEM}", plan_of(&[("lib-a", "")]));
+
+    for mode in ["--yes", "--preview"] {
+        let before = machine.files();
+        let refused = machine.run(&plan, &[mode, "--lock", &lock]);
+
+        assert_eq!(refused.code, Some(1), "{refused}");
+        let ended = refused.events.last().expect("a final event");
+        assert_eq!(
+            ended["RunEnded"]["Failed"]["error"]["kind"], "Plan",
+            "{refused}"
+        );
+        let said = failure(&refused);
+        assert!(
+            said.contains(
+                "refresh in plan.lusid (apt-refresh:lists): a refresh brings apt's lists to \
+                 what its sources hold now, which no lock holds"
+            ),
+            "{said}"
+        );
+        assert!(said.contains("Nothing was probed"), "{said}");
+        for event in ["ResourceStatesNodeStart", "OperationApplyStart"] {
+            assert!(refused.events_named(event).is_empty(), "{event}: {refused}");
+        }
+        assert_eq!(machine.files(), before, "{refused}");
+    }
+
+    let rest = machine.run(&plan, &["--preview", "--lock", &lock, "--select", "lib-a"]);
     assert_eq!(rest.code, Some(0), "{rest}");
 }

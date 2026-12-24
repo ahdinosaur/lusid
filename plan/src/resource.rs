@@ -4,11 +4,12 @@
 
 use lusid_params::{DeclaredParams, ParamsContext, ParseParams};
 use lusid_resource::{
-    ResourceParams, ResourceType, apt::Apt, apt_repo::AptRepo, apt_upgrade::AptUpgrade, aur::Aur,
-    brew::Brew, command::Command, defaults::Defaults, directory::Directory, file::File,
-    flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd,
-    pacman::Pacman, podman::Podman, registry::Registry, scheduled_task::ScheduledTask,
-    secret::Secret, systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
+    ResourceParams, ResourceType, apt::Apt, apt_refresh::AptRefresh, apt_repo::AptRepo,
+    apt_upgrade::AptUpgrade, aur::Aur, brew::Brew, command::Command, defaults::Defaults,
+    directory::Directory, file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git,
+    group::Group, launchd::Launchd, pacman::Pacman, podman::Podman, registry::Registry,
+    scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd, user::User,
+    windows_service::WindowsService, winget::Winget,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -38,6 +39,8 @@ pub fn resource_module(
         Apt::ID => {
             resource_module_for_resource::<Apt>(params, &span, ctx, os).map(ResourceParams::Apt)
         }
+        AptRefresh::ID => resource_module_for_resource::<AptRefresh>(params, &span, ctx, os)
+            .map(ResourceParams::AptRefresh),
         AptRepo::ID => resource_module_for_resource::<AptRepo>(params, &span, ctx, os)
             .map(ResourceParams::AptRepo),
         AptUpgrade::ID => resource_module_for_resource::<AptUpgrade>(params, &span, ctx, os)

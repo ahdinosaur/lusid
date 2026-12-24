@@ -28,7 +28,16 @@ pub mod upgrade;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum AptOperation {
+    /// Read apt's lists again ahead of an install, with `apt-get
+    /// update`. A source that cannot be reached is no failure to apt:
+    /// it warns, keeps the lists it has, and the install goes on from
+    /// those.
     Update,
+    /// Read apt's lists again as a change of its own, an `apt-refresh`
+    /// item's: `apt-get update --error-on=any`, which fails where a
+    /// fetch from any source failed ([`REFRESH`]). So a refresh that
+    /// ends well kept no list for want of a fetch.
+    Refresh,
     Install {
         packages: Vec<String>,
     },
@@ -81,7 +90,7 @@ pub enum AptOperation {
 
 impl AptOperation {
     /// The command of an operation that runs one, before `sudo`: an
-    /// update, an install, a removal and an upgrade. A locked machine's
+    /// update, a refresh, an install, a removal and an upgrade. A locked machine's
     /// operations each run more than one, and `locked` has them.
     pub fn command(&self) -> Option<Command> {
         let mut cmd = Command::new("apt-get");
@@ -89,6 +98,9 @@ impl AptOperation {
         match self {
             AptOperation::Update => {
                 cmd.arg("update");
+            }
+            AptOperation::Refresh => {
+                cmd.args(REFRESH);
             }
             AptOperation::Install { packages } => {
                 cmd.arg("install").arg("-y").args(packages);
@@ -115,7 +127,9 @@ impl AptOperation {
     /// another program to let go before it runs (`lock`).
     pub fn locks(&self) -> &'static [&'static str] {
         match self {
-            AptOperation::Update | AptOperation::Download { .. } => &[lock::LISTS],
+            AptOperation::Update | AptOperation::Refresh | AptOperation::Download { .. } => {
+                &[lock::LISTS]
+            }
             AptOperation::Install { .. }
             | AptOperation::Remove { .. }
             | AptOperation::Upgrade { .. }
@@ -132,6 +146,7 @@ impl Display for AptOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             AptOperation::Update => write!(f, "Apt::Update"),
+            AptOperation::Refresh => write!(f, "Apt::Refresh"),
             AptOperation::Install { packages } => {
                 write!(f, "Apt::Install(packages = [{}])", packages.join(", "))
             }
@@ -337,6 +352,17 @@ fn format_differs(files: &[locked::Differs]) -> String {
 /// removes none.
 pub const REMOVES_NO_MORE: [&str; 2] = ["--no-auto-remove", "--no-purge"];
 
+/// What follows `apt-get` in a refresh that is a change of its own.
+///
+/// A plain `apt-get update` exits 0 where a source could not be
+/// reached: over a scratch root whose one source refused the
+/// connection, apt 3.0.4 printed "W: Some index files failed to
+/// download. They have been ignored, or old ones used instead." and
+/// exited 0. With `--error-on=any` the same run exited 100, each warning
+/// an error: "Fail the update command if any error occured, even a
+/// transient one" (`apt-get(8)`).
+const REFRESH: [&str; 2] = ["update", "--error-on=any"];
+
 /// What a simulated `apt-get` says it would do, read off its stdout.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Simulated {
@@ -447,6 +473,7 @@ impl OperationType for Apt {
 
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
         let mut update = false;
+        let mut refresh = false;
         let mut install: BTreeSet<String> = BTreeSet::new();
         let mut remove: BTreeSet<String> = BTreeSet::new();
         let mut taken: BTreeSet<String> = BTreeSet::new();
@@ -460,6 +487,7 @@ impl OperationType for Apt {
                 AptOperation::Update => {
                     update = true;
                 }
+                AptOperation::Refresh => refresh = true,
                 AptOperation::Install { packages } => {
                     for package in packages {
                         install.insert(package);
@@ -481,7 +509,12 @@ impl OperationType for Apt {
         }
 
         let mut operations = Vec::new();
-        if update {
+        // One command reads the lists for the operation epoch. Where a
+        // refresh item asked, it is the one that fails on a source it
+        // could not read, and an install's own update is that command.
+        if refresh {
+            operations.push(AptOperation::Refresh);
+        } else if update {
             operations.push(AptOperation::Update);
         }
         // An upgrade comes after an update of the same operation epoch,
@@ -637,11 +670,11 @@ async fn run_once(
                 return Err(more);
             }
         }
-        AptOperation::Update | AptOperation::Install { .. } => {}
+        AptOperation::Update | AptOperation::Refresh | AptOperation::Install { .. } => {}
     }
     let command = operation
         .command()
-        .expect("an update, an install, a removal and an upgrade each run one command");
+        .expect("an update, a refresh, an install, a removal and an upgrade each run one command");
     streamed(command.sudo(), stdout, stderr).await
 }
 
@@ -738,6 +771,15 @@ mod tests {
         assert_eq!(update.command().unwrap().to_string(), "apt-get update");
         assert_eq!(update.locks(), [lock::LISTS]);
 
+        // A refresh item's update takes the same lock, and is told to
+        // fail where a source could not be read.
+        let refresh = AptOperation::Refresh;
+        assert_eq!(
+            refresh.command().unwrap().to_string(),
+            "apt-get update '--error-on=any'"
+        );
+        assert_eq!(refresh.locks(), [lock::LISTS]);
+
         let install = AptOperation::Install {
             packages: vec!["curl".into(), "git".into()],
         };
@@ -816,6 +858,39 @@ mod tests {
         assert_eq!(
             merged[1].command().expect("a command").to_string(),
             upgrade::command().to_string()
+        );
+    }
+
+    /// The lists are read once for an operation epoch. A refresh item's
+    /// update and an install's own are one command, the refresh's, which
+    /// fails where a source could not be read. It runs first, as an
+    /// update does.
+    #[test]
+    fn a_refresh_and_an_update_of_an_operation_epoch_are_one_command_which_is_the_refresh_s() {
+        let said = |operations: Vec<AptOperation>| -> Vec<String> {
+            let merged = Apt::merge(operations);
+            merged.iter().map(AptOperation::to_string).collect()
+        };
+        let upgrade = || AptOperation::Upgrade {
+            packages: vec![upgrade::Waiting {
+                package: "lib-a:all".into(),
+                from: Some("1.0".into()),
+                to: "2.0".into(),
+            }],
+        };
+        assert_eq!(
+            said(vec![
+                upgrade(),
+                AptOperation::Update,
+                AptOperation::Refresh,
+                AptOperation::Refresh,
+            ]),
+            ["Apt::Refresh", "Apt::Upgrade(1 package(s))"]
+        );
+        assert_eq!(said(vec![AptOperation::Refresh]), ["Apt::Refresh"]);
+        assert_eq!(
+            said(vec![AptOperation::Update, AptOperation::Update]),
+            ["Apt::Update"]
         );
     }
 

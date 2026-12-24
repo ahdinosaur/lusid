@@ -36,6 +36,9 @@ pub mod undo;
 pub mod versions;
 
 use crate::resources::apt::{Apt, AptChange, AptParams, AptResource, AptState};
+use crate::resources::apt_refresh::{
+    AptRefresh, AptRefreshChange, AptRefreshParams, AptRefreshResource, AptRefreshState,
+};
 use crate::resources::apt_repo::{
     AptRepo, AptRepoChange, AptRepoParams, AptRepoResource, AptRepoState,
 };
@@ -284,6 +287,7 @@ pub trait ResourceType {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResourceParams {
     Apt(AptParams),
+    AptRefresh(AptRefreshParams),
     AptRepo(AptRepoParams),
     AptUpgrade(AptUpgradeParams),
     Aur(AurParams),
@@ -313,6 +317,7 @@ impl Display for ResourceParams {
         use ResourceParams::*;
         match self {
             Apt(params) => params.fmt(f),
+            AptRefresh(params) => params.fmt(f),
             AptRepo(params) => params.fmt(f),
             AptUpgrade(params) => params.fmt(f),
             Aur(params) => params.fmt(f),
@@ -353,6 +358,7 @@ impl Display for ResourceParams {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Resource {
     Apt(AptResource),
+    AptRefresh(AptRefreshResource),
     AptRepo(AptRepoResource),
     AptUpgrade(AptUpgradeResource),
     Aur(AurResource),
@@ -381,6 +387,7 @@ impl Display for Resource {
         use Resource::*;
         match self {
             Apt(apt) => apt.fmt(f),
+            AptRefresh(apt_refresh) => apt_refresh.fmt(f),
             AptRepo(apt_repo) => apt_repo.fmt(f),
             AptUpgrade(apt_upgrade) => apt_upgrade.fmt(f),
             Aur(aur) => aur.fmt(f),
@@ -423,6 +430,7 @@ pub struct UnderSudo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResourceState {
     Apt(AptState),
+    AptRefresh(AptRefreshState),
     AptRepo(AptRepoState),
     AptUpgrade(AptUpgradeState),
     Aur(AurState),
@@ -451,6 +459,7 @@ impl Display for ResourceState {
         use ResourceState::*;
         match self {
             Apt(apt) => apt.fmt(f),
+            AptRefresh(apt_refresh) => apt_refresh.fmt(f),
             AptRepo(apt_repo) => apt_repo.fmt(f),
             AptUpgrade(apt_upgrade) => apt_upgrade.fmt(f),
             Aur(aur) => aur.fmt(f),
@@ -482,6 +491,9 @@ impl Display for ResourceState {
 pub enum ResourceStateError {
     #[error("apt state error: {0}")]
     Apt(#[from] <Apt as ResourceType>::StateError),
+
+    #[error("apt-refresh state error: {0}")]
+    AptRefresh(#[from] <AptRefresh as ResourceType>::StateError),
 
     #[error("apt-repo state error: {0}")]
     AptRepo(#[from] <AptRepo as ResourceType>::StateError),
@@ -554,6 +566,7 @@ impl ResourceStateError {
     pub fn cannot_probe_yet(&self) -> bool {
         match self {
             ResourceStateError::Apt(error) => Apt::cannot_probe_yet(error),
+            ResourceStateError::AptRefresh(error) => AptRefresh::cannot_probe_yet(error),
             ResourceStateError::AptRepo(error) => AptRepo::cannot_probe_yet(error),
             ResourceStateError::AptUpgrade(error) => AptUpgrade::cannot_probe_yet(error),
             ResourceStateError::Aur(error) => Aur::cannot_probe_yet(error),
@@ -582,6 +595,7 @@ impl ResourceStateError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ResourceChange {
     Apt(AptChange),
+    AptRefresh(AptRefreshChange),
     AptRepo(AptRepoChange),
     AptUpgrade(AptUpgradeChange),
     Aur(AurChange),
@@ -610,6 +624,7 @@ impl Display for ResourceChange {
         use ResourceChange::*;
         match self {
             Apt(apt) => apt.fmt(f),
+            AptRefresh(apt_refresh) => apt_refresh.fmt(f),
             AptRepo(apt_repo) => apt_repo.fmt(f),
             AptUpgrade(apt_upgrade) => apt_upgrade.fmt(f),
             Aur(aur) => aur.fmt(f),
@@ -640,6 +655,7 @@ impl ResourceChangeTrait for ResourceChange {
         use ResourceChange::*;
         match self {
             Apt(c) => c.kind(),
+            AptRefresh(c) => c.kind(),
             AptRepo(c) => c.kind(),
             AptUpgrade(c) => c.kind(),
             Aur(c) => c.kind(),
@@ -687,6 +703,7 @@ impl ResourceParams {
 
         match self {
             ResourceParams::Apt(params) => typed::<Apt>(params, Resource::Apt),
+            ResourceParams::AptRefresh(params) => typed::<AptRefresh>(params, Resource::AptRefresh),
             ResourceParams::AptRepo(params) => typed::<AptRepo>(params, Resource::AptRepo),
             ResourceParams::AptUpgrade(params) => typed::<AptUpgrade>(params, Resource::AptUpgrade),
             ResourceParams::Aur(params) => typed::<Aur>(params, Resource::Aur),
@@ -801,6 +818,15 @@ impl Resource {
                     resource,
                     ResourceState::AptRepo,
                     ResourceStateError::AptRepo,
+                )
+                .await
+            }
+            Resource::AptRefresh(resource) => {
+                typed::<AptRefresh>(
+                    ctx,
+                    resource,
+                    ResourceState::AptRefresh,
+                    ResourceStateError::AptRefresh,
                 )
                 .await
             }
@@ -974,6 +1000,9 @@ impl Resource {
             (Resource::Apt(resource), ResourceState::Apt(state)) => {
                 typed::<Apt>(resource, state, ResourceChange::Apt)
             }
+            (Resource::AptRefresh(resource), ResourceState::AptRefresh(state)) => {
+                typed::<AptRefresh>(resource, state, ResourceChange::AptRefresh)
+            }
             (Resource::AptRepo(resource), ResourceState::AptRepo(state)) => {
                 typed::<AptRepo>(resource, state, ResourceChange::AptRepo)
             }
@@ -1046,6 +1075,7 @@ impl Resource {
     pub fn offline(&self) -> Offline {
         match self {
             Resource::Apt(resource) => Apt::offline(resource),
+            Resource::AptRefresh(resource) => AptRefresh::offline(resource),
             Resource::AptRepo(resource) => AptRepo::offline(resource),
             Resource::AptUpgrade(resource) => AptUpgrade::offline(resource),
             Resource::Aur(resource) => Aur::offline(resource),
@@ -1076,6 +1106,7 @@ impl Resource {
     pub fn fetch(&self) -> Fetch {
         match self {
             Resource::Apt(resource) => Apt::fetch(resource),
+            Resource::AptRefresh(resource) => AptRefresh::fetch(resource),
             Resource::AptRepo(resource) => AptRepo::fetch(resource),
             Resource::AptUpgrade(resource) => AptUpgrade::fetch(resource),
             Resource::Aur(resource) => Aur::fetch(resource),
@@ -1109,6 +1140,9 @@ impl Resource {
     pub fn first(&self, state: &ResourceState) -> First {
         match (self, state) {
             (Resource::Apt(resource), ResourceState::Apt(state)) => Apt::first(resource, state),
+            (Resource::AptRefresh(resource), ResourceState::AptRefresh(state)) => {
+                AptRefresh::first(resource, state)
+            }
             (Resource::AptRepo(resource), ResourceState::AptRepo(state)) => {
                 AptRepo::first(resource, state)
             }
@@ -1172,6 +1206,7 @@ impl Resource {
     pub fn undo(made: &Made<'_>) -> Undo<Resource> {
         match made.key.resource_type() {
             Apt::ID => Apt::undo(made).map(Resource::Apt),
+            AptRefresh::ID => AptRefresh::undo(made).map(Resource::AptRefresh),
             AptRepo::ID => AptRepo::undo(made).map(Resource::AptRepo),
             AptUpgrade::ID => AptUpgrade::undo(made).map(Resource::AptUpgrade),
             Aur::ID => Aur::undo(made).map(Resource::Aur),
@@ -1209,6 +1244,7 @@ impl Resource {
         use ResourceState as S;
         match (self, state) {
             (R::Apt(resource), S::Apt(state)) => Apt::wrote(resource, state),
+            (R::AptRefresh(resource), S::AptRefresh(state)) => AptRefresh::wrote(resource, state),
             (R::AptRepo(resource), S::AptRepo(state)) => AptRepo::wrote(resource, state),
             (R::AptUpgrade(resource), S::AptUpgrade(state)) => AptUpgrade::wrote(resource, state),
             (R::Aur(resource), S::Aur(state)) => Aur::wrote(resource, state),
@@ -1351,6 +1387,7 @@ impl Resource {
         use ResourceState as S;
         match (self, state) {
             (R::Apt(resource), S::Apt(state)) => Apt::left(resource, state),
+            (R::AptRefresh(resource), S::AptRefresh(state)) => AptRefresh::left(resource, state),
             (R::AptRepo(resource), S::AptRepo(state)) => AptRepo::left(resource, state),
             (R::AptUpgrade(resource), S::AptUpgrade(state)) => AptUpgrade::left(resource, state),
             (R::Aur(resource), S::Aur(state)) => Aur::left(resource, state),
@@ -1444,10 +1481,11 @@ impl Resource {
     /// starts. Read from the atom alone, never from the machine, and an
     /// exhaustive `match`, so that a new type says which it is on purpose.
     ///
-    /// A package, a user, a group, an apt repository and an upgrade of
-    /// apt's packages are probed as the worker's user and changed under
-    /// `sudo`, always. An AUR package is one of them: its helper calls
-    /// `sudo` itself. A unit and a flatpak are, but the user's own. An item
+    /// A package, a user, a group, an apt repository, a refresh of apt's
+    /// lists and an upgrade of apt's packages are probed as the worker's
+    /// user and changed under `sudo`, always. An AUR package is one of
+    /// them: its helper calls `sudo` itself. A unit and a flatpak are,
+    /// but the user's own. An item
     /// with `sudo: true` is probed and changed under `sudo`. A Homebrew
     /// package is neither, though it is a package: `brew` runs as the
     /// worker's user. A `defaults` item with `sudo: true` is a setting of
@@ -1471,6 +1509,7 @@ impl Resource {
         };
         match self {
             Resource::Apt(_)
+            | Resource::AptRefresh(_)
             | Resource::AptRepo(_)
             | Resource::AptUpgrade(_)
             | Resource::Aur(_)
@@ -1516,6 +1555,7 @@ impl Resource {
     pub fn key(&self, path: &impl Display) -> AtomKey {
         match self {
             Resource::Apt(resource) => Apt::key(resource, path),
+            Resource::AptRefresh(resource) => AptRefresh::key(resource, path),
             Resource::AptRepo(resource) => AptRepo::key(resource, path),
             Resource::AptUpgrade(resource) => AptUpgrade::key(resource, path),
             Resource::Aur(resource) => Aur::key(resource, path),
@@ -1958,6 +1998,7 @@ fn held_by_pacman(package: &str) -> [AtomKey; 2] {
 pub fn is_key_type(found: &str) -> bool {
     [
         Apt::ID,
+        AptRefresh::ID,
         AptRepo::ID,
         AptUpgrade::ID,
         Aur::ID,
@@ -2016,6 +2057,7 @@ impl ResourceChange {
         use ResourceChange as Change;
         match self {
             Change::Apt(_) => Apt::undo_reach(),
+            Change::AptRefresh(_) => AptRefresh::undo_reach(),
             Change::AptRepo(_) => AptRepo::undo_reach(),
             Change::AptUpgrade(_) => AptUpgrade::undo_reach(),
             Change::Aur(_) => Aur::undo_reach(),
@@ -2053,10 +2095,10 @@ impl ResourceChange {
         use ResourceChange::*;
         match self {
             AptUpgrade(change) => Some(change.steps()),
-            Apt(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | Defaults(_) | Registry(_)
-            | Winget(_) | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
-            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
-            | Systemd(_) | User(_) | Group(_) => None,
+            Apt(_) | AptRefresh(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | Defaults(_)
+            | Registry(_) | Winget(_) | WindowsService(_) | ScheduledTask(_) | Directory(_)
+            | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_)
+            | Git(_) | Systemd(_) | User(_) | Group(_) => None,
         }
     }
 
@@ -2070,10 +2112,10 @@ impl ResourceChange {
         use ResourceChange::*;
         match self {
             File(change) => File(change.less_what_it_replaces()),
-            Apt(_) | AptRepo(_) | AptUpgrade(_) | Aur(_) | Brew(_) | Defaults(_) | Registry(_)
-            | Winget(_) | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
-            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
-            | Systemd(_) | User(_) | Group(_) => self.clone(),
+            Apt(_) | AptRefresh(_) | AptRepo(_) | AptUpgrade(_) | Aur(_) | Brew(_)
+            | Defaults(_) | Registry(_) | Winget(_) | WindowsService(_) | ScheduledTask(_)
+            | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_)
+            | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -2082,6 +2124,7 @@ impl ResourceChange {
     pub fn operations(self) -> Vec<CausalityTree<Operation>> {
         match self {
             ResourceChange::Apt(change) => Apt::operations(change),
+            ResourceChange::AptRefresh(change) => AptRefresh::operations(change),
             ResourceChange::AptRepo(change) => AptRepo::operations(change),
             ResourceChange::AptUpgrade(change) => AptUpgrade::operations(change),
             ResourceChange::Aur(change) => Aur::operations(change),
@@ -2737,6 +2780,7 @@ mod dispatch_tests {
                 "key_path": "/etc/apt/keyrings/docker.asc",
                 "wrote": null,
             } } }),
+            json!({ "AptRefresh": {} }),
             json!({ "AptUpgrade": {} }),
             json!({ "User": { "Absent": { "name": "deploy", "remove_home": false } } }),
             json!({ "Group": { "Absent": { "name": "deploy" } } }),

@@ -286,7 +286,10 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 ///
 /// From 78 on a difference of a run that is not as approved may be an
 /// `OtherUpgrade`: an upgrade, with each package that is not as approved.
-pub const STREAM_VERSION: u32 = 78;
+///
+/// From 79 on an atom, a state and a change may each be an `AptRefresh`,
+/// a refresh of apt's lists, and an apt operation may be a `Refresh`.
+pub const STREAM_VERSION: u32 = 79;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

@@ -49,6 +49,11 @@ pub enum NotPinned {
     /// newest version apt's lists hold. A locked machine holds each
     /// package to its lock's version, and is updated by a new lock.
     Upgrade,
+
+    /// A refresh of apt's lists, which brings them to what apt's sources
+    /// hold now. No lock holds a list, and a locked machine's install
+    /// reads the lists again itself.
+    Refresh,
 }
 
 impl fmt::Display for NotPinned {
@@ -83,6 +88,12 @@ impl fmt::Display for NotPinned {
                  locked machine holds each to its lock's version: an update of a locked machine \
                  is a new lock. Write the lock again, with `lusid preview <machine> \
                  --write-lock`, and leave the item out of a locked machine's plan"
+            ),
+            NotPinned::Refresh => write!(
+                f,
+                "a refresh brings apt's lists to what its sources hold now, which no lock holds. \
+                 A locked machine's install reads apt's lists again itself, in its download, and \
+                 holds each package to the lock: leave the item out of a locked machine's plan"
             ),
         }
     }

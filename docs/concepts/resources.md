@@ -30,6 +30,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | Type | Purpose |
 | --- | --- |
 | `@resource/apt` | Install Debian/Ubuntu packages. |
+| `@resource/apt-refresh` | Read apt's lists again from its sources, as a change shown first. |
 | `@resource/apt-repo` | Manage `/etc/apt/sources.list.d/` repository definitions and signing keys. |
 | `@resource/apt-upgrade` | Upgrade every package apt holds, with each package's old version and its new shown first. |
 | `@resource/aur` | Install AUR packages on Arch (via an AUR helper), or remove them. |

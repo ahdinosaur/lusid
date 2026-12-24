@@ -170,6 +170,7 @@ pub(crate) fn format_machines_side_not_granted(needs: &[NeedsRoot], error: &str)
 #[cfg(test)]
 mod tests {
     use lusid_operation::operations::file::FilePath;
+    use lusid_resource::apt_refresh::AptRefreshResource;
     use lusid_resource::apt_upgrade::AptUpgradeResource;
     use lusid_resource::file::FileResource;
 
@@ -195,6 +196,9 @@ mod tests {
         // item says: on a machine with two accounts it is the machine's.
         let upgrade = Resource::AptUpgrade(AptUpgradeResource {});
         assert_eq!(side_of(&upgrade), Side::Machine);
+        // And so does the refresh of apt's lists.
+        let refresh = Resource::AptRefresh(AptRefreshResource {});
+        assert_eq!(side_of(&refresh), Side::Machine);
 
         let epochs = vec![
             vec![

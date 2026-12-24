@@ -68,7 +68,9 @@ impl Display for AptUpgradeResource {
     }
 }
 
-/// When the lists a probe read were last refreshed.
+/// When apt's lists were last refreshed: what the probe of an upgrade
+/// says of the lists it read, and the probe of a refresh
+/// (`apt_refresh`) of the lists it would read again.
 ///
 /// apt tells no such thing: no page of apt 3.0.4 gives a reading of when
 /// `apt-get update` last ran. A list's `Date` is when its archive last

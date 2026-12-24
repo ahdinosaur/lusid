@@ -61,7 +61,7 @@ Once the entry names a lock that is there, every preview and apply of the machin
 
 - **The comparison.** Each run reads what dpkg holds as installed and holds it against the lock. A package behind the lock is a change, to the lock's version. A package the plan installs is installed at the lock's version. Nothing is fetched to compare.
 - **The download and its check.** An apply downloads every package file first, holds each to the lock's SHA-256, and only then installs the files it compared. What an install pulls in is held to the lock too. A file that differs refuses the install, by the package's name, and nothing of that download is installed.
-- **A fetch that is not pinned is refused**, before anything is probed: a git item that follows a branch or a tag, an apt-repo item whose key has no `key_fingerprints`, a pacman, an aur or a brew item that installs, and an apt-upgrade item, since [an update of a locked machine is a new lock](../reference/lock.md#updating-a-locked-machine). Pin it, or take it out of a locked machine's plan.
+- **A fetch that is not pinned is refused**, before anything is probed: a git item that follows a branch or a tag, an apt-repo item whose key has no `key_fingerprints`, a pacman, an aur or a brew item that installs, and an apt-upgrade or an apt-refresh item, since [an update of a locked machine is a new lock](../reference/lock.md#updating-a-locked-machine). Pin it, or take it out of a locked machine's plan.
 
 [What a locked install is held to](../reference/lock.md#what-a-locked-install-is-held-to) and [What a locked machine refuses](../reference/lock.md#what-a-locked-machine-refuses) have each rule.
 
@@ -76,6 +76,7 @@ A refusal names what it found, and changes nothing. Each has two roads out: brin
 | a source of apt's that the lock does not hold | The machine has a source the lock was written without. | Write the lock again. Or take the source off the machine. |
 | a fetch that is not pinned | An item fetches what no lock holds. | Pin the item: a commit's full id, `key_fingerprints`. Or take it out. |
 | `an upgrade takes each package to the newest version apt's lists hold` | The plan holds an `apt-upgrade` item, which a locked machine refuses. | Write the lock again, which is how a locked machine is updated. And take the item out. |
+| `a refresh brings apt's lists to what its sources hold now` | The plan holds an `apt-refresh` item, which a locked machine refuses. | Take the item out: a locked install reads apt's lists again itself. |
 | `the lock file ... is not there` | The entry names a lock that was never written, or was not committed. | Write the lock. Or take `lock` out of the entry, and the machine floats. |
 | a downloaded file differs from the lock's `sha256` | The archive serves another file under the lock's version. | Find out why before anything else. A new lock takes the new file. |
 | a version its source no longer holds | A source with no instant dropped the version. | Write the lock again. |

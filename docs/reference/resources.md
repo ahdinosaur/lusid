@@ -21,6 +21,7 @@ A preview and an apply end with the same error, before any probe.
 | Resource | The systems it is for |
 | --- | --- |
 | `apt` | linux |
+| `apt-refresh` | linux |
 | `apt-repo` | linux |
 | `apt-upgrade` | linux |
 | `aur` | linux |
@@ -107,6 +108,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | Resource | The keys of its atoms |
 | --- | --- |
 | `apt` | `apt:<package>`, one for each package. On a [locked machine](#on-a-locked-machine) there is one key more, `apt.lock:packages`, which no item declares. |
+| `apt-refresh` | `apt-refresh:lists`, whatever item declares it. The name is the fixed word `lists`: apt holds one set of lists on a machine, and the item refreshes all of them. |
 | `apt-repo` | `apt-repo:<name>`. |
 | `apt-upgrade` | `apt-upgrade:packages`, whatever item declares it. The name is the fixed word `packages`: apt holds one set of packages on a machine, and the item acts on all of them. |
 | `aur` | `aur:<package>`, one for each package. |
@@ -174,7 +176,7 @@ What the atoms of each type compare:
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
 | `apt`, `aur`, `brew`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
-| `apt-upgrade` | Nothing: an item takes no param, so two of them always agree. |
+| `apt-refresh`, `apt-upgrade` | Nothing: an item takes no param, so two of them always agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `defaults` | `state`, then `type` and `value`. One number as an `int` and as a `float` does not agree. |
@@ -223,6 +225,7 @@ What each type's probe does where what it rests on is not there:
 | Resource | Its probe | Its atom can be unknown where |
 | --- | --- | --- |
 | `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
+| `apt-refresh` | Reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that apt does not tell when its lists were last refreshed. | Never. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query` or `apt-get` is not on the machine. |
 | `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
@@ -253,7 +256,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 
 | Resource | Offline |
 | --- | --- |
-| `apt`, `apt-repo`, `apt-upgrade`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
+| `apt`, `apt-refresh`, `apt-repo`, `apt-upgrade`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
 | `aur`, `brew`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
@@ -278,6 +281,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 | `apt-repo` | Its key. Pinned where the item names [`key_fingerprints`](#holding-the-key-to-its-fingerprints), and not pinned where it names none. |
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
 | `apt-upgrade` | Not pinned: an upgrade takes each package to the newest version apt's lists hold, and a locked machine holds each to its lock's. An update of a locked machine is [a new lock](./lock.md#updating-a-locked-machine). |
+| `apt-refresh` | Not pinned: a refresh brings apt's lists to what its sources hold now, which no lock holds. A locked machine's install [reads apt's lists again itself](#on-a-locked-machine), in its download. |
 | `aur`, `brew`, `pacman`, `winget` | Not pinned: a lock holds no package of any of them yet. |
 | `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
 
@@ -303,6 +307,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | --- | --- | --- |
 | `apt`, `aur`, `brew`, `pacman`, `winget` | The package is not installed, for a `winget` package in its scope. | The package is installed, and the item has `state: "absent"`. |
 | `apt-upgrade` | Never: the packages were there before lusid. | A package waits for an upgrade. |
+| `apt-refresh` | Never: the lists are apt's own. | Always: the item is a change on every run, so it never reads as found. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
 | `command` | `is_installed` says no. | The item has `status: "uninstall"`, and `is_installed` says yes. |
 | `defaults` | The key is not set, in a domain that is there or in one that is not. | The key holds another value, or a value of another type. The item has `state: "absent"`, and the key is set. |
@@ -349,6 +354,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `defaults` | The key is deleted with `defaults delete`, under `sudo` where the item had `sudo: true`, whatever value it holds by then. A key that held a value before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the value of before. |
 | `apt-repo` | The sources file and the key file are deleted, where each that is there is still what lusid last wrote. Where either is not, both files are left. |
 | `apt-upgrade` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes an upgrade: lusid never takes a package back to an earlier version. |
+| `apt-refresh` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes a refresh. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `launchd` | The job is taken out of its domain with `launchctl bootout`, under `sudo` for the machine's job. A job lusid found loaded is left loaded and forgotten. Its property list is a `file` item's, with that item's own undo. |
 | `flatpak` | The application is uninstalled from its installation. Its data stays. |
@@ -455,6 +461,8 @@ Install Debian/Ubuntu packages, or remove them.
 
 Same-epoch atoms merge into a single `apt-get install ...` invocation, and those that remove into a single `apt-get remove ...`, which runs first.
 
+An install reads apt's lists again first: the change that installs a package runs `apt-get update` ahead of its `apt-get install`, and a yes to the install covers both. A preview runs neither. An item whose package is installed changes nothing, so it runs no update. Where a source cannot be reached, that update warns and keeps the lists apt has, as apt does, and the install goes on from those. To refresh apt's lists as a change of its own, there is the [`apt-refresh`](#resourceapt-refresh) item, beside which an install's update is the refresh's, and fails there.
+
 With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
 
 - **It is a remove and no purge**: the package's configuration files stay. The command is `apt-get remove -y --no-auto-remove --no-purge <package>`, so the machine's own apt configuration cannot make it take more.
@@ -483,6 +491,46 @@ The packages of the lock that no item names are held by one atom of the lock's o
 - **Its entry in the managed set** has the key, no path, and `found` or `changed` as what lusid did first. It never reads as made, so nothing is removed when the machine stops being locked: the entry is forgotten.
 
 Another program may hold apt's locks as the item applies, as PackageKit does on a desktop a few minutes old. Before each command it runs, the item waits for the locks that command takes to be let go: `apt-get update` takes `/var/lib/apt/lists/lock`, as a locked machine's download does, and `apt-get install` and `apt-get remove` each take `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`. While it waits, the operation's output names the lock and the process that holds it. A command that fails, where a look after it finds one of its locks held, is run again once that lock is let go: another program took it as the command began. Each command waits 10 minutes in all (`BOUND` in `operation/src/operations/apt/lock.rs`), and then fails with a message that names the lock and who holds it. A plan cannot change the bound.
+
+---
+
+## `@resource/apt-refresh`
+
+Read apt's lists again from its sources, as one item of the description: an `apt-get update` that fails where a source could not be read.
+
+```yaml
+- module: "@resource/apt-refresh"
+  id: "refresh"
+# with the upgrade of every package after it
+- module: "@resource/apt-upgrade"
+  id: "upgrade"
+  requires: ["refresh"]
+```
+
+The item takes no param, so it may leave `params` out.
+
+- **It is one atom**, under the key `apt-refresh:lists`. Two items are that one atom.
+- **It is a change on every run.** Nothing says what a refresh would bring but the refresh, and apt does not tell when its lists were last refreshed. So the probe reads nothing off the machine, and the item names no age: a param is refused by its name.
+  - A preview shows the change, and refreshes nothing:
+
+    ```
+    [would change] apt-refresh:lists AptRefresh: modified: AptRefresh::Refresh
+    ```
+
+  - An apply of a plan that holds the item never ends as `no changes`. So keep it in the plan file that holds the machine's [`apt-upgrade`](#resourceapt-upgrade) item, under an entry of its own, and out of a description you apply to find nothing to do.
+- **The command is `apt-get update --error-on=any`**, under `sudo`. It installs and upgrades no package.
+- **It fails where a fetch from a source failed**, as for a source that cannot be reached. apt's plain update only warns there, keeps the lists it has and exits 0. The item's does not: the run ends as failed, with apt's own errors in the operation's output, and nothing behind the item starts. So an upgrade behind a refresh never runs from lists an outage left as they were. Mend the source, or take it off the machine, and apply again.
+- **You order the upgrade after it**, with `requires`, as the example does. lusid adds no order between the two items.
+  - An upgrade item that requires the refresh is probed, in an apply, once the refresh has run. [Behind a refresh](#behind-a-refresh) says what each approval then does.
+  - One that requires nothing is probed beside the refresh, from the lists as they were. Such an apply refreshes, and its upgrade is held to the versions the old lists named: where the refresh brought a newer one, [the upgrade fails and nothing is upgraded](#resourceapt-upgrade), and where the old lists held nothing waiting, nothing is upgraded until the next apply.
+- **Beside an [`apt`](#resourceapt) item that installs a package**, in one epoch, the refresh and the install's own update are one command, the refresh's. So a source that cannot be reached fails that run before the install starts, where the install alone would go on.
+- **After an [`apt-repo`](#resourceapt-repo) item**, have the refresh require it. A refresh that requires nothing may run before the repository's sources file is written, and then reads no list of it.
+- **Its `on_change` fires on every apply**, since the item is a change on every run.
+- **The run's record holds dpkg's version list from before the refresh and the one from after**, since the update is an operation of apt's: see [The versions before and after](./cli.md#the-versions-before-and-after). A run that only refreshes holds two lists that are equal.
+- **On a locked machine the item is refused**, by its name, before anything is probed: no [lock](./lock.md) holds what a refresh brings, and [a locked install](#on-a-locked-machine) reads apt's lists again itself, in its download. Keep the item in a plan file that only the floating machines' entries name.
+- **It is the machine's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): apt runs under `sudo`.
+- **Its entry in the managed set** has the key, the item's path, and `changed` as what lusid did first. Nothing undoes a refresh, and the atom never reads as made: where the description stops naming the item, the entry is forgotten.
+- **It waits for the lock on apt's lists**, `/var/lib/apt/lists/lock`, as an [`apt`](#resourceapt) item's own update does.
 
 ---
 
@@ -607,7 +655,7 @@ The item takes no param, so it may leave `params` out.
     - The ask of an apply under `--step`, and of [a change the preview could not know](./cli.md#a-change-the-preview-could-not-know), names the changes that fit its pane and counts the rest.
     - The MCP server's ask names the atom's key and the kind of its change. [A result of its tools](./cli.md#a-bounded-result) cuts a text over 4 KiB and says that it did.
   - Nothing waiting is no change.
-- **The probe refreshes nothing.** It reads dpkg's list of installed packages, then a simulated `apt-get upgrade`, which takes no lock and writes nothing. It runs no `apt-get update` and fetches nothing.
+- **The probe refreshes nothing.** It reads dpkg's list of installed packages, then a simulated `apt-get upgrade`, which takes no lock and writes nothing. It runs no `apt-get update` and fetches nothing. A refresh is a change of its own, the [`apt-refresh`](#resourceapt-refresh) item's: see [Behind a refresh](#behind-a-refresh).
   - So its answer is as old as the lists apt has. apt does not tell when those were last refreshed, and the probed state says that it cannot tell.
   - A newer version that apt's lists do not hold yet is no change.
   - The installed version is the one dpkg's list holds, never one read from what apt printed.
@@ -624,7 +672,7 @@ The item takes no param, so it may leave `params` out.
   - **It may add a package** that a new version depends on. apt marks such a package as automatically installed. No entry of the [managed set](./lusid-toml.md#set) holds it, so lusid never removes it: `apt autoremove` is yours to run.
 - **It installs the versions the change named, or nothing.** The operation simulates the upgrade once more just before it runs. Where apt would by then install another version of a package, add a package the change did not name or remove one, the operation fails and nothing is upgraded: preview again. Where fewer packages wait than the change named, it goes on, since each version it installs was approved.
 - **An apply held to a preview stops at a newer version, and names the package.** Where apt's lists hold another upgrade by the apply than the preview's change set named, the run stops before the upgrade, and nothing is upgraded: [Approving an apply](./cli.md#approving-an-apply) says what each approval holds an upgrade to, and [`--change-set <file>`](./cli.md#--change-set-file) has the line that names each package with the versions approved and the versions found.
-- **Beside an apt item that installs a package**, the upgrade runs after that item's `apt-get update`. Where the update brings apt's lists a newer version than the change named, the upgrade fails as above, and the install after it does not start.
+- **Beside an apt item that installs a package**, or an [`apt-refresh`](#resourceapt-refresh) item it does not require, the upgrade runs after that item's `apt-get update`. Where the update brings apt's lists a newer version than the change named, the upgrade fails as above, and an install after it does not start.
 - **An `apt` item whose package is installed leaves it at its version**, whatever apt's lists hold. So a plan of installed packages with no upgrade item upgrades nothing. An install of a package that is not there is apt's own: it may bring a newer version of a package the new one depends on.
 - **Its `on_change` fires where a package was upgraded**, and not where nothing waited.
 - **The run's record holds dpkg's version list from before the upgrade and the one from after**: see [The versions before and after](./cli.md#the-versions-before-and-after).
@@ -632,6 +680,35 @@ The item takes no param, so it may leave `params` out.
 - **It is the machine's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): apt runs under `sudo`.
 - **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
 - **It waits for apt's locks**, as an [`apt`](#resourceapt) item's install does: `/var/lib/dpkg/lock-frontend`, `/var/lib/dpkg/lock` and `/var/cache/apt/archives/lock`.
+
+### Behind a refresh
+
+An upgrade reads the lists apt has. So a machine is updated by two items: an [`apt-refresh`](#resourceapt-refresh) item, and the upgrade item, which requires it, as that section's example has them.
+
+- **A preview answers from the lists as they are.** The refresh has not run, and a preview runs none. The upgrade's line names the versions the old lists hold, and is marked `follows a change`, as a prediction:
+
+  ```
+  [would change] apt-refresh:lists AptRefresh: modified: AptRefresh::Refresh
+  [would change] apt-upgrade:packages AptUpgrade: modified, follows a change: AptUpgrade::Upgrade(curl:amd64 8.14.1-1 -> 8.14.1-2)
+  ```
+
+  - Where the old lists hold nothing newer, the upgrade has no line.
+  - The upgrade is not `unknown` for the refresh: its probe can be made, so it answers. It is unknown, as with no refresh, only where `dpkg-query` or `apt-get` is not on the machine yet.
+- **An apply held to that preview refreshes, then probes the upgrade again.** That is `lusid apply` on a terminal, `--change-set <file>` and the MCP tool `change_set_apply`.
+  - Where it finds the upgrade the preview named, package for package and version for version, the upgrade is as approved, and runs.
+  - Where it finds any other, the run stops there as [not as approved](./cli.md#--change-set-file), with exit code `3`: the refresh brought a newer version, or a package that did not wait before, or one the preview named waits no longer. It names each such package with the versions approved and the versions found, and upgrades nothing. apt's lists are refreshed by then.
+  - Where it finds nothing waiting at all, the run goes on, with nothing upgraded: the change the preview predicted was not needed.
+  - **Preview again.** That preview names the versions the refreshed lists hold. Its apply refreshes once more, which most often brings nothing, and upgrades. On a terminal the screen offers that preview [after the stop](./cli.md#after-a-stop).
+- **So an update of a machine whose lists are stale takes two previews.** To see the real versions in the first, apply the refresh alone before it, by its key:
+
+  ```sh
+  lusid apply <machine> --select apt-refresh:lists
+  lusid apply <machine>
+  ```
+
+- **With nobody watching**, an apply held to a change set does the same: it ends with exit code `3` where the refresh brought something new, and a second preview and its apply go through. The refresh never makes it end as one that needs approval.
+- **Under `--yes`** the apply refreshes and then upgrades to whatever the refreshed lists hold. Nobody is shown a version.
+- **Under `--step`** the refresh's epoch is asked about first, and the upgrade's ask is then of the versions the refreshed lists hold. It names the changes that fit its pane.
 
 ---
 

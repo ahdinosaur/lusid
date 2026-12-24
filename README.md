@@ -216,6 +216,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | Type | Resource | Operation |
 | --- | --- | --- |
 | `apt` | [resource](./resource/src/resources/apt.rs) | [operation](./operation/src/operations/apt.rs) |
+| `apt-refresh` | [resource](./resource/src/resources/apt_refresh.rs) | [operation](./operation/src/operations/apt.rs) |
 | `apt-repo` | [resource](./resource/src/resources/apt_repo.rs) | [operation](./operation/src/operations/apt_repo.rs) |
 | `apt-upgrade` | [resource](./resource/src/resources/apt_upgrade.rs) | [operation](./operation/src/operations/apt/upgrade.rs) |
 | `aur` | [resource](./resource/src/resources/aur.rs) | [operation](./operation/src/operations/aur.rs) |

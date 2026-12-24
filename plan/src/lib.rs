@@ -1660,6 +1660,45 @@ setup: (params, system) =>
         );
     }
 
+    /// An `apt-refresh` item takes no param either, so it reads with its
+    /// `params` left out. It names no age and no source: a param is
+    /// refused by its name. For a Mac's entry the type is refused by
+    /// name.
+    #[tokio::test]
+    async fn an_apt_refresh_item_reads_with_no_params_and_is_refused_a_param_and_for_a_mac() {
+        let bare = names("@resource/apt-refresh");
+        let read = planned_on(&[("plan.lusid", bare.as_str())], None, &scratch_system())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let PlanTree::Branch { children, .. } = read else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        assert_eq!(node.to_string(), "AptRefresh");
+
+        let one = one_item_plan("@resource/apt-refresh", &[r#"older_than: "1d""#]);
+        let error = planned_on(&[("plan.lusid", one.as_str())], None, &scratch_system())
+            .await
+            .expect_err("a refresh names no age");
+        let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(error.inner(), lusid_params::ParseError::UnknownField { key, .. } if key == "older_than"),
+            "{error}"
+        );
+
+        let error = planned_on(&[("plan.lusid", bare.as_str())], None, &a_mac())
+            .await
+            .expect_err("an apt-refresh item is for Linux alone");
+        assert_eq!(
+            error.to_string(),
+            "Failed to convert plan item to resource: `@resource/apt-refresh` is not for macos: it is for linux"
+        );
+    }
+
     fn winget_plan(params: &[&str]) -> String {
         one_item_plan("@resource/winget", params)
     }
