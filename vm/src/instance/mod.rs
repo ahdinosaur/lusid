@@ -1597,11 +1597,9 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
 
     /// The daemon is started first, since QEMU connects to it as it
     /// starts, and a kept VM that is started again gets one again. The
-    /// stand-in for QEMU is gone at once, which fails the start, and the
-    /// daemon the start made is ended with it.
+    /// stand-in for QEMU is gone at once, which fails the start.
     #[tokio::test]
-    async fn a_vm_with_a_share_has_its_daemon_started_before_its_qemu_with_the_share_and_a_start_that_fails_ends_it()
-     {
+    async fn a_vm_with_a_share_has_its_daemon_started_before_its_qemu_with_the_share() {
         let (scratch, mut ctx, places) = a_vm_made_with_the_share(Some(SHARE)).await;
 
         let error = boot_with(&entry(), Some(SHARE), &mut ctx, &places)
@@ -1621,7 +1619,6 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
             "{order:?}"
         );
         assert_eq!(order[1], "qemu");
-        assert_eq!(share::running_daemon(&VmPaths::new(&dir)), None);
         let mode = std::fs::metadata(VmPaths::new(&dir).share_dir())
             .expect("the daemon's directory")
             .permissions();
@@ -1630,6 +1627,31 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
             0o700,
             "the daemon's directory is its owner's alone"
         );
+    }
+
+    /// The stand-in for QEMU is gone at once, which fails the start after
+    /// its daemon was started.
+    // Rests on `/proc`, where `share::running_daemon` finds the daemon,
+    // which Linux alone has.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_start_that_fails_ends_the_daemon_of_the_vm_s_share() {
+        let (scratch, mut ctx, places) = a_vm_made_with_the_share(Some(SHARE)).await;
+
+        let error = boot_with(&entry(), Some(SHARE), &mut ctx, &places)
+            .await
+            .expect_err("QEMU is gone");
+
+        assert!(matches!(&error, VmError::QemuEnded { .. }), "{error:?}");
+        let order = order(scratch.path());
+        assert!(
+            order
+                .first()
+                .is_some_and(|line| line.starts_with("virtiofsd ")),
+            "the stand-in for the daemon did not run: {order:?}"
+        );
+        let dir = instance_dir(&ctx);
+        assert_eq!(share::running_daemon(&VmPaths::new(&dir)), None);
     }
 
     #[tokio::test]
