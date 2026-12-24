@@ -1,5 +1,6 @@
 //! The tests that run the built `lusid-apply` binary, as one program: each
-//! file here is a module of it.
+//! file here is a module of it. This comment is the one list of which
+//! module a build for Windows holds, and which tests each marks.
 //!
 //! A worker built for Windows applies a `file` and a `directory`, at
 //! paths written the Windows way, a `registry` value, a `scheduled-task`,
@@ -7,58 +8,85 @@
 //! resource type. A test that rests on Unix or on Linux alone is left
 //! out of a build for Windows, under what it rests on: a plan that names
 //! another type, or takes a scratch path into its text as Unix spells
-//! one, is such a thing. `read` and `system` mark each test with such a
-//! plan. A module whose every test rests on one thing is marked once, and
-//! says so on its `mod` line, as `command`, `git`, `output`, `pinned`,
-//! `session`, `sudo`, `certificates` and `side` do. `held` is the
-//! exception: it is left out whole, and some of its tests rest on nothing
-//! that Windows lacks.
+//! one, is such a thing.
 //!
-//! Every system builds `approved`, `entries`, `every_made`, `files`,
-//! `final_event`, `others`, `parse`, `plan_names`, `preview`, `record`,
-//! `removal`, `road`, `set`, `staged`, `unnamed` and `users_run`, with
-//! the harness and its own two tests. Their plans are of a `file` and a
-//! `directory`, at scratch paths spelled the machine's way
-//! ([`harness::in_a_plan`]), or hold no item.
-//! A module's `on_windows` holds what only a worker built for Windows
-//! does, over plans of the types that are for Windows alone:
+//! A module whose every test rests on one thing is marked once, and says
+//! what that is on its `mod` line below. `held` is the exception: it is
+//! left out whole, for the plans of most of its tests and for a signal,
+//! and some of its tests rest on neither.
 //!
-//! - `files` holds a file and a directory written, found as wanted and
-//!   taken back.
+//! Every other module is built on every system, with the harness and its
+//! own two tests, which hold the rights on a run's command line and where
+//! a run's set lies. `read` and `system` mark each test whose plan was
+//! written for a Unix machine, and `system` marks for Linux those that
+//! rest on this machine being one. The plans of the others are of a
+//! `file` and a `directory`, at scratch paths spelled the machine's way
+//! ([`harness::in_a_plan`]), or hold no item:
+//!
+//! - `files` holds a file and a directory written, found as wanted by a
+//!   second apply and taken back once the plan stops naming them, an ask
+//!   answered on the worker's stdin, and an item marked `sudo: true` left
+//!   to the machine's side.
 //! - `parse` and `users_run` hold what a worker does with a plan of no
-//!   item: a run that only parses, the reading mode, a run held in
-//!   flight, and a preview and an apply of the user's side.
+//!   item: `parse` a run that only parses, the reading mode and a run held
+//!   in flight, and `users_run` a preview and an apply of the user's side,
+//!   the machine's sets such a run reads, and a second apply refused while
+//!   one is held.
 //! - `preview` holds a preview's change set, and a preview and an apply
-//!   over a probe that fails. `record` holds the record a run keeps.
-//!   Each marks its tests that rest on Unix: a handler, a `command`,
-//!   a file's mode.
-//! - `approved` holds an apply to a change set, and the asks of an apply
-//!   with none. It marks its tests of a `command`, of a file's mode, of
-//!   `sudo` and of a handler. A plan of two epochs there hangs a handler
+//!   over a probe that fails on every system: a `sourced` file wanted
+//!   where a directory stands, whose bytes no system reads. Each of the
+//!   two has a second test, marked for `command`, whose probe names a
+//!   program that is on no machine. Such a probe is no failure while what
+//!   its atom requires is still to be applied, so the atom of that test
+//!   requires nothing. `preview` marks its one test of a handler, and its
+//!   test of a change set read back hangs one on Unix alone.
+//! - `approved` holds an apply to a change set, with what refuses one and
+//!   where a run stops as not as approved, and the asks of an apply with
+//!   none. It marks its tests of a `command`, of a file's mode, of `sudo`
+//!   and of a handler. Each test of an unknown that turns out to be a
+//!   change is of a `command`. A plan of two epochs there hangs a handler
 //!   on Unix alone.
-//! - `final_event` holds how a run's stdout ends. It marks its tests of a
+//! - `final_event` holds how a run's stdout ends, at an ask told no and at
+//!   an operation that failed among them. It marks its tests of a
 //!   `command` and of a handler.
 //! - `plan_names` holds the name of a plan file and of a source, their
-//!   place in the project. It marks its tests of a link and of a secret.
-//! - `road` holds an answer and a cancel by a run's road.
+//!   place in the project. It marks its tests of a link and of a file
+//!   sourced from the secrets directory.
+//! - `record` holds the record a run keeps, and marks its test of a
+//!   file's mode.
+//! - `road` holds what goes by a run's road: a front end that follows a
+//!   held run and answers its ask, one that leaves with no answer, and a
+//!   cancel that names a run held before its operation.
 //! - `set` holds the file a run keeps its managed set in and what a run
 //!   says of one it cannot take, `entries` what an apply records in it,
 //!   and `unnamed` what a run says of a key its plan stopped naming, and
-//!   what it forgets. Each marks its tests that rest on Unix or on Linux
-//!   alone: a mode, a link, a `command`, a systemd unit, a user
-//!   namespace. `offline`, whose every test rests on a type or a
-//!   handler that is not for Windows, is left out.
-//! - `removal` holds the removal of a thing lusid made that its plan
-//!   stopped naming, `others` what a run does with a key another set
-//!   holds, and `every_made` the refusal of a plan that names nothing
+//!   what it forgets. `set` marks its tests of a mode and of a link, and
+//!   `unnamed` its test of a `command`.
+//! - `removal` holds the removal of a file or a directory lusid made that
+//!   its plan stopped naming, `others` what a run does with a key another
+//!   set holds, and `every_made` the refusal of a plan that names nothing
 //!   lusid made. `removal` marks its tests of a link, of a secret's file
-//!   and of `sudo`, and each marks for Linux its tests of a worker that is
-//!   not root.
+//!   and of `sudo`.
+//! - `set`, `entries`, `unnamed`, `removal`, `others` and `every_made` each
+//!   mark for Linux their tests of a worker that is not root, which rest on
+//!   a user namespace, and `entries` its test of a systemd unit.
 //! - `staged` holds the command lines about a staged directory that a
 //!   worker refuses before it looks for one. A worker built for Windows
 //!   refuses a staged directory by name, so each test there whose
-//!   worker takes one or holds one is marked, with its tests of a link,
-//!   and `sources`, whose every test starts from one, is left out.
+//!   worker takes one, or holds one for a start, is marked, with its tests
+//!   of a link.
+//!
+//! What only a worker built for Windows does:
+//!
+//! - in `on_windows` of `files`, a file and a directory by the side a run
+//!   takes, the machine's sets by who can write them, a path and a param
+//!   Windows refuses, a name in another case, and a junction;
+//! - in `on_windows` of `users_run`, the rights a worker reads and the side
+//!   they give, over plans of the types for Windows alone and of a `user`,
+//!   a sets' directory held by its access list, what a run is refused, and
+//!   the console a worker leaves;
+//! - in one test of `parse`, an entry that says its machine is listed,
+//!   refused, and a run held to the entry's kinds.
 //!
 //! On Windows a worker applies the side its rights give, and the
 //! harness starts each run there as a standard user:
