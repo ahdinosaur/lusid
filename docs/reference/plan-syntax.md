@@ -55,7 +55,7 @@ Each item in `setup`'s output list is an object:
 | --- | --- |
 | `module` | every item |
 | `id` | every item except those inside `on_change`, and required on each |
-| `params` | every item, if the module accepts them. An item of a resource type that requires no param, as [`@resource/apt-upgrade`](./resources.md#resourceapt-upgrade), [`@resource/apt-refresh`](./resources.md#resourceapt-refresh) and [`@resource/brew-upgrade`](./resources.md#resourcebrew-upgrade), may leave it out. |
+| `params` | every item, if the module accepts them. An item of a resource type that requires no param, as [`@resource/apt-upgrade`](./resources.md#resourceapt-upgrade), [`@resource/apt-refresh`](./resources.md#resourceapt-refresh), [`@resource/brew-refresh`](./resources.md#resourcebrew-refresh) and [`@resource/brew-upgrade`](./resources.md#resourcebrew-upgrade), may leave it out. |
 | `requires` | every item except those inside `on_change` |
 | `required_by` | every item except those inside `on_change` |
 | `on_change` | only on `@resource/*` items |

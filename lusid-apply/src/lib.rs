@@ -763,10 +763,10 @@ pub enum ApplyError {
     NeedsRoot { needs: Vec<NeedsRoot> },
 
     /// The worker is root, and the run covers what never runs as root:
-    /// `refused`, never empty, each `brew` and `brew-upgrade` atom it
-    /// covers, since Homebrew refuses root. Raised before any probe, an
-    /// apply and a preview alike, and before the run's set is read: the
-    /// set is as it was.
+    /// `refused`, never empty, each `brew`, `brew-refresh` and
+    /// `brew-upgrade` atom it covers, since Homebrew refuses root.
+    /// Raised before any probe, an apply and a preview alike, and before
+    /// the run's set is read: the set is as it was.
     #[error("{}", format_never_as_root(refused))]
     NeverAsRoot { refused: Vec<NeverAsRoot> },
 
@@ -4223,10 +4223,10 @@ async fn write_stdout(line: &[u8]) -> Result<(), ApplyError> {
 }
 
 /// What a run by a worker that is root is refused: each atom it covers
-/// that never runs as root, a `brew` or a `brew-upgrade` atom, since
-/// Homebrew refuses root and the atom's probe would fail there. Empty
-/// for a worker that is not root, and for a run that covers no such
-/// atom.
+/// that never runs as root, a `brew`, a `brew-refresh` or a
+/// `brew-upgrade` atom, since Homebrew refuses root and the atom's probe
+/// or its change would fail there. Empty for a worker that is not root,
+/// and for a run that covers no such atom.
 fn never_as_root(worker_is_root: bool, run: &Run) -> Vec<NeverAsRoot> {
     match worker_is_root {
         true => run.covers_what_never_runs_as_root(),

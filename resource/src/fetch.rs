@@ -44,7 +44,8 @@ pub enum NotPinned {
     /// A package of a type no lock holds yet: a pacman, an AUR, a
     /// Homebrew or a winget package. An upgrade of every package
     /// Homebrew holds answers so too: a lock written again holds none of
-    /// them, so no new lock updates them.
+    /// them, so no new lock updates them. And so does a refresh of
+    /// Homebrew, which fetches what that upgrade reads.
     PackageOfNoLock,
 
     /// An upgrade of every package apt holds, which takes each to the

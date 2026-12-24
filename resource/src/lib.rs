@@ -49,6 +49,9 @@ use crate::resources::apt_upgrade::{
 };
 use crate::resources::aur::{Aur, AurChange, AurParams, AurResource, AurState};
 use crate::resources::brew::{Brew, BrewChange, BrewParams, BrewResource, BrewState};
+use crate::resources::brew_refresh::{
+    BrewRefresh, BrewRefreshChange, BrewRefreshParams, BrewRefreshResource, BrewRefreshState,
+};
 use crate::resources::brew_upgrade::{
     BrewUpgrade, BrewUpgradeChange, BrewUpgradeParams, BrewUpgradeResource, BrewUpgradeState,
 };
@@ -308,6 +311,7 @@ pub enum ResourceParams {
     File(FileParams),
     Directory(DirectoryParams),
     Brew(BrewParams),
+    BrewRefresh(BrewRefreshParams),
     BrewUpgrade(BrewUpgradeParams),
     Defaults(DefaultsParams),
     Registry(RegistryParams),
@@ -339,6 +343,7 @@ impl Display for ResourceParams {
             File(params) => params.fmt(f),
             Directory(params) => params.fmt(f),
             Brew(params) => params.fmt(f),
+            BrewRefresh(params) => params.fmt(f),
             BrewUpgrade(params) => params.fmt(f),
             Defaults(params) => params.fmt(f),
             Registry(params) => params.fmt(f),
@@ -381,6 +386,7 @@ pub enum Resource {
     File(FileResource),
     Directory(DirectoryResource),
     Brew(BrewResource),
+    BrewRefresh(BrewRefreshResource),
     BrewUpgrade(BrewUpgradeResource),
     Defaults(DefaultsResource),
     Registry(RegistryResource),
@@ -411,6 +417,7 @@ impl Display for Resource {
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
             Brew(brew) => brew.fmt(f),
+            BrewRefresh(brew_refresh) => brew_refresh.fmt(f),
             BrewUpgrade(brew_upgrade) => brew_upgrade.fmt(f),
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
@@ -455,6 +462,7 @@ pub enum ResourceState {
     File(FileState),
     Directory(DirectoryState),
     Brew(BrewState),
+    BrewRefresh(BrewRefreshState),
     BrewUpgrade(BrewUpgradeState),
     Defaults(DefaultsState),
     Registry(RegistryState),
@@ -485,6 +493,7 @@ impl Display for ResourceState {
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
             Brew(brew) => brew.fmt(f),
+            BrewRefresh(brew_refresh) => brew_refresh.fmt(f),
             BrewUpgrade(brew_upgrade) => brew_upgrade.fmt(f),
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
@@ -532,6 +541,9 @@ pub enum ResourceStateError {
 
     #[error("brew state error: {0}")]
     Brew(#[from] <Brew as ResourceType>::StateError),
+
+    #[error("brew-refresh state error: {0}")]
+    BrewRefresh(#[from] <BrewRefresh as ResourceType>::StateError),
 
     #[error("brew-upgrade state error: {0}")]
     BrewUpgrade(#[from] <BrewUpgrade as ResourceType>::StateError),
@@ -596,6 +608,7 @@ impl ResourceStateError {
             ResourceStateError::File(error) => File::cannot_probe_yet(error),
             ResourceStateError::Directory(error) => Directory::cannot_probe_yet(error),
             ResourceStateError::Brew(error) => Brew::cannot_probe_yet(error),
+            ResourceStateError::BrewRefresh(error) => BrewRefresh::cannot_probe_yet(error),
             ResourceStateError::BrewUpgrade(error) => BrewUpgrade::cannot_probe_yet(error),
             ResourceStateError::Defaults(error) => Defaults::cannot_probe_yet(error),
             ResourceStateError::Registry(error) => Registry::cannot_probe_yet(error),
@@ -626,6 +639,7 @@ pub enum ResourceChange {
     File(FileChange),
     Directory(DirectoryChange),
     Brew(BrewChange),
+    BrewRefresh(BrewRefreshChange),
     BrewUpgrade(BrewUpgradeChange),
     Defaults(DefaultsChange),
     Registry(RegistryChange),
@@ -656,6 +670,7 @@ impl Display for ResourceChange {
             File(file) => file.fmt(f),
             Directory(directory) => directory.fmt(f),
             Brew(brew) => brew.fmt(f),
+            BrewRefresh(brew_refresh) => brew_refresh.fmt(f),
             BrewUpgrade(brew_upgrade) => brew_upgrade.fmt(f),
             Defaults(defaults) => defaults.fmt(f),
             Registry(registry) => registry.fmt(f),
@@ -688,6 +703,7 @@ impl ResourceChangeTrait for ResourceChange {
             File(c) => c.kind(),
             Directory(c) => c.kind(),
             Brew(c) => c.kind(),
+            BrewRefresh(c) => c.kind(),
             BrewUpgrade(c) => c.kind(),
             Defaults(c) => c.kind(),
             Registry(c) => c.kind(),
@@ -740,6 +756,9 @@ impl ResourceParams {
                 .collect(),
             ResourceParams::Directory(params) => typed::<Directory>(params, Resource::Directory),
             ResourceParams::Brew(params) => typed::<Brew>(params, Resource::Brew),
+            ResourceParams::BrewRefresh(params) => {
+                typed::<BrewRefresh>(params, Resource::BrewRefresh)
+            }
             ResourceParams::BrewUpgrade(params) => {
                 typed::<BrewUpgrade>(params, Resource::BrewUpgrade)
             }
@@ -886,6 +905,15 @@ impl Resource {
             }
             Resource::Brew(resource) => {
                 typed::<Brew>(ctx, resource, ResourceState::Brew, ResourceStateError::Brew).await
+            }
+            Resource::BrewRefresh(resource) => {
+                typed::<BrewRefresh>(
+                    ctx,
+                    resource,
+                    ResourceState::BrewRefresh,
+                    ResourceStateError::BrewRefresh,
+                )
+                .await
             }
             Resource::BrewUpgrade(resource) => {
                 typed::<BrewUpgrade>(
@@ -1060,6 +1088,9 @@ impl Resource {
             (Resource::Brew(resource), ResourceState::Brew(state)) => {
                 typed::<Brew>(resource, state, ResourceChange::Brew)
             }
+            (Resource::BrewRefresh(resource), ResourceState::BrewRefresh(state)) => {
+                typed::<BrewRefresh>(resource, state, ResourceChange::BrewRefresh)
+            }
             (Resource::BrewUpgrade(resource), ResourceState::BrewUpgrade(state)) => {
                 typed::<BrewUpgrade>(resource, state, ResourceChange::BrewUpgrade)
             }
@@ -1124,6 +1155,7 @@ impl Resource {
             Resource::File(resource) => File::offline(resource),
             Resource::Directory(resource) => Directory::offline(resource),
             Resource::Brew(resource) => Brew::offline(resource),
+            Resource::BrewRefresh(resource) => BrewRefresh::offline(resource),
             Resource::BrewUpgrade(resource) => BrewUpgrade::offline(resource),
             Resource::Defaults(resource) => Defaults::offline(resource),
             Resource::Registry(resource) => Registry::offline(resource),
@@ -1156,6 +1188,7 @@ impl Resource {
             Resource::File(resource) => File::fetch(resource),
             Resource::Directory(resource) => Directory::fetch(resource),
             Resource::Brew(resource) => Brew::fetch(resource),
+            Resource::BrewRefresh(resource) => BrewRefresh::fetch(resource),
             Resource::BrewUpgrade(resource) => BrewUpgrade::fetch(resource),
             Resource::Defaults(resource) => Defaults::fetch(resource),
             Resource::Registry(resource) => Registry::fetch(resource),
@@ -1199,6 +1232,9 @@ impl Resource {
                 Directory::first(resource, state)
             }
             (Resource::Brew(resource), ResourceState::Brew(state)) => Brew::first(resource, state),
+            (Resource::BrewRefresh(resource), ResourceState::BrewRefresh(state)) => {
+                BrewRefresh::first(resource, state)
+            }
             (Resource::BrewUpgrade(resource), ResourceState::BrewUpgrade(state)) => {
                 BrewUpgrade::first(resource, state)
             }
@@ -1260,6 +1296,7 @@ impl Resource {
             File::ID => File::undo(made).map(Resource::File),
             Directory::ID => Directory::undo(made).map(Resource::Directory),
             Brew::ID => Brew::undo(made).map(Resource::Brew),
+            BrewRefresh::ID => BrewRefresh::undo(made).map(Resource::BrewRefresh),
             BrewUpgrade::ID => BrewUpgrade::undo(made).map(Resource::BrewUpgrade),
             Defaults::ID => Defaults::undo(made).map(Resource::Defaults),
             Registry::ID => Registry::undo(made).map(Resource::Registry),
@@ -1299,6 +1336,9 @@ impl Resource {
             (R::File(resource), S::File(state)) => File::wrote(resource, state),
             (R::Directory(resource), S::Directory(state)) => Directory::wrote(resource, state),
             (R::Brew(resource), S::Brew(state)) => Brew::wrote(resource, state),
+            (R::BrewRefresh(resource), S::BrewRefresh(state)) => {
+                BrewRefresh::wrote(resource, state)
+            }
             (R::BrewUpgrade(resource), S::BrewUpgrade(state)) => {
                 BrewUpgrade::wrote(resource, state)
             }
@@ -1445,6 +1485,7 @@ impl Resource {
             (R::File(resource), S::File(state)) => File::left(resource, state),
             (R::Directory(resource), S::Directory(state)) => Directory::left(resource, state),
             (R::Brew(resource), S::Brew(state)) => Brew::left(resource, state),
+            (R::BrewRefresh(resource), S::BrewRefresh(state)) => BrewRefresh::left(resource, state),
             (R::BrewUpgrade(resource), S::BrewUpgrade(state)) => BrewUpgrade::left(resource, state),
             (R::Defaults(resource), S::Defaults(state)) => Defaults::left(resource, state),
             (R::Registry(resource), S::Registry(state)) => Registry::left(resource, state),
@@ -1501,6 +1542,7 @@ impl Resource {
                 | R::File(_)
                 | R::Directory(_)
                 | R::Brew(_)
+                | R::BrewRefresh(_)
                 | R::Defaults(_)
                 | R::Registry(_)
                 | R::Winget(_)
@@ -1619,7 +1661,10 @@ impl Resource {
             | Resource::User(_)
             | Resource::Group(_) => change(true),
             // Never: Homebrew refuses root ([`Resource::never_as_root`]).
-            Resource::Brew(_) | Resource::BrewUpgrade(_) | Resource::Git(_) => change(false),
+            Resource::Brew(_)
+            | Resource::BrewRefresh(_)
+            | Resource::BrewUpgrade(_)
+            | Resource::Git(_) => change(false),
             Resource::Systemd(resource) => change(!resource.user),
             Resource::Flatpak(
                 FlatpakResource::Present { user, .. } | FlatpakResource::Absent { user, .. },
@@ -1644,12 +1689,15 @@ impl Resource {
 
     /// Whether this atom is one a worker that is root never probes or
     /// changes: its tool refuses root, so a run as root would fail at its
-    /// probe, and the run refuses it by name before any
-    /// (`lusid-apply`'s `ApplyError::NeverAsRoot`). Read from the atom
-    /// alone. A `brew` atom and a `brew-upgrade` atom are such: Homebrew
-    /// refuses root.
+    /// probe or at its change, and the run refuses it by name before any
+    /// probe (`lusid-apply`'s `ApplyError::NeverAsRoot`). Read from the
+    /// atom alone. A `brew` atom, a `brew-refresh` atom and a
+    /// `brew-upgrade` atom are such: Homebrew refuses root.
     pub fn never_as_root(&self) -> bool {
-        matches!(self, Resource::Brew(_) | Resource::BrewUpgrade(_))
+        matches!(
+            self,
+            Resource::Brew(_) | Resource::BrewRefresh(_) | Resource::BrewUpgrade(_)
+        )
     }
 
     /// This atom's key: what it is on the machine. `path` is the written
@@ -1665,6 +1713,7 @@ impl Resource {
             Resource::File(resource) => File::key(resource, path),
             Resource::Directory(resource) => Directory::key(resource, path),
             Resource::Brew(resource) => Brew::key(resource, path),
+            Resource::BrewRefresh(resource) => BrewRefresh::key(resource, path),
             Resource::BrewUpgrade(resource) => BrewUpgrade::key(resource, path),
             Resource::Defaults(resource) => Defaults::key(resource, path),
             Resource::Registry(resource) => Registry::key(resource, path),
@@ -2109,6 +2158,7 @@ pub fn is_key_type(found: &str) -> bool {
         File::ID,
         Directory::ID,
         Brew::ID,
+        BrewRefresh::ID,
         BrewUpgrade::ID,
         Defaults::ID,
         Registry::ID,
@@ -2169,6 +2219,7 @@ impl ResourceChange {
             Change::File(_) => File::undo_reach(),
             Change::Directory(_) => Directory::undo_reach(),
             Change::Brew(_) => Brew::undo_reach(),
+            Change::BrewRefresh(_) => BrewRefresh::undo_reach(),
             Change::BrewUpgrade(_) => BrewUpgrade::undo_reach(),
             Change::Defaults(_) => Defaults::undo_reach(),
             Change::Registry(_) => Registry::undo_reach(),
@@ -2202,10 +2253,10 @@ impl ResourceChange {
         match self {
             AptUpgrade(change) => Some(change.steps()),
             BrewUpgrade(change) => Some(change.steps()),
-            Apt(_) | AptRefresh(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | Defaults(_)
-            | Registry(_) | Winget(_) | WindowsService(_) | ScheduledTask(_) | Directory(_)
-            | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_)
-            | Git(_) | Systemd(_) | User(_) | Group(_) => None,
+            Apt(_) | AptRefresh(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | BrewRefresh(_)
+            | Defaults(_) | Registry(_) | Winget(_) | WindowsService(_) | ScheduledTask(_)
+            | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_)
+            | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => None,
         }
     }
 
@@ -2220,11 +2271,10 @@ impl ResourceChange {
         match self {
             File(change) => File(change.less_what_it_replaces()),
             Apt(_) | AptRefresh(_) | AptRepo(_) | AptUpgrade(_) | Aur(_) | Brew(_)
-            | BrewUpgrade(_) | Defaults(_) | Registry(_) | Winget(_) | WindowsService(_)
-            | ScheduledTask(_) | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_)
-            | Pacman(_) | Podman(_) | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => {
-                self.clone()
-            }
+            | BrewRefresh(_) | BrewUpgrade(_) | Defaults(_) | Registry(_) | Winget(_)
+            | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
+            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
+            | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -2240,6 +2290,7 @@ impl ResourceChange {
             ResourceChange::File(change) => File::operations(change),
             ResourceChange::Directory(change) => Directory::operations(change),
             ResourceChange::Brew(change) => Brew::operations(change),
+            ResourceChange::BrewRefresh(change) => BrewRefresh::operations(change),
             ResourceChange::BrewUpgrade(change) => BrewUpgrade::operations(change),
             ResourceChange::Defaults(change) => Defaults::operations(change),
             ResourceChange::Registry(change) => Registry::operations(change),
@@ -2925,6 +2976,7 @@ mod dispatch_tests {
             json!({ "Git": { "repo": "https://example.com/app.git", "path": "/srv/app", "version": null, "update": false, "force": false } }),
             json!({ "Brew": { "Present": { "package": "wget", "kind": "Formula" } } }),
             json!({ "Brew": { "Absent": { "package": "docker", "kind": "Cask" } } }),
+            json!({ "BrewRefresh": {} }),
             json!({ "BrewUpgrade": {} }),
             json!({ "Defaults": { "Present": { "setting": { "domain": "com.apple.dock", "key": "autohide", "sudo": false }, "value": { "Bool": true } } } }),
             json!({ "Registry": { "Present": { "place": { "hive": "User", "key": "Software\\Example", "name": "level" }, "data": { "Dword": 2 } } } }),

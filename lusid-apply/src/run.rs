@@ -10884,13 +10884,14 @@ mod tests {
         );
     }
 
-    /// A run of a plan of three items in one epoch: `conf`, a file at
-    /// `/a`, `tools`, a Homebrew formula and a cask, and `upgrade`, an
-    /// upgrade of every package Homebrew holds. It covers the items
-    /// `names` name, or the whole plan with none, of `side` where it is
-    /// told one.
+    /// A run of a plan of four items in one epoch: `conf`, a file at
+    /// `/a`, `tools`, a Homebrew formula and a cask, `upgrade`, an
+    /// upgrade of every package Homebrew holds, and `refresh`, a refresh
+    /// of Homebrew. It covers the items `names` name, or the whole plan
+    /// with none, of `side` where it is told one.
     fn started_with_brew(names: &[&str], side: Option<Side>) -> Run {
         use lusid_resource::brew::{BrewKind, BrewResource};
+        use lusid_resource::brew_refresh::BrewRefreshResource;
         use lusid_resource::brew_upgrade::BrewUpgradeResource;
 
         let brew = |package: &str, kind| {
@@ -10902,6 +10903,7 @@ mod tests {
             brew("docker", BrewKind::Cask),
         );
         let every = Resource::BrewUpgrade(BrewUpgradeResource {});
+        let homebrew = Resource::BrewRefresh(BrewRefreshResource {});
         let leaf = |node: &Resource| PlanTree::Leaf {
             meta: PlanMeta::default(),
             node: node.clone(),
@@ -10917,9 +10919,16 @@ mod tests {
         };
         let tools = item_of("tools", &[&formula, &cask]);
         let upgrade = item_of("upgrade", &[&every]);
+        let refresh = item_of("refresh", &[&homebrew]);
         let conf = item("conf", vec![], &["/a"]);
-        let tree = atoms(plain_branch(vec![conf, tools, upgrade]));
-        let epochs = vec![vec![(2, file("/a")), (4, formula), (5, cask), (7, every)]];
+        let tree = atoms(plain_branch(vec![conf, tools, upgrade, refresh]));
+        let epochs = vec![vec![
+            (2, file("/a")),
+            (4, formula),
+            (5, cask),
+            (7, every),
+            (9, homebrew),
+        ]];
         let requires = requires(&[]);
         let cover = (!names.is_empty()).then(|| {
             let names: Vec<SelectionName> = names
@@ -10948,14 +10957,14 @@ mod tests {
     }
 
     /// Homebrew refuses root, so a worker that is root is refused each
-    /// `brew` atom and each `brew-upgrade` atom its run covers, by its
-    /// item and its key. A worker that is not root is refused nothing,
-    /// and neither is a root worker's run that leaves those items out,
-    /// by its selection or as a run of the machine's side. The driver
-    /// asks as the run starts, before it asks for a probe (`run` in
-    /// `lib.rs`).
+    /// `brew` atom, each `brew-upgrade` atom and each `brew-refresh`
+    /// atom its run covers, by its item and its key. A worker that is
+    /// not root is refused nothing, and neither is a root worker's run
+    /// that leaves those items out, by its selection or as a run of the
+    /// machine's side. The driver asks as the run starts, before it asks
+    /// for a probe (`run` in `lib.rs`).
     #[test]
-    fn a_worker_that_is_root_is_refused_each_brew_atom_and_each_brew_upgrade_atom_its_run_covers_by_its_item_and_its_key()
+    fn a_worker_that_is_root_is_refused_each_brew_atom_each_brew_upgrade_atom_and_each_brew_refresh_atom_its_run_covers_by_its_item_and_its_key()
      {
         let run = started_with_brew(&[], None);
         let refused = crate::never_as_root(true, &run);
@@ -10964,10 +10973,10 @@ mod tests {
             error.to_string(),
             "this run's worker is root, and the plan holds what never runs as root: tools in \
              test.lusid (brew:formula/wget); tools in test.lusid (brew:cask/docker); upgrade \
-             in test.lusid (brew-upgrade:packages). Nothing was probed. Homebrew refuses root, \
-             so a `brew` item and a `brew-upgrade` item are applied by a run as the user who \
-             owns Homebrew: start lusid as that user, or name the rest of the plan with \
-             `--select`"
+             in test.lusid (brew-upgrade:packages); refresh in test.lusid \
+             (brew-refresh:homebrew). Nothing was probed. Homebrew refuses root, so a `brew`, a \
+             `brew-refresh` and a `brew-upgrade` item are applied by a run as the user who owns \
+             Homebrew: start lusid as that user, or name the rest of the plan with `--select`"
         );
 
         let refused = |worker_is_root, names: &[&str], side| {
@@ -10977,12 +10986,18 @@ mod tests {
             keys.collect::<Vec<String>>()
         };
         let both = ["brew:formula/wget", "brew:cask/docker"];
-        let all = [both[0], both[1], "brew-upgrade:packages"];
+        let all = [
+            both[0],
+            both[1],
+            "brew-upgrade:packages",
+            "brew-refresh:homebrew",
+        ];
         assert_eq!(refused(false, &[], None), [] as [&str; 0]);
         assert_eq!(refused(true, &["conf"], None), [] as [&str; 0]);
         assert_eq!(refused(true, &[], Some(Side::Machine)), [] as [&str; 0]);
         assert_eq!(refused(true, &["tools"], None), both);
-        assert_eq!(refused(true, &["upgrade"], None), all[2..]);
+        assert_eq!(refused(true, &["upgrade"], None), all[2..3]);
+        assert_eq!(refused(true, &["refresh"], None), all[3..]);
         assert_eq!(refused(true, &[], Some(Side::User)), all);
     }
 
@@ -10998,6 +11013,29 @@ mod tests {
             told(&held),
             [
                 "-> end: not pinned: fetches [upgrade in test.lusid (brew-upgrade:packages): a \
+              lock holds no package of its type yet: leave the item out of a locked machine's \
+              plan], sources []"
+            ],
+        );
+
+        let mut run = started_with_brew(&["conf"], None);
+        let held: Vec<Effect<Failure>> = run.pinned_to(Vec::new());
+        assert_eq!(told(&held), Vec::<String>::new());
+    }
+
+    /// On a locked machine a run that covers a `brew-refresh` item is
+    /// refused by the item's name, before any probe: a refresh fetches
+    /// what nothing pins, and no lock holds a package of Homebrew's. A
+    /// run that leaves the item out is not.
+    #[test]
+    fn a_locked_machine_s_run_that_covers_a_brew_refresh_item_is_refused_by_its_name_before_any_probe()
+     {
+        let mut run = started_with_brew(&["refresh"], None);
+        let held: Vec<Effect<Failure>> = run.pinned_to(Vec::new());
+        assert_eq!(
+            told(&held),
+            [
+                "-> end: not pinned: fetches [refresh in test.lusid (brew-refresh:homebrew): a \
               lock holds no package of its type yet: leave the item out of a locked machine's \
               plan], sources []"
             ],

@@ -1740,6 +1740,46 @@ setup: (params, system) =>
         );
     }
 
+    /// A `brew-refresh` item takes no param, so it reads for a Mac's
+    /// entry with its `params` left out. It names no age and no version
+    /// of Homebrew: a param is refused by its name. For a Linux entry
+    /// the type is refused by name.
+    #[tokio::test]
+    async fn a_brew_refresh_item_reads_for_a_mac_with_no_params_and_is_refused_a_param_and_for_a_linux_entry()
+     {
+        let bare = names("@resource/brew-refresh");
+        let read = planned_on(&[("plan.lusid", bare.as_str())], None, &a_mac())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let PlanTree::Branch { children, .. } = read else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        assert_eq!(node.to_string(), "BrewRefresh");
+
+        let one = one_item_plan("@resource/brew-refresh", &[r#"older_than: "1d""#]);
+        let error = planned_on(&[("plan.lusid", one.as_str())], None, &a_mac())
+            .await
+            .expect_err("a refresh names no age");
+        let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(error.inner(), lusid_params::ParseError::UnknownField { key, .. } if key == "older_than"),
+            "{error}"
+        );
+
+        let error = planned_on(&[("plan.lusid", bare.as_str())], None, &scratch_system())
+            .await
+            .expect_err("a brew-refresh item is for macOS alone");
+        assert_eq!(
+            error.to_string(),
+            "Failed to convert plan item to resource: `@resource/brew-refresh` is not for linux: it is for macos"
+        );
+    }
+
     fn winget_plan(params: &[&str]) -> String {
         one_item_plan("@resource/winget", params)
     }

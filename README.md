@@ -221,6 +221,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | `apt-upgrade` | [resource](./resource/src/resources/apt_upgrade.rs) | [operation](./operation/src/operations/apt/upgrade.rs) |
 | `aur` | [resource](./resource/src/resources/aur.rs) | [operation](./operation/src/operations/aur.rs) |
 | `brew` | [resource](./resource/src/resources/brew.rs) | [operation](./operation/src/operations/brew.rs) |
+| `brew-refresh` | [resource](./resource/src/resources/brew_refresh.rs) | [operation](./operation/src/operations/brew.rs) |
 | `brew-upgrade` | [resource](./resource/src/resources/brew_upgrade.rs) | [operation](./operation/src/operations/brew/upgrade.rs) |
 | `command` | [resource](./resource/src/resources/command.rs) | [operation](./operation/src/operations/command.rs) |
 | `defaults` | [resource](./resource/src/resources/defaults.rs) | [operation](./operation/src/operations/defaults.rs) |

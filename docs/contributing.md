@@ -244,9 +244,11 @@ A green run proves that `lusid` and its worker build for Windows with no warning
 
 ### The macos example
 
-[`examples/macos`](../examples/macos/) is one description of a Mac that uses each resource type that is for macOS alone but [`brew-upgrade`](./reference/resources.md#resourcebrew-upgrade), so `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item. The suite proves the probes of `brew`, `defaults`, `launchd` and `user` over recorded readings, on any system. The example is what runs their probes and their operations on a real Mac, so a change to one of them is proven there.
+[`examples/macos`](../examples/macos/) is one description of a Mac that uses each resource type that is for macOS alone but [`brew-upgrade`](./reference/resources.md#resourcebrew-upgrade) and [`brew-refresh`](./reference/resources.md#resourcebrew-refresh), so `brew`, `defaults` and `launchd`, with a `user`, a `file` and a `directory`. It holds no `command`, `git` or `secret` item. The suite proves the probes of `brew`, `defaults`, `launchd` and `user` over recorded readings, on any system. The example is what runs their probes and their operations on a real Mac, so a change to one of them is proven there.
 
 A `brew-upgrade` item stays out of the example: an apply of it would upgrade every package the Mac's Homebrew holds. A change to its probe is proven by `just test` on a Mac, where one test reads that Mac's own Homebrew for what waits, and by a preview of a plan that holds the item, which changes nothing: `lusid preview <machine>` names each package `brew outdated --json=v2` names there. A change to its operation is proven only by an apply of such a plan, on a Mac whose owner wants every package upgraded.
+
+A `brew-refresh` item stays out of the example too: an apply of it brings the Mac's Homebrew to its newest version. Its probe starts no `brew`, so a preview of a plan that holds the item proves only that the plan reads. A change to its operation is proven by an apply of such a plan, on a Mac whose owner wants Homebrew refreshed, or over a Homebrew made for the proof.
 
 `lusid check` reads the example in the suite, on every system. On a Mac, after `just build-here`, four recipes apply it and take it back. Each calls `./target/release/lusid` and no `cargo`:
 

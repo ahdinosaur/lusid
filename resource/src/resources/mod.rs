@@ -4,6 +4,7 @@ pub mod apt_repo;
 pub mod apt_upgrade;
 pub mod aur;
 pub mod brew;
+pub mod brew_refresh;
 pub mod brew_upgrade;
 pub mod command;
 pub mod defaults;
