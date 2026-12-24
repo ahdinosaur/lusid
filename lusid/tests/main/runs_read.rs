@@ -11,7 +11,7 @@ use std::{
 };
 
 use crate::harness::{
-    MACHINE, ScratchProject, final_line, not_this_machine, wait_for, within_budget,
+    MACHINE, ScratchProject, final_line, not_this_machine, this_os, wait_for, within_budget,
 };
 
 /// A plan with no item: it names no path, so it is one plan on every
@@ -135,7 +135,9 @@ fn an_entry_with_no_remote_and_another_hostname_is_refused_by_both_names_before_
     let project = ScratchProject::new();
     project.write_plan(EMPTY_PLAN);
     project.add_machine("elsewhere", "lusid-test-elsewhere", "");
-    let refusal = not_this_machine("elsewhere", "lusid-test-elsewhere");
+    // The entry declares this machine's own system, so the refusal
+    // offers this machine's hostname in every build.
+    let refusal = not_this_machine("elsewhere", "lusid-test-elsewhere", this_os().kind());
 
     for args in [
         vec!["runs", "elsewhere"],

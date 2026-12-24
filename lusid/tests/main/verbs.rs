@@ -332,9 +332,10 @@ fn ssh_of_a_machine_takes_the_way_its_entry_gives_and_opens_no_shell_on_this_one
             ),
         ),
         // One with another hostname is refused as `preview` refuses it.
+        // The entry declares this machine's own system, a Linux.
         (
             &["ssh", "elsewhere"][..],
-            not_this_machine("elsewhere", ANOTHER_HOSTNAME),
+            not_this_machine("elsewhere", ANOTHER_HOSTNAME, lusid_system::OsKind::Linux),
         ),
         // One with a `remote` is reached over SSH, as far as the key.
         (

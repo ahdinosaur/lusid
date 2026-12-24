@@ -20,7 +20,7 @@ use lusid_plan::{PlanId, PlanNameError};
 use lusid_system::{Arch, Hostname, Os, OsKind, is_relative};
 
 use crate::Cli;
-use crate::reach::{DevWorker, dev_worker};
+use crate::reach::{DevWorker, dev_worker, gives_a_login_password};
 
 /// The log level where neither `--log`, `LUSID_LOG` nor `lusid.toml` gives
 /// one.
@@ -72,6 +72,60 @@ fn side_meets(way: OtherWay) -> &'static str {
     }
 }
 
+/// The roads out of [`ConfigError::NotThisMachine`] that the refusal
+/// offers. `roads_out` in `lusid/src/reach.rs` fills it, and says what
+/// leaves a road out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoadsOut {
+    /// A `remote` in the entry, to reach its machine over SSH.
+    pub remote: bool,
+
+    /// The machine's dev VM.
+    pub dev_vm: bool,
+
+    /// This machine's hostname in the entry, where it is this machine.
+    pub hostname: bool,
+
+    /// The system the entry declares, which says how the text names the
+    /// machine where neither a `remote` nor the dev VM reaches it.
+    pub declares: OsKind,
+}
+
+impl RoadsOut {
+    /// The roads as the refusal says them, in one sentence. Where
+    /// nothing reaches the machine from here, the one road to it is a
+    /// `lusid` run on it, so the sentence names that road only there.
+    fn said(&self, this_hostname: &Hostname) -> String {
+        let run_there = match self.declares {
+            OsKind::Macos => "Run lusid on that Mac",
+            OsKind::Linux | OsKind::Windows => "Run lusid on that machine",
+        };
+        // The road the sentence opens with, and whether the dev VM
+        // follows it.
+        let (first, then_dev_vm) = match (self.remote, self.dev_vm) {
+            (true, dev_vm) => ("Give its entry a `remote` to reach it from here", dev_vm),
+            (false, true) => ("Use its dev VM in its place", false),
+            (false, false) => (run_there, false),
+        };
+        let mut later = Vec::new();
+        if then_dev_vm {
+            later.push("use its dev VM in its place".to_owned());
+        }
+        if self.hostname {
+            later.push(format!(
+                "set its `hostname` to {this_hostname} if it is this machine"
+            ));
+        }
+        match later.split_last() {
+            None => first.to_owned(),
+            Some((last, between)) => {
+                let between: String = between.iter().map(|road| format!(", {road}")).collect();
+                format!("{first}{between}, or {last}")
+            }
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 pub enum ConfigError {
     #[error("lusid config not found at: {path}")]
@@ -95,19 +149,20 @@ pub enum ConfigError {
     },
 
     /// A run on this machine was asked for a machine that is another one.
-    /// The text serves the command line and the MCP tools alike, so it
-    /// names the dev VM and no flag that only one of them spells.
+    /// The text offers the roads out that `roads` holds and no other. It
+    /// serves the command line and the MCP tools alike, so it names the
+    /// dev VM and no flag that only one of them spells.
     #[error(
         "machine {machine_id:?} is not this machine: its entry has no `remote`, \
          so lusid takes it to be the machine lusid runs on, but its hostname is \
-         {hostname} and this machine's is {this_hostname}. Give its entry a \
-         `remote` to reach it from here, use its dev VM in its place, or set \
-         its `hostname` to {this_hostname} if it is this machine"
+         {hostname} and this machine's is {this_hostname}. {}",
+        roads.said(this_hostname)
     )]
     NotThisMachine {
         machine_id: String,
         hostname: Hostname,
         this_hostname: Hostname,
+        roads: RoadsOut,
     },
 
     /// A way in that reaches no Mac was asked for an entry that declares
@@ -645,11 +700,7 @@ impl Config {
                         });
                     }
                 }
-                let login_password = machine
-                    .vm
-                    .as_ref()
-                    .is_some_and(|vm| vm.login_password.is_some());
-                if login_password && dev_worker(&machine) == DevWorker::Root {
+                if gives_a_login_password(&machine) && dev_worker(&machine) == DevWorker::Root {
                     return Err(ConfigError::LoginPasswordWhereTheWorkerIsRoot {
                         machine_id: name.clone(),
                     });

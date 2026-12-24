@@ -424,6 +424,7 @@ fn way_in_to(config: &Config, machine_id: &str, dev: bool) -> Result<WayIn, Conf
         OsKind::BUILT_FOR,
         machine_id,
         &entry.machine,
+        entry.side,
         dev,
         &this_hostname,
     )

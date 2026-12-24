@@ -100,7 +100,8 @@ pub(crate) fn holds_the_local_mode_alone(os: OsKind) -> String {
 /// does not hold it, before the way is taken. Called where each way is
 /// picked: `way_in` for every command and every MCP tool that names a
 /// machine, the read of a root, and the MCP tool that rehearses, which
-/// picks the dev VM's way by no `way_in`.
+/// picks the dev VM's way by no `way_in`. `roads_out` in
+/// `lusid/src/reach.rs` asks it of a way nobody took.
 pub(crate) fn refuses(os: OsKind, machine_id: &str, way: OtherWay) -> Result<(), ConfigError> {
     match holds(os, way) {
         true => Ok(()),

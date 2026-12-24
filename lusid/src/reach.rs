@@ -34,7 +34,7 @@ use lusid_plan::{PlanId, SelectionName};
 use lusid_ssh::{Ssh, SshVolume};
 use lusid_system::{Hostname, OsKind, System, User};
 
-use crate::config::{ConfigError, OtherWay};
+use crate::config::{ConfigError, OtherWay, RoadsOut};
 use crate::leave::Watched;
 use crate::tui::{PassedTo, TuiError};
 use crate::worker::{WorkerEnd, WorkerFailure};
@@ -69,7 +69,9 @@ pub(crate) enum WayIn {
 ///   is named, the machine it declares included. One whose `remote` says
 ///   `strict = true` is a strict box, reached by sessions alone.
 /// - An entry with none is this machine, and is refused where its
-///   `hostname` is not this machine's: nothing says how to reach it.
+///   `hostname` is not this machine's: nothing says how to reach it. The
+///   refusal offers the roads out a run of the entry has in this build
+///   ([`roads_out`]). `side` is the entry's, and is read for that alone.
 /// - An entry that declares macOS or Windows has the last way alone: with
 ///   `dev` or with a `remote` it is refused ([`refuses_for_its_os`]).
 /// - A way a build for `os` does not hold is refused
@@ -83,6 +85,7 @@ pub(crate) fn way_in(
     os: OsKind,
     machine_id: &str,
     machine: &Machine,
+    side: Option<Side>,
     dev: bool,
     this_hostname: &Hostname,
 ) -> Result<WayIn, ConfigError> {
@@ -104,9 +107,72 @@ pub(crate) fn way_in(
             machine_id: machine_id.to_owned(),
             hostname: machine.hostname.clone(),
             this_hostname: this_hostname.clone(),
+            roads: roads_out(os, machine_id, machine, side),
         });
     }
     Ok(WayIn::Local)
+}
+
+/// The roads out of the hostname's refusal for `machine`, an entry that
+/// says `side`, in a build for `os`. A road is left out where a run of
+/// the entry would be refused it for the entry's system, its `side`,
+/// its dev VM's login or the build, so the refusal sends nobody to one
+/// of those refusals.
+///
+/// - A `remote` and the dev VM, each where none of the three functions
+///   that refuse a way for a run refuses it: the build holds it, the
+///   entry's system has it and the entry says no `side`. A function
+///   that comes to refuse a way for an entry or a build is added here.
+/// - A `remote`, only where the entry gives its dev VM's login no
+///   password: with both, `lusid.toml` does not load
+///   (`ConfigError::LoginPasswordWhereTheWorkerIsRoot`).
+/// - This machine's hostname, where the entry declares the build's own
+///   system. The worker ends a run of an entry that declares another OS
+///   than its machine's (`ApplyError::OtherOs`), and a build runs on a
+///   machine of the system it was built for.
+///
+/// Note(cc): some refusals are not asked, so a road it offers may still
+/// end in one:
+///
+/// - The dev VM, for a Linux entry `lusid-vm` has no image for
+///   (`VmImageError::NoImage`). TODO(cc): ask for the image too, since
+///   it rests on the entry and the build alone. The list of images is
+///   in a crate that only a build for Linux links, and this function is
+///   built and tested on every system.
+/// - The dev VM, where the operator's identity lies in the project the
+///   VM would mount (`AppError::IdentityInTheShare`), which is no fact
+///   of the entry, and where this build embeds no worker of the entry's
+///   architecture (`EmbeddedError::NotEmbedded`).
+/// - The hostname, for an entry that declares another version or
+///   distribution of the build's system than this machine's: nothing
+///   here reads the machine.
+/// - The hostname and a run on that machine, for `lusid ssh`, which
+///   gives this refusal too: it opens no shell on the machine `lusid`
+///   runs on. It takes a `remote` and the dev VM.
+fn roads_out(os: OsKind, machine_id: &str, machine: &Machine, side: Option<Side>) -> RoadsOut {
+    let takes = |way: OtherWay| {
+        crate::holds::refuses(os, machine_id, way).is_ok()
+            && refuses_for_its_os(machine_id, machine, way).is_ok()
+            && refuses_a_side(machine_id, side, way).is_ok()
+    };
+    let declares = machine.os.kind();
+    RoadsOut {
+        remote: takes(OtherWay::Remote) && !gives_a_login_password(machine),
+        dev_vm: takes(OtherWay::DevVm),
+        hostname: declares == os,
+        declares,
+    }
+}
+
+/// Whether `machine` gives the login of its dev VM a password, its
+/// `vm.login_password`. `Config::load` refuses one where the worker in
+/// that VM is root ([`dev_worker`]), as it is for an entry with a
+/// `remote`.
+pub(crate) fn gives_a_login_password(machine: &Machine) -> bool {
+    machine
+        .vm
+        .as_ref()
+        .is_some_and(|vm| vm.login_password.is_some())
 }
 
 /// Refuse `way` for an entry that declares macOS or Windows, before the
@@ -115,6 +181,7 @@ pub(crate) fn way_in(
 /// entry that declares a Linux has every way. Called where each way is
 /// picked: [`way_in`] for the dev VM's flag and a `remote`, the MCP tool
 /// that rehearses and `dev_vm` for the dev VM, and the read of a root.
+/// [`roads_out`] asks it of a way nobody took.
 pub(crate) fn refuses_for_its_os(
     machine_id: &str,
     machine: &Machine,
@@ -133,7 +200,7 @@ pub(crate) fn refuses_for_its_os(
 /// two accounts, and the local way alone tells its worker a side. Called
 /// where each other way is taken: the run of a `preview` or an `apply`,
 /// the MCP tool that rehearses, the read of a root, and `dev_vm`, behind
-/// every road to the dev VM.
+/// every road to the dev VM. [`roads_out`] asks it of a way nobody took.
 pub(crate) fn refuses_a_side(
     machine_id: &str,
     side: Option<Side>,
@@ -1928,7 +1995,7 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
     /// As [`way`], for a `lusid` built for `os`.
     fn way_of_a_build_for(os: OsKind, machine: &Machine, dev: bool) -> Result<WayIn, ConfigError> {
         let this = Hostname::from(THIS_HOSTNAME.to_owned());
-        way_in(os, "web", machine, dev, &this)
+        way_in(os, "web", machine, None, dev, &this)
     }
 
     #[test]
@@ -2195,6 +2262,7 @@ strict = false"#,
             machine_id,
             hostname,
             this_hostname,
+            ..
         } = &refusal
         else {
             panic!("refused as another machine: {refusal:?}");
@@ -2214,6 +2282,149 @@ strict = false"#,
              use its dev VM in its place, or set its `hostname` to laptop if it is this \
              machine"
         );
+    }
+
+    /// An entry that declares a system of the kind `os`, whose hostname
+    /// is `hostname`, with a `remote` or with none.
+    fn declaring(os: OsKind, hostname: &str, remote: bool) -> Machine {
+        let linux = entry(hostname, remote);
+        match os {
+            OsKind::Linux => linux,
+            OsKind::Macos => Machine {
+                os: lusid_system::Os::Macos { version: 15 },
+                ..linux
+            },
+            OsKind::Windows => Machine {
+                os: lusid_system::Os::Windows { version: 11 },
+                ..linux
+            },
+        }
+    }
+
+    /// The hostname's refusal of `elsewhere`, an entry of another machine
+    /// that says `side`, in a build for `build`: the roads it holds, and
+    /// the sentence that offers them, which follows the words every case
+    /// opens with.
+    fn roads_of(build: OsKind, elsewhere: &Machine, side: Option<Side>) -> (RoadsOut, String) {
+        let this = Hostname::from(THIS_HOSTNAME.to_owned());
+        let refusal = way_in(build, "web", elsewhere, side, false, &this).unwrap_err();
+        let ConfigError::NotThisMachine { roads, .. } = &refusal else {
+            panic!("refused as another machine: {refusal:?}");
+        };
+        // Each case names both hostnames and says why the machine was
+        // taken to be this one.
+        let opening = "machine \"web\" is not this machine: its entry has no `remote`, so lusid \
+                       takes it to be the machine lusid runs on, but its hostname is web-a and \
+                       this machine's is laptop. ";
+        let said = refusal.to_string();
+        let offered = said
+            .strip_prefix(opening)
+            .unwrap_or_else(|| panic!("{build} build, {elsewhere:?}, {side:?}: {said}"));
+        (*roads, offered.to_owned())
+    }
+
+    /// The refusal sends nobody to a road a run of the entry is refused
+    /// for its system, its `side` or the build. A `remote` and the dev
+    /// VM are for a Linux entry with no `side` in a build for Linux, and
+    /// the hostname is for an entry of the build's own system. Where
+    /// nothing reaches the machine from here, the text says to run lusid
+    /// on it.
+    #[test]
+    fn the_hostname_s_refusal_offers_a_remote_the_dev_vm_and_the_hostname_only_where_the_entry_has_that_road_in_the_build()
+     {
+        let (linux, mac, windows) = (OsKind::Linux, OsKind::Macos, OsKind::Windows);
+        let every = "Give its entry a `remote` to reach it from here, use its dev VM in its \
+                     place, or set its `hostname` to laptop if it is this machine";
+        let there_or_hostname =
+            "Run lusid on that machine, or set its `hostname` to laptop if it is this machine";
+        let that_mac_or_hostname =
+            "Run lusid on that Mac, or set its `hostname` to laptop if it is this machine";
+        let there = "Run lusid on that machine";
+        let that_mac = "Run lusid on that Mac";
+
+        // The entry's system, the build's, and the roads offered to an
+        // entry with no `side`.
+        let cases = [
+            (linux, linux, every),
+            (mac, mac, that_mac_or_hostname),
+            (mac, linux, that_mac),
+            (linux, mac, there),
+            (windows, windows, there_or_hostname),
+            (windows, linux, there),
+            (windows, mac, there),
+            (linux, windows, there),
+            (mac, windows, that_mac),
+        ];
+        for (declares, build, offered) in cases {
+            let elsewhere = declaring(declares, "web-a", false);
+            let (_, said) = roads_of(build, &elsewhere, None);
+            assert_eq!(said, offered, "{declares} entry, {build} build");
+
+            // A run of one side takes the local way alone, so a `side`
+            // takes the `remote` and the dev VM out of the one case that
+            // offers them, and changes no other.
+            let with_a_side = match (declares, build) {
+                (OsKind::Linux, OsKind::Linux) => there_or_hostname,
+                _ => offered,
+            };
+            for side in [Side::Machine, Side::User] {
+                let (_, said) = roads_of(build, &elsewhere, Some(side));
+                assert_eq!(said, with_a_side, "{declares} entry, {build} build, {side}");
+            }
+        }
+
+        // An entry that gives its dev VM's login a password does not
+        // load with a `remote`, whose worker in that VM is root, so it
+        // is offered none. Its dev VM stands.
+        let with_a_password = Machine {
+            vm: Some(toml::from_str(r#"login_password = "rehearsal""#).expect("a vm")),
+            ..declaring(linux, "web-a", false)
+        };
+        assert!(gives_a_login_password(&with_a_password));
+        assert_eq!(
+            dev_worker(&Machine {
+                remote: entry("web-a", true).remote,
+                ..with_a_password.clone()
+            }),
+            DevWorker::Root
+        );
+        let (_, said) = roads_of(linux, &with_a_password, None);
+        assert_eq!(
+            said,
+            "Use its dev VM in its place, or set its `hostname` to laptop if it is this machine"
+        );
+    }
+
+    /// The `remote` and the dev VM of the texts, held against what lusid
+    /// does with a run that takes each, for every build, every system an
+    /// entry declares and every `side`.
+    #[test]
+    fn the_hostname_s_refusal_offers_a_remote_and_the_dev_vm_exactly_where_a_run_of_that_entry_takes_the_way_in_that_build()
+     {
+        let this = Hostname::from(THIS_HOSTNAME.to_owned());
+        for build in OsKind::all() {
+            for declares in OsKind::all() {
+                for side in [None, Some(Side::Machine), Some(Side::User)] {
+                    let elsewhere = declaring(*declares, "web-a", false);
+                    let (roads, _) = roads_of(*build, &elsewhere, side);
+                    let case = format!("{build} build, {declares} entry, {side:?}");
+                    // A run takes a way where the way is picked and an
+                    // entry that says a `side` is not refused it, as
+                    // `cmd_run` has it.
+                    let taken = |machine: &Machine, dev: bool| {
+                        way_in(*build, "web", machine, side, dev, &this)
+                            .and_then(|way| refuses_a_side_by("web", side, way).map(|()| way))
+                    };
+
+                    // The entry as it is with a `remote`.
+                    let over_ssh = taken(&declaring(*declares, "web-a", true), false);
+                    assert_eq!(roads.remote, over_ssh.is_ok(), "{case}: {over_ssh:?}");
+                    // The entry as it is, in its dev VM.
+                    let in_its_vm = taken(&elsewhere, true);
+                    assert_eq!(roads.dev_vm, in_its_vm.is_ok(), "{case}: {in_its_vm:?}");
+                }
+            }
+        }
     }
 
     /// A Mac is applied on that Mac alone: its entry takes the local way,

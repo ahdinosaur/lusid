@@ -1241,12 +1241,13 @@ set = "lusid-test"
         format!("{no_run}machine id not found: nowhere"),
         "{run}"
     );
-    // The words the command line gives, which name the dev VM by no flag.
+    // The words the command line gives a Linux entry in the build under
+    // test, which name no flag.
     assert_eq!(
         refusal(&not_here),
         format!(
             "{no_run}{}",
-            not_this_machine("elsewhere", "lusid-test-no-such-host")
+            not_this_machine("elsewhere", "lusid-test-no-such-host", OsKind::Linux)
         ),
         "{run}"
     );

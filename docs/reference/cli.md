@@ -215,10 +215,29 @@ How the machine is reached is read from its entry, so the command is the same fo
 | Has a `remote` that says `strict = true` | Reaches the machine over SSH [as a strict box](#a-strict-box): the run is sent to the box's own worker, and nothing is staged. It goes on without lusid too. |
 | Has no `remote` | Runs on this machine, as a child of lusid, and [goes on without it](#a-run-goes-on-without-lusid). The entry's `hostname` must be this machine's. |
 
-- An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, and lusid exits `1`. The error names both hostnames, says why lusid took the machine to be this one, and what to do: give the entry a [`remote`](./lusid-toml.md#remote), use the machine's dev VM with `--dev`, or set the entry's `hostname` to this machine's where it is this machine. The text names no flag, since the [MCP tools](#mcp) that reach a machine give it too, in their tool error:
+- An entry with no `remote` whose `hostname` is not this machine's is refused, since nothing says how to reach it. Nothing is reached, and lusid exits `1`. The error names both hostnames, says why lusid took the machine to be this one, and offers the roads out. It leaves out a road that a run of the entry would be refused for the entry's system, for its `side`, for its dev VM's login or in this build of lusid:
+  - **A [`remote`](./lusid-toml.md#remote) in the entry, or the machine's dev VM with `--dev`**, for a Linux entry with no [`side`](./lusid-toml.md#side), in a build for Linux. A macOS or a Windows entry is applied on its own machine alone, a run of an entry with a `side` is refused every way but this machine's, and a [build for macOS or for Windows](#a-build-that-holds-the-local-mode-alone) holds neither. An entry whose [`vm`](./lusid-toml.md#vm) gives a `login_password` is offered no `remote`: with both it does not load.
+  - **This machine's hostname in the entry, where it is this machine**, for an entry whose `os` is of the system this lusid was built for. A run of an entry of another system would end here before any probe, as this list says of an entry's `os`.
+  - **A lusid run on that machine**, for every entry that is offered neither a `remote` nor the dev VM.
+
+  Two of the roads it offers may still end in a refusal of their own. The dev VM is offered to every such Linux entry: a run under `--dev` of one lusid has no image for ends by naming the entry's `arch` and `os`, and one whose project holds the identity is refused [by that](#--dev). This machine's hostname is offered to an entry that declares another version or distribution of this machine's system, whose run ends at its `os`.
+
+  The text names no flag, since the [MCP tools](#mcp) that reach a machine give it too, in their tool error. For a Linux entry with no `side`, in a build for Linux:
 
   ```
   machine "my-server" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-server and this machine's is laptop. Give its entry a `remote` to reach it from here, use its dev VM in its place, or set its `hostname` to laptop if it is this machine
+  ```
+
+  For a macOS entry, on a Mac:
+
+  ```
+  machine "my-mac" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-mac and this machine's is laptop. Run lusid on that Mac, or set its `hostname` to laptop if it is this machine
+  ```
+
+  For the same entry, in a build for Linux:
+
+  ```
+  machine "my-mac" is not this machine: its entry has no `remote`, so lusid takes it to be the machine lusid runs on, but its hostname is my-mac and this machine's is laptop. Run lusid on that Mac
   ```
 
 - An entry whose [`os`](./lusid-toml.md#os) is macOS or Windows has the last row's way alone. With a `remote`, under `--dev` or under `--root` it is refused before anything is reached, and lusid exits `1`. So are `lusid ssh` and `lusid runs` for such an entry with a `remote` or under `--dev`, an MCP tool that names such an entry with a `remote` or with `dev`, and `plan_rehearse` for any such entry. The error names the entry's system and the way that was asked for. A [build for macOS or for Windows](#a-build-that-holds-the-local-mode-alone) refuses each of these ways first, for any entry, with its own text:

@@ -2522,17 +2522,32 @@ pub fn this_os_toml() -> String {
         .to_string()
 }
 
-/// The refusal of the machine `machine_id`, an entry with no `remote` whose
-/// hostname is `hostname`, where the test runs: every front end says it in
-/// these words.
-pub fn not_this_machine(machine_id: &str, hostname: &str) -> String {
+/// The refusal of the machine `machine_id`, an entry with no `remote` and
+/// no `side` whose hostname is `hostname` and which declares a system of
+/// the kind `declares`, where the test runs: every front end says it in
+/// these words. The roads it offers are the ones that entry has in the
+/// build under test: a `remote` and the dev VM for a Linux entry in a
+/// build for Linux, and this machine's hostname for an entry of the
+/// build's own system.
+pub fn not_this_machine(machine_id: &str, hostname: &str, declares: OsKind) -> String {
     let this_hostname = Hostname::get().expect("read this machine's hostname");
+    let set_hostname = format!("set its `hostname` to {this_hostname} if it is this machine");
+    let run_there = match declares {
+        OsKind::Macos => "Run lusid on that Mac",
+        OsKind::Linux | OsKind::Windows => "Run lusid on that machine",
+    };
+    let roads = match (OsKind::BUILT_FOR, declares) {
+        (OsKind::Linux, OsKind::Linux) => format!(
+            "Give its entry a `remote` to reach it from here, use its dev VM in its place, or \
+             {set_hostname}"
+        ),
+        (built_for, declares) if built_for == declares => format!("{run_there}, or {set_hostname}"),
+        _ => run_there.to_owned(),
+    };
     format!(
         "machine \"{machine_id}\" is not this machine: its entry has no `remote`, so lusid \
          takes it to be the machine lusid runs on, but its hostname is {hostname} and \
-         this machine's is {this_hostname}. Give its entry a `remote` to reach it from \
-         here, use its dev VM in its place, or set its `hostname` to {this_hostname} if \
-         it is this machine"
+         this machine's is {this_hostname}. {roads}"
     )
 }
 
