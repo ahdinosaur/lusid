@@ -8,9 +8,9 @@ use lusid_resource::{
     apt_upgrade::AptUpgrade, aur::Aur, brew::Brew, brew_refresh::BrewRefresh,
     brew_upgrade::BrewUpgrade, command::Command, defaults::Defaults, directory::Directory,
     file::File, flatpak::Flatpak, flatpak_remote::FlatpakRemote, git::Git, group::Group,
-    launchd::Launchd, pacman::Pacman, podman::Podman, registry::Registry,
-    scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd, user::User,
-    windows_service::WindowsService, winget::Winget,
+    launchd::Launchd, pacman::Pacman, pacman_upgrade::PacmanUpgrade, podman::Podman,
+    registry::Registry, scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd,
+    user::User, windows_service::WindowsService, winget::Winget,
 };
 use lusid_system::Os;
 use rimu::{Span, Spanned, Value};
@@ -71,6 +71,8 @@ pub fn resource_module(
             .map(ResourceParams::FlatpakRemote),
         Pacman::ID => resource_module_for_resource::<Pacman>(params, &span, ctx, os)
             .map(ResourceParams::Pacman),
+        PacmanUpgrade::ID => resource_module_for_resource::<PacmanUpgrade>(params, &span, ctx, os)
+            .map(ResourceParams::PacmanUpgrade),
         Podman::ID => resource_module_for_resource::<Podman>(params, &span, ctx, os)
             .map(ResourceParams::Podman),
         Registry::ID => resource_module_for_resource::<Registry>(params, &span, ctx, os)

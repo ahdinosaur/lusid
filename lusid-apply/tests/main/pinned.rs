@@ -116,6 +116,14 @@ const PACMAN_PACKAGE: &str = r#"  - module: "@resource/pacman"
       package: "lusid-test-not-pinned"
 "#;
 
+/// An upgrade of every package pacman holds, which no lock holds
+/// either.
+// Used by tests that rest on Linux alone.
+#[cfg(target_os = "linux")]
+const PACMAN_UPGRADE: &str = r#"  - module: "@resource/pacman-upgrade"
+    id: "upgrade"
+"#;
+
 /// The message of the error `run` ended with.
 fn message(run: &Run) -> &str {
     let ended = run.events.last().expect("a final event");
@@ -214,6 +222,39 @@ fn on_a_locked_machine_an_apt_repo_item_whose_key_has_no_fingerprints_and_a_pacm
             assert!(message(&run).contains(why), "{run}");
         }
     }
+}
+
+/// On a locked machine a plan with the `pacman-upgrade` item is refused
+/// by the item's name, an apply and a preview alike, before any probe:
+/// no lock holds a package of pacman's. A run that leaves the item out
+/// is refused nothing.
+// Rests on pacman-upgrade, a resource type for Linux alone.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_plan_with_the_pacman_upgrade_item_is_refused_by_name_on_a_locked_machine_before_any_probe() {
+    let scratch = machine();
+    let lock = lock(&scratch, &[MACHINE_S]);
+    let plan = plan(PACMAN_UPGRADE);
+    for mode in ["--yes", "--preview"] {
+        let run = run(&scratch, &plan, &[mode, "--lock", &lock]);
+        assert_refused_by_its_item(&run, "upgrade in plan.lusid (pacman-upgrade:packages)");
+        assert!(
+            message(&run).contains("a lock holds no package of its type yet"),
+            "{run}"
+        );
+    }
+
+    let repo = scratch.dir.path().join("repo");
+    repository(&repo);
+    let commit = git(&repo, &["rev-parse", "live"]);
+    let both = format!("{}{PACMAN_UPGRADE}", checkout(&repo, &scratch, &commit));
+    let rest = run(
+        &scratch,
+        &both,
+        &["--preview", "--lock", &lock, "--select", "dotfiles"],
+    );
+    assert_refused_nothing(&rest);
+    assert_eq!(rest.code, Some(0), "{rest}");
 }
 
 #[test]

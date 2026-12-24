@@ -23,7 +23,7 @@ pub mod spawn;
 pub mod sudo;
 pub mod waiting;
 
-pub use crate::offline::{Left, LeftPackage, Offline};
+pub use crate::offline::{Left, LeftPackage, LeftReason, Offline};
 pub use crate::waiting::Waiting;
 
 use crate::operations::{
@@ -842,7 +842,8 @@ mod tests {
     fn an_operation_says_whether_it_starts_sudo() {
         let under_sudo = [
             json!({ "Apt": "Update" }),
-            json!({ "Pacman": "Upgrade" }),
+            json!({ "Pacman": "RefreshAndUpgrade" }),
+            json!({ "Pacman": { "Upgrade": { "packages": [] } } }),
             json!({ "Aur": { "Install": { "packages": ["paru-bin"] } } }),
             json!({ "AptRepo": { "EnsureKeyringsDir": { "path": "/etc/apt/keyrings" } } }),
             json!({ "User": { "Delete": { "name": "deploy", "remove_home": false } } }),

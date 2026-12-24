@@ -2,17 +2,41 @@ use async_trait::async_trait;
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fmt::Display, pin::Pin};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Display,
+    pin::Pin,
+};
 use thiserror::Error;
-use tokio::process::{ChildStderr, ChildStdout};
+use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream};
 use tracing::info;
 
-use crate::spawn::spawn_checked;
-use crate::{Offline, OperationType};
+use self::upgrade::NotAList;
+use crate::spawn::{PIPE, spawn_checked, streamed};
+use crate::{Offline, OperationType, Waiting};
+
+pub mod upgrade;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanOperation {
-    Upgrade,
+    /// Fetch pacman's databases again and upgrade every package, what
+    /// an install starts with: `pacman -Syu`. It is held to no version,
+    /// and no change names what it upgrades.
+    RefreshAndUpgrade,
+
+    /// Upgrade every package pacman holds, a `pacman-upgrade` item's
+    /// change: `pacman -Su`, which fetches no database (`upgrade`).
+    ///
+    /// `packages` are those the upgrade was approved to install, each
+    /// with the version it comes to. The operation reads what pacman
+    /// would install once more before it starts the upgrade, and starts
+    /// none where that is another version of one, or a package they do
+    /// not hold: pacman's databases were fetched again since the probe,
+    /// or the machine's packages changed.
+    Upgrade {
+        packages: Vec<Waiting>,
+    },
+
     Install {
         packages: Vec<String>,
     },
@@ -46,13 +70,16 @@ pub enum PacmanOperation {
 pub const REMOVE: [&str; 3] = ["-R", "--noconfirm", "--color=never"];
 
 impl PacmanOperation {
-    /// The command the operation runs, before `sudo`.
-    pub fn command(&self) -> Command {
+    /// The command of an operation that runs one, before `sudo`. An
+    /// upgrade reads what pacman would install first, and `upgrade` has
+    /// its command.
+    pub fn command(&self) -> Option<Command> {
         let mut cmd = Command::new("pacman");
         match self {
-            PacmanOperation::Upgrade => {
+            PacmanOperation::RefreshAndUpgrade => {
                 cmd.arg("-Syu").arg("--noconfirm").arg("--color=never");
             }
+            PacmanOperation::Upgrade { .. } => return None,
             PacmanOperation::Install { packages } => {
                 cmd.arg("-S")
                     .arg("--noconfirm")
@@ -65,7 +92,35 @@ impl PacmanOperation {
                 cmd.args(REMOVE).arg("--").args(packages);
             }
         }
-        cmd
+        Some(cmd)
+    }
+}
+
+/// What `pacman -Q` wrote where it found no package to list, or
+/// failed: `Some` with its stdout for a list, and `None` where it
+/// failed. pacman 7.0.0 wrote nothing to either stream and exited 1
+/// over a database that holds no package: that is a list of none, and
+/// no failure.
+pub fn listing<'a>(succeeded: bool, stdout: &'a str, stderr: &str) -> Option<&'a str> {
+    match (succeeded, stdout.is_empty() && stderr.is_empty()) {
+        (true, _) | (false, true) => Some(stdout),
+        (false, false) => None,
+    }
+}
+
+/// What `command`, a `pacman -Q` that lists every installed package,
+/// printed, by [`listing`]: nothing where the database holds no
+/// package, and an error where the query failed.
+pub async fn listed(mut command: Command) -> Result<String, CommandError> {
+    let outcome = command.outcome().await?;
+    let stdout = String::from_utf8_lossy(&outcome.stdout);
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    match listing(outcome.status.success(), &stdout, &stderr) {
+        Some(listed) => Ok(listed.to_owned()),
+        None => Err(CommandError::Failure {
+            command: command.to_string(),
+            stderr: stderr.into_owned(),
+        }),
     }
 }
 
@@ -112,7 +167,10 @@ pub fn printed(stdout: &str) -> Vec<String> {
 impl Display for PacmanOperation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            PacmanOperation::Upgrade => write!(f, "Pacman::Upgrade"),
+            PacmanOperation::RefreshAndUpgrade => write!(f, "Pacman::RefreshAndUpgrade"),
+            PacmanOperation::Upgrade { packages } => {
+                write!(f, "Pacman::Upgrade({} package(s))", packages.len())
+            }
             PacmanOperation::Install { packages } => {
                 write!(f, "Pacman::Install(packages = [{}])", packages.join(", "))
             }
@@ -127,6 +185,32 @@ impl Display for PacmanOperation {
 pub enum PacmanApplyError {
     #[error(transparent)]
     Command(#[from] CommandError),
+
+    /// An upgrade would do more than was approved, by a print made just
+    /// before it: `moved` are the packages pacman would install at
+    /// another version than the approval held, and `added` those the
+    /// approval did not hold. Nothing was upgraded.
+    #[error("{}", upgrade::format_does_more(moved, added))]
+    UpgradeDoesMore {
+        moved: Vec<String>,
+        added: Vec<String>,
+    },
+
+    /// The print made just before an upgrade is no list of packages.
+    #[error(
+        "{0}, so what pacman would upgrade cannot be held to what was approved, and nothing was \
+         upgraded"
+    )]
+    UpgradeUnread(#[from] NotAList),
+}
+
+impl From<upgrade::ReadError> for PacmanApplyError {
+    fn from(error: upgrade::ReadError) -> Self {
+        match error {
+            upgrade::ReadError::Command(error) => Self::Command(error),
+            upgrade::ReadError::NotAList(error) => Self::UpgradeUnread(error),
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -140,15 +224,25 @@ impl OperationType for Pacman {
         Offline::PlanError
     }
 
+    /// An item's upgrade is one operation, ahead of every other, so
+    /// that it meets the packages its probe read: an install's own
+    /// `pacman -Syu` behind it then fetches the databases again and
+    /// upgrades what they bring, which no change names.
     fn merge(operations: Vec<Self::Operation>) -> Vec<Self::Operation> {
-        let mut upgrade = false;
+        let mut refresh_and_upgrade = false;
+        let mut upgraded: BTreeMap<String, Waiting> = BTreeMap::new();
         let mut install: BTreeSet<String> = BTreeSet::new();
         let mut remove: BTreeSet<String> = BTreeSet::new();
 
         for operation in operations {
             match operation {
-                PacmanOperation::Upgrade => {
-                    upgrade = true;
+                PacmanOperation::RefreshAndUpgrade => {
+                    refresh_and_upgrade = true;
+                }
+                PacmanOperation::Upgrade { packages } => {
+                    for waiting in packages {
+                        upgraded.insert(waiting.package.clone(), waiting);
+                    }
                 }
                 PacmanOperation::Install { packages } => {
                     for package in packages {
@@ -162,8 +256,13 @@ impl OperationType for Pacman {
         }
 
         let mut operations = Vec::new();
-        if upgrade {
-            operations.push(PacmanOperation::Upgrade);
+        if !upgraded.is_empty() {
+            operations.push(PacmanOperation::Upgrade {
+                packages: upgraded.into_values().collect(),
+            });
+        }
+        if refresh_and_upgrade {
+            operations.push(PacmanOperation::RefreshAndUpgrade);
         }
         // A removal comes before an install of the same operation epoch.
         // Each removal names every package it takes, and pacman takes no
@@ -183,16 +282,62 @@ impl OperationType for Pacman {
 
     type ApplyOutput = Pin<Box<dyn Future<Output = Result<(), Self::ApplyError>> + Send + 'static>>;
     type ApplyError = PacmanApplyError;
-    type ApplyStdout = ChildStdout;
-    type ApplyStderr = ChildStderr;
+    type ApplyStdout = Pin<Box<dyn AsyncRead + Send + 'static>>;
+    type ApplyStderr = Pin<Box<dyn AsyncRead + Send + 'static>>;
 
+    /// Every operation but an item's upgrade is one command, whose own
+    /// output is the operation's. An upgrade reads before it runs, so
+    /// its command's output is passed on through a pipe of the
+    /// operation's own.
     async fn apply(
         _ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         info!("[pacman] {operation}");
-        spawn_checked(operation.command().sudo()).await
+        let approved = match operation {
+            PacmanOperation::Upgrade { packages } => packages.clone(),
+            PacmanOperation::RefreshAndUpgrade
+            | PacmanOperation::Install { .. }
+            | PacmanOperation::Remove { .. } => {
+                let command = operation
+                    .command()
+                    .expect("every operation but an item's upgrade runs one command");
+                let (output, stdout, stderr) = spawn_checked(command.sudo()).await?;
+                return Ok((output, Box::pin(stdout), Box::pin(stderr)));
+            }
+        };
+        let (stdout, mut stdout_in) = tokio::io::duplex(PIPE);
+        let (stderr, mut stderr_in) = tokio::io::duplex(PIPE);
+        let output = Box::pin(async move {
+            let result = upgrade_what_waits(&approved, &mut stdout_in, &mut stderr_in).await;
+            // End both streams, which the worker reads to their ends. A
+            // stream the worker stopped reading is the worker's to report.
+            let _ = stdout_in.shutdown().await;
+            let _ = stderr_in.shutdown().await;
+            result
+        });
+        Ok((output, Box::pin(stdout), Box::pin(stderr)))
     }
+}
+
+/// Upgrade what waits of `approved`, the packages an upgrade's change
+/// named, the command's output passed on into `stdout` and `stderr`.
+///
+/// It reads what pacman would install once more first, as the worker's
+/// user, and runs the command of that reading (`upgrade::checked`),
+/// which is none where it is more than was approved, and none where
+/// nothing waits by now.
+async fn upgrade_what_waits(
+    approved: &[Waiting],
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<(), PacmanApplyError> {
+    let installed = upgrade::installed().await?;
+    let now = upgrade::read(&installed).await?;
+    if let Some(command) = upgrade::checked(approved, &now)? {
+        streamed(command.sudo(), stdout, stderr).await?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -208,8 +353,12 @@ mod tests {
         let remove = PacmanOperation::Remove {
             packages: vec!["app".into(), "lib-a".into()],
         };
+        let said = |operation: &PacmanOperation| {
+            let command = operation.command().expect("it runs one command");
+            command.to_string()
+        };
         assert_eq!(
-            remove.command().to_string(),
+            said(&remove),
             "pacman -R --noconfirm '--color=never' -- app lib-a"
         );
         assert_eq!(
@@ -221,13 +370,28 @@ mod tests {
             packages: vec!["app".into()],
         };
         assert_eq!(
-            install.command().to_string(),
+            said(&install),
             "pacman -S --noconfirm --needed '--color=never' -- app"
         );
         assert_eq!(
-            PacmanOperation::Upgrade.command().to_string(),
+            said(&PacmanOperation::RefreshAndUpgrade),
             "pacman -Syu --noconfirm '--color=never'"
         );
+        // An item's upgrade reads before it runs: `upgrade` has its
+        // command, and it says how many packages it was approved for.
+        let upgrade = PacmanOperation::Upgrade {
+            packages: vec![waiting("app", "1.1-1")],
+        };
+        assert!(upgrade.command().is_none());
+        assert_eq!(upgrade.to_string(), "Pacman::Upgrade(1 package(s))");
+    }
+
+    fn waiting(package: &str, to: &str) -> Waiting {
+        Waiting {
+            package: package.to_owned(),
+            from: Some("1.0-1".to_owned()),
+            to: to.to_owned(),
+        }
     }
 
     /// The removals of an operation epoch are one command, as its
@@ -241,7 +405,7 @@ mod tests {
             PacmanOperation::Remove {
                 packages: vec!["plugin".into(), "app".into()],
             },
-            PacmanOperation::Upgrade,
+            PacmanOperation::RefreshAndUpgrade,
             PacmanOperation::Remove {
                 packages: vec!["app".into(), "lib-a".into()],
             },
@@ -250,11 +414,47 @@ mod tests {
         assert_eq!(
             said,
             [
-                "Pacman::Upgrade",
+                "Pacman::RefreshAndUpgrade",
                 "Pacman::Remove(packages = [app, lib-a, plugin])",
                 "Pacman::Install(packages = [git])"
             ]
         );
+    }
+
+    /// An item's upgrade is one operation however many items asked,
+    /// each package once, and it runs first of its operation epoch:
+    /// ahead of the `pacman -Syu` an install starts with, which would
+    /// upgrade what no change named before the upgrade read it.
+    #[test]
+    fn an_item_s_upgrade_is_one_operation_ahead_of_an_install_s_own_refresh_and_upgrade() {
+        let upgrade = |packages: &[(&str, &str)]| PacmanOperation::Upgrade {
+            packages: packages
+                .iter()
+                .map(|(package, to)| waiting(package, to))
+                .collect(),
+        };
+        let merged = Pacman::merge(vec![
+            PacmanOperation::Install {
+                packages: vec!["git".into()],
+            },
+            PacmanOperation::RefreshAndUpgrade,
+            upgrade(&[("other", "1.0-2"), ("app", "1.1-1")]),
+            upgrade(&[("app", "1.1-1")]),
+        ]);
+        let said: Vec<String> = merged.iter().map(PacmanOperation::to_string).collect();
+        assert_eq!(
+            said,
+            [
+                "Pacman::Upgrade(2 package(s))",
+                "Pacman::RefreshAndUpgrade",
+                "Pacman::Install(packages = [git])"
+            ]
+        );
+        assert!(matches!(
+            &merged[0],
+            PacmanOperation::Upgrade { packages }
+                if *packages == [waiting("app", "1.1-1"), waiting("other", "1.0-2")]
+        ));
     }
 
     /// What `pacman -R --cascade --print --print-format %n -- lib-shared`

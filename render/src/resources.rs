@@ -27,6 +27,9 @@ use lusid_resource::{
     group::{GroupChange, GroupParams, GroupResource, GroupState},
     launchd::{LaunchdChange, LaunchdParams, LaunchdResource, LaunchdState},
     pacman::{PacmanChange, PacmanParams, PacmanResource, PacmanState},
+    pacman_upgrade::{
+        PacmanUpgradeChange, PacmanUpgradeParams, PacmanUpgradeResource, PacmanUpgradeState,
+    },
     podman::{PodmanChange, PodmanParams, PodmanResource, PodmanState},
     registry::{RegistryChange, RegistryParams, RegistryResource, RegistryState},
     scheduled_task::{
@@ -99,6 +102,11 @@ display_render!(BrewUpgradeParams);
 display_render!(BrewUpgradeResource);
 display_render!(BrewUpgradeState);
 display_render!(BrewUpgradeChange);
+
+display_render!(PacmanUpgradeParams);
+display_render!(PacmanUpgradeResource);
+display_render!(PacmanUpgradeState);
+display_render!(PacmanUpgradeChange);
 
 display_render!(DefaultsParams);
 display_render!(RegistryParams);

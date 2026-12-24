@@ -233,6 +233,7 @@ An operation is an action that actually runs on your computer - installing a pac
 | `group` | [resource](./resource/src/resources/group.rs) | [operation](./operation/src/operations/group.rs) |
 | `launchd` | [resource](./resource/src/resources/launchd.rs) | [operation](./operation/src/operations/launchd.rs) |
 | `pacman` | [resource](./resource/src/resources/pacman.rs) | [operation](./operation/src/operations/pacman.rs) |
+| `pacman-upgrade` | [resource](./resource/src/resources/pacman_upgrade.rs) | [operation](./operation/src/operations/pacman/upgrade.rs) |
 | `podman` | [resource](./resource/src/resources/podman.rs) | [operation](./operation/src/operations/podman.rs) |
 | `registry` | [resource](./resource/src/resources/registry.rs) | [operation](./operation/src/operations/registry.rs) |
 | `scheduled-task` | [resource](./resource/src/resources/scheduled_task.rs) | [operation](./operation/src/operations/scheduled_task.rs) |

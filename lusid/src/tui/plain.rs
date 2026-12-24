@@ -1656,6 +1656,7 @@ mod tests {
             package: "lib-shared:all".into(),
             at: "1.0".into(),
             waits: "2.0".into(),
+            reason: None,
         }]);
         let tree = PlanTree::Branch {
             meta: PlanMeta::default(),

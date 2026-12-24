@@ -824,6 +824,7 @@ mod tests {
             package: package.to_owned(),
             at: at.to_owned(),
             waits: waits.to_owned(),
+            reason: None,
         }])
     }
 

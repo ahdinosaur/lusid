@@ -4454,6 +4454,7 @@ mod tests {
             package: format!("package-{at:05}:amd64"),
             at: "1.0".to_owned(),
             waits: "2.0".to_owned(),
+            reason: None,
         });
         let left = lusid_resource::Left::Packages(packages.collect());
         let whole = left.to_string();

@@ -47,6 +47,7 @@ The five-step shape is uniform across every resource type. Different resources p
 | `@resource/group` | Manage Unix groups. |
 | `@resource/launchd` | Keep a launchd job of macOS loaded: the user's or the machine's. |
 | `@resource/pacman` | Install or remove Arch Linux packages. |
+| `@resource/pacman-upgrade` | Upgrade every package pacman holds on Arch Linux, with each package's old version and its new shown first. |
 | `@resource/podman` | Manage podman containers. |
 | `@resource/registry` | Keep one value of the Windows registry: one name under one key, at one type and data. |
 | `@resource/secret` | Materialise an [age-encrypted secret](../guides/secrets.md) as a file. |

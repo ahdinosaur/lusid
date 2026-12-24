@@ -262,7 +262,16 @@ fn left(upgrade: &Steps, candidates: &[(String, String)], versions: &Versions) -
         let behind = held.filter(|(_, at)| compare_versions(at, waits) == Ordering::Less);
         for (package, at) in behind {
             let (package, at, waits) = (package.clone(), at.clone(), waits.clone());
-            left.insert(package.clone(), LeftPackage { package, at, waits });
+            let reason = None;
+            left.insert(
+                package.clone(),
+                LeftPackage {
+                    package,
+                    at,
+                    waits,
+                    reason,
+                },
+            );
         }
     }
     left.into_values().collect()
@@ -794,6 +803,7 @@ SHA256: 4c528252790e3915388d1b42b7b671f42ef69f3a0e3c1d4a200299a5851202dc
             package: "lib-shared:all".to_owned(),
             at: "1.0".to_owned(),
             waits: "2.0".to_owned(),
+            reason: None,
         };
         assert_eq!(one.expect("it reads"), std::slice::from_ref(&lib_shared));
         let leaves_one = AptUpgradeState {

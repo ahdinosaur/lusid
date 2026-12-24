@@ -147,6 +147,7 @@ fn read(
                 package,
                 at,
                 waits: current,
+                reason: None,
             }),
             false => waits.push(Waiting {
                 package,
@@ -490,6 +491,7 @@ mod tests {
             package: "formula/terraform".to_owned(),
             at: "1.10.2".to_owned(),
             waits: "1.10.3".to_owned(),
+            reason: None,
         };
 
         let (waits, left) = read(&named, &held).expect("it reads");

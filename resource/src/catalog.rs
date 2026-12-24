@@ -20,8 +20,9 @@ use crate::resources::{
     brew::Brew, brew_refresh::BrewRefresh, brew_upgrade::BrewUpgrade, command::Command,
     defaults::Defaults, directory::Directory, file::File, flatpak::Flatpak,
     flatpak_remote::FlatpakRemote, git::Git, group::Group, launchd::Launchd, pacman::Pacman,
-    podman::Podman, registry::Registry, scheduled_task::ScheduledTask, secret::Secret,
-    systemd::Systemd, user::User, windows_service::WindowsService, winget::Winget,
+    pacman_upgrade::PacmanUpgrade, podman::Podman, registry::Registry,
+    scheduled_task::ScheduledTask, secret::Secret, systemd::Systemd, user::User,
+    windows_service::WindowsService, winget::Winget,
 };
 
 /// One resource type of the catalog.
@@ -68,6 +69,7 @@ fn each_type(each: &mut impl EachType) {
     each.of::<Group>();
     each.of::<Launchd>();
     each.of::<Pacman>();
+    each.of::<PacmanUpgrade>();
     each.of::<Podman>();
     each.of::<Registry>();
     each.of::<ScheduledTask>();
@@ -367,7 +369,7 @@ mod tests {
             .map(|entry| (entry.resource_type, entry.systems))
             .collect();
 
-        let wanted: [(&str, &[OsKind]); 26] = [
+        let wanted: [(&str, &[OsKind]); 27] = [
             ("apt", &[Linux]),
             ("apt-refresh", &[Linux]),
             ("apt-repo", &[Linux]),
@@ -386,6 +388,7 @@ mod tests {
             ("group", &[Linux]),
             ("launchd", &[Macos]),
             ("pacman", &[Linux]),
+            ("pacman-upgrade", &[Linux]),
             ("podman", &[Linux]),
             ("registry", &[Windows]),
             ("scheduled-task", &[Windows]),

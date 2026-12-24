@@ -1660,6 +1660,45 @@ setup: (params, system) =>
         );
     }
 
+    /// A `pacman-upgrade` item takes no param, so it reads with its
+    /// `params` left out, as one item that names no package. A param is
+    /// refused by its name, at the item, since there is no upgrade of one
+    /// package. For a Mac's entry the type is refused by name.
+    #[tokio::test]
+    async fn a_pacman_upgrade_item_reads_with_no_params_and_is_refused_a_param_and_for_a_mac() {
+        let bare = names("@resource/pacman-upgrade");
+        let read = planned_on(&[("plan.lusid", bare.as_str())], None, &scratch_system())
+            .await
+            .unwrap_or_else(|error| panic!("{error}"));
+        let PlanTree::Branch { children, .. } = read else {
+            panic!("a plan is a branch");
+        };
+        let [PlanTree::Leaf { node, .. }] = &children[..] else {
+            panic!("one item: {children:?}");
+        };
+        assert_eq!(node.to_string(), "PacmanUpgrade");
+
+        let one = one_item_plan("@resource/pacman-upgrade", &[r#"package: "curl""#]);
+        let error = planned_on(&[("plan.lusid", one.as_str())], None, &scratch_system())
+            .await
+            .expect_err("there is no upgrade of one package");
+        let PlanError::PlanItemToResource(PlanItemToResourceError::Parse(error)) = error else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(error.inner(), lusid_params::ParseError::UnknownField { key, .. } if key == "package"),
+            "{error}"
+        );
+
+        let error = planned_on(&[("plan.lusid", bare.as_str())], None, &a_mac())
+            .await
+            .expect_err("a pacman-upgrade item is for Linux alone");
+        assert_eq!(
+            error.to_string(),
+            "Failed to convert plan item to resource: `@resource/pacman-upgrade` is not for macos: it is for linux"
+        );
+    }
+
     /// A `brew-upgrade` item takes no param, so it reads for a Mac's
     /// entry with its `params` left out, as one item that names no
     /// package. A param is refused by its name, at the item, since there

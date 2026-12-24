@@ -59,12 +59,12 @@ pub enum Left {
     /// these where it is, though a newer version waits. In the order of
     /// the names, and never empty.
     ///
-    /// Note(cc): it holds no reason. apt gives none as data: a newer
-    /// version that would have another package removed, a hold and a
-    /// version that cannot be installed read alike. Each package
-    /// Homebrew's item names is a pinned one, so its type says the
-    /// reason. The trigger to add a reason is the first manager that
-    /// gives more than one as data.
+    /// A package holds a reason only where its manager gives more than
+    /// one as data ([`LeftReason`]), which pacman does. apt gives none
+    /// as data: a newer version that would have another package
+    /// removed, a hold and a version that cannot be installed read
+    /// alike. Each package Homebrew's item names is a pinned one, so
+    /// its type says the reason.
     Packages(Vec<LeftPackage>),
 }
 
@@ -78,15 +78,52 @@ pub struct LeftPackage {
     /// The version it stays at, which is the one installed.
     pub at: String,
 
-    /// The version that waits for it.
+    /// The version that waits for it. For a package that another
+    /// package would replace ([`LeftReason::Replaced`]), that package
+    /// with its version, as `newother 2.0-1`.
     pub waits: String,
+
+    /// Why it is left, where its manager gives more than one reason as
+    /// data, and `None` where the item's type says the one reason or
+    /// its manager gives none. On the wire it is left out where it is
+    /// `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<LeftReason>,
 }
 
-/// `lib-shared:all stays at 1.0, where 2.0 waits`.
+/// Why an upgrade leaves a package, for a manager that gives more than
+/// one reason as data. On the wire each is its name, as `"Replaced"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum LeftReason {
+    /// Another package would replace it, and lusid replaces none: a
+    /// package that was renamed or merged into another.
+    Replaced,
+
+    /// The manager's own configuration has it ignore the package, as
+    /// `IgnorePkg` of `pacman.conf` does.
+    Ignored,
+}
+
+/// `lib-shared:all stays at 1.0, where 2.0 waits`, and with a reason
+/// `other stays at 1.0-1, where newother 2.0-1 waits to replace it` and
+/// `linux stays at 6.12.1-1, where 6.12.4-1 waits, held back by the
+/// machine's configuration`.
 impl fmt::Display for LeftPackage {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let LeftPackage { package, at, waits } = self;
-        write!(f, "{package} stays at {at}, where {waits} waits")
+        let LeftPackage {
+            package,
+            at,
+            waits,
+            reason,
+        } = self;
+        write!(f, "{package} stays at {at}, where {waits} waits")?;
+        match reason {
+            None => Ok(()),
+            Some(LeftReason::Replaced) => write!(f, " to replace it"),
+            Some(LeftReason::Ignored) => {
+                write!(f, ", held back by the machine's configuration")
+            }
+        }
     }
 }
 

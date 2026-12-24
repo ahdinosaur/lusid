@@ -6,7 +6,7 @@ use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::pacman::{PacmanOperation, print, printed},
+    operations::pacman::{PacmanOperation, listed, print, printed},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
 use lusid_system::OsKind;
@@ -366,28 +366,10 @@ pub(crate) async fn is_installed(package: &str) -> Result<bool, PacmanStateError
 pub(crate) async fn versions() -> Result<Versions, VersionsError> {
     let mut command = Command::new("pacman");
     command.arg("-Q");
-    let failed = |error: CommandError| VersionsError::Pacman(error.into());
-    let outcome = command.outcome().await.map_err(failed)?;
-    let stdout = String::from_utf8_lossy(&outcome.stdout);
-    let stderr = String::from_utf8_lossy(&outcome.stderr);
-    match listing(outcome.status.success(), &stdout, &stderr) {
-        Some(listed) => read_versions(listed),
-        None => Err(failed(CommandError::Failure {
-            command: command.to_string(),
-            stderr: stderr.into_owned(),
-        })),
-    }
-}
-
-/// What `pacman -Q` listed, from how it exited and what it wrote, and
-/// `None` where it failed. pacman 7.0.0, run over a database that holds
-/// no package, wrote nothing to either stream and exited 1: that is a
-/// list of no package, and no failure.
-fn listing<'a>(succeeded: bool, stdout: &'a str, stderr: &str) -> Option<&'a str> {
-    match (succeeded, stdout.is_empty() && stderr.is_empty()) {
-        (true, _) | (false, true) => Some(stdout),
-        (false, false) => None,
-    }
+    let listed = listed(command)
+        .await
+        .map_err(|error| VersionsError::Pacman(error.into()))?;
+    read_versions(&listed)
 }
 
 /// Read what `pacman -Q` wrote: a line for each package, its name and
@@ -568,7 +550,7 @@ impl ResourceType for Pacman {
             PacmanChange::Install { package } => {
                 vec![
                     CausalityTree::Leaf {
-                        node: Operation::Pacman(PacmanOperation::Upgrade),
+                        node: Operation::Pacman(PacmanOperation::RefreshAndUpgrade),
                         meta: CausalityMeta::id("upgrade".into()),
                     },
                     CausalityTree::Leaf {
@@ -928,6 +910,7 @@ mod removal_tests {
 #[cfg(test)]
 mod versions_tests {
     use super::*;
+    use lusid_operation::operations::pacman::listing;
 
     /// What `pacman -Q` printed, with pacman 7.0.0 run as a user over a
     /// scratch root whose database holds these four packages, reads as

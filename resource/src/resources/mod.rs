@@ -16,6 +16,7 @@ pub mod git;
 pub mod group;
 pub mod launchd;
 pub mod pacman;
+pub mod pacman_upgrade;
 pub mod podman;
 pub mod registry;
 pub mod scheduled_task;

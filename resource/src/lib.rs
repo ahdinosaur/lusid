@@ -20,7 +20,7 @@ use lusid_causality::CausalityTree;
 use lusid_ctx::Context;
 use lusid_fs::FsError;
 use lusid_operation::Operation;
-pub use lusid_operation::{Left, LeftPackage, Offline};
+pub use lusid_operation::{Left, LeftPackage, LeftReason, Offline};
 use lusid_params::{DeclaredParams, SourceName, in_a_file};
 use lusid_system::OsKind;
 use rimu::Span;
@@ -78,6 +78,10 @@ use crate::resources::launchd::{
     Launchd, LaunchdChange, LaunchdParams, LaunchdResource, LaunchdState,
 };
 use crate::resources::pacman::{Pacman, PacmanChange, PacmanParams, PacmanResource, PacmanState};
+use crate::resources::pacman_upgrade::{
+    PacmanUpgrade, PacmanUpgradeChange, PacmanUpgradeParams, PacmanUpgradeResource,
+    PacmanUpgradeState,
+};
 use crate::resources::podman::{Podman, PodmanChange, PodmanParams, PodmanResource, PodmanState};
 use crate::resources::registry::{
     Registry, RegistryChange, RegistryParams, RegistryResource, RegistryState,
@@ -322,6 +326,7 @@ pub enum ResourceParams {
     Flatpak(FlatpakParams),
     FlatpakRemote(FlatpakRemoteParams),
     Pacman(PacmanParams),
+    PacmanUpgrade(PacmanUpgradeParams),
     Podman(PodmanParams),
     Command(CommandParams),
     Git(GitParams),
@@ -354,6 +359,7 @@ impl Display for ResourceParams {
             Flatpak(params) => params.fmt(f),
             FlatpakRemote(params) => params.fmt(f),
             Pacman(params) => params.fmt(f),
+            PacmanUpgrade(params) => params.fmt(f),
             Podman(params) => params.fmt(f),
             Command(params) => params.fmt(f),
             Git(params) => params.fmt(f),
@@ -397,6 +403,7 @@ pub enum Resource {
     Flatpak(FlatpakResource),
     FlatpakRemote(FlatpakRemoteResource),
     Pacman(PacmanResource),
+    PacmanUpgrade(PacmanUpgradeResource),
     Podman(PodmanResource),
     Command(CommandResource),
     Git(GitResource),
@@ -428,6 +435,7 @@ impl Display for Resource {
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
+            PacmanUpgrade(pacman_upgrade) => pacman_upgrade.fmt(f),
             Podman(podman) => podman.fmt(f),
             Command(command) => command.fmt(f),
             Git(git) => git.fmt(f),
@@ -473,6 +481,7 @@ pub enum ResourceState {
     Flatpak(FlatpakState),
     FlatpakRemote(FlatpakRemoteState),
     Pacman(PacmanState),
+    PacmanUpgrade(PacmanUpgradeState),
     Podman(PodmanState),
     Command(CommandState),
     Git(GitState),
@@ -504,6 +513,7 @@ impl Display for ResourceState {
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
+            PacmanUpgrade(pacman_upgrade) => pacman_upgrade.fmt(f),
             Podman(podman) => podman.fmt(f),
             Command(command) => command.fmt(f),
             Git(git) => git.fmt(f),
@@ -575,6 +585,9 @@ pub enum ResourceStateError {
     #[error("pacman state error: {0}")]
     Pacman(#[from] <Pacman as ResourceType>::StateError),
 
+    #[error("pacman-upgrade state error: {0}")]
+    PacmanUpgrade(#[from] <PacmanUpgrade as ResourceType>::StateError),
+
     #[error("podman state error: {0}")]
     Podman(#[from] <Podman as ResourceType>::StateError),
 
@@ -619,6 +632,7 @@ impl ResourceStateError {
             ResourceStateError::Flatpak(error) => Flatpak::cannot_probe_yet(error),
             ResourceStateError::FlatpakRemote(error) => FlatpakRemote::cannot_probe_yet(error),
             ResourceStateError::Pacman(error) => Pacman::cannot_probe_yet(error),
+            ResourceStateError::PacmanUpgrade(error) => PacmanUpgrade::cannot_probe_yet(error),
             ResourceStateError::Podman(error) => Podman::cannot_probe_yet(error),
             ResourceStateError::Command(error) => Command::cannot_probe_yet(error),
             ResourceStateError::Git(error) => Git::cannot_probe_yet(error),
@@ -650,6 +664,7 @@ pub enum ResourceChange {
     Flatpak(FlatpakChange),
     FlatpakRemote(FlatpakRemoteChange),
     Pacman(PacmanChange),
+    PacmanUpgrade(PacmanUpgradeChange),
     Podman(PodmanChange),
     Command(CommandChange),
     Git(GitChange),
@@ -681,6 +696,7 @@ impl Display for ResourceChange {
             Flatpak(flatpak) => flatpak.fmt(f),
             FlatpakRemote(flatpak_remote) => flatpak_remote.fmt(f),
             Pacman(pacman) => pacman.fmt(f),
+            PacmanUpgrade(pacman_upgrade) => pacman_upgrade.fmt(f),
             Podman(podman) => podman.fmt(f),
             Command(command) => command.fmt(f),
             Git(git) => git.fmt(f),
@@ -714,6 +730,7 @@ impl ResourceChangeTrait for ResourceChange {
             Flatpak(c) => c.kind(),
             FlatpakRemote(c) => c.kind(),
             Pacman(c) => c.kind(),
+            PacmanUpgrade(c) => c.kind(),
             Podman(c) => c.kind(),
             Command(c) => c.kind(),
             Git(c) => c.kind(),
@@ -777,6 +794,9 @@ impl ResourceParams {
                 typed::<FlatpakRemote>(params, Resource::FlatpakRemote)
             }
             ResourceParams::Pacman(params) => typed::<Pacman>(params, Resource::Pacman),
+            ResourceParams::PacmanUpgrade(params) => {
+                typed::<PacmanUpgrade>(params, Resource::PacmanUpgrade)
+            }
             ResourceParams::Podman(params) => typed::<Podman>(params, Resource::Podman),
             ResourceParams::Command(params) => typed::<Command>(params, Resource::Command),
             ResourceParams::Git(params) => typed::<Git>(params, Resource::Git),
@@ -1005,6 +1025,15 @@ impl Resource {
                 )
                 .await
             }
+            Resource::PacmanUpgrade(resource) => {
+                typed::<PacmanUpgrade>(
+                    ctx,
+                    resource,
+                    ResourceState::PacmanUpgrade,
+                    ResourceStateError::PacmanUpgrade,
+                )
+                .await
+            }
             Resource::Podman(resource) => {
                 typed::<Podman>(
                     ctx,
@@ -1121,6 +1150,9 @@ impl Resource {
             (Resource::Pacman(resource), ResourceState::Pacman(state)) => {
                 typed::<Pacman>(resource, state, ResourceChange::Pacman)
             }
+            (Resource::PacmanUpgrade(resource), ResourceState::PacmanUpgrade(state)) => {
+                typed::<PacmanUpgrade>(resource, state, ResourceChange::PacmanUpgrade)
+            }
             (Resource::Podman(resource), ResourceState::Podman(state)) => {
                 typed::<Podman>(resource, state, ResourceChange::Podman)
             }
@@ -1166,6 +1198,7 @@ impl Resource {
             Resource::Flatpak(resource) => Flatpak::offline(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::offline(resource),
             Resource::Pacman(resource) => Pacman::offline(resource),
+            Resource::PacmanUpgrade(resource) => PacmanUpgrade::offline(resource),
             Resource::Podman(resource) => Podman::offline(resource),
             Resource::Command(resource) => Command::offline(resource),
             Resource::Git(resource) => Git::offline(resource),
@@ -1199,6 +1232,7 @@ impl Resource {
             Resource::Flatpak(resource) => Flatpak::fetch(resource),
             Resource::FlatpakRemote(resource) => FlatpakRemote::fetch(resource),
             Resource::Pacman(resource) => Pacman::fetch(resource),
+            Resource::PacmanUpgrade(resource) => PacmanUpgrade::fetch(resource),
             Resource::Podman(resource) => Podman::fetch(resource),
             Resource::Command(resource) => Command::fetch(resource),
             Resource::Git(resource) => Git::fetch(resource),
@@ -1265,6 +1299,9 @@ impl Resource {
             (Resource::Pacman(resource), ResourceState::Pacman(state)) => {
                 Pacman::first(resource, state)
             }
+            (Resource::PacmanUpgrade(resource), ResourceState::PacmanUpgrade(state)) => {
+                PacmanUpgrade::first(resource, state)
+            }
             (Resource::Podman(resource), ResourceState::Podman(state)) => {
                 Podman::first(resource, state)
             }
@@ -1307,6 +1344,7 @@ impl Resource {
             Flatpak::ID => Flatpak::undo(made).map(Resource::Flatpak),
             FlatpakRemote::ID => FlatpakRemote::undo(made).map(Resource::FlatpakRemote),
             Pacman::ID => Pacman::undo(made).map(Resource::Pacman),
+            PacmanUpgrade::ID => PacmanUpgrade::undo(made).map(Resource::PacmanUpgrade),
             Podman::ID => Podman::undo(made).map(Resource::Podman),
             Command::ID => Command::undo(made).map(Resource::Command),
             Git::ID => Git::undo(made).map(Resource::Git),
@@ -1357,6 +1395,9 @@ impl Resource {
                 FlatpakRemote::wrote(resource, state)
             }
             (R::Pacman(resource), S::Pacman(state)) => Pacman::wrote(resource, state),
+            (R::PacmanUpgrade(resource), S::PacmanUpgrade(state)) => {
+                PacmanUpgrade::wrote(resource, state)
+            }
             (R::Podman(resource), S::Podman(state)) => Podman::wrote(resource, state),
             (R::Command(resource), S::Command(state)) => Command::wrote(resource, state),
             (R::Git(resource), S::Git(state)) => Git::wrote(resource, state),
@@ -1502,6 +1543,9 @@ impl Resource {
                 FlatpakRemote::left(resource, state)
             }
             (R::Pacman(resource), S::Pacman(state)) => Pacman::left(resource, state),
+            (R::PacmanUpgrade(resource), S::PacmanUpgrade(state)) => {
+                PacmanUpgrade::left(resource, state)
+            }
             (R::Podman(resource), S::Podman(state)) => Podman::left(resource, state),
             (R::Command(resource), S::Command(state)) => Command::left(resource, state),
             (R::Git(resource), S::Git(state)) => Git::left(resource, state),
@@ -1531,7 +1575,8 @@ impl Resource {
         match (self, state) {
             (R::AptUpgrade(_), S::AptUpgrade(state)) => AptUpgrade::leaves(state),
             (R::BrewUpgrade(_), S::BrewUpgrade(state)) => BrewUpgrade::leaves(state),
-            (R::AptUpgrade(_) | R::BrewUpgrade(_), _) => {
+            (R::PacmanUpgrade(_), S::PacmanUpgrade(state)) => PacmanUpgrade::leaves(state),
+            (R::AptUpgrade(_) | R::BrewUpgrade(_) | R::PacmanUpgrade(_), _) => {
                 panic!("Unmatched resource and state")
             }
             (
@@ -1626,8 +1671,8 @@ impl Resource {
     /// exhaustive `match`, so that a new type says which it is on purpose.
     ///
     /// A package, a user, a group, an apt repository, a refresh of apt's
-    /// lists and an upgrade of apt's packages are probed as the worker's
-    /// user and changed under `sudo`, always. An AUR package is one of
+    /// lists and an upgrade of apt's packages or of pacman's are probed
+    /// as the worker's user and changed under `sudo`, always. An AUR package is one of
     /// them: its helper calls `sudo` itself. A unit and a flatpak are,
     /// but the user's own. An item
     /// with `sudo: true` is probed and changed under `sudo`. A Homebrew
@@ -1658,6 +1703,7 @@ impl Resource {
             | Resource::AptUpgrade(_)
             | Resource::Aur(_)
             | Resource::Pacman(_)
+            | Resource::PacmanUpgrade(_)
             | Resource::User(_)
             | Resource::Group(_) => change(true),
             // Never: Homebrew refuses root ([`Resource::never_as_root`]).
@@ -1724,6 +1770,7 @@ impl Resource {
             Resource::Flatpak(resource) => Flatpak::key(resource, path),
             Resource::FlatpakRemote(resource) => FlatpakRemote::key(resource, path),
             Resource::Pacman(resource) => Pacman::key(resource, path),
+            Resource::PacmanUpgrade(resource) => PacmanUpgrade::key(resource, path),
             Resource::Podman(resource) => Podman::key(resource, path),
             Resource::Command(resource) => Command::key(resource, path),
             Resource::Git(resource) => Git::key(resource, path),
@@ -2169,6 +2216,7 @@ pub fn is_key_type(found: &str) -> bool {
         Flatpak::ID,
         FlatpakRemote::ID,
         Pacman::ID,
+        PacmanUpgrade::ID,
         Podman::ID,
         Command::ID,
         Git::ID,
@@ -2230,6 +2278,7 @@ impl ResourceChange {
             Change::Flatpak(_) => Flatpak::undo_reach(),
             Change::FlatpakRemote(_) => FlatpakRemote::undo_reach(),
             Change::Pacman(_) => Pacman::undo_reach(),
+            Change::PacmanUpgrade(_) => PacmanUpgrade::undo_reach(),
             Change::Podman(_) => Podman::undo_reach(),
             Change::Command(_) => Command::undo_reach(),
             Change::Git(_) => Git::undo_reach(),
@@ -2253,6 +2302,7 @@ impl ResourceChange {
         match self {
             AptUpgrade(change) => Some(change.steps()),
             BrewUpgrade(change) => Some(change.steps()),
+            PacmanUpgrade(change) => Some(change.steps()),
             Apt(_) | AptRefresh(_) | AptRepo(_) | Aur(_) | File(_) | Brew(_) | BrewRefresh(_)
             | Defaults(_) | Registry(_) | Winget(_) | WindowsService(_) | ScheduledTask(_)
             | Directory(_) | Flatpak(_) | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_)
@@ -2273,8 +2323,8 @@ impl ResourceChange {
             Apt(_) | AptRefresh(_) | AptRepo(_) | AptUpgrade(_) | Aur(_) | Brew(_)
             | BrewRefresh(_) | BrewUpgrade(_) | Defaults(_) | Registry(_) | Winget(_)
             | WindowsService(_) | ScheduledTask(_) | Directory(_) | Flatpak(_)
-            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | Podman(_) | Command(_) | Git(_)
-            | Systemd(_) | User(_) | Group(_) => self.clone(),
+            | FlatpakRemote(_) | Launchd(_) | Pacman(_) | PacmanUpgrade(_) | Podman(_)
+            | Command(_) | Git(_) | Systemd(_) | User(_) | Group(_) => self.clone(),
         }
     }
 
@@ -2301,6 +2351,7 @@ impl ResourceChange {
             ResourceChange::Flatpak(change) => Flatpak::operations(change),
             ResourceChange::FlatpakRemote(change) => FlatpakRemote::operations(change),
             ResourceChange::Pacman(change) => Pacman::operations(change),
+            ResourceChange::PacmanUpgrade(change) => PacmanUpgrade::operations(change),
             ResourceChange::Podman(change) => Podman::operations(change),
             ResourceChange::Command(change) => Command::operations(change),
             ResourceChange::Git(change) => Git::operations(change),
@@ -2926,6 +2977,7 @@ mod dispatch_tests {
             json!({ "Apt": { "Absent": { "package": "curl", "with": ["libcurl4t64"] } } }),
             json!({ "Pacman": { "Present": { "package": "curl" } } }),
             json!({ "Pacman": { "Absent": { "package": "curl", "with": ["libcurl"] } } }),
+            json!({ "PacmanUpgrade": {} }),
             json!({ "Aur": { "Present": { "package": "paru-bin" } } }),
             json!({ "Aur": { "Absent": { "package": "paru-bin", "with": [] } } }),
             json!({ "AptRepo": { "Present": {

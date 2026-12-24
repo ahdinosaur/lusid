@@ -65,6 +65,7 @@ A change's kind is its key and how it changes: `added` where the change makes wh
 - A kind at `apt-upgrade:packages` as `modified` lets in every upgrade an [`apt-upgrade`](./resources.md#resourceapt-upgrade) item makes: each package it moves and each it adds, whatever their names.
 - A kind at `brew-refresh:homebrew` as `modified` lets in the refresh of a [`brew-refresh`](./resources.md#resourcebrew-refresh) item, which is a change on every run, with whatever Homebrew does as it refreshes.
 - A kind at `brew-upgrade:packages` as `modified` lets in every upgrade a [`brew-upgrade`](./resources.md#resourcebrew-upgrade) item makes, whatever the names of its packages.
+- A kind at `pacman-upgrade:packages` as `modified` lets in every upgrade a [`pacman-upgrade`](./resources.md#resourcepacman-upgrade) item makes: each package it moves and each it adds, whatever their names.
 
 ## What a run is held to
 

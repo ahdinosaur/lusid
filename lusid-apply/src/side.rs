@@ -175,6 +175,7 @@ mod tests {
     use lusid_resource::brew_refresh::BrewRefreshResource;
     use lusid_resource::brew_upgrade::BrewUpgradeResource;
     use lusid_resource::file::FileResource;
+    use lusid_resource::pacman_upgrade::PacmanUpgradeResource;
 
     use super::*;
 
@@ -201,6 +202,9 @@ mod tests {
         // And so does the refresh of apt's lists.
         let refresh = Resource::AptRefresh(AptRefreshResource {});
         assert_eq!(side_of(&refresh), Side::Machine);
+        // And so does an upgrade of pacman's packages.
+        let upgrade = Resource::PacmanUpgrade(PacmanUpgradeResource {});
+        assert_eq!(side_of(&upgrade), Side::Machine);
         // An upgrade of Homebrew's packages starts no `sudo`: on a Mac
         // with two accounts it is the user's, of the account that owns
         // Homebrew.

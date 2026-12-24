@@ -12,8 +12,14 @@
 //!
 //! The packages it knows: `app` depends on `lib-a` and `lib-shared`,
 //! `other` depends on `lib-shared`, and `plugin` depends on `app`.
+//!
+//! An upgrade of every package, a `pacman-upgrade` item, runs over the
+//! same stand-in. Each answer it gives there is one pacman 7.0.0 gave
+//! over a scratch root and a scratch repository:
+//! `operation/src/operations/pacman/upgrade.rs` has the readings.
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
 };
@@ -21,20 +27,42 @@ use std::{
 use serde_json::{Value, json};
 
 use crate::apt::version_lists;
-use crate::harness::{Run, Scratch, run_worker_with_programs, sets_dir};
+use crate::harness::{
+    Run, Say, Scratch, run_worker_with_programs, run_worker_with_programs_answering, sets_dir,
+};
 use crate::pinned::GRANTS;
 use crate::preview::{answer, change_set};
 use crate::set::set_file;
 
 /// The stand-in. `@DB@` is the directory that holds a file for each
 /// installed package, which says `explicit` or `dep`, and `@CALLS@` the
-/// file it appends each call's arguments to.
+/// file it appends each call's arguments to. Beside `@DB@` stand
+/// `versions`, with a file for each installed package that is at
+/// another version than 1.0-1, `sync`, the databases as pacman last
+/// fetched them, with a file for each package they hold a version of,
+/// and `ignored`, a file of the packages `pacman.conf` has pacman
+/// ignore. A file of `sync` holds the version on its first line, and
+/// then a line `replaces <package>` where the package replaces one.
 ///
 /// - `-Q <package>` prints the package and its version, or fails with
 ///   `error: package '<package>' was not found`.
 /// - `-Q` alone prints every installed package and its version, in the
 ///   order of the names. Where none is installed it prints nothing and
 ///   exits 1, as that pacman did over a database that holds no package.
+///   `-Qq` prints the names alone.
+/// - `-Qqu` prints the name of each installed package the databases
+///   hold another version of, an ignored one among them, and prints
+///   nothing and exits 1 where there is none.
+/// - `-Su` takes each installed package to the version the databases
+///   hold, but one that is ignored, by `pacman.conf` or by `--ignore`.
+///   A package of the databases that replaces an installed one is
+///   installed and the installed one removed, as pacman does under
+///   `--noconfirm`, unless either is ignored. With `--print` it prints
+///   each package it would install instead, by `--print-format`: the
+///   name, the version for `%v`, and what the package replaces for
+///   `%R`, after a space that is there where it replaces nothing too.
+/// - `-S --nodeps --nodeps --print` prints each target with the version
+///   the databases hold, an ignored one too.
 /// - `-S` adds its targets and what they depend on, and with `--print`
 ///   prints those names instead, what a target depends on before it.
 /// - `-R` removes its targets alone, and fails where an installed
@@ -54,13 +82,18 @@ deps_of() {
 }
 has() { case " $1 " in *" $2 "*) return 0 ;; esac; return 1; }
 installed() { [ -e "$db/$1" ]; }
+ver=${db%/*}/versions; sync=${db%/*}/sync
+version_of() { if [ -e "$ver/$1" ]; then cat "$ver/$1"; else echo 1.0-1; fi; }
+held_as() { [ -e "$sync/$1" ] && sed -n 1p "$sync/$1"; }
 
 op=$1; shift
-print=; cascade=; recursive=; targets=
+print=; format=; cascade=; recursive=; nodeps=; ignored=; targets=
 while [ $# -gt 0 ]; do
   case $1 in
     --print) print=1 ;;
-    --print-format) shift ;;
+    --print-format) shift; format=$1 ;;
+    --ignore) shift; ignored="$ignored $(echo "$1" | tr ',' ' ')" ;;
+    --nodeps) nodeps=1 ;;
     --cascade) cascade=1 ;;
     --recursive) recursive=1 ;;
     --) shift; targets="$*"; break ;;
@@ -74,15 +107,63 @@ case $op in
   -Q)
     if [ -z "$targets" ]; then
       none=1
-      for p in $(ls "$db"); do echo "$p 1.0-1"; none=0; done
+      for p in $(ls "$db"); do echo "$p $(version_of "$p")"; none=0; done
       exit $none
     fi
     for t in $targets; do
       installed "$t" || { echo "error: package '$t' was not found" >&2; exit 1; }
-      echo "$t 1.0-1"
+      echo "$t $(version_of "$t")"
     done ;;
+  -Qq)
+    none=1
+    for p in $(ls "$db"); do echo "$p"; none=0; done
+    exit $none ;;
+  -Qqu)
+    none=1
+    for p in $(ls "$db"); do
+      held=$(held_as "$p")
+      if [ -n "$held" ] && [ "$held" != "$(version_of "$p")" ]; then echo "$p"; none=0; fi
+    done
+    exit $none ;;
   -Syu) ;;
+  -Su)
+    ignored="$ignored $(cat "${db%/*}/ignored" 2>/dev/null | tr '\n' ' ')"
+    # $1 at the version $2, which replaces $3 where there is one.
+    takes() {
+      if [ -z "$print" ]; then
+        [ -z "$3" ] || rm -f "$db/$3" "$ver/$3"
+        [ -e "$db/$1" ] || echo explicit > "$db/$1"
+        echo "$2" > "$ver/$1"
+        return
+      fi
+      line=$1
+      case $format in *%v*) line="$line $2" ;; esac
+      case $format in *%R*) line="$line $3" ;; esac
+      echo "$line"
+    }
+    replaced=
+    for r in $(ls "$sync"); do
+      q=$(sed -n 's/^replaces //p' "$sync/$r")
+      [ -n "$q" ] && installed "$q" && ! installed "$r" || continue
+      has "$ignored" "$q" || has "$ignored" "$r" && continue
+      replaced="$replaced $q"
+      takes "$r" "$(held_as "$r")" "$q"
+    done
+    for p in $(ls "$db"); do
+      has "$replaced" "$p" || has "$ignored" "$p" && continue
+      held=$(held_as "$p")
+      [ -n "$held" ] && [ "$held" != "$(version_of "$p")" ] || continue
+      takes "$p" "$held" ""
+    done ;;
   -S)
+    if [ -n "$nodeps" ] && [ -n "$print" ]; then
+      for t in $targets; do
+        held=$(held_as "$t")
+        [ -n "$held" ] || { echo "error: target not found: $t" >&2; exit 1; }
+        echo "$t $held"
+      done
+      exit 0
+    fi
     adds=
     add() {
       installed "$1" && return
@@ -165,6 +246,9 @@ impl ScratchPacman {
         let dir = scratch.dir.path();
         let db = dir.join("db");
         fs::create_dir(&db).expect("make the stand-in's database");
+        for held in ["versions", "sync"] {
+            fs::create_dir(dir.join(held)).expect("make the stand-in's directory");
+        }
         for package in found {
             fs::write(db.join(package), "explicit\n").expect("write the package");
         }
@@ -182,6 +266,63 @@ impl ScratchPacman {
     fn run(&self, plan: &str, args: &[&str]) -> Run {
         let programs = [("sudo", GRANTS), ("pacman", self.pacman.as_str())];
         run_worker_with_programs(self.dir(), plan, args, &programs)
+    }
+
+    /// [`Self::run`], answered with `answers`, one at each ask.
+    fn run_answering(&self, plan: &str, args: &[&str], answers: &[Say]) -> Run {
+        let programs = [("sudo", GRANTS), ("pacman", self.pacman.as_str())];
+        run_worker_with_programs_answering(self.dir(), plan, args, &programs, answers)
+    }
+
+    /// Have the databases, as pacman last fetched them, hold `package`
+    /// at `version`.
+    fn publish(&self, package: &str, version: &str) {
+        fs::write(
+            self.dir().join("sync").join(package),
+            format!("{version}\n"),
+        )
+        .expect("write the databases' package");
+    }
+
+    /// [`Self::publish`], of a package that replaces `replaced`.
+    fn publish_replacing(&self, package: &str, version: &str, replaced: &str) {
+        let held = format!("{version}\nreplaces {replaced}\n");
+        fs::write(self.dir().join("sync").join(package), held)
+            .expect("write the databases' package");
+    }
+
+    /// The `sh` script that has the databases hold `package` at
+    /// `version`, as [`Self::publish`] does, for a run of the worker to
+    /// have run in its middle.
+    fn publishes_later(&self, package: &str, version: &str) -> String {
+        let held = self.dir().join("sync").join(package);
+        format!("echo '{version}' > '{}'", held.display())
+    }
+
+    /// Have `pacman.conf` hold `package` back, as its `IgnorePkg` does.
+    fn ignores(&self, package: &str) {
+        fs::write(self.dir().join("ignored"), format!("{package}\n"))
+            .expect("write the ignored package");
+    }
+
+    /// The version the stand-in holds `package` at.
+    fn version(&self, package: &str) -> String {
+        let held = fs::read_to_string(self.dir().join("versions").join(package));
+        held.map_or("1.0-1".to_owned(), |version| version.trim().to_owned())
+    }
+
+    /// Every file of the stand-in's own: what it holds as installed, at
+    /// which version, and its databases.
+    fn database(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        for held in ["db", "versions", "sync"] {
+            let entries = fs::read_dir(self.dir().join(held)).expect("read the directory");
+            for entry in entries {
+                let path = entry.expect("read an entry").path();
+                files.insert(path.clone(), fs::read(&path).expect("read the file"));
+            }
+        }
+        files
     }
 
     /// The packages the stand-in holds as installed.
@@ -472,4 +613,353 @@ fn the_stand_in_s_install_leaves_a_record_with_a_version_list_before_and_one_aft
     assert_eq!(installed.code, Some(0), "{installed}");
     let none = json!({ "manager": "Pacman", "taken": "Before", "packages": {} });
     assert_eq!(version_lists(empty.dir()), [none, after], "{installed}");
+}
+
+/// The item that upgrades every package pacman holds, as a plan's
+/// lines, under the id `upgrade`.
+const UPGRADE_ITEM: &str = "  - module: \"@resource/pacman-upgrade\"\n    id: \"upgrade\"\n";
+
+/// The key of the upgrade item's one atom.
+const UPGRADE_KEY: &str = "pacman-upgrade:packages";
+
+/// A plan of the upgrade item alone.
+fn plan_with_the_upgrade() -> String {
+    format!("{}{UPGRADE_ITEM}", plan_of(&[]))
+}
+
+/// The upgrade's change, as a change set holds one that names each of
+/// `packages`: its name, the version installed, and the version the
+/// upgrade installs.
+fn upgrade_of(packages: &[(&str, &str, &str)]) -> Value {
+    let packages: Vec<Value> = packages
+        .iter()
+        .map(|(package, from, to)| json!({ "package": package, "from": from, "to": to }))
+        .collect();
+    json!({ "PacmanUpgrade": { "Upgrade": { "packages": packages } } })
+}
+
+/// What a run leaves of the upgrade item's atom where the upgrade
+/// leaves each of `packages` where it is, as a change set and an event
+/// hold it.
+fn left_of(packages: &[(&str, &str, &str, &str)]) -> Value {
+    let packages: Vec<Value> = packages
+        .iter()
+        .map(|(package, at, waits, reason)| {
+            json!({ "package": package, "at": at, "waits": waits, "reason": reason })
+        })
+        .collect();
+    json!({ "Packages": packages })
+}
+
+/// A machine that holds `app`, `lib-a` and `other`, each at 1.0-1, and
+/// whose databases hold `app` at 1.1-1: one installed package is held
+/// one behind.
+fn machine_one_behind() -> ScratchPacman {
+    let machine = ScratchPacman::holding(&["app", "lib-a", "other"]);
+    machine.publish("app", "1.1-1");
+    machine
+}
+
+/// The calls of the stand-in that change a package: neither a query
+/// nor a print.
+fn changing(calls: Vec<String>) -> Vec<String> {
+    let changes = |call: &String| !only_reads(call) && !call.starts_with("-Qq");
+    calls.into_iter().filter(changes).collect()
+}
+
+/// Over a machine that is held one package behind, a preview of a plan
+/// with the upgrade item names that package with its old version and
+/// its new, as the one change of the item's atom. The stand-in's
+/// database is as it was, and every call of it is a query or a print:
+/// the probe refreshes nothing and upgrades nothing.
+#[test]
+fn a_preview_of_the_pacman_upgrade_item_names_the_package_held_one_behind_with_its_old_version_and_its_new_and_leaves_the_stand_in_s_database_as_it_was()
+ {
+    let machine = machine_one_behind();
+    let before = machine.database();
+
+    let preview = machine.run(&plan_with_the_upgrade(), &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let found = answer(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(found["answer"]["Change"]["kind"], "Modified", "{preview}");
+    assert_eq!(
+        found["answer"]["Change"]["change"],
+        upgrade_of(&[("app", "1.0-1", "1.1-1")]),
+        "{preview}"
+    );
+    assert_eq!(machine.database(), before, "the preview wrote nothing");
+    let calls = machine.calls();
+    assert_eq!(
+        calls,
+        [
+            "-Q",
+            "-Su --noconfirm --print --print-format %n %v %R",
+            "-Qqu"
+        ],
+        "{preview}"
+    );
+}
+
+/// An apply held to that preview's change set upgrades the package to
+/// the version the change named, and the run's record holds pacman's
+/// version list from before the upgrade and the one from after, which
+/// differ in that package alone. The upgrade is one operation, a
+/// `pacman -Su` with no refresh, started once the operation has read
+/// again what pacman would install.
+#[test]
+fn the_stand_in_s_upgrade_leaves_a_record_with_a_version_list_before_and_one_after_that_differ_in_that_package_alone()
+ {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade();
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let approved = machine.dir().join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+    machine.calls();
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(machine.version("app"), "1.1-1", "{applied}");
+    let held = |app: &str| json!({ "app": app, "lib-a": "1.0-1", "other": "1.0-1" });
+    let before = json!({ "manager": "Pacman", "taken": "Before", "packages": held("1.0-1") });
+    let after = json!({ "manager": "Pacman", "taken": "After", "packages": held("1.1-1") });
+    assert_eq!(version_lists(machine.dir()), [before, after], "{applied}");
+    let calls = machine.calls();
+    assert_eq!(
+        changing(calls.clone()),
+        ["-Su --noconfirm --color=never"],
+        "{applied}"
+    );
+    // The operation's own reading comes just before its upgrade.
+    let upgrade = calls
+        .iter()
+        .position(|call| call == "-Su --noconfirm --color=never")
+        .expect("the upgrade");
+    assert_eq!(
+        calls[upgrade - 2..upgrade],
+        ["-Qq", "-Su --noconfirm --print --print-format %n %v %R"],
+        "{calls:?}"
+    );
+    let entry = machine.entry(UPGRADE_KEY).expect("the set holds the atom");
+    assert_eq!(entry["first"], json!({ "thing": "changed" }), "{applied}");
+}
+
+/// Once the upgrade is applied, a second apply changes nothing, starts
+/// no operation and takes no version list, and its preview says that
+/// the item's atom would not change.
+#[test]
+fn a_second_apply_of_the_pacman_upgrade_item_changes_nothing_and_its_preview_says_so() {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade();
+    let first = machine.run(&plan, &["--yes"]);
+    assert_eq!(first.code, Some(0), "{first}");
+    assert_eq!(machine.version("app"), "1.1-1", "{first}");
+    machine.calls();
+
+    let second = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(second.code, Some(0), "{second}");
+    assert_eq!(
+        second.events.last(),
+        Some(&json!({ "RunEnded": { "Succeeded": { "had_changes": false } } })),
+        "{second}"
+    );
+    assert_eq!(second.events_named("OperationApplyStart").len(), 0);
+    assert_eq!(version_lists(machine.dir()), [] as [Value; 0], "{second}");
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{second}");
+
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let found = answer(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(found["answer"], json!({ "NoChange": {} }), "{preview}");
+}
+
+/// A package whose upgrade would replace it is left where it is, and
+/// the preview and the run each name it, with the version it stays at
+/// and the package that waits to replace it. Here the databases hold
+/// `newother`, which replaces `other`: pacman under `--noconfirm`
+/// would remove `other` for it. The change names `app` alone, the
+/// upgrade is told to ignore `other`, and `other` is still installed
+/// after it, with no `newother`.
+#[test]
+fn a_package_whose_upgrade_would_replace_it_is_left_where_it_is_and_the_preview_and_the_run_each_name_it()
+ {
+    let machine = machine_one_behind();
+    machine.publish_replacing("newother", "2.0-1", "other");
+    let plan = plan_with_the_upgrade();
+    let left = left_of(&[("other", "1.0-1", "newother 2.0-1", "Replaced")]);
+    let names_what_is_left = json!({ "atom": UPGRADE_KEY, "left": left });
+    let before = machine.database();
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(machine.database(), before, "the preview wrote nothing");
+    let found = answer(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(
+        found["answer"]["Change"]["change"],
+        upgrade_of(&[("app", "1.0-1", "1.1-1")]),
+        "{preview}"
+    );
+    assert_eq!(found["left_offline"], left, "{preview}");
+    assert_eq!(
+        preview.events_named("ResourceLeftOffline"),
+        [&names_what_is_left],
+        "{preview}"
+    );
+    machine.calls();
+
+    let applied = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(
+        applied.events_named("ResourceLeftOffline"),
+        [&names_what_is_left],
+        "{applied}"
+    );
+    assert_eq!(
+        changing(machine.calls()),
+        ["-Su --noconfirm --ignore other --color=never"],
+        "{applied}"
+    );
+    assert_eq!(machine.installed(), ["app", "lib-a", "other"], "{applied}");
+    assert_eq!(machine.version("app"), "1.1-1", "{applied}");
+    assert_eq!(machine.version("other"), "1.0-1", "{applied}");
+}
+
+/// A package `pacman.conf` has pacman ignore is left too, and named
+/// with the version that waits for it. Where it is the one package
+/// that waits, the item's atom would not change, and is not as wanted
+/// either: the package is beside that answer, and an apply starts
+/// nothing.
+#[test]
+fn a_package_pacman_conf_holds_back_is_named_as_left_beside_no_change_and_an_apply_starts_nothing()
+{
+    let machine = machine_one_behind();
+    machine.ignores("app");
+    let plan = plan_with_the_upgrade();
+    let left = left_of(&[("app", "1.0-1", "1.1-1", "Ignored")]);
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let found = answer(change_set(&preview), UPGRADE_KEY);
+    assert_eq!(found["answer"], json!({ "NoChange": {} }), "{preview}");
+    assert_eq!(found["left_offline"], left, "{preview}");
+    machine.calls();
+
+    let applied = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(applied.code, Some(0), "{applied}");
+    assert_eq!(
+        applied.events_named("ResourceLeftOffline"),
+        [&json!({ "atom": UPGRADE_KEY, "left": left })],
+        "{applied}"
+    );
+    assert_eq!(applied.events_named("OperationApplyStart").len(), 0);
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{applied}");
+    assert_eq!(machine.version("app"), "1.0-1", "{applied}");
+}
+
+/// A yes held to its versions. With a newer version come into pacman's
+/// databases between the preview and the apply, the apply held to the
+/// preview's change set stops before the upgrade, as not as approved:
+/// it starts no operation and upgrades nothing. The final event names
+/// each package that is not as approved, with the versions approved and
+/// the versions found: the one whose newer version came, and one that
+/// waits now and was in no approved upgrade.
+#[test]
+fn an_apply_held_to_a_pacman_upgrade_s_change_set_stops_where_a_newer_version_has_appeared_installs_nothing_and_names_the_package()
+ {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade();
+    let preview = machine.run(&plan, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    let approved = machine.dir().join("change-set.json");
+    fs::write(&approved, change_set(&preview).to_string()).expect("write the change set");
+    // Nobody approved either of these.
+    machine.publish("app", "1.2-1");
+    machine.publish("other", "1.0-2");
+    let before = machine.database();
+    machine.calls();
+
+    let applied = machine.run(&plan, &["--change-set", &approved.to_string_lossy()]);
+
+    assert_eq!(applied.code, Some(3), "{applied}");
+    let ended = applied.events.last().expect("a final event");
+    let error = &ended["RunEnded"]["Failed"]["error"];
+    assert_eq!(error["kind"], "NotAsApproved", "{applied}");
+    assert_eq!(
+        error["differences"],
+        json!([{
+            "atom": UPGRADE_KEY,
+            "difference": { "OtherUpgrade": { "predicted": false, "packages": [
+                {
+                    "package": "app",
+                    "approved": { "from": "1.0-1", "to": "1.1-1", "left": false },
+                    "found": { "from": "1.0-1", "to": "1.2-1", "left": false },
+                },
+                {
+                    "package": "other",
+                    "approved": null,
+                    "found": { "from": "1.0-1", "to": "1.0-2", "left": false },
+                },
+            ] } },
+        }]),
+        "{applied}"
+    );
+    let said = refusal(&applied);
+    assert!(
+        said.contains(
+            "pacman-upgrade:packages would upgrade other than was approved: app 1.0-1 -> 1.2-1 \
+             (approved: 1.0-1 -> 1.1-1), other 1.0-1 -> 1.0-2 (not approved)"
+        ),
+        "{said}"
+    );
+    assert_eq!(applied.events_named("OperationApplyStart").len(), 0);
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{applied}");
+    assert_eq!(machine.database(), before, "the apply wrote nothing");
+}
+
+/// An apply that asks before its epoch holds an upgrade to the versions
+/// the ask's probe read, by the operation's own check. Here a newer
+/// version comes into pacman's databases once the run has asked and
+/// before its yes: the operation's print then names another version
+/// than its change did, and no upgrade is started. The package is at
+/// its old version, and the run ends as failed by the package's name.
+#[test]
+fn an_apply_that_asks_before_its_epoch_starts_no_upgrade_where_a_newer_version_came_into_pacman_s_databases_after_the_ask_s_probe()
+ {
+    let machine = machine_one_behind();
+    let plan = plan_with_the_upgrade();
+    let newer_comes = machine.publishes_later("app", "1.2-1");
+
+    let applied = machine.run_answering(&plan, &["--answers"], &[Say::YesOnceRan(newer_comes)]);
+
+    assert_eq!(applied.code, Some(1), "{applied}");
+    let asks = applied.events_named("EpochReady");
+    let [ask] = &asks[..] else {
+        panic!("one ask: {applied}");
+    };
+    assert_eq!(
+        ask["summary"]["change_labels"],
+        json!([{
+            "atom": UPGRADE_KEY,
+            "kind": "Modified",
+            "summary": "PacmanUpgrade::Upgrade(app 1.0-1 -> 1.1-1)",
+        }]),
+        "what the ask showed: {applied}"
+    );
+    let said = refusal(&applied);
+    assert!(
+        said.contains(
+            "pacman would now install app 1.2-1, where 1.1-1 was approved, so nothing was \
+             upgraded"
+        ),
+        "{said}"
+    );
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{applied}");
+    assert_eq!(machine.version("app"), "1.0-1", "{applied}");
 }

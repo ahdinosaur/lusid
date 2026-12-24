@@ -38,6 +38,7 @@ A preview and an apply end with the same error, before any probe.
 | `group` | linux |
 | `launchd` | macos |
 | `pacman` | linux |
+| `pacman-upgrade` | linux |
 | `podman` | linux |
 | `registry` | windows |
 | `scheduled-task` | windows |
@@ -127,6 +128,7 @@ The type and the aspect hold only the letters `a` to `z` and `-`, so the head en
 | `group` | `group:<name>`. |
 | `launchd` | `launchd@user:<name>` for a job of the run's user, with `user: true`, and `launchd:<name>` for the machine's. The name is the job's label. One label in the two domains is two jobs, and so two keys. |
 | `pacman` | `pacman:<package>`, one for each package. |
+| `pacman-upgrade` | `pacman-upgrade:packages`, whatever item declares it. The name is the fixed word `packages`: pacman holds one set of packages on a machine, and the item acts on all of them. |
 | `podman` | `podman@user:<name>`, or `podman:<name>` with `sudo: true`, which picks root's containers. |
 | `registry` | `registry:<key>\\<name>`: the key as the plan writes it, from its hive, then two `\` and the value's name, as `registry:HKCU\Software\Example\\greeting`. A key holds no two `\` together, so the name reads one way, whatever the value's name holds. One value name under two keys is two keys, and so is one key in the two hives. |
 | `scheduled-task` | `scheduled-task:<name>`, for a task of the run's user and for one of the machine's alike. The name is the task's own, as the item writes it. The Task Scheduler has one tree of names for the machine and every user of it, so one name is one task there, and no scope tells two apart. |
@@ -180,7 +182,7 @@ What the atoms of each type compare:
 | Resource | Two atoms of one key agree when they have the same |
 | --- | --- |
 | `apt`, `aur`, `brew`, `pacman` | `state`: an item that wants a package installed and one that wants it gone do not agree. |
-| `apt-refresh`, `apt-upgrade`, `brew-refresh`, `brew-upgrade` | Nothing: an item takes no param, so two of them always agree. |
+| `apt-refresh`, `apt-upgrade`, `brew-refresh`, `brew-upgrade`, `pacman-upgrade` | Nothing: an item takes no param, so two of them always agree. |
 | `apt-repo` | `state`: an item that wants the repository there and one that wants it gone do not agree. Then `uris`, `suites`, `components`, `types`, `architectures`, `enabled`, `key_url` and `key_fingerprints`. |
 | `command` | Every field. Two command atoms have one key only where two items have one path, a [duplicate id](../concepts/dependencies.md#causality-ids-must-be-unique). Where the two differ, the key conflict comes first and names that path twice. |
 | `defaults` | `state`, then `type` and `value`. One number as an `int` and as a `float` does not agree. |
@@ -233,6 +235,7 @@ What each type's probe does where what it rests on is not there:
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing, then `apt-cache show --no-all-versions` for each installed package, which gives the version apt would install and keeps no cache: a newer one that the upgrade does not install is a package it leaves. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query`, `apt-get` or `apt-cache` is not on the machine. |
 | `aur`, `pacman` | Runs `pacman -Q`, then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. | `pacman` is not on the machine. |
+| `pacman-upgrade` | Runs `pacman -Q`, for the version each package is installed at, then `pacman -Su --print`, pacman's own print of what an upgrade would install, which takes no lock and changes nothing, and `pacman -Qqu`, the names pacman counts as out of date, each as the run's user and never under `sudo`. Where a package of the print would replace an installed one, the print is made again with that one ignored, with a `pacman -T` first where the print's `replaces` holds a version, and where `pacman.conf` holds a package back, one more print names the version that waits for it. It runs no `pacman -Sy`, so it reads the databases pacman has. Nothing waiting is an answer. A line of a print that is no package at a version fails the probe. | `pacman` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `brew-refresh` | Starts no `brew`, reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that Homebrew does not tell when it was last refreshed, and it holds no version of Homebrew. | Never. |
 | `brew-upgrade` | Runs `brew list --versions --json`, for the versions each package is installed at, then `brew outdated --json=v2`, Homebrew's list of what waits, each as the run's user and never under `sudo`. It runs no `brew update`, so it reads the package data Homebrew has. Nothing waiting is an answer. Output that is not that JSON fails the probe, and so does a package that waits and that the list of installed packages does not hold. | `brew` is not on the machine. |
@@ -264,7 +267,7 @@ Each resource type says what an atom of it does offline, from the atom alone:
 | --- | --- |
 | `apt`, `apt-refresh`, `apt-repo`, `apt-upgrade`, `command`, `directory`, `file`, `git`, `group`, `user` | Applies as on a live machine. |
 | `systemd` | Applies in part: `enabled` is read from the unit files and set on them, and `active` is neither read nor changed, since nothing can start. A unit wanted `active` is shown as left not started. A unit with `user: true` is a plan error. See [A unit offline](#a-unit-offline). |
-| `aur`, `brew`, `brew-refresh`, `brew-upgrade`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
+| `aur`, `brew`, `brew-refresh`, `brew-upgrade`, `defaults`, `flatpak`, `flatpak-remote`, `launchd`, `pacman`, `pacman-upgrade`, `podman`, `registry`, `scheduled-task`, `windows-service`, `winget` | A plan error. |
 | `secret` | A plan error, for the file that holds the secret. A secret is decrypted with the machine's own key, which a root has none of, and its plaintext would be in every machine made from the root. The file's mode and owners answer as a `file`'s do. |
 
 - The plan error ends the run before any probe, an apply and a preview alike. Its message names each such item by its path and its plan file, with the key of the atom.
@@ -288,7 +291,7 @@ A machine whose entry names a [lock](./lock.md) refuses a fetch that is not pinn
 | `git` | Its repository. Pinned where `version` is a commit's full id: 40 hex digits, or 64 in a SHA-256 repository. Not pinned for any other `version`, and for none. |
 | `apt-upgrade` | Not pinned: an upgrade takes each package to the newest version apt's lists hold, and a locked machine holds each to its lock's. An update of a locked machine is [a new lock](./lock.md#updating-a-locked-machine). |
 | `apt-refresh` | Not pinned: a refresh brings apt's lists to what its sources hold now, which no lock holds. A locked machine's install [reads apt's lists again itself](#on-a-locked-machine), in its download. |
-| `aur`, `brew`, `brew-refresh`, `brew-upgrade`, `pacman`, `winget` | Not pinned: a lock holds no package of any of them yet. For `brew-upgrade` that is each package the upgrade would move, and for `brew-refresh` Homebrew and the package data that upgrade reads. |
+| `aur`, `brew`, `brew-refresh`, `brew-upgrade`, `pacman`, `pacman-upgrade`, `winget` | Not pinned: a lock holds no package of any of them yet. For `brew-upgrade` and `pacman-upgrade` that is each package the upgrade would move, and for `brew-refresh` Homebrew and the package data that upgrade reads. |
 | `flatpak`, `flatpak-remote`, `podman` | Not pinned, and not refused: no lock holds an app, a remote or an image yet, and a locked machine takes each as it comes. |
 
 - **An atom that wants its thing gone fetches nothing**, whatever its type. So an item with `state: "absent"` is never refused.
@@ -312,7 +315,7 @@ The table has, for each type, the probed state that counts as nothing there. An 
 | Resource | Nothing there | Reads as changed where |
 | --- | --- | --- |
 | `apt`, `aur`, `brew`, `pacman`, `winget` | The package is not installed, for a `winget` package in its scope. | The package is installed, and the item has `state: "absent"`. |
-| `apt-upgrade`, `brew-upgrade` | Never: the packages were there before lusid. | A package waits for an upgrade. |
+| `apt-upgrade`, `brew-upgrade`, `pacman-upgrade` | Never: the packages were there before lusid. | A package waits for an upgrade. |
 | `apt-refresh` | Never: the lists are apt's own. | Always: the item is a change on every run, so it never reads as found. |
 | `brew-refresh` | Never: Homebrew was there before lusid. | Always: the item is a change on every run, so it never reads as found. |
 | `apt-repo` | Nothing is at either path, the sources file's or the key file's, each read itself: a link there is something there, wherever it leads. So made says that lusid made both files. A set an earlier lusid wrote, before version 6, read it on the sources file alone, so such an entry reads as changed. | Something is at one path or both, and the sources file differs or is missing, or the key file does. The item has `state: "absent"`, and something is at either path. |
@@ -360,7 +363,7 @@ A type's undo is one of three answers, read from the machine's [managed set](./l
 | `brew` | The formula or the cask is uninstalled, and nothing with it. The formulae its install pulled in stay, since the set does not hold them: `brew autoremove` takes those nothing needs. What a cask's application wrote for the user stays: the uninstall is never a `--zap`. Where an installed formula or cask depends on the package, `brew` refuses and the removal fails. A cask whose uninstall needs root fails where `sudo` asks, as its install does. A package pinned with `brew pin` stays, and its entry is dropped all the same: see [`@resource/brew`](#resourcebrew). |
 | `defaults` | The key is deleted with `defaults delete`, under `sudo` where the item had `sudo: true`, whatever value it holds by then. A key that held a value before lusid wrote it reads as changed, so it is left as it is and forgotten: lusid does not keep the value of before. |
 | `apt-repo` | The sources file and the key file are deleted, where each that is there is still what lusid last wrote. Where either is not, both files are left. |
-| `apt-upgrade`, `brew-upgrade` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes an upgrade: lusid never takes a package back to an earlier version. |
+| `apt-upgrade`, `brew-upgrade`, `pacman-upgrade` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes an upgrade: lusid never takes a package back to an earlier version. |
 | `apt-refresh`, `brew-refresh` | Never asked for: the atom never reads as made, so its entry is forgotten once the description stops naming the item. Nothing undoes a refresh. |
 | `systemd` | The unit is disabled where lusid enabled it, and stopped where lusid started it. An aspect lusid found is left as it is. |
 | `launchd` | The job is taken out of its domain with `launchctl bootout`, under `sudo` for the machine's job. A job lusid found loaded is left loaded and forgotten. Its property list is a `file` item's, with that item's own undo. |
@@ -750,6 +753,8 @@ Install Arch User Repository packages (requires an AUR helper on the target), or
 | `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
 
 With `state: "absent"` each package is removed where it is installed, by pacman's own remove under `sudo` and with no helper, as a [`pacman`](#resourcepacman) item with the word does.
+
+An `aur` item whose package is installed leaves it at its version, and no item upgrades it: see [AUR packages](#aur-packages).
 
 lusid runs `paru` as the run's user, never as root: `makepkg` refuses to build as root. `paru` starts `sudo` itself to install what it built, so the user needs a `sudo` that grants what `paru` asks of it, `pacman` among it. Where that `sudo` asks for a password, the run asks you once, as it starts, and `paru`'s `sudo` is given the password the run holds: lusid starts `paru` with `--sudoflags -A` and its own askpass helper named, and with `--sudoloop=true`, so `paru`'s `sudo` before the build and through it runs the command the run authenticates with, and a `sudo` that grants nothing ends the install before the build. Where `sudo` asks nothing, nobody is asked. See [A step that needs root](./cli.md#a-step-that-needs-root).
 
@@ -1382,7 +1387,11 @@ Install Arch Linux packages, or remove them.
 
 Same-epoch atoms merge into a single `pacman -S ...` invocation, and those that remove into a single `pacman -R ...`, which runs first.
 
-**An install upgrades the machine.** Ahead of its `pacman -S`, an install runs `pacman -Syu`, which upgrades every package the machine holds. So a run that installs one package may move many, and its record holds each: [the version lists](./cli.md#the-versions-before-and-after) from before and after name every package whose version moved. A run that finds each package installed upgrades nothing.
+**An install upgrades the machine.** Ahead of its `pacman -S`, an install runs `pacman -Syu`, which fetches pacman's databases again and upgrades every package the machine holds. So a run that installs one package may move many, and its record holds each: [the version lists](./cli.md#the-versions-before-and-after) from before and after name every package whose version moved. A run that finds each package installed upgrades nothing.
+
+- **No change names what that upgrade moves, and no yes is held to it.** A preview shows the install alone. It is pacman's own way to install on Arch, where a package is built against the versions the databases hold that day.
+- **It is not the [`pacman-upgrade`](#resourcepacman-upgrade) item's upgrade**, which names each package with both versions, fetches no database and replaces no package. An install's `pacman -Syu` is held to none of that: where a package of the databases replaces an installed one, it takes pacman's own answer, and replaces it.
+- **Beside a `pacman-upgrade` item of the same epoch** the item's upgrade runs first, to the versions its change named. The install's `pacman -Syu` then fetches the databases again and upgrades whatever they bring.
 
 With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
 
@@ -1392,6 +1401,107 @@ With `state: "absent"` each package is removed where it is installed, and nothin
 - **The packages that came with it stay.** Dropping the item of a package lusid installed, while the package is installed, is what takes those too: see [A type's undo](#a-types-undo).
 - **The item removes its own package whichever set of the machine holds it**, as every `state: "absent"` does.
 - **Two items of one package that differ in `state` are a key conflict.** A `pacman` and an `aur` item of one package have two keys, so they are none: where one wants the package gone and the other installed, the run is refused as a removal that takes a kept package.
+
+---
+
+## `@resource/pacman-upgrade`
+
+Upgrade every package pacman holds on an Arch Linux machine, as one item of the description.
+
+```yaml
+- module: "@resource/pacman-upgrade"
+  id: "upgrade"
+# or, with the checks to run after an update
+- module: "@resource/pacman-upgrade"
+  id: "upgrade"
+  on_change:
+    - module: "@operation/command"
+      params: { command: "/usr/local/sbin/after-an-update" }
+```
+
+The item takes no param, so it may leave `params` out.
+
+- **It names no package.** One item acts on every package pacman holds. There is no upgrade of one package: a param is refused by its name.
+- **It is one atom**, under the key `pacman-upgrade:packages`. Two items are that one atom.
+- **A preview names each package the upgrade installs**, with the version that is installed and the version to come:
+
+  ```
+  [would change] pacman-upgrade:packages PacmanUpgrade: modified: PacmanUpgrade::Upgrade(app 1.0-1 -> 1.1-1, lib-b added at 1.0-1)
+  ```
+
+  - A package is named as pacman names it, as in a run's [version lists](./cli.md#the-versions-before-and-after).
+  - A package the upgrade adds, since a new version depends on it, reads `added at`.
+  - The change holds every package, and an apply is held to exactly those versions. The plain log's line names them all and is never cut. No ask names them all: read them [as an `apt-upgrade` item's](#resourceapt-upgrade), before a yes.
+  - Nothing waiting is no change.
+- **What it installs is what pacman's own print names**: `pacman -Su --noconfirm --print --print-format '%n %v %R'`, which prints each package an upgrade would install, with its version and what it replaces, and changes nothing. The installed version is the one `pacman -Q` holds.
+- **It replaces no package, and names the one it leaves.** Where a package of pacman's databases names an installed one in its `replaces`, as a package that was renamed does, `pacman -Su` asks whether to replace it, and under `--noconfirm` takes pacman's own answer, a yes: the installed package is removed. lusid has pacman ignore that installed package, with `--ignore`, so it stays where it is, neither replaced nor taken to a newer version of its own. A preview and an apply name it, with the version it stays at and the package that waits to replace it:
+
+  ```
+  [would change] pacman-upgrade:packages PacmanUpgrade: modified: PacmanUpgrade::Upgrade(app 1.0-1 -> 1.1-1)
+  [would leave] pacman-upgrade:packages PacmanUpgrade: not upgraded: other stays at 1.0-1, where newother 2.0-1 waits to replace it
+  ```
+
+  - **The replacement is yours to make, by hand**: `pacman -Su`, which asks before it replaces.
+  - **The rest of the upgrade is made without it, where pacman can make it.** Arch Linux supports no machine that is upgraded in part, so make the replacement soon: a package built against the one that replaces may not run beside the one left. Whether the item should upgrade nothing at all where a replacement waits is not settled.
+  - **Where the upgrade installs the replacing package all the same, it is installed beside the one left.** That is a replacing package another package of the upgrade depends on, or a new version of a package the machine holds that another was merged into. Where the two conflict, the apply fails by pacman's words and nothing is changed, as for any conflict, below.
+  - **lusid leaves a package pacman itself would not replace, too.** pacman's print names what a package replaces, and not whether this upgrade would replace it. pacman does not replace a package that a repository ahead of the replacing one still holds, or one `IgnorePkg` names. Where the replacing package is in the upgrade for another reason, lusid cannot tell those from a replacement, and leaves the package in each: it is named the same, and a newer version of its own is not installed.
+  - An entry of `replaces` may hold a version, as `other<2`. Where the installed package's version does not meet it, pacman replaces nothing, and neither is the package left: lusid asks pacman, with `pacman -T`, which such entries the machine does not meet.
+- **A package `pacman.conf` holds back is left, and named**, with the version it stays at and the version that waits. That is a package of `IgnorePkg`, of a group of `IgnoreGroup`, or of a repository whose `Usage` leaves out `Upgrade`, each of which pacman leaves out of an upgrade. lusid reads the names pacman counts as out of date, `pacman -Qqu`: one of them that the upgrade does not install is left, and a print of its own install names the version that waits.
+
+  ```
+  [would leave] pacman-upgrade:packages PacmanUpgrade: not upgraded: linux stays at 6.12.1-1, where 6.12.4-1 waits, held back by the machine's configuration
+  ```
+
+  - The packages left stand beside the change and are no part of it, as [an `apt-upgrade` item's](#resourceapt-upgrade) are: an item that changes nothing and leaves a package reads `[left]` and never `[ok]`, its `on_change` does not fire, and an apply held to a preview stops where it would leave another package than the preview named.
+  - Each line says which of the two a package is left for, and the stream holds it as the package's `reason`: `Replaced` or `Ignored`.
+  - **A package that is left and that the rest of the upgrade needs fails the probe.** Where a new version of one package depends on a newer version of a package that is left, pacman cannot make the upgrade, and says so: `unable to satisfy dependency 'lib-a>=2' required by app`. The probe fails by those words, and nothing is upgraded until the package is held back no longer. Typed on the machine, `pacman -Su` asks whether to skip the package that needs it, which lusid's does not answer.
+  - **A replacement `pacman.conf` holds back may not be named.** With the replaced package or the replacing one in `IgnorePkg`, and the replacing one in the upgrade for the replacement alone, pacman passes the replacement over and no reading names it, so the item may read as up to date.
+- **A conflict fails the apply, and a preview does not show it.** Where a package the upgrade installs conflicts with an installed one, pacman asks whether to remove the installed one, and under `--noconfirm` takes its own answer, a no: the upgrade fails by pacman's words, "unresolvable package conflicts detected", and nothing is changed. pacman's print does not look for conflicts, so the preview names the upgrade as a change. Such an upgrade is yours to run by hand, `pacman -Su`, with the answer pacman asks for.
+- **The probe fetches nothing.** It runs `pacman -Q`, then the print, then `pacman -Qqu`, each as the run's user. Where a `replaces` holds a version it runs a `pacman -T` too. Where no package is out of date `pacman -Qqu` exits 1 and prints nothing, which lusid reads as none, whatever warning pacman wrote beside it. It runs no `pacman -Sy`. See [A refresh on Arch](#a-refresh-on-arch).
+  - So its answer is as old as the databases pacman has. pacman gives no reading of when they were last fetched, and the probed state says that it cannot tell.
+  - A newer version that pacman's databases do not hold yet is no change.
+  - **A database pacman cannot open fails the probe**, by pacman's own words: `error: could not open file`. pacman itself exits as if nothing waited there, so lusid reads the error it writes.
+  - **On a machine whose databases were never fetched the item reads as up to date.** To pacman nothing waits there, and it says so with no error.
+  - A line of a print that is no package at a version fails the probe by the line.
+- **The command is `pacman -Su`**, with no `-y`, under `sudo`:
+
+  ```
+  pacman -Su --noconfirm --ignore <each package it leaves for a replacement> --color=never
+  ```
+
+  - **It removes no package**, and replaces none.
+  - **It answers no prompt.** A configuration file someone changed stays as it is, and pacman puts the package's new one beside it, as `<file>.pacnew`.
+  - **It may add a package** that a new version depends on. pacman holds such a package as installed as a dependency. No entry of the [managed set](./lusid-toml.md#set) holds it, so lusid never removes it.
+- **It installs the versions the change named, or nothing.** The operation makes pacman's print once more just before it runs. Where pacman would by then install another version of a package, or a package the change did not name, the operation fails and nothing is upgraded: preview again. Where fewer packages wait than the change named, it goes on, since each version it installs was approved. Where nothing waits by then, it starts no `pacman`.
+- **An apply held to a preview stops at a newer version, and names the package**, as [an `apt-upgrade` item's](#resourceapt-upgrade) does: [Approving an apply](./cli.md#approving-an-apply) says what each approval holds an upgrade to.
+- **Beside a `pacman` item that installs a package**, the item's upgrade runs first, and the install's own `pacman -Syu` after it: see [`pacman`](#resourcepacman).
+- **A package no database holds is not upgraded**, as one built from the AUR: see [AUR packages](#aur-packages).
+- **Its `on_change` fires where a package was upgraded**, and not where nothing waited.
+- **The run's record holds pacman's version list from before the upgrade and the one from after**: see [The versions before and after](./cli.md#the-versions-before-and-after).
+- **On a locked machine the item is refused**, by its name, before anything is probed: a lock holds no package of pacman's.
+- **It is the machine's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): pacman runs under `sudo`.
+- **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
+
+### A refresh on Arch
+
+pacman's refresh is `pacman -Sy`: it fetches a fresh copy of each database from the servers `pacman.conf` names, and changes no package. The upgrade item never runs it, so the item names what the machine's last refresh brought, and no version newer than that.
+
+- **No item of lusid's refreshes alone.** apt and Homebrew each have a refresh item, and pacman has none. On Arch a refresh does not stand alone: Arch's own page on maintaining a system says to never run `pacman -Sy`, and to always run `pacman -Syu`. After a refresh with no upgrade behind it, the databases name newer versions than the machine holds, and a package installed then, by `pacman -S <package>`, is built against versions the machine does not have.
+- **What fetches the databases today:**
+  - An install by a [`pacman`](#resourcepacman) item, whose `pacman -Syu` then upgrades the machine, to versions no change named.
+  - A `pacman -Syu` typed on the machine, which upgrades it too.
+  - A `pacman -Sy` typed on the machine, just before the apply of a plan that holds the upgrade item. The preview then names the real versions, and the apply upgrades to them. Until that apply the machine stands as Arch's page says it should not: install nothing by hand there.
+- **So on a machine that is kept as Arch asks, the item most often finds nothing waiting.** How lusid is to read fresh versions on Arch, and fetch the machine's databases only as it upgrades, is not built.
+- **Behind a change that fetches the databases**, the upgrade item answers a preview from the databases as they are, marked `follows a change`, as [an `apt-upgrade` item answers from apt's lists](#behind-a-refresh).
+
+### AUR packages
+
+A package built from the Arch User Repository gets no upgrade item, and the `pacman-upgrade` item leaves each where it is.
+
+- **pacman's databases hold no such package**, so `pacman -Su` never moves one, and neither pacman's print nor `pacman -Qqu` names one. lusid cannot name it as left: nothing on the machine says a newer version waits.
+- **What waits for one is known only to the AUR**, which a helper asks over the network: a reading that fetches. And its upgrade is a build on the machine, from a build script that may have changed since the package was installed, which a yes to a version would not have shown.
+- **Its version is in the run's record all the same**: `pacman -Q` lists a package a helper built, so [the version lists](./cli.md#the-versions-before-and-after) hold it.
+- **An upgrade of one is yours**, with the helper, by hand.
 
 ---
 
