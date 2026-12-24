@@ -2,7 +2,7 @@ use std::fmt::Display;
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::CommandError;
+use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -17,6 +17,7 @@ use thiserror::Error;
 use super::pacman::parse_packages;
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
+    versions::{PackageManager, Versions, VersionsError, listed as listed_by},
 };
 
 /// The params of a `brew` item: Homebrew packages, named as an `apt` and
@@ -127,6 +128,13 @@ impl BrewKind {
             BrewKind::Formula => "formulae",
             BrewKind::Cask => "casks",
         }
+    }
+
+    /// `package` of this kind in the form a key and a version list name
+    /// a package in: its kind, then its name, so that `formula/docker`
+    /// and `cask/docker` are two names.
+    fn names(self, package: &str) -> String {
+        format!("{}/{package}", self.word())
     }
 }
 
@@ -275,6 +283,151 @@ impl Inventory {
     }
 }
 
+/// Why Homebrew's version list did not read.
+#[derive(Error, Debug)]
+pub enum BrewVersionsError {
+    #[error(transparent)]
+    Command(#[from] CommandError),
+
+    /// What `brew list --versions --json` printed is not the list lusid
+    /// reads: no JSON, or JSON of another shape.
+    #[error("what `brew list --versions --json` printed is no list of formulae and casks: {0}")]
+    List(#[from] serde_json::Error),
+
+    /// An entry of the list is no package at a version: it has no name,
+    /// no version, or a version of no text.
+    #[error(
+        "`brew list --versions --json` holds an entry that is no package at a version: the \
+         {kind} {name:?} with the versions {versions:?}"
+    )]
+    NotAPackage {
+        kind: &'static str,
+        name: String,
+        versions: Vec<String>,
+    },
+}
+
+/// What Homebrew holds as installed, each formula and each cask with
+/// every version of it that is there, as `brew list --versions --json`
+/// prints it: "Output installed formulae and casks with versions, linked
+/// and opt-linked formula versions and pinned versions as JSON using the
+/// fast Bash command path. Requires `--versions`, no named arguments and
+/// `jq`." (`brew list --help` of Homebrew 7.0.11).
+///
+/// The command is `homebrew-list` in `Library/Homebrew/list.sh`, read at
+/// Homebrew 7.0.11 (`c6069d2`), which `brew.sh` calls before it starts
+/// anything of Ruby's:
+///
+/// - It lists the directories of the Cellar and of the Caskroom, follows
+///   the links that say which version is linked and which is pinned, and
+///   hands the rows to `jq`. It writes nothing, downloads nothing and
+///   sends nothing.
+/// - A formula is a directory of the Cellar, with a directory for each
+///   version of it that is there. A cask is a directory of the Caskroom,
+///   with one under its `.metadata` for each version that holds the
+///   cask's own file.
+/// - Each name is there once. `versions` holds each version once, in
+///   the order of their text (`unique`, of `jq`), which is not the order
+///   of their age.
+/// - `brew list` takes `--json` from Homebrew 5.1.13 on. It looks for
+///   `jq` on the `PATH`, then among Homebrew's own formulae, and ends
+///   with "jq is required" where there is none. macOS 26.6.2 has one at
+///   `/usr/bin/jq`.
+///
+/// Only the keys that name a package and give its versions are read,
+/// and every other key is passed over.
+#[derive(Debug, Deserialize)]
+struct Listed {
+    formulae: Vec<ListedFormula>,
+    casks: Vec<ListedCask>,
+}
+
+/// A formula of the list, by the name of its directory in the Cellar,
+/// which holds no tap.
+#[derive(Debug, Deserialize)]
+struct ListedFormula {
+    name: String,
+    versions: Vec<String>,
+}
+
+/// A cask of the list, by its token.
+#[derive(Debug, Deserialize)]
+struct ListedCask {
+    token: String,
+    versions: Vec<String>,
+}
+
+/// The `brew` that reads Homebrew's version list.
+fn list() -> Command {
+    brew(["list", "--versions", "--json"])
+}
+
+/// Homebrew's version list: every formula and every cask it holds as
+/// installed, each with every version of it that is there. It runs as
+/// the worker's user, never under `sudo`, and writes nothing
+/// ([`Listed`]).
+pub(crate) async fn versions() -> Result<Versions, VersionsError> {
+    let failed = |error: CommandError| VersionsError::Brew(error.into());
+    let stdout = list().run().await.map_err(failed)?;
+    read_versions(&stdout)
+}
+
+/// Read what `brew list --versions --json` wrote ([`Listed`]): each
+/// formula and each cask as one package, named with its kind, in the
+/// form of an atom's key.
+///
+/// The name is Homebrew's own, the one its directory has, with no tap.
+/// An atom's key holds the name its item wrote, which may be a full
+/// name with a tap or an alias. So the key of such an atom is not its
+/// package's name in the list: never look a package up in a list by a
+/// key's name.
+///
+/// A package is held at one version or at several: Homebrew keeps a
+/// formula's older version beside the one an upgrade installed until
+/// something cleans it up, and lusid tells it to clean up nothing
+/// (`QUIET` in `lusid-operation`). The version of such a package is each
+/// one Homebrew holds, in the list's order, which is that of their
+/// text, with a space between, as `brew list --versions` puts one
+/// between them. So a list after an upgrade says that the new version
+/// came and that the old one is still there.
+///
+/// A cask's version is the one Homebrew recorded as it installed the
+/// cask. An application that updates itself moves no record of
+/// Homebrew's, and stays at that version in every list.
+///
+/// Note(cc): Homebrew lets a cask's version hold a space
+/// (`INVALID_CHARACTERS` in `Library/Homebrew/cask/dsl/version.rb`), so
+/// a cask's version that holds one cannot be told from two versions.
+/// Nothing in lusid splits a version. Trigger: a reader that counts or
+/// compares the versions of one package.
+fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
+    let failed = |error: BrewVersionsError| VersionsError::Brew(error);
+    let listed: Listed = serde_json::from_slice(stdout).map_err(|error| failed(error.into()))?;
+    let formulae = listed
+        .formulae
+        .into_iter()
+        .map(|ListedFormula { name, versions }| (BrewKind::Formula, name, versions));
+    let casks = listed
+        .casks
+        .into_iter()
+        .map(|ListedCask { token, versions }| (BrewKind::Cask, token, versions));
+    let packages = formulae
+        .chain(casks)
+        .map(|(kind, name, versions)| {
+            let at_a_version = !versions.is_empty() && versions.iter().all(|one| !one.is_empty());
+            match !name.is_empty() && at_a_version {
+                true => Ok((kind.names(&name), versions.join(" "))),
+                false => Err(failed(BrewVersionsError::NotAPackage {
+                    kind: kind.word(),
+                    name,
+                    versions,
+                })),
+            }
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    listed_by(PackageManager::Brew, packages)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BrewChange {
     Install { package: String, kind: BrewKind },
@@ -384,7 +537,7 @@ impl ResourceType for Brew {
     /// `cask/docker` are two things on one machine.
     fn key(resource: &Self::Resource, _path: &impl Display) -> AtomKey {
         let (package, kind) = resource.named();
-        AtomKey::new(Self::ID, format!("{}/{package}", kind.word()))
+        AtomKey::new(Self::ID, kind.names(package))
     }
 
     type State = BrewState;
@@ -401,10 +554,12 @@ impl ResourceType for Brew {
     /// user, never under `sudo`.
     ///
     /// Note(cc): no test of the suite holds that the probe leaves the
-    /// machine as it was, since the suite runs on no Mac's Homebrew. The
-    /// one check is the macos example (`examples/macos`), whose second
-    /// apply on a Mac reads the inventory again and finds the formula as
-    /// the first left it. Trigger: a suite with a Homebrew of its own.
+    /// machine as it was, since the suite has no Homebrew of its own: on
+    /// a Mac it reads the Mac's own, for its version list alone
+    /// (`on_a_mac_tests`). The one check is the macos example
+    /// (`examples/macos`), whose second apply on a Mac reads the
+    /// inventory again and finds the formula as the first left it.
+    /// Trigger: a suite with a Homebrew of its own.
     ///
     /// Note(cc): each atom reads the inventory itself, since a probe is
     /// handed nothing that outlives it. Trigger for one reading an epoch:
@@ -689,6 +844,282 @@ mod inventory_tests {
             // The probe has failed: it is not one to wait on.
             assert!(!Brew::cannot_probe_yet(&error), "{reading}");
         }
+    }
+}
+
+#[cfg(test)]
+mod versions_tests {
+    use super::*;
+
+    /// A part of what `brew list --versions --json` printed on a Mac,
+    /// macOS 26.6.2 on arm64 with Homebrew 7.0.11, whose list held 52
+    /// formulae and 2 casks: three formulae and one cask, each entry as
+    /// it was printed. One formula is there at two versions, and one is
+    /// linked nowhere but under `opt`.
+    const FROM_A_MAC: &str = r#"{"formulae":[{"name":"bash","versions":["5.3.20"],"linked_version":"5.3.20","optlinked_version":"5.3.20","pinned_version":null},{"name":"ca-certificates","versions":["2026-08-13","2026-10-20"],"linked_version":"2026-10-20","optlinked_version":"2026-10-20","pinned_version":null},{"name":"icu4c@78","versions":["78.3"],"linked_version":null,"optlinked_version":"78.3","pinned_version":null}],"casks":[{"token":"font-lato","versions":["latest"],"pinned_version":null}]}"#;
+
+    /// A Mac whose Homebrew holds no formula and no cask. No Mac's
+    /// Homebrew gave it: it is what the `jq` program of
+    /// `Library/Homebrew/list.sh` prints over no row, at Homebrew 7.0.11
+    /// (`c6069d2`), run by hand with the `jq` of the Mac that gave
+    /// [`FROM_A_MAC`].
+    const NOTHING: &str = r#"{"formulae":[],"casks":[]}"#;
+
+    /// A formula and a cask of one name, each at one version. No Mac
+    /// gave it: it is written from the same program, which makes an
+    /// entry of each kind from the rows of that kind alone.
+    const A_FORMULA_AND_A_CASK_OF_ONE_NAME: &str = r#"{"formulae":[{"name":"docker","versions":["27.4.0"],"linked_version":"27.4.0","optlinked_version":"27.4.0","pinned_version":null}],"casks":[{"token":"docker","versions":["4.37.1,178610"],"pinned_version":null}]}"#;
+
+    fn read(listed: &str) -> Vec<(String, String)> {
+        let versions = read_versions(listed.as_bytes()).expect("the list reads");
+        versions.into_iter().collect()
+    }
+
+    fn held(packages: &[(&str, &str)]) -> Vec<(String, String)> {
+        let owned =
+            |(package, version): &(&str, &str)| ((*package).to_owned(), (*version).to_owned());
+        packages.iter().map(owned).collect()
+    }
+
+    /// What a Mac's Homebrew printed reads as a version list: each
+    /// formula and each cask named with its kind, a formula that is
+    /// there at two versions with both, and a cask whose version is
+    /// `latest` at that word.
+    #[test]
+    fn a_list_a_mac_s_homebrew_printed_reads_as_a_version_list_of_its_formulae_and_its_casks_each_named_with_its_kind()
+     {
+        assert_eq!(
+            read(FROM_A_MAC),
+            held(&[
+                ("cask/font-lato", "latest"),
+                ("formula/bash", "5.3.20"),
+                ("formula/ca-certificates", "2026-08-13 2026-10-20"),
+                ("formula/icu4c@78", "78.3"),
+            ])
+        );
+    }
+
+    /// A Homebrew that holds neither a formula nor a cask gives a list
+    /// of no package, and a formula and a cask of one name are two
+    /// packages of a list.
+    #[test]
+    fn a_homebrew_list_of_no_formula_and_no_cask_reads_as_a_list_of_no_package_and_a_formula_and_a_cask_of_one_name_as_two()
+     {
+        assert_eq!(read(NOTHING), held(&[]));
+        assert_eq!(
+            read(A_FORMULA_AND_A_CASK_OF_ONE_NAME),
+            held(&[
+                ("cask/docker", "4.37.1,178610"),
+                ("formula/docker", "27.4.0"),
+            ])
+        );
+    }
+
+    /// A reading that is no such list fails by Homebrew's name, and none
+    /// reads as a Mac with nothing installed: no text, what `brew` says
+    /// where it finds no `jq`, Homebrew's list as text, JSON of another
+    /// shape, an object that lacks one of the two lists, and an entry
+    /// that is no package at a version.
+    #[test]
+    fn a_reading_that_is_no_homebrew_list_fails_the_reading_by_name() {
+        let no_list = "Homebrew's list of installed packages could not be read: what `brew list \
+                       --versions --json` printed is no list of formulae and casks: ";
+        for reading in [
+            "",
+            "Error: jq is required for brew list --versions --json.",
+            "bash 5.3.20",
+            "[]",
+            r#"{"formulae":[]}"#,
+            r#"{"casks":[]}"#,
+            r#"{"formulae":{},"casks":[]}"#,
+            r#"{"formulae":[{"name":"bash"}],"casks":[]}"#,
+            r#"{"formulae":[{"name":"bash","versions":"5.3.20"}],"casks":[]}"#,
+            r#"{"formulae":[{"versions":["5.3.20"]}],"casks":[]}"#,
+            r#"{"formulae":[],"casks":[{"name":"font-lato","versions":["latest"]}]}"#,
+        ] {
+            let error = read_versions(reading.as_bytes()).expect_err(reading);
+            let said = error.to_string();
+            assert!(said.starts_with(no_list), "{reading}: {said}");
+        }
+
+        let entry = |entry: &str| {
+            let listed = format!(r#"{{"formulae":[{entry}],"casks":[]}}"#);
+            let error = read_versions(listed.as_bytes()).expect_err(entry);
+            error.to_string()
+        };
+        let no_package = |named: &str| {
+            format!(
+                "Homebrew's list of installed packages could not be read: `brew list --versions \
+                 --json` holds an entry that is no package at a version: the formula {named}"
+            )
+        };
+        assert_eq!(
+            entry(r#"{"name":"bash","versions":[]}"#),
+            no_package(r#""bash" with the versions []"#)
+        );
+        assert_eq!(
+            entry(r#"{"name":"bash","versions":["5.3.20",""]}"#),
+            no_package(r#""bash" with the versions ["5.3.20", ""]"#)
+        );
+        assert_eq!(
+            entry(r#"{"name":"","versions":["5.3.20"]}"#),
+            no_package(r#""" with the versions ["5.3.20"]"#)
+        );
+
+        // One name twice is no list of what is installed.
+        let twice = r#"{"formulae":[],"casks":[{"token":"docker","versions":["1"]},{"token":"docker","versions":["2"]}]}"#;
+        let error = read_versions(twice.as_bytes()).expect_err("the list is refused");
+        assert_eq!(
+            error.to_string(),
+            "brew's list of installed packages names cask/docker twice"
+        );
+    }
+
+    /// The reading is one `brew`, built as every `brew` is: with the
+    /// variables that keep it from asking and from updating itself, and
+    /// with no helper for a `sudo`.
+    #[test]
+    fn homebrew_s_version_list_is_read_by_a_brew_that_is_kept_from_asking_and_from_updating_itself()
+    {
+        let command = list();
+        assert_eq!(command.to_string(), "brew list --versions --json");
+        let mut environment = command.get_envs();
+        environment.sort();
+        let quiet = [
+            ("HOMEBREW_NO_ANALYTICS", Some("1")),
+            ("HOMEBREW_NO_ASK", Some("1")),
+            ("HOMEBREW_NO_AUTOREMOVE", Some("1")),
+            ("HOMEBREW_NO_AUTO_UPDATE", Some("1")),
+            ("HOMEBREW_NO_ENV_HINTS", Some("1")),
+            ("HOMEBREW_NO_INSTALL_CLEANUP", Some("1")),
+            ("SUDO_ASKPASS", None),
+        ]
+        .map(|(name, value)| (name.to_owned(), value.map(str::to_owned)));
+        assert_eq!(environment, quiet);
+    }
+
+    /// A run takes a manager's list where it comes to an operation of
+    /// that manager's. Each change of a `brew` atom, an install and an
+    /// uninstall of a formula and of a cask, is an operation of
+    /// Homebrew's, so a run that covers a `brew` atom and changes its
+    /// package takes Homebrew's list.
+    #[test]
+    fn a_run_that_changes_a_brew_atom_s_package_comes_to_an_operation_of_homebrew_s_and_so_takes_its_list()
+     {
+        for kind in [BrewKind::Formula, BrewKind::Cask] {
+            let package = "docker".to_owned();
+            let wanted = BrewResource::Present {
+                package: package.clone(),
+                kind,
+            };
+            let gone = BrewResource::Absent { package, kind };
+            for (atom, state) in [
+                (&wanted, BrewState::NotInstalled),
+                (&gone, BrewState::Installed),
+            ] {
+                let change = Brew::change(atom, &state).expect("a change");
+                let operations = crate::key::leaves(Brew::operations(change));
+                assert_eq!(operations.len(), 1, "{atom}");
+                assert_eq!(
+                    PackageManager::of(&operations[0]),
+                    Some(PackageManager::Brew),
+                    "{atom}"
+                );
+            }
+        }
+    }
+}
+
+// Rests on Homebrew, which a Mac alone is held to have: `brew` is for
+// macOS alone. The reading needs a `jq` that Homebrew finds.
+#[cfg(all(test, target_os = "macos"))]
+mod on_a_mac_tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    /// Longer than five starts of `brew` take on a busy Mac, where the
+    /// five took about a second.
+    const BREW_TIMEOUT: Duration = Duration::from_secs(120);
+
+    /// Homebrew's own list of one kind, `brew list --versions` with the
+    /// kind's flag: a line for each package, its name and then each
+    /// version, as `filtered_list` in `Library/Homebrew/cmd/list.rb`
+    /// prints a formula and `format_versioned` in
+    /// `Library/Homebrew/cask/list.rb` a cask.
+    async fn homebrew_s_own_list(kind_flag: &str) -> String {
+        let listed = brew(["list", kind_flag, "--versions"]).run().await;
+        String::from_utf8(listed.expect("brew lists what is installed")).expect("text")
+    }
+
+    /// Each line of `own` as a name and its versions, in the order of
+    /// the names, each package's versions in the order of their text.
+    fn named(own: &str) -> Vec<(String, Vec<String>)> {
+        let mut named: Vec<(String, Vec<String>)> = own
+            .lines()
+            .map(|line| {
+                let mut words = line.split(' ').map(str::to_owned);
+                let name = words.next().expect("a line holds a name");
+                let mut versions: Vec<String> = words.collect();
+                versions.sort();
+                (name, versions)
+            })
+            .collect();
+        named.sort();
+        named
+    }
+
+    /// The packages of `kind` in `versions`, each as its name with no
+    /// kind and its versions.
+    fn of_kind(versions: &Versions, kind: BrewKind) -> Vec<(String, Vec<String>)> {
+        let prefix = kind.names("");
+        versions
+            .iter()
+            .filter_map(|(package, version)| {
+                let name = package.strip_prefix(&prefix)?;
+                let versions = version.split(' ').map(str::to_owned).collect();
+                Some((name.to_owned(), versions))
+            })
+            .collect()
+    }
+
+    /// This Mac's own Homebrew, read as a run reads it, gives the
+    /// packages Homebrew's own lists give: each formula with every
+    /// version it is there at, and each cask. A cask is held to its
+    /// name alone, since Homebrew's own list gives a cask one version
+    /// and the reading each one it recorded. Homebrew's own lists are
+    /// the same after the reading as before it. The test starts no
+    /// worker, so it makes no directory of lusid's, and it installs
+    /// nothing.
+    #[tokio::test]
+    async fn this_mac_s_own_homebrew_reads_as_the_packages_its_own_lists_give_and_those_lists_are_the_same_after()
+     {
+        let read = async {
+            let formulae = homebrew_s_own_list("--formula").await;
+            let casks = homebrew_s_own_list("--cask").await;
+            let versions = versions().await.expect("this Mac's Homebrew reads");
+            let after = (
+                homebrew_s_own_list("--formula").await,
+                homebrew_s_own_list("--cask").await,
+            );
+            (formulae, casks, versions, after)
+        };
+        let (formulae, casks, versions, after) = tokio::time::timeout(BREW_TIMEOUT, read)
+            .await
+            .expect("five starts of brew end in time");
+
+        assert_eq!(after, (formulae.clone(), casks.clone()));
+        assert_eq!(of_kind(&versions, BrewKind::Formula), named(&formulae));
+        let names = |packages: Vec<(String, Vec<String>)>| -> Vec<String> {
+            packages.into_iter().map(|(name, _)| name).collect()
+        };
+        assert_eq!(
+            names(of_kind(&versions, BrewKind::Cask)),
+            names(named(&casks))
+        );
+        let formulae = of_kind(&versions, BrewKind::Formula).len();
+        let casks = of_kind(&versions, BrewKind::Cask).len();
+        assert_eq!(formulae + casks, versions.len());
     }
 }
 

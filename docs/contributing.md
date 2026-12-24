@@ -174,7 +174,7 @@ ssh <mac> 'cd <scratch>/lusid && RUSTFLAGS=-Dwarnings just build-here && RUSTFLA
 - `<mac>` is the Mac as `ssh` names it, and `<scratch>` a directory there of the run's own, removed once the work is done.
 - The copy is the checkout as it stands, uncommitted work included, so a fix is tried on the Mac before it is committed.
 - `RUSTFLAGS=-Dwarnings` fails the build on a warning of the compiler's, as CI does on Linux.
-- The Mac holds the toolchain `rust-toolchain.toml` pins, `just` and `cargo-nextest`. A Mac whose `stable` is the pinned release, with no toolchain of that name, runs both recipes under `RUSTUP_TOOLCHAIN=stable`, so that rustup installs nothing there.
+- The Mac holds the toolchain `rust-toolchain.toml` pins, `just`, `cargo-nextest` and Homebrew, from 5.1.13 on and with a `jq` it finds, as [`@resource/brew`](./reference/resources.md#resourcebrew) says. One test reads the Mac's own Homebrew for its version list, with `brew list --versions --json` and `brew list --versions`: it installs nothing, and fails by `brew`'s name on a Mac without it. A Mac whose `stable` is the pinned release, with no toolchain of that name, runs both recipes under `RUSTUP_TOOLCHAIN=stable`, so that rustup installs nothing there.
 - `just test --no-fail-fast` runs every test past the first that fails, which lists every failure of a first run.
 
 A green run proves that `lusid` and its worker build for a Mac with no warning of the compiler's, and that every test built there passes on that Mac. It applies no plan to it, and the tests leave nothing under the user's `~/Library/Application Support/lusid` or `~/Library/Caches/lusid`.

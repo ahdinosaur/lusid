@@ -294,7 +294,10 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 /// upgrade leaves where they are, on a live machine too; a package of an
 /// `OtherUpgrade` says whether it is `left`; and an `AptUpgrade` state
 /// holds the packages left.
-pub const STREAM_VERSION: u32 = 80;
+///
+/// From 81 on a version list may be Homebrew's: the `manager` of a
+/// `VersionList` may be `Brew`.
+pub const STREAM_VERSION: u32 = 81;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.
@@ -826,7 +829,7 @@ pub enum AppUpdate {
     /// its version, as the machine gave it: a version list. An apply
     /// sends two of a manager, and only where it comes to an operation of
     /// that manager's, as an install, an upgrade or a removal of a
-    /// package of apt's or of pacman's:
+    /// package of apt's, of pacman's or of Homebrew's:
     ///
     /// - one taken [`Taken::Before`], just ahead of the start event of
     ///   the first such operation, so before the run's first package

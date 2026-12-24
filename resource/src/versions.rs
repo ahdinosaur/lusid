@@ -20,13 +20,18 @@ use thiserror::Error;
 
 use crate::resources::{
     apt::{self, AptStateError},
+    brew::{self, BrewVersionsError},
     pacman::{self, PacmanStateError},
 };
 
 /// The packages of one version list: each package's name, as its manager
 /// names it, with the version that is installed. dpkg holds one name
 /// once for each architecture, so a package of dpkg's is named with its
-/// architecture, as `curl:amd64`.
+/// architecture, as `curl:amd64`. Homebrew holds a formula and a cask of
+/// one name as two packages, so a package of Homebrew's is named with
+/// its kind, as `formula/xz`, and it keeps a formula at each version
+/// nothing cleaned up, so such a formula's version is each one it holds
+/// with a space between, as `5.8.3 5.8.4`.
 pub type Versions = BTreeMap<String, String>;
 
 /// What an upgrade names for one package: the version that is
@@ -95,6 +100,9 @@ pub enum PackageManager {
     /// pacman's database. A package an AUR helper built is held there
     /// too.
     Pacman,
+
+    /// Homebrew's Cellar and Caskroom: its formulae and its casks.
+    Brew,
 }
 
 impl PackageManager {
@@ -103,17 +111,17 @@ impl PackageManager {
     /// a list of. It goes by the operation's family: an `apt-get update`
     /// changes no package, and is an operation of apt's all the same.
     //
-    // TODO(cc): an operation of `Brew` and of `Winget` changes a package,
-    // and neither manager has a reading yet.
+    // TODO(cc): an operation of `Winget` changes a package, and winget
+    // has no reading yet.
     pub fn of(operation: &Operation) -> Option<Self> {
         match operation {
             Operation::Apt(_) => Some(Self::Apt),
             Operation::Pacman(_) | Operation::Aur(_) => Some(Self::Pacman),
+            Operation::Brew(_) => Some(Self::Brew),
             // Every other family, by name, so that the compiler asks
             // where a new one goes.
             Operation::AptRepo(_)
             | Operation::Podman(_)
-            | Operation::Brew(_)
             | Operation::Defaults(_)
             | Operation::Registry(_)
             | Operation::Winget(_)
@@ -140,6 +148,7 @@ impl PackageManager {
         match self {
             Self::Apt => apt::versions().await,
             Self::Pacman => pacman::versions().await,
+            Self::Brew => brew::versions().await,
         }
     }
 
@@ -148,6 +157,7 @@ impl PackageManager {
         match self {
             Self::Apt => "apt",
             Self::Pacman => "pacman",
+            Self::Brew => "brew",
         }
     }
 }
@@ -170,6 +180,11 @@ pub enum VersionsError {
     /// package and version.
     #[error("pacman's list of installed packages could not be read: {0}")]
     Pacman(#[source] PacmanStateError),
+
+    /// `brew list --versions --json` could not be run, or what it wrote
+    /// is no list of formulae and casks, each with a version.
+    #[error("Homebrew's list of installed packages could not be read: {0}")]
+    Brew(#[source] BrewVersionsError),
 
     /// The manager's list names one package twice, so it is no list of
     /// what is installed.
@@ -199,16 +214,22 @@ pub(crate) fn listed(
 #[cfg(test)]
 mod tests {
     use lusid_operation::operations::{
-        apt::AptOperation, apt_repo::AptRepoOperation, aur::AurOperation, pacman::PacmanOperation,
+        apt::AptOperation, apt_repo::AptRepoOperation, aur::AurOperation, brew::BrewOperation,
+        pacman::PacmanOperation,
     };
 
     use super::*;
 
-    /// An operation of apt's or of pacman's is its manager's, whatever it
-    /// does, an AUR helper's install is pacman's, and an operation of any
-    /// other family is no manager's.
+    /// An operation of apt's, of pacman's or of Homebrew's is its
+    /// manager's, whatever it does, an AUR helper's install is pacman's,
+    /// and an operation of any other family is no manager's.
     #[test]
     fn an_operation_is_of_the_manager_whose_packages_its_family_changes() {
+        let poured = Operation::Brew(BrewOperation::Install {
+            packages: vec!["wget".to_owned()],
+            cask: false,
+        });
+        assert_eq!(PackageManager::of(&poured), Some(PackageManager::Brew));
         let update = Operation::Apt(AptOperation::Update);
         assert_eq!(PackageManager::of(&update), Some(PackageManager::Apt));
         let upgrade = Operation::Pacman(PacmanOperation::Upgrade);

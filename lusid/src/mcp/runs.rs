@@ -585,7 +585,7 @@ enum EventEntry {
         why: Option<&'static str>,
     },
 
-    /// A package manager's version list, `apt`'s or `pacman`'s, taken
+    /// A package manager's version list, `apt`'s, `pacman`'s or `brew`'s, taken
     /// `before` the run's first package change or `after` its last. The
     /// list is left out: how many packages it holds.
     VersionList {

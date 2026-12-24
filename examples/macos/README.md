@@ -26,7 +26,7 @@ Each job runs `/usr/bin/true` once as it is loaded, and nothing more.
 ## Before you run it
 
 - **Build lusid on the Mac**, with `just build-here`. The recipes below call `./target/release/lusid` and no `cargo`.
-- **Homebrew** is installed, for the user's side.
+- **Homebrew** is installed, for the user's side, with what its version list needs: the apply that installs the formula reads that list first. [`@resource/brew`](../../docs/reference/resources.md#resourcebrew) says what that is, a `jq` and a Homebrew from 5.1.13 on.
 - **Read that the Mac holds none of the example's names.** Each of these says that the thing is not there:
 
   ```sh

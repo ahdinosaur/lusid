@@ -101,6 +101,7 @@ Some items need something of you first:
 - **[`user`](./reference/resources.md#a-user-on-macos)**: macOS may ask on the Mac's screen before it lets a program change accounts. Over SSH it may refuse, until you allow full disk access for remote users: System Settings, General, Sharing, the `i` beside Remote Login.
 - **[`launchd`](./reference/resources.md#resourcelaunchd)**, a job of the user's: that user is signed in at the desktop.
 - **[`brew`](./reference/resources.md#resourcebrew)**, a cask whose installer needs root: install it by hand, unless your `sudo` asks for no password.
+- **[`brew`](./reference/resources.md#resourcebrew)**, on a Mac with no `jq`: an apply that installs or uninstalls a package first reads [Homebrew's version list](./reference/cli.md#the-versions-before-and-after), and Homebrew needs a `jq` for that. `jq --version` prints a version where the Mac has one, as macOS 26.6.2 does. Where it prints none, `brew install jq`. A Homebrew before 5.1.13 cannot give the list: `brew --version` says which the Mac has, and `brew update` brings a newer one.
 
 ## Next
 
