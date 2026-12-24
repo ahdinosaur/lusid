@@ -297,8 +297,14 @@ pub struct ApplyOptions {
 ///
 /// `gate` is a FIFO the test made. The run opens it to read, which waits
 /// until the test opens it to write: the test's open returns once the run
-/// is held. The run then reads to the gate's end, which comes when the
-/// test closes its side: the run is let go.
+/// is held. The run then reads once, for one byte, and whatever the read
+/// gives lets it go: a byte the test wrote, or the gate's end, which comes
+/// when the test closes its side.
+///
+/// A test on Unix writes the byte, and leaves nothing to the end: a
+/// FIFO's reader on a Mac can miss an end that comes as it begins to
+/// wait, and then waits for good. `lusid-apply/README.md`, "The hold",
+/// has what was read.
 ///
 /// On Windows, which has no FIFO, `gate` is a named pipe the test made, as
 /// `\\.\pipe\lusid-test-gate`, which is an absolute path there. The run
@@ -4198,7 +4204,12 @@ fn event_name(update: &AppUpdate) -> String {
 
 /// Wait at the gate of `hold` until the test that made it lets the run go:
 /// open the FIFO to read, which waits for the test to open it to write,
-/// then read to its end, which comes when the test closes it.
+/// then read once, for one byte. A byte the test wrote lets the run go,
+/// and so does the gate's end.
+///
+/// One read, and never a read to the gate's end: a run that was given its
+/// byte waits for nothing more, so it never rests on an end that a
+/// FIFO's reader on a Mac can miss ([`Hold`]).
 async fn wait_at(hold: &Hold) -> Result<(), ApplyError> {
     let unwaited = |source| ApplyError::Hold {
         gate: hold.gate.clone(),
@@ -4206,8 +4217,10 @@ async fn wait_at(hold: &Hold) -> Result<(), ApplyError> {
     };
     info!(event = %hold.event, gate = %hold.gate.display(), "held at a test's gate");
     let mut gate = tokio::fs::File::open(&hold.gate).await.map_err(unwaited)?;
-    let mut let_go = Vec::new();
-    gate.read_to_end(&mut let_go).await.map_err(unwaited)?;
+    let mut let_go = [0; 1];
+    // A byte and the end each let the run go, so how much came is not
+    // looked at.
+    let _ = gate.read(&mut let_go).await.map_err(unwaited)?;
     info!(event = %hold.event, "let go");
     Ok(())
 }

@@ -1684,7 +1684,38 @@ pub(crate) struct Gate {
 /// A run that is held at its gate. Dropping it lets the run go.
 #[cfg(unix)]
 pub(crate) struct Held {
-    _gate: fs::File,
+    /// The gate's end the test holds, until the run is let go.
+    gate: Option<fs::File>,
+}
+
+/// What a test writes into a gate to let go whoever waits there: one
+/// line. A held run reads one byte of it, and a plan's command reads the
+/// line ([`Gate::wait_command`]). The gate's end alone is not sure to let
+/// anyone go: `lusid-apply/README.md`, "The hold", says why.
+#[cfg(unix)]
+const LET_GO: &[u8] = b"\n";
+
+#[cfg(unix)]
+impl Held {
+    /// Let the run go and keep the gate's end open, for the test that a
+    /// run let go waits for no end of its gate. The run is let go by the
+    /// byte alone, for as long as what this returns is kept.
+    pub(crate) fn let_go_and_keep_the_gate_open(mut self) -> fs::File {
+        let mut gate = self.gate.take().expect("a held run's gate is open");
+        gate.write_all(LET_GO).expect("write into the gate");
+        gate
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(mut gate) = self.gate.take() {
+            // A run that has gone reads nothing, and the write then
+            // fails: there is nobody to let go.
+            let _ = gate.write_all(LET_GO);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1707,6 +1738,14 @@ impl Gate {
             lusid_apply::Hold::VARIABLE,
             format!("{event}={}", self.path.display()),
         )
+    }
+
+    /// A shell command that waits at this gate until the test has it
+    /// [`held`](Self::held) and lets it go, for a plan's command or a
+    /// handler's: it reads the one line a test writes to let go. It
+    /// fails where the gate has gone, and at a gate's end with no line.
+    pub(crate) fn wait_command(&self) -> String {
+        format!("read -r let_go < {}", self.path.display())
     }
 
     /// Wait until the run of `worker` is held at this gate, with no wait
@@ -1733,7 +1772,7 @@ impl Gate {
         });
         match heard.recv_timeout(RUN_BUDGET) {
             Ok(Some(gate)) => Held {
-                _gate: gate.expect("open the gate"),
+                gate: Some(gate.expect("open the gate")),
             },
             Ok(None) => panic!(
                 "the run ended before it was held at its gate: {}",
@@ -1761,7 +1800,11 @@ impl Drop for Gate {
             .write(true)
             .open(&self.path);
         let _ = fs::remove_file(&self.path);
-        drop(other_end);
+        // The run that waits is let go as a held one is, by a byte. With
+        // nobody there to read it, it goes with the gate.
+        if let Ok(mut other_end) = other_end {
+            let _ = other_end.write_all(LET_GO);
+        }
     }
 }
 
@@ -2317,19 +2360,55 @@ fn worker_over(
     command
 }
 
+/// How many of a stream's last lines a wait for a worker's end says where
+/// it gives up ([`wait_for`]): the events a run wrote just before it
+/// stood still.
+const LINES_SAID: usize = 8;
+
 /// Wait on a process that was started and not waited on, to its end, and
 /// return its exit code and everything it wrote to stdout and to stderr.
 /// Its stdin is closed first.
-pub(crate) fn wait_for(mut worker: Worker) -> (Option<i32>, String, String) {
+///
+/// Where the process has not ended within [`RUN_BUDGET`], or a stream of
+/// its is still open then, the panic ends with the last [`LINES_SAID`]
+/// lines it has written so far on each stream: a run that stands still
+/// ends on the last event it wrote, and the test's scratch directory, its
+/// record with it, goes as the test fails.
+pub(crate) fn wait_for(worker: Worker) -> (Option<i32>, String, String) {
+    wait_for_within(RUN_BUDGET, worker)
+}
+
+/// As [`wait_for`], with `budget` in place of [`RUN_BUDGET`]: for the
+/// test of what a wait that gives up says, which no test could wait
+/// [`RUN_BUDGET`] for.
+pub(crate) fn wait_for_within(
+    budget: Duration,
+    mut worker: Worker,
+) -> (Option<i32>, String, String) {
     drop(worker.stdin.take());
-    within_budget("a worker to end", move || {
+    let (stdout, stderr) = (worker.stdout.clone(), worker.stderr.clone());
+    let (done, waited) = mpsc::channel();
+    thread::spawn(move || {
         let status = worker.wait().expect("wait on the lusid-apply binary");
-        (
+        let _ = done.send((
             status.code(),
             worker.stdout.to_end(),
             worker.stderr.to_end(),
+        ));
+    });
+    waited.recv_timeout(budget).unwrap_or_else(|_| {
+        panic!(
+            "waited for a worker to end for {budget:?}\n--- its stdout so far ends ---\n{}\n--- its stderr so far ends ---\n{}",
+            last_lines(&stdout.so_far()),
+            last_lines(&stderr.so_far())
         )
     })
+}
+
+/// The last [`LINES_SAID`] lines of `text`.
+fn last_lines(text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(LINES_SAID)..].join("\n")
 }
 
 /// Run the built worker in `dir` with `args` alone, with no `--root` and no
@@ -3098,4 +3177,13 @@ fn an_apply_whose_test_hands_it_no_side_and_no_rights_keeps_its_set_where_the_ha
         .filter(|sets| sets.exists())
         .collect();
     assert_eq!(made, [kept]);
+}
+
+#[test]
+fn the_last_lines_of_a_text_are_its_last_eight_and_all_of_a_shorter_one() {
+    let ten: Vec<String> = (0..10).map(|line| line.to_string()).collect();
+
+    assert_eq!(last_lines(&ten.join("\n")), ten[2..].join("\n"));
+    assert_eq!(last_lines("one\ntwo\n"), "one\ntwo");
+    assert_eq!(last_lines(""), "");
 }

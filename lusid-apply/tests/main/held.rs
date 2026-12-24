@@ -38,7 +38,7 @@ use crate::harness::{
     AT_THE_ASK, Gate, Machine, Reading, Run, Say, Scratch, Worker, answer, answer_line,
     attached_as_far_as, attached_at_the_ask, events_of, guessed_yes, listed, next_lines, only_run,
     read_with, records, records_dir, start_read, start_worker, start_worker_under, the_rest,
-    wait_for, wait_until_over, within_budget,
+    wait_for, wait_for_within, wait_until_over, within_budget,
 };
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
@@ -136,6 +136,76 @@ fn a_run_that_writes_more_than_a_pipe_holds_before_its_hold_is_held_all_the_same
     assert!(
         before_the_hold > 65536,
         "the run wrote {before_the_hold} bytes before its hold, which a pipe holds"
+    );
+}
+
+/// A run that was let go waits for no end of its gate: the byte a test
+/// writes there is all it reads. The test keeps the gate's end open to
+/// the run's end, so a run that read on, for the end, would never get
+/// there. A FIFO's reader on a Mac can miss the end, so no run rests on
+/// one.
+#[test]
+fn a_run_let_go_by_a_byte_at_its_gate_finishes_while_the_gate_s_end_is_still_open() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--yes"],
+        &[gate.hold_at(BEFORE_THE_CHANGE)],
+    );
+    let held = gate.held(&worker);
+
+    let still_open = held.let_go_and_keep_the_gate_open();
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["made"]);
+    drop(still_open);
+}
+
+/// A wait for a worker's end that gives up says where the run stood: the
+/// last lines of its stdout so far, which end on the event it is held at.
+#[test]
+fn a_wait_for_a_worker_s_end_that_gives_up_says_the_last_lines_the_worker_wrote() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = one_directory_plan(&scratch.target());
+
+    let worker = start_worker(
+        scratch.dir.path(),
+        &plan,
+        &["--preview"],
+        &[gate.hold_at(ONCE_THE_PLAN_IS_READ)],
+    );
+    let held = gate.held(&worker);
+    // The harness has read the worker's stdout as far as the event: the
+    // run is held once it has opened its gate, which may be before that.
+    written_by(&worker, ONCE_THE_PLAN_IS_READ);
+
+    let gave_up = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        wait_for_within(std::time::Duration::ZERO, worker)
+    }));
+    // The run goes to its end before its scratch directory goes.
+    drop(held);
+    wait_until_over(&only_record_file(&scratch));
+
+    let said = gave_up.expect_err("the wait gave up");
+    let said = said.downcast::<String>().expect("a panic's words");
+    assert!(
+        said.starts_with("waited for a worker to end for 0ns\n--- its stdout so far ends ---\n"),
+        "{said}"
+    );
+    let last = said
+        .lines()
+        .take_while(|line| !line.starts_with("--- its stderr"))
+        .last()
+        .expect("a line of the worker's stdout");
+    assert!(
+        last.contains(&format!("{{\"{ONCE_THE_PLAN_IS_READ}\"")),
+        "{said}"
     );
 }
 
@@ -1181,10 +1251,7 @@ fn a_run_held_between_two_operations_of_an_epoch_and_canceled_by_its_name_ends_a
 fn a_run_canceled_while_an_operation_is_out_lets_it_run_to_its_end_and_starts_none_after_it() {
     let scratch = Scratch::new();
     let gate = Gate::new(scratch.dir.path());
-    let waits = format!(
-        "cat {} > /dev/null",
-        scratch.dir.path().join("gate").display()
-    );
+    let waits = gate.wait_command();
     let plan = three_operations_plan(&scratch.target(), &waits);
 
     let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
@@ -1258,10 +1325,7 @@ fn a_run_canceled_while_an_operation_is_out_writes_that_it_was_told_to_stop_befo
  {
     let scratch = Scratch::new();
     let gate = Gate::new(scratch.dir.path());
-    let waits = format!(
-        "cat {} > /dev/null",
-        scratch.dir.path().join("gate").display()
-    );
+    let waits = gate.wait_command();
     let plan = three_operations_plan(&scratch.target(), &waits);
 
     let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
@@ -1342,10 +1406,7 @@ fn a_run_canceled_while_its_last_operation_is_out_ends_as_succeeded_and_its_reco
  {
     let scratch = Scratch::new();
     let gate = Gate::new(scratch.dir.path());
-    let waits = format!(
-        "cat {} > /dev/null",
-        scratch.dir.path().join("gate").display()
-    );
+    let waits = gate.wait_command();
     let plan = last_operation_plan(&scratch.target(), &waits);
 
     let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
@@ -1382,10 +1443,7 @@ fn sigterm_to_the_process_of_a_run_held_at_an_operation_writes_that_it_was_told_
  {
     let scratch = Scratch::new();
     let gate = Gate::new(scratch.dir.path());
-    let waits = format!(
-        "cat {} > /dev/null",
-        scratch.dir.path().join("gate").display()
-    );
+    let waits = gate.wait_command();
     let plan = three_operations_plan(&scratch.target(), &waits);
 
     let mut worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
@@ -1661,10 +1719,10 @@ fn a_run_stopped_between_a_change_and_the_handler_it_fires_leaves_the_handler_ow
     );
 }
 
-/// A plan of one item whose change waits at the FIFO `gate`, and makes
-/// nothing, and whose handler makes the file `reloaded` under `target`.
-fn waiting_change_plan(gate: &Path, target: &Path) -> String {
-    let (gate, target) = (gate.display(), target.display());
+/// A plan of one item whose change waits at `gate`, and makes nothing,
+/// and whose handler makes the file `reloaded` under `target`.
+fn waiting_change_plan(gate: &Gate, target: &Path) -> String {
+    let (waits, target) = (gate.wait_command(), target.display());
     format!(
         r#"name: "scratch"
 version: "0.1.0"
@@ -1675,13 +1733,35 @@ setup: (params, system) =>
     params:
       status: "install"
       is_installed: "test -e {target}/never"
-      install: "cat {gate} > /dev/null"
+      install: "{waits}"
     on_change:
       - module: "@operation/command"
         params:
           command: "touch {target}/reloaded"
 "#
     )
+}
+
+/// A command that was let go waits for no end of its gate, as a held run
+/// does not: the line a test writes there is all it reads, with the
+/// gate's end still open.
+#[test]
+fn a_command_let_go_by_a_line_at_its_gate_ends_while_the_gate_s_end_is_still_open() {
+    let scratch = Scratch::new();
+    let gate = Gate::new(scratch.dir.path());
+    let plan = waiting_change_plan(&gate, &scratch.target());
+
+    let worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
+    // The open returns once the change's command has opened the other
+    // end: the change is out.
+    let out = gate.held(&worker);
+
+    let still_open = out.let_go_and_keep_the_gate_open();
+    let (code, stdout, stderr) = wait_for(worker);
+
+    assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+    assert_eq!(scratch.target_holds(), ["reloaded"]);
+    drop(still_open);
 }
 
 /// The worker is killed while its change is out, so it writes no line
@@ -1693,7 +1773,7 @@ fn the_record_of_a_worker_killed_while_its_change_was_out_holds_no_final_event_a
  {
     let scratch = Scratch::new();
     let gate = Gate::new(scratch.dir.path());
-    let plan = waiting_change_plan(&scratch.dir.path().join("gate"), &scratch.target());
+    let plan = waiting_change_plan(&gate, &scratch.target());
 
     let mut worker = start_worker(scratch.dir.path(), &plan, &["--yes"], &[]);
     // The open returns once the change's command has opened the other

@@ -16,8 +16,8 @@
 //! and some of its tests rest on neither.
 //!
 //! Every other module is built on every system, with the harness and its
-//! own two tests, which hold the rights on a run's command line and where
-//! a run's set lies. `read` and `system` mark each test whose plan was
+//! own three tests, which hold the rights on a run's command line, where
+//! a run's set lies and how many lines a wait that gives up says. `read` and `system` mark each test whose plan was
 //! written for a Unix machine, and `system` marks for Linux those that
 //! rest on this machine being one. The plans of the others are of a
 //! `file` and a `directory`, at scratch paths spelled the machine's way

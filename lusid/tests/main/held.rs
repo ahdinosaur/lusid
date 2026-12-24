@@ -630,11 +630,33 @@ setup: (params, system) =>
     params:
       status: "install"
       is_installed: "test -d {target}"
-      install: "cat {gate} && mkdir {target}"
+      install: "{waits} && mkdir {target}"
 "#,
-        gate = gate.path().display(),
+        waits = gate.wait_command(),
         target = target.display(),
     )
+}
+
+/// A command that was let go waits for no end of its gate: the line a
+/// test writes there is all it reads. The test keeps the gate's end open
+/// to the run's end, so a command that read on, for the end, would never
+/// get there. A FIFO's reader on a Mac can miss the end, so no command
+/// rests on one.
+// Rests on `command`, a resource type for Linux and macOS alone.
+#[cfg(unix)]
+#[test]
+fn a_command_let_go_by_a_line_at_its_gate_ends_while_the_gate_s_end_is_still_open() {
+    let project = ScratchProject::new();
+    let command_gate = project.command_gate();
+    project.write_plan(&waiting_command_plan(&command_gate, &project.target()));
+    let lusid = project.start(&["apply", MACHINE, "--yes"], &[]);
+
+    let still_open = command_gate.held().let_go_and_keep_the_gate_open();
+    let lusid = wait_for(lusid);
+
+    assert_eq!(lusid.code, Some(0), "{lusid}");
+    assert_finished(&project);
+    drop(still_open);
 }
 
 /// An event a run writes once its plan is read, before its first probe:

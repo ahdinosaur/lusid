@@ -862,9 +862,9 @@ set = "lusid-test"
     }
 
     /// A second gate there, for a plan's own command to wait at: a
-    /// command that reads [`Gate::path`] to its end, as `cat` does, waits
-    /// until the test has it [`held`](Gate::held) and lets it go. So a test
-    /// keeps a run in flight for as long as it needs, past the run's hold.
+    /// command that is [`Gate::wait_command`] waits until the test has
+    /// it [`held`](Gate::held) and lets it go. So a test keeps a run in
+    /// flight for as long as it needs, past the run's hold.
     // Used by tests that rest on Unix alone.
     #[cfg(unix)]
     pub fn command_gate(&self) -> Gate {
@@ -1597,10 +1597,50 @@ pub struct Gate {
     path: PathBuf,
 }
 
-/// A run that is held at its gate. Dropping it lets the run go.
+/// A run that is held at its gate, or a plan's command that waits at one.
+/// Dropping it lets that go.
 #[cfg(unix)]
 pub struct Held {
-    _gate: fs::File,
+    /// The gate's end the test holds, until it lets go.
+    gate: Option<fs::File>,
+}
+
+/// What a test writes into a gate to let go whoever waits there: one
+/// line. A held run reads one byte of it, and a plan's command reads the
+/// line ([`Gate::wait_command`]). The gate's end alone is not sure to let
+/// anyone go: `lusid-apply/README.md`, "The hold", says why.
+#[cfg(unix)]
+const LET_GO: &[u8] = b"\n";
+
+#[cfg(unix)]
+impl Held {
+    fn at(gate: fs::File) -> Self {
+        Self { gate: Some(gate) }
+    }
+
+    /// Let go and keep the gate's end open, for the test that what waits
+    /// at a gate waits for no end of it: it is let go by the line alone,
+    /// for as long as what this returns is kept.
+    pub fn let_go_and_keep_the_gate_open(mut self) -> fs::File {
+        use std::io::Write;
+
+        let mut gate = self.gate.take().expect("a held gate is open");
+        gate.write_all(LET_GO).expect("write into the gate");
+        gate
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        use std::io::Write;
+
+        if let Some(mut gate) = self.gate.take() {
+            // What waited there may have gone, and the write then fails:
+            // there is nobody to let go.
+            let _ = gate.write_all(LET_GO);
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -1615,9 +1655,12 @@ impl Gate {
         Self { path }
     }
 
-    /// The gate's FIFO, for a plan's command to read.
-    pub fn path(&self) -> &Path {
-        &self.path
+    /// A shell command that waits at this gate until the test has it
+    /// [`held`](Self::held) and lets it go, for a plan's command: it
+    /// reads the one line a test writes to let go. It fails where the
+    /// gate has gone, and at a gate's end with no line.
+    pub fn wait_command(&self) -> String {
+        format!("read -r let_go < {}", self.path.display())
     }
 
     /// The environment variable that asks a worker for a hold, and its
@@ -1640,7 +1683,7 @@ impl Gate {
                 .open(path)
                 .expect("open the gate")
         });
-        Held { _gate: gate }
+        Held::at(gate)
     }
 
     /// As [`held`](Self::held), for a test that drives something else on
@@ -1655,7 +1698,7 @@ impl Gate {
                 .expect("open the gate")
         })
         .await;
-        Held { _gate: gate }
+        Held::at(gate)
     }
 
     /// As [`held`](Self::held), for a run whose `lusid` is there until the
@@ -1688,7 +1731,7 @@ impl Gate {
         loop {
             if let Ok(gate) = waited.recv_timeout(BETWEEN_LOOKS) {
                 let gate = gate.expect("open the gate");
-                return Held { _gate: gate };
+                return Held::at(gate);
             }
             if let Some(status) = lusid.try_wait().expect("look at lusid") {
                 panic!(
@@ -1762,7 +1805,13 @@ impl Drop for Gate {
             .write(true)
             .open(&self.path);
         let _ = fs::remove_file(&self.path);
-        drop(other_end);
+        // What waits there is let go as by a held gate, by a line. With
+        // nobody there to read it, it goes with the gate.
+        if let Ok(mut other_end) = other_end {
+            use std::io::Write;
+
+            let _ = other_end.write_all(LET_GO);
+        }
     }
 }
 
