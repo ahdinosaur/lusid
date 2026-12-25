@@ -1007,6 +1007,11 @@ mod tests {
     /// hang.
     const BUDGET: Duration = Duration::from_secs(300);
 
+    /// The SSH port of a VM that answers on none. A connect to port 0 fails,
+    /// and no listener is ever given it. A port that was free a moment ago
+    /// will not do: another test may be listening on it by now.
+    const NO_PORT: u16 = 0;
+
     /// A VM as a setup that ended would describe it, in `dir`.
     pub(super) fn vm_in(dir: &Path) -> Vm {
         Vm {
@@ -1375,7 +1380,7 @@ mod tests {
     async fn the_wait_for_a_vm_s_ssh_ends_once_its_qemu_has_ended() {
         let scratch = tempfile::tempdir().expect("a scratch directory");
         let mut vm = vm_in(scratch.path());
-        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.ssh_port = NO_PORT;
 
         let error = tokio::time::timeout(BUDGET, vm.wait_for_ssh())
             .await
@@ -1509,7 +1514,7 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         std::fs::create_dir_all(&dir).expect("the instance directory");
         let mut vm = vm_in(&dir);
         vm.share = share.map(PathBuf::from);
-        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.ssh_port = NO_PORT;
         vm.save().await.expect("save the state");
         let places = path_whose_qemu_is(scratch.path(), &qemu_that_says_it_started(scratch.path()));
         with_a_virtiofsd(scratch.path(), &places);
@@ -1533,7 +1538,7 @@ os = {{ type = "linux", linux = "debian", debian = 13 }}
         std::fs::create_dir_all(&dir).expect("the instance directory");
         let mut vm = vm_in(&dir);
         vm.login_password = login_password.map(str::to_owned);
-        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.ssh_port = NO_PORT;
         vm.save().await.expect("save the state");
         let path = path_whose_qemu_is(scratch.path(), qemu);
         (scratch, ctx, path)
@@ -2101,7 +2106,7 @@ os = { type = "linux", linux = "arch" }
         vm.linux = Linux::Arch;
         vm.user = "arch".to_owned();
         vm.share = Some(PathBuf::from(SHARE));
-        vm.ssh_port = crate::utils::get_free_tcp_port().expect("a free port");
+        vm.ssh_port = NO_PORT;
         vm.save().await.expect("save the state");
 
         let error = boot_with(&arch, Some(SHARE), &mut ctx, &places)

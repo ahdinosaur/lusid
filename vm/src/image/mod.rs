@@ -250,7 +250,7 @@ fn get_image_from_index(ctx: &mut Context, image_index: VmImageIndex) -> VmImage
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
     use std::sync::{Arc, Mutex};
 
     use sha2::Digest;
@@ -272,6 +272,11 @@ mod tests {
     /// An upstream on a local port: it answers `/image.qcow2` with `image`
     /// and `/SHA512SUMS` with `sums`, for as long as the test runs, and
     /// keeps the path of each request.
+    ///
+    /// Another test may connect here: one that asked for a free port, let it
+    /// go, and connects to it once it is this one. So each connection has a
+    /// thread of its own, and a request for any other path gets a 404 and is
+    /// not kept.
     struct Upstream {
         url: String,
         requests: Arc<Mutex<Vec<String>>>,
@@ -285,25 +290,11 @@ mod tests {
             let (image, sums) = (image.to_owned(), sums.to_owned());
             let kept = requests.clone();
             std::thread::spawn(move || {
-                for stream in listener.incoming() {
-                    let mut stream = stream.unwrap();
-                    let mut request = [0u8; 4096];
-                    let read = stream.read(&mut request).unwrap();
-                    let request = String::from_utf8_lossy(&request[..read]).into_owned();
-                    let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
-                    let body = match path.as_str() {
-                        "/image.qcow2" => &image,
-                        "/SHA512SUMS" => &sums,
-                        other => panic!("a request for {other}"),
-                    };
-                    kept.lock().unwrap().push(path);
-                    write!(
-                        stream,
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    )
-                    .unwrap();
-                }
+                std::thread::scope(|answers| {
+                    for stream in listener.incoming() {
+                        answers.spawn(|| answer(stream.unwrap(), &image, &sums, &kept));
+                    }
+                });
             });
             Self { url, requests }
         }
@@ -326,6 +317,30 @@ mod tests {
                 ready_check: None,
             }
         }
+    }
+
+    /// Answer the one request `stream` carries, as [`Upstream`] says.
+    fn answer(mut stream: TcpStream, image: &str, sums: &str, kept: &Mutex<Vec<String>>) {
+        let mut request = [0u8; 4096];
+        let Ok(read @ 1..) = stream.read(&mut request) else {
+            return;
+        };
+        let request = String::from_utf8_lossy(&request[..read]).into_owned();
+        let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+        let (status, body) = match path.as_str() {
+            "/image.qcow2" => ("200 OK", image),
+            "/SHA512SUMS" => ("200 OK", sums),
+            _ => ("404 Not Found", ""),
+        };
+        if status == "200 OK" {
+            kept.lock().unwrap().push(path);
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
     }
 
     /// A cache in a scratch directory, with nothing in it.
@@ -356,6 +371,28 @@ mod tests {
                 sums,
             }
         }
+    }
+
+    /// Three connections that are not the test's: one that ends with nothing
+    /// asked, one that asks for a file of another server, and one held open.
+    #[tokio::test]
+    async fn an_upstream_answers_beside_connections_that_ask_for_none_of_its_files() {
+        let upstream = Upstream::serve(IMAGE, &sums_of(IMAGE));
+        let image_index = upstream.image_index();
+        let cache = Cache::new(&image_index).await;
+        let address = upstream.url.strip_prefix("http://").unwrap();
+        drop(TcpStream::connect(address).unwrap());
+        let mut another = TcpStream::connect(address).unwrap();
+        another
+            .write_all(b"GET /InRelease HTTP/1.1\r\n\r\n")
+            .unwrap();
+        let _held = TcpStream::connect(address).unwrap();
+
+        fetch_image(&HttpClient::new(), &cache.paths, &image_index)
+            .await
+            .unwrap();
+
+        assert_eq!(upstream.requests(), ["/image.qcow2", "/SHA512SUMS"]);
     }
 
     /// What a machine that went down in an image's download can leave: the
