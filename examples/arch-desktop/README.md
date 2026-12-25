@@ -7,7 +7,7 @@ XFCE session.
 The point of this example:
 
 - Applying a plan to a **graphical VM** (XFCE is visible in the QEMU window opened by `lusid apply desktop --dev`).
-- Installing a **group of packages** in one go with `@resource/pacman`.
+- Installing a **list of packages** in one go with `@resource/pacman`. Each is named by its own name: `xfce4` is a group on Arch and no package, so the plan names the group's packages.
 - Creating a **login account with password** via `@resource/user` + a `chpasswd` shell-out.
 - Sequencing a **package install** before a **service enable** with `requires`.
 
@@ -19,14 +19,14 @@ The point of this example:
 ## What the plan does
 
 ```text
-pacman install xorg-server xorg-xinit xfce4 lightdm lightdm-gtk-greeter ──┐
-                                                                          │
-user create <username> ──► command chpasswd <username>:<password> ───┐    │
-                                                                     ▼    ▼
-                                                    systemd enable + start lightdm
+pacman install xorg-server xorg-xinit <xfce4's packages> lightdm lightdm-gtk-greeter ──┐
+                                                                                       │
+user create <username> ──► command chpasswd <username>:<password> ────────────────┐    │
+                                                                                  ▼    ▼
+                                                                 systemd enable + start lightdm
 ```
 
-1. `@resource/pacman` installs `xorg-server`, `xorg-xinit`, `xfce4`, `lightdm`, `lightdm-gtk-greeter` in a single transaction.
+1. `@resource/pacman` installs `xorg-server`, `xorg-xinit`, the 14 packages of the `xfce4` group, `lightdm` and `lightdm-gtk-greeter` in a single transaction. An item of `xfce4` itself fails its probe and lists the group's packages: see [A package is named by its own name](../../docs/reference/resources.md#a-package-is-named-by-its-own-name).
 2. `@resource/user` creates the login account named by `params.username`. The cloud image's default `arch` user has a locked password and can't sign in at the greeter, so the plan adds a real account.
 3. `@resource/command` sets the password with `chpasswd`. An `is_installed` check against `passwd -S` keeps it idempotent - once the account has a password, re-applies skip this step.
 4. `@resource/systemd` enables and starts `lightdm.service` after the user is in place. A QEMU window shows the LightDM greeter a few seconds after apply finishes.
@@ -66,10 +66,11 @@ the user the plan created.
 
 ## Things to try next
 
-- Swap XFCE for LXQt: change the packages to
-  `["xorg-server", "xorg-xinit", "lxqt", "sddm"]` and the systemd unit to
-  `sddm` (LXQt's typical greeter is SDDM, not LightDM). Re-apply and you
-  get a different desktop with the same plan shape.
+- Swap XFCE for LXQt: change the packages to `xorg-server`, `xorg-xinit`,
+  `sddm` and each package of the `lxqt` group, which `pacman -Sgq lxqt`
+  lists, and the systemd unit to `sddm` (LXQt's typical greeter is SDDM,
+  not LightDM). Re-apply and you get a different desktop with the same
+  plan shape.
 - Give the login user `sudo`: add `append_groups: ["wheel"]` to the
   `@resource/user` item, then uncomment the `%wheel ALL=(ALL:ALL) ALL` line
   in `/etc/sudoers` (e.g. via a second `@resource/command` item).

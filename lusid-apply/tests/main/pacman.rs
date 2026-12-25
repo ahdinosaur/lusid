@@ -47,6 +47,8 @@ use crate::set::set_file;
 /// line `provides <name>` where it provides a name beside its own. And
 /// `provides` holds a file for each installed package that provides
 /// such a name and that the databases do not hold, with that name.
+/// `groups` holds a file for each group the databases list, with the
+/// packages they list in it.
 ///
 /// - `-Q <package>` prints the package and its version. Where no
 ///   package of that name is installed and one that provides the name
@@ -57,6 +59,8 @@ use crate::set::set_file;
 ///   exits 1, as that pacman did over a database that holds no package.
 ///   `-Qq` prints the names alone, and `-Qq -- <package>` that name, or
 ///   fails as `-Q <package>` does.
+/// - `-Sgq -- <group>` prints each package the databases list in the
+///   group, and prints nothing and exits 1 where they list none.
 /// - `-T -- <package>` prints each package that is not installed and
 ///   exits 127, and prints nothing and exits 0 where each is. It reads
 ///   a name alone: no version, and nothing a package provides.
@@ -78,10 +82,13 @@ use crate::set::set_file;
 /// - `-S` adds its targets and what they depend on, and with `--print`
 ///   prints those names instead, what a target depends on before it. A
 ///   target is a package the stand-in knows or one the databases hold.
-///   A target that is neither stands for a package of the databases
-///   that provides its name, which is then installed explicitly, and
-///   fails as `target not found` where they hold none, whatever is
-///   installed.
+///   A target that is neither stands, with `--print`, for a package of
+///   the databases that provides its name, or where nothing provides
+///   it for each package of the group of that name, one that is
+///   installed too. Without `--print` such a target ends the stand-in
+///   by a word of its own: lusid installs a package by its own name
+///   alone. A target that is none of those fails as `target not
+///   found`, whatever is installed.
 /// - `-R` removes its targets alone, and fails where an installed
 ///   package requires one. `--cascade` takes each such package with it.
 ///   `--recursive` takes each dependency that was not installed
@@ -118,6 +125,8 @@ provider() {
   done
   return 1
 }
+# The packages the databases list in the group $1.
+members() { cat "${db%/*}/groups/$1" 2>/dev/null; }
 
 op=$1; shift
 print=; format=; cascade=; recursive=; nodeps=; ignored=; targets=
@@ -163,6 +172,10 @@ case $op in
       held=$(held_as "$p")
       if [ -n "$held" ] && [ "$held" != "$(version_of "$p")" ]; then echo "$p"; none=0; fi
     done
+    exit $none ;;
+  -Sgq)
+    none=1
+    for t in $targets; do for m in $(members "$t"); do echo "$m"; none=0; done; done
     exit $none ;;
   -T)
     unmet=0
@@ -217,18 +230,21 @@ case $op in
     }
     known() { has "lib-a lib-shared app other plugin" "$1" || [ -e "$sync/$1" ]; }
     for t in $targets; do
-      known "$t" || provider "$t" || { echo "error: target not found: $t" >&2; exit 1; }
+      known "$t" || provider "$t" || [ -n "$(members "$t")" ] || { echo "error: target not found: $t" >&2; exit 1; }
     done
-    asked=$targets
+    there=
     for t in $targets; do
-      if known "$t"; then add "$t"
-      elif provider "$t" && [ -n "$print" ]; then echo "$by"
-      else add "$by"; asked="$asked $by"
-      fi
+      if known "$t"; then add "$t"; continue; fi
+      [ -n "$print" ] || { echo "the stand-in pacman installs no name that is no package's own: $t" >&2; exit 97; }
+      if provider "$t"; then echo "$by"; continue; fi
+      for m in $(members "$t"); do
+        installed "$m" && there="$there $m"
+        add "$m"
+      done
     done
-    for p in $adds; do
+    for p in $adds $there; do
       if [ -n "$print" ]; then echo "$p"
-      elif has "$asked" "$p"; then echo explicit > "$db/$p"
+      elif has "$targets" "$p"; then echo explicit > "$db/$p"
       else echo dep > "$db/$p"
       fi
     done ;;
@@ -297,7 +313,7 @@ impl ScratchPacman {
         let dir = scratch.dir.path();
         let db = dir.join("db");
         fs::create_dir(&db).expect("make the stand-in's database");
-        for held in ["versions", "sync", "provides"] {
+        for held in ["versions", "sync", "provides", "groups"] {
             fs::create_dir(dir.join(held)).expect("make the stand-in's directory");
         }
         let pacman = PACMAN
@@ -371,6 +387,23 @@ impl ScratchPacman {
     fn provides(&self, package: &str, name: &str) {
         fs::write(self.dir().join("provides").join(package), name)
             .expect("write the provided name");
+    }
+
+    /// Have the databases list each of `packages` in `group`.
+    fn lists(&self, group: &str, packages: &[&str]) {
+        fs::write(self.dir().join("groups").join(group), packages.join(" "))
+            .expect("write the group");
+    }
+
+    /// Have the set hold its entry of `key` under `name`, a key of the
+    /// same type: what a lusid that installed a name that is no
+    /// package's own left, with the packages its install added.
+    fn holds_under(&self, key: &str, name: &str) {
+        let set = set_file(&sets_dir(self.dir()));
+        let held = fs::read_to_string(&set).expect("read the set");
+        let renamed = held.replace(&format!("\"{key}\""), &format!("\"{name}\""));
+        assert_ne!(held, renamed, "the set holds {key}");
+        fs::write(&set, renamed).expect("write the set");
     }
 
     /// The `sh` script that has the databases hold `package` at
@@ -462,7 +495,8 @@ fn refusal(run: &Run) -> &str {
 
 /// Whether a call of the stand-in changes nothing: a query, or a print.
 fn only_reads(call: &str) -> bool {
-    let queries = call == "-Q" || call.starts_with("-Q ") || call.starts_with("-T ");
+    let queries = ["-Q ", "-T ", "-Sgq "];
+    let queries = call == "-Q" || queries.iter().any(|query| call.starts_with(query));
     queries || call.contains(" --print ")
 }
 
@@ -751,25 +785,114 @@ fn a_pacman_item_whose_name_only_a_package_of_the_databases_provides_fails_its_p
     assert_eq!(machine.database(), before, "the apply wrote nothing");
 }
 
-/// On a machine that holds nothing of the name, pacman installs a
-/// package that provides it, explicitly, and the set's entry holds
-/// that package as added. Dropping the item is then no removal lusid
-/// can make by the item's name, and nothing there would forget a
-/// package it installed: the undo's probe fails by the package, with
-/// the package and the entry kept, though pacman names another
-/// package as the one that provides the name. Naming the package
-/// itself keeps it, and the entry of the name is forgotten.
+/// A group is no package: `desk` is a name pacman's databases list `app`
+/// and `tool` under, and pacman holds no package of that name. An item
+/// of it fails its probe by the group's packages, in a preview and in
+/// an apply, which installs nothing, and in the preview after it. It
+/// fails the same on a machine that holds each package of the group.
+/// A plan that names the packages installs them, and a group's entry of
+/// an earlier lusid is forgotten once the plan names it no longer.
+#[test]
+fn a_pacman_item_of_a_group_fails_its_probe_by_the_group_s_packages_and_an_apply_installs_nothing()
+{
+    let machine = ScratchPacman::holding(&["tool"]);
+    machine.publish("tool", "1.0-1");
+    machine.lists("desk", &["app", "tool"]);
+    let group = plan_of(&[("pacman", "desk", "")]);
+    let reads = [
+        "-Q desk",
+        "-S --noconfirm --print --print-format %n -- desk",
+        "-Sgq -- desk",
+    ];
+    let by_its_packages = "pacman holds no package named desk: it is a group, of app, tool, and \
+                           an item names a package by its own name, so name each of them";
+
+    for args in [["--preview"], ["--yes"], ["--preview"]] {
+        let failed = machine.run(&group, &args);
+
+        assert_eq!(failed.code, Some(1), "{failed}");
+        assert!(failed.to_string().contains(by_its_packages), "{failed}");
+        assert_eq!(machine.calls(), reads, "{failed}");
+        assert_eq!(machine.installed(), ["tool"], "{failed}");
+    }
+
+    let items = [
+        ("pacman", "app", ""),
+        ("pacman", "tool", ""),
+        ("pacman", "other", ""),
+    ];
+    let packages = plan_of(&items);
+    let named = machine.run(&packages, &["--yes"]);
+
+    assert_eq!(named.code, Some(0), "{named}");
+    let all = ["app", "lib-a", "lib-shared", "other", "tool"];
+    assert_eq!(machine.installed(), all, "{named}");
+
+    let beside = plan_of(&[("pacman", "desk", ""), items[0], items[1], items[2]]);
+    let failed = machine.run(&beside, &["--preview"]);
+
+    assert_eq!(failed.code, Some(1), "{failed}");
+    assert!(failed.to_string().contains(by_its_packages), "{failed}");
+    assert_eq!(machine.installed(), all, "{failed}");
+
+    // A set may hold the group's name with what its install added, from
+    // a lusid that installed a group by its name. Dropped, its entry is
+    // forgotten: pacman is asked for no removal, and each package stays.
+    machine.holds_under("pacman:app", "pacman:desk");
+    machine.calls();
+
+    let dropped = machine.run(&packages, &["--yes"]);
+
+    assert_eq!(dropped.code, Some(0), "{dropped}");
+    assert_eq!(changing(machine.calls()), [] as [&str; 0], "{dropped}");
+    assert_eq!(machine.installed(), all, "{dropped}");
+    assert_eq!(machine.entry("pacman:desk"), None, "{dropped}");
+}
+
+/// A name that is no package's own and no group's is one pacman would
+/// install another package for: on a machine that holds nothing of
+/// `jack`, with a `jack2` in the databases that provides it, the probe
+/// fails by the name and by the package pacman's print names, and an
+/// apply installs nothing.
+#[test]
+fn a_pacman_item_of_a_name_a_package_of_the_databases_only_provides_fails_its_probe_before_any_install()
+ {
+    let machine = ScratchPacman::holding(&[]);
+    machine.publish_providing("jack2", "1.0-1", "jack");
+    let named = plan_of(&[("pacman", "jack", ""), ("pacman", "other", "")]);
+
+    for args in [["--preview"], ["--yes"]] {
+        let failed = machine.run(&named, &args);
+
+        assert_eq!(failed.code, Some(1), "{failed}");
+        let names_both = "pacman holds no package named jack and would install none of that \
+                          name: its print of the install names jack2, and an item names a \
+                          package by its own name";
+        assert!(failed.to_string().contains(names_both), "{failed}");
+        assert_eq!(changing(machine.calls()), [] as [&str; 0], "{failed}");
+        assert!(machine.installed().is_empty(), "{failed}");
+    }
+}
+
+/// A set may hold a name that a package only provides, with that
+/// package as what its install added, from a lusid that left such an
+/// install to pacman: the entry here is written as that one wrote it.
+/// Dropping the item is then no removal lusid can make by the item's
+/// name, and nothing there would forget a package it installed: the
+/// undo's probe fails by the package, with the package and the entry
+/// kept, though pacman names another package as the one that provides
+/// the name. Naming the package itself keeps it, and the entry of the
+/// name is forgotten.
 #[test]
 fn the_undo_of_a_name_whose_install_added_the_package_that_provides_it_fails_by_that_package_and_keeps_its_entry()
  {
     let machine = ScratchPacman::holding(&[]);
     machine.publish_providing("jack2", "1.0-1", "jack");
-    let named = plan_of(&[("pacman", "jack", ""), ("pacman", "other", "")]);
-    let installed = machine.run(&named, &["--yes"]);
+    let itself = plan_of(&[("pacman", "jack2", ""), ("pacman", "other", "")]);
+    let installed = machine.run(&itself, &["--yes"]);
     assert_eq!(installed.code, Some(0), "{installed}");
     assert_eq!(machine.installed(), ["jack2", "lib-shared", "other"]);
-    let explicit = fs::read_to_string(machine.dir().join("db/jack2")).expect("read the package");
-    assert_eq!(explicit, "explicit\n", "{installed}");
+    machine.holds_under("pacman:jack2", "pacman:jack");
     let entry = machine
         .entry("pacman:jack")
         .expect("the set holds the name");
@@ -794,7 +917,6 @@ fn the_undo_of_a_name_whose_install_added_the_package_that_provides_it_fails_by_
         assert!(machine.entry("pacman:jack").is_some(), "{refused}");
     }
 
-    let itself = plan_of(&[("pacman", "jack2", ""), ("pacman", "other", "")]);
     let kept = machine.run(&itself, &["--yes"]);
 
     assert_eq!(kept.code, Some(0), "{kept}");

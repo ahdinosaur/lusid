@@ -86,7 +86,7 @@ impl DeclaredParams for PacmanParams {
             &[Param::new(
                 "package",
                 Kind::String,
-                "The package to install, or to remove.",
+                "The package to install, or to remove, by its own name. An install of a group's name, or of one another package only provides, fails the item, and a removal of one does nothing.",
             )],
             &[STATE],
         ),
@@ -94,7 +94,7 @@ impl DeclaredParams for PacmanParams {
             &[Param::new(
                 "packages",
                 Kind::StringList,
-                "The packages to install, or to remove, each an atom of its own.",
+                "The packages to install, or to remove, each by its own name and each an atom of its own.",
             )],
             &[STATE],
         ),
@@ -307,6 +307,31 @@ pub enum PacmanStateError {
         version: String,
     },
 
+    /// The item's name is a group's: the machine holds nothing under
+    /// it, and pacman's print of its install names each of `members`,
+    /// the packages pacman's databases list in the group
+    /// ([`another_name`]).
+    #[error(
+        "pacman holds no package named {package}: it is a group, of {}, and an item names a \
+         package by its own name, so name each of them",
+        members.join(", ")
+    )]
+    Group {
+        package: String,
+        members: Vec<String>,
+    },
+
+    /// The item's name is no package's own and no group's: the machine
+    /// holds nothing under it, and pacman's print of its install names
+    /// `adds`, with no package of that name among them
+    /// ([`another_name`]).
+    #[error(
+        "pacman holds no package named {package} and would install none of that name: its print \
+         of the install names {}, and an item names a package by its own name",
+        adds.join(", ")
+    )]
+    AnotherName { package: String, adds: Vec<String> },
+
     /// An atom wants a name gone that is no package's own, `by` at
     /// `version` provides it, and the machine still holds `still`, which
     /// an install of the name added: pacman removes no package by such
@@ -485,6 +510,11 @@ pub(crate) async fn is_installed(package: &str) -> Result<bool, PacmanStateError
 /// says nothing: the install is offered, since its refresh may bring
 /// the package.
 ///
+/// Where the machine holds nothing under the name, and the print names
+/// packages and none of that name, the reading fails by what the print
+/// named: [`another_name`] has the readings, and says a group's name
+/// by the group's packages.
+///
 /// Where the print names the package, the install is offered. Run over
 /// a root that holds `jack2`, which provides `jack` and conflicts with
 /// it, with a `jack` in the databases: the print named `jack`, and the
@@ -503,17 +533,94 @@ fn install_adds(
     printed: Option<Vec<String>>,
 ) -> Result<Vec<String>, PacmanStateError> {
     match (held, printed) {
-        (Held::Provided { by, version }, Some(adds))
-            if !adds.iter().any(|added| added == own_name(package)) =>
-        {
+        (Held::Provided { by, version }, Some(adds)) if !names(&adds, package) => {
             Err(PacmanStateError::ProvidedAlone {
                 package: package.to_owned(),
                 by,
                 version,
             })
         }
+        (Held::Nothing, Some(adds)) if !adds.is_empty() && !names(&adds, package) => {
+            Err(PacmanStateError::AnotherName {
+                package: package.to_owned(),
+                adds,
+            })
+        }
         (_, printed) => Ok(printed.unwrap_or_default()),
     }
+}
+
+/// Whether a print of an install names `package`, by its own name.
+fn names(printed: &[String], package: &str) -> bool {
+    printed.iter().any(|named| named == own_name(package))
+}
+
+/// Why an atom that wants `package` installed fails its probe, where
+/// the machine holds nothing under the name and pacman's print of the
+/// install names `adds` and none of that name, as [`install_adds`]
+/// found: by the group's packages where the name is a group's, and
+/// else by what the print named. `members` are the packages `pacman
+/// -Sgq -- <package>` named.
+///
+/// An item names a package by its own name, since its atom is one
+/// package: its key, its undo and what a removal keeps are each of one.
+/// For such a name pacman installs other packages, so no install makes
+/// the atom as wanted, and one made here would leave packages that
+/// fail this probe on the next run. Run with pacman 7.0.0 over scratch
+/// roots:
+///
+/// - **A group.** With `ga`, which depends on `lib`, and `gb` of the
+///   group `grp`: `pacman -Q grp` failed with `package 'grp' was not
+///   found`, with both installed too. The print named `lib`, `ga` and
+///   `gb`, and with each of them held it still named `ga` and `gb`.
+///   `pacman -Sgq -- grp` printed `ga` and `gb`. pacman(8) has `-g`
+///   under `-S` "display all the members for each package group
+///   specified", and `-q` have it "only show package names and omit
+///   group names". The failure names those, which are what a plan
+///   names in the group's place.
+/// - **A name a package provides, on a machine that holds no such
+///   package.** The print of `virt` named `prov`, which provides it,
+///   and `-Sgq` printed nothing and exited 1, with nothing on its
+///   stderr. The failure names what the print did.
+/// - **A name with a repository before it.** `pacman -Q scratch/ga`
+///   failed, with `ga` installed too, and the print named `ga`.
+/// - **A name a package provides and that is a group's too.** With a
+///   `pv` that provides `dual` and a group `dual` of `da` and `db`, the
+///   print of `dual` named `pv` alone: the package comes first. So a
+///   name reads as a group's only where the print names each package
+///   of the group.
+///
+/// Note(cc): a print that fails says nothing of the name, and the
+/// install is offered ([`install_adds`]). On a machine whose databases
+/// were never fetched pacman then installs a group's packages, or a
+/// package that provides the name, and the next probe fails here or
+/// there. Where the print failed since a package of the group needs
+/// one the databases do not hold, the install fails by pacman's words.
+/// Trigger: an install that reads its targets once more after its
+/// `pacman -Syu`, as an upgrade's operation reads its print.
+fn another_name(package: String, adds: Vec<String>, members: Vec<String>) -> PacmanStateError {
+    let a_group = !members.is_empty() && members.iter().all(|member| adds.contains(member));
+    match a_group {
+        true => PacmanStateError::Group { package, members },
+        false => PacmanStateError::AnotherName { package, adds },
+    }
+}
+
+/// The packages pacman's databases list in the group `name`: what
+/// `pacman -Sgq -- <name>` printed, one to a line, whatever its exit.
+/// It prints none where they list no such group, and pacman 7.0.0 then
+/// exited 1, with a warning of its own on its stderr where it had one
+/// to give, as of a directive `pacman.conf` holds that it does not
+/// know. The reading only picks the words of a probe that fails, so a
+/// warning is no failure of it.
+async fn group_s_packages(name: &str) -> Result<Vec<String>, CommandError> {
+    let mut command = Command::new("pacman");
+    let outcome = command.args(["-Sgq", "--", name]).outcome().await?;
+    if !outcome.status.success() {
+        let stderr = String::from_utf8_lossy(&outcome.stderr);
+        debug!(%name, %stderr, "[pacman] the databases list no such group");
+    }
+    Ok(printed(&String::from_utf8_lossy(&outcome.stdout)))
 }
 
 /// Whether an atom that wants `package` gone, with `with`, may read
@@ -527,8 +634,10 @@ fn install_adds(
 ///
 /// An undo may not read nothing there while the machine holds a
 /// package of `with`: an install of the name added it, as pacman
-/// installs a package that provides a name no package has, and nothing
-/// there would have the managed set forget a package lusid installed.
+/// installs a package that provides a name no package has. A probe
+/// fails such an install ([`another_name`]), and a set holds one from
+/// a lusid whose probe did not. Nothing there would have the managed
+/// set forget a package lusid installed.
 /// The reading then fails, by each such package. It reads the whole
 /// list and not `by` alone: over a root that holds three packages that
 /// provide one name, `pacman -Q <name>` printed one of them, which was
@@ -707,7 +816,10 @@ impl ResourceType for Pacman {
     /// not: what an install would add ([`install_adds`]). A print that
     /// fails says nothing, and is no failure of the probe: pacman knows
     /// no package its databases do not hold, and the install refreshes
-    /// them first.
+    /// them first. Where the machine holds nothing under the name and
+    /// the print names other packages alone, the probe fails by what
+    /// pacman would install: a group's packages, read from one command
+    /// more, or another package ([`another_name`]).
     ///
     /// For an atom that wants the package gone and finds it installed:
     /// the removal ([`Removal::read`]). A package that only provides
@@ -729,8 +841,13 @@ impl ResourceType for Pacman {
                         None
                     }
                 };
-                let adds = install_adds(package, held, printed)?;
-                Ok(PacmanState::NotInstalled { adds })
+                match install_adds(package, held, printed) {
+                    Err(PacmanStateError::AnotherName { package, adds }) => {
+                        let members = group_s_packages(&package).await?;
+                        Err(another_name(package, adds, members))
+                    }
+                    adds => Ok(PacmanState::NotInstalled { adds: adds? }),
+                }
             }
             (PacmanResource::Absent { package, with }, Held::Package) => {
                 Ok(PacmanState::Removable(Removal::read(package, with).await?))
@@ -743,6 +860,14 @@ impl ResourceType for Pacman {
                 }
                 Ok(PacmanState::NotInstalled { adds: Vec::new() })
             }
+            // Note(cc): an undo of a group's name, or of one with a
+            // repository before it, reads nothing there too, and its
+            // entry is forgotten with the packages it holds as added
+            // left. A lusid that installed such a name recorded the
+            // whole print, a package the machine held before among it,
+            // so nothing says which of them are lusid's to remove.
+            // Trigger: a group as an item of its own, whose entry holds
+            // what its install added and no more.
             (PacmanResource::Absent { .. }, Held::Nothing) => {
                 Ok(PacmanState::NotInstalled { adds: Vec::new() })
             }
@@ -1204,11 +1329,14 @@ mod held_tests {
         // The databases do not hold the package yet.
         assert!(adds(Held::Nothing, None).is_empty());
         assert!(adds(provided(), None).is_empty());
-        // A name nothing installed provides is left to pacman, which
-        // installs a package that provides it.
-        assert_eq!(
-            adds(Held::Nothing, names(&["pipewire-jack"])),
-            ["pipewire-jack"]
+        // A print that names nothing says nothing of the name.
+        assert!(adds(Held::Nothing, names(&[])).is_empty());
+        // A name nothing installed provides, which pacman would install
+        // another package for, is no install either.
+        let error = install_adds("jack", Held::Nothing, names(&["pipewire-jack"]));
+        assert!(
+            matches!(&error, Err(PacmanStateError::AnotherName { adds, .. }) if adds == &["pipewire-jack"]),
+            "{error:?}"
         );
 
         // pacman 7.0.0 printed a package the databases hold that
@@ -1257,6 +1385,61 @@ mod held_tests {
             error.to_string(),
             "failed to parse a line of pacman's packages: \"jack2\""
         );
+    }
+}
+
+#[cfg(test)]
+mod another_name_tests {
+    use super::*;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_owned()).collect()
+    }
+
+    fn fails(package: &str, printed: &[&str], members: &[&str]) -> String {
+        another_name(package.to_owned(), names(printed), names(members)).to_string()
+    }
+
+    /// What an item of a group reads as, over what pacman 7.0.0 printed
+    /// for the group `grp` of `ga`, which depends on `lib`, and `gb`:
+    /// the print of the install and `pacman -Sgq -- grp`. It fails by
+    /// the group's packages, whether the machine holds none of them or
+    /// each, where the print names them still.
+    #[test]
+    fn an_item_of_a_group_fails_by_the_packages_of_the_group() {
+        let by_its_packages = "pacman holds no package named grp: it is a group, of ga, gb, and \
+                               an item names a package by its own name, so name each of them";
+
+        assert_eq!(
+            fails("grp", &["lib", "ga", "gb"], &["ga", "gb"]),
+            by_its_packages
+        );
+        assert_eq!(fails("grp", &["ga", "gb"], &["ga", "gb"]), by_its_packages);
+    }
+
+    /// A name that is no group's fails by what the print named: one a
+    /// package of the databases provides, one with a repository before
+    /// it, and one that a package provides and that is a group's too,
+    /// where pacman's print names the package and none of the group.
+    /// Each is as pacman 7.0.0 printed.
+    #[test]
+    fn a_name_that_is_no_package_s_own_and_no_group_s_fails_by_what_pacman_s_print_names() {
+        assert_eq!(
+            fails("virt", &["prov"], &[]),
+            "pacman holds no package named virt and would install none of that name: its print \
+             of the install names prov, and an item names a package by its own name"
+        );
+        let with_a_repository = fails("scratch/ga", &["lib", "ga"], &[]);
+        assert!(
+            with_a_repository.contains("named scratch/ga and would install none of that name"),
+            "{with_a_repository}"
+        );
+        assert!(
+            with_a_repository.contains("the install names lib, ga, and"),
+            "{with_a_repository}"
+        );
+        let both = fails("dual", &["pv"], &["da", "db"]);
+        assert!(both.contains("the install names pv, and"), "{both}");
     }
 }
 

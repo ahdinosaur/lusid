@@ -5,7 +5,10 @@ version: "0.1.0"
 #
 # Installs, from top to bottom:
 #   - the X11 server (`xorg-server`, `xorg-xinit`)
-#   - the XFCE desktop environment (`xfce4` meta-package)
+#   - the XFCE desktop environment: each package of Arch's `xfce4` group,
+#     by its own name, since an item names a package and never a group.
+#     `pacman -Sgq xfce4` lists them, and these are the 14 that
+#     https://archlinux.org/groups/x86_64/xfce4/ listed on 2026-12-25.
 #   - a display manager (`lightdm` + `lightdm-gtk-greeter`)
 #   - a login account (`params.username` / `params.password`) so the greeter
 #     has someone to let in - the Arch cloud image's default `arch` user has
@@ -29,7 +32,20 @@ setup: (params) =>
       packages:
         - "xorg-server"
         - "xorg-xinit"
-        - "xfce4"
+        - "exo"
+        - "garcon"
+        - "thunar"
+        - "thunar-volman"
+        - "tumbler"
+        - "xfce4-appfinder"
+        - "xfce4-panel"
+        - "xfce4-power-manager"
+        - "xfce4-session"
+        - "xfce4-settings"
+        - "xfce4-terminal"
+        - "xfconf"
+        - "xfdesktop"
+        - "xfwm4"
         - "lightdm"
         - "lightdm-gtk-greeter"
 

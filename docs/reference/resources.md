@@ -237,7 +237,7 @@ What each type's probe does where what it rests on is not there:
 | `apt-refresh` | Reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that apt does not tell when its lists were last refreshed. | Never. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing, then `apt-cache show --no-all-versions` for each installed package, which gives the version apt would install and keeps no cache: a newer one that the upgrade does not install is a package it leaves. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query`, `apt-get` or `apt-cache` is not on the machine. |
-| `aur`, `pacman` | Runs `pacman -Q <package>`, and reads the package by its own name: a package that only provides the name is another package, so the item's is not installed. Then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. Where an installed package only provides a `pacman` item's name, and the print of the install names no package of that name, the probe fails by both names. The removal of a dropped item of such a name runs `pacman -Q` once more, for each installed package, and fails while the machine holds one its install added. | `pacman` is not on the machine. |
+| `aur`, `pacman` | Runs `pacman -Q <package>`, and reads the package by its own name: a package that only provides the name is another package, so the item's is not installed. Then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. Where an installed package only provides a `pacman` item's name, and the print of the install names no package of that name, the probe fails by both names. Where the machine holds nothing under a `pacman` item's name and the print names other packages alone, `pacman -Sgq` says whether the name is a group's, and the probe fails by the group's packages or by what the print names. The removal of a dropped item of such a name runs `pacman -Q` once more, for each installed package, and fails while the machine holds one its install added. | `pacman` is not on the machine. |
 | `pacman-upgrade` | Runs `pacman -Q`, for the version each package is installed at, then `pacman -Su --print`, pacman's own print of what an upgrade would install, which takes no lock and changes nothing, and `pacman -Qqu`, the names pacman counts as out of date, each as the run's user and never under `sudo`. Where a package of the print would replace an installed one, the print is made again with that one ignored, with a `pacman -T` first where the print's `replaces` holds a version, and where `pacman.conf` holds a package back, one more print names the version that waits for it. Where a package of the print names another in its `conflicts`, a `pacman -T` says which of those the machine meets, and a `pacman -Qq` of each one met names the installed package that meets it. It runs no `pacman -Sy`, so it reads the databases pacman has. Nothing waiting is an answer. A line of a print that is no package at a version fails the probe, and so does a conflict, by both packages. | `pacman` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `brew-refresh` | Starts no `brew`, reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that Homebrew does not tell when it was last refreshed, and it holds no version of Homebrew. | Never. |
@@ -1377,7 +1377,7 @@ Install Arch Linux packages, or remove them.
 - module: "@resource/pacman"
   id: "desktop"
   params:
-    packages: ["xorg-server", "xfce4"]
+    packages: ["xorg-server", "xfce4-session"]
 # or, to have a package gone
 - module: "@resource/pacman"
   id: "no-telnet"
@@ -1391,6 +1391,8 @@ Install Arch Linux packages, or remove them.
 | `package` | string | one-of | A single package name. |
 | `packages` | list of string | one-of | Multiple packages. |
 | `state` | string | no | `"present"`, which it is where the field is left out, installs each package. `"absent"` removes each. |
+
+Each name is a package's own, and the first item above promises that the packages `xorg-server` and `xfce4-session` are installed. An item that wants a group's name installed, as `xfce4`, a name another package only provides or a name with a repository before it fails its probe, and one that wants such a name gone does nothing: see [A package is named by its own name](#a-package-is-named-by-its-own-name).
 
 Same-epoch atoms merge into a single `pacman -S ...` invocation, and those that remove into a single `pacman -R ...`, which runs first.
 
@@ -1429,9 +1431,28 @@ An item's package is installed where pacman holds a package of that name. A pack
     - **The way out is yours**: name the package itself, as `jack2`.
     - A package of the item's name that came to Arch after the databases were last fetched is not seen until they are fetched again.
   - **The print fails: the install is offered.** pacman could not say what the install would add. The databases hold neither a package of that name nor one that provides it, as where the package the machine holds was built from the AUR, or the package needs one they do not hold. The install's `pacman -Syu` fetches them again, and the install fails by pacman's words where it still cannot be made, as `target not found`.
-- **A name that only a package provides, on a machine that holds no such package, is left to pacman**, which installs a package that provides it. The set holds that package as what the install added. The item then fails its probe on the next run, as above. So name the package itself.
-- **An item with `state: "absent"` has nothing to do** where another package only provides its name: the package is not installed. pacman's remove finds no package by such a name.
-- **Dropping an item of such a name removes no package**: pacman removes none by a name that is only provided.
+- **A group's name fails the probe, by the group's packages.** A group is a name pacman's databases list packages under, as `xfce4` on Arch, and pacman holds no package of that name. `pacman -S xfce4` installs each package of the group, so no install makes the item true:
+
+  ```
+  pacman holds no package named xfce4: it is a group, of exo, garcon, thunar, ..., and an item names a package by its own name, so name each of them
+  ```
+
+  - **The way out is yours**: name the packages. The words list each, as `pacman -Sgq xfce4` does, and a plan may name fewer.
+  - The probe fails the same once the machine holds every package of the group. An item is one package: its key, what its removal takes and what another removal must leave are each of one.
+  - A group is read from the databases as pacman last fetched them.
+- **A name that only a package provides fails the probe on a machine that holds no such package too**, by what pacman's print of the install names, before anything is installed:
+
+  ```
+  pacman holds no package named jack and would install none of that name: its print of the install names jack2, and an item names a package by its own name
+  ```
+
+  - **The way out is yours**: name the package itself.
+  - A name with a repository before it, as `extra/jack2`, fails the same way: pacman holds the package as `jack2`.
+- **Where the print fails, such a name is not seen**, and the install is offered, as above. The set holds the name alone.
+  - On a machine whose databases were never fetched, pacman then installs the group's packages, or a package that provides the name, and the item fails its probe on the next run.
+  - Where a package of the group needs one the databases do not hold, the install fails by pacman's words, with nothing installed.
+- **An item with `state: "absent"` has nothing to do** where another package only provides its name: the package is not installed. pacman's remove finds no package by such a name. It has nothing to do for a group's name either, and the group's packages stay: name each package to have it gone.
+- **Dropping an item of such a name removes no package**: pacman removes none by a name that is only provided. A set holds such an item from a lusid that left the install to pacman.
   - **While the machine holds a package the item's install added, the run fails, by each**, and the set keeps its entry:
 
     ```
@@ -1439,6 +1460,9 @@ An item's package is installed where pacman holds a package of that name. A pack
     ```
 
   - **Where the set's entry holds no package beside the name, the entry is forgotten**, and the package that provides the name stays. That is an entry whose install pacman could not print before it was made, and every `aur` item's.
+- **Dropping an item of a group, or of a name with a repository before it, removes no package either**, and its entry is forgotten, whatever packages it holds: lusid asks pacman for no removal by a group's name, which would take every package of the group. Such an entry is of a lusid that installed the name, or of an install pacman could not print.
+  - The packages stay. One the plan names is then a package lusid found, which no later run removes.
+  - Where that entry is the only thing the set holds as made by lusid, the run is refused until the plan names its key in `forget`, as any description is that stops naming every such thing: see [What the description stopped naming](./cli.md#what-the-description-stopped-naming).
 
 ---
 
