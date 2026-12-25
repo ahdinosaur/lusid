@@ -32,7 +32,7 @@ use lusid_machine::Machine;
 use lusid_plan::{PlanId, SelectionName};
 #[cfg(target_os = "linux")]
 use lusid_ssh::{Ssh, SshVolume};
-use lusid_system::{Hostname, OsKind, System, User};
+use lusid_system::{Arch, Hostname, Linux, Os, OsKind, System, User};
 
 use crate::config::{ConfigError, OtherWay, RoadsOut};
 use crate::leave::Watched;
@@ -116,8 +116,8 @@ pub(crate) fn way_in(
 /// The roads out of the hostname's refusal for `machine`, an entry that
 /// says `side`, in a build for `os`. A road is left out where a run of
 /// the entry would be refused it for the entry's system, its `side`,
-/// its dev VM's login or the build, so the refusal sends nobody to one
-/// of those refusals.
+/// its dev VM's login, its dev VM's image or the build, so the refusal
+/// sends nobody to one of those refusals.
 ///
 /// - A `remote` and the dev VM, each where none of the three functions
 ///   that refuse a way for a run refuses it: the build holds it, the
@@ -126,6 +126,11 @@ pub(crate) fn way_in(
 /// - A `remote`, only where the entry gives its dev VM's login no
 ///   password: with both, `lusid.toml` does not load
 ///   (`ConfigError::LoginPasswordWhereTheWorkerIsRoot`).
+/// - The dev VM, only where lusid has an image of the entry's `arch`
+///   and `os` ([`has_an_image`]). No way is refused for an image where
+///   it is picked: a run in the dev VM of an entry with none gets as
+///   far as the VM's setup, which ends it for the image
+///   (`VmImageError::NoImage`) where nothing there ends it sooner.
 /// - This machine's hostname, where the entry declares the build's own
 ///   system. The worker ends a run of an entry that declares another OS
 ///   than its machine's (`ApplyError::OtherOs`), and a build runs on a
@@ -134,11 +139,6 @@ pub(crate) fn way_in(
 /// Note(cc): some refusals are not asked, so a road it offers may still
 /// end in one:
 ///
-/// - The dev VM, for a Linux entry `lusid-vm` has no image for
-///   (`VmImageError::NoImage`). TODO(cc): ask for the image too, since
-///   it rests on the entry and the build alone. The list of images is
-///   in a crate that only a build for Linux links, and this function is
-///   built and tested on every system.
 /// - The dev VM, where the operator's identity lies in the project the
 ///   VM would mount (`AppError::IdentityInTheShare`), which is no fact
 ///   of the entry, and where this build embeds no worker of the entry's
@@ -158,10 +158,30 @@ fn roads_out(os: OsKind, machine_id: &str, machine: &Machine, side: Option<Side>
     let declares = machine.os.kind();
     RoadsOut {
         remote: takes(OtherWay::Remote) && !gives_a_login_password(machine),
-        dev_vm: takes(OtherWay::DevVm),
+        dev_vm: takes(OtherWay::DevVm) && has_an_image(machine),
         hostname: declares == os,
         declares,
     }
+}
+
+/// The systems lusid has a dev VM's image for, each the `arch` and the
+/// `os` of an image in `vm/images.toml`, which `lusid-vm` compiles in.
+/// They stand here too since a build for Linux alone links that crate,
+/// and [`roads_out`] is built and tested on every system. A test holds
+/// this list to that file.
+const IMAGES: &[(Arch, Os)] = &[
+    (Arch::X86_64, Os::Linux(Linux::Debian { version: 13 })),
+    (Arch::X86_64, Os::Linux(Linux::Arch)),
+];
+
+/// Whether lusid has an image for the dev VM of `machine`: one of the
+/// entry's `arch` and of its `os`, version and all, which is how
+/// `lusid-vm` picks an image (`find_image_index_for_machine`). The dev
+/// VM of any other entry is never made (`VmImageError::NoImage`).
+fn has_an_image(machine: &Machine) -> bool {
+    IMAGES
+        .iter()
+        .any(|(arch, os)| *arch == machine.arch && *os == machine.os)
 }
 
 /// Whether `machine` gives the login of its dev VM a password, its
@@ -2328,7 +2348,8 @@ strict = false"#,
     /// VM are for a Linux entry with no `side` in a build for Linux, and
     /// the hostname is for an entry of the build's own system. Where
     /// nothing reaches the machine from here, the text says to run lusid
-    /// on it.
+    /// on it. The Linux entry is one lusid has an image for: the test
+    /// below this one holds the entries it has none for.
     #[test]
     fn the_hostname_s_refusal_offers_a_remote_the_dev_vm_and_the_hostname_only_where_the_entry_has_that_road_in_the_build()
      {
@@ -2395,9 +2416,105 @@ strict = false"#,
         );
     }
 
+    /// The dev VM is offered to a Linux entry only where lusid has an
+    /// image of the entry's `arch` and `os`: the dev VM of any other is
+    /// never made. Such an entry keeps the roads it still has, and the
+    /// text of one with an image stands.
+    #[test]
+    fn the_hostname_s_refusal_offers_the_dev_vm_only_to_a_linux_entry_lusid_has_an_image_for() {
+        let linux = OsKind::Linux;
+        let of = |arch: Arch, os: Os| Machine {
+            arch,
+            os,
+            ..entry("web-a", false)
+        };
+        let with_a_password = |machine: &Machine| Machine {
+            vm: Some(toml::from_str(r#"login_password = "rehearsal""#).expect("a vm")),
+            ..machine.clone()
+        };
+        let hostname = "set its `hostname` to laptop if it is this machine";
+
+        // Every image's entry, so one added to the list is held too.
+        for (arch, os) in IMAGES {
+            let machine = of(*arch, os.clone());
+            let (_, said) = roads_of(linux, &machine, None);
+            assert_eq!(
+                said,
+                format!(
+                    "Give its entry a `remote` to reach it from here, use its dev VM in its \
+                     place, or {hostname}"
+                ),
+                "{machine:?}"
+            );
+            let (_, said) = roads_of(linux, &with_a_password(&machine), None);
+            assert_eq!(
+                said,
+                format!("Use its dev VM in its place, or {hostname}"),
+                "{machine:?}"
+            );
+        }
+
+        // Each differs from an image in one thing: its architecture, its
+        // version or its distribution.
+        let with_no_image = [
+            (Arch::Aarch64, Linux::Debian { version: 13 }),
+            (Arch::Aarch64, Linux::Arch),
+            (Arch::X86_64, Linux::Debian { version: 12 }),
+            (
+                Arch::X86_64,
+                Linux::Ubuntu {
+                    version: "24.04".to_owned(),
+                },
+            ),
+        ];
+        for (arch, os) in with_no_image {
+            let machine = &of(arch, Os::Linux(os));
+            let (_, said) = roads_of(linux, machine, None);
+            assert_eq!(
+                said,
+                format!("Give its entry a `remote` to reach it from here, or {hostname}"),
+                "{machine:?}"
+            );
+            // With a password for its dev VM's login it is offered no
+            // `remote` either, so nothing reaches it from here.
+            let (_, said) = roads_of(linux, &with_a_password(machine), None);
+            assert_eq!(
+                said,
+                format!("Run lusid on that machine, or {hostname}"),
+                "{machine:?}"
+            );
+        }
+    }
+
+    /// What the refusal reads as the systems with an image is what
+    /// `vm/images.toml` lists, the file `lusid-vm` compiles in: an image
+    /// added there, or taken out, fails here until `IMAGES` holds the
+    /// same. The file is read as text, so every system builds the test.
+    #[test]
+    fn the_images_the_hostname_s_refusal_reads_are_the_images_of_vm_images_toml() {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            arch: Arch,
+            os: Os,
+        }
+        let listed: std::collections::BTreeMap<String, Listed> =
+            toml::from_str(include_str!("../../vm/images.toml")).expect("read vm/images.toml");
+        let mut listed: Vec<(Arch, Os)> = listed
+            .into_values()
+            .map(|image| (image.arch, image.os))
+            .collect();
+        listed.sort();
+        let mut read = IMAGES.to_vec();
+        read.sort();
+
+        assert_eq!(read, listed);
+    }
+
     /// The `remote` and the dev VM of the texts, held against what lusid
     /// does with a run that takes each, for every build, every system an
-    /// entry declares and every `side`.
+    /// entry declares and every `side`. The Linux entry is one lusid has
+    /// an image for, since no way is refused for an image where it is
+    /// picked: such a run ends at the VM's setup.
     #[test]
     fn the_hostname_s_refusal_offers_a_remote_and_the_dev_vm_exactly_where_a_run_of_that_entry_takes_the_way_in_that_build()
      {

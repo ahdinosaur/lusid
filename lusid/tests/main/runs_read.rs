@@ -10,6 +10,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
 };
 
+use lusid_system::Arch;
+
 use crate::harness::{
     MACHINE, ScratchProject, final_line, not_this_machine, this_os, wait_for, within_budget,
 };
@@ -135,9 +137,10 @@ fn an_entry_with_no_remote_and_another_hostname_is_refused_by_both_names_before_
     let project = ScratchProject::new();
     project.write_plan(EMPTY_PLAN);
     project.add_machine("elsewhere", "lusid-test-elsewhere", "");
-    // The entry declares this machine's own system, so the refusal
-    // offers this machine's hostname in every build.
-    let refusal = not_this_machine("elsewhere", "lusid-test-elsewhere", this_os().kind());
+    // The entry declares this machine's own `arch` and `os`, so the
+    // refusal offers this machine's hostname in every build, and the
+    // dev VM where a build for Linux has an image of them.
+    let refusal = not_this_machine("elsewhere", "lusid-test-elsewhere", Arch::get(), &this_os());
 
     for args in [
         vec!["runs", "elsewhere"],

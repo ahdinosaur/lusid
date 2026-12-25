@@ -1,6 +1,10 @@
 # A guest of each image here mounts a VM's share (`README.md`, "The share"):
 # an image added here is booted with a share first, for its login's uid and
 # a kernel that has virtiofs.
+#
+# `lusid` keeps the `arch` and the `os` of each image, as `IMAGES` in
+# `lusid/src/reach.rs`, and offers a dev VM by that list: an image added
+# here, or taken out, changes it too, and a test there fails until it has.
 
 [debian-13-x86-64]
 arch = "x86-64"

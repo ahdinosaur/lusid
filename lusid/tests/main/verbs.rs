@@ -6,7 +6,7 @@
 use lusid_apply_stdio::{RunEnding, STREAM_VERSION};
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
-use lusid_system::Hostname;
+use lusid_system::{Arch, Hostname};
 
 use crate::harness::{
     MACHINE, Run, ScratchProject, directory_plan, ending, final_line, key_of, lines, opening,
@@ -14,7 +14,7 @@ use crate::harness::{
 };
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
-use crate::harness::not_this_machine;
+use crate::harness::{not_this_machine, this_os};
 use crate::preview::{change_set, would_change};
 
 /// A hostname that is no machine's the tests run on.
@@ -332,10 +332,12 @@ fn ssh_of_a_machine_takes_the_way_its_entry_gives_and_opens_no_shell_on_this_one
             ),
         ),
         // One with another hostname is refused as `preview` refuses it.
-        // The entry declares this machine's own system, a Linux.
+        // The entry declares this machine's own `arch` and `os`, a
+        // Linux, so it is offered the dev VM where lusid has an image
+        // of this machine's system.
         (
             &["ssh", "elsewhere"][..],
-            not_this_machine("elsewhere", ANOTHER_HOSTNAME, lusid_system::OsKind::Linux),
+            not_this_machine("elsewhere", ANOTHER_HOSTNAME, Arch::get(), &this_os()),
         ),
         // One with a `remote` is reached over SSH, as far as the key.
         (

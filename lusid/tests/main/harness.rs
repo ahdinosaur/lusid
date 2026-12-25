@@ -17,6 +17,7 @@
 
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     env::VarError,
     fmt, fs,
     path::{Path, PathBuf},
@@ -2522,25 +2523,30 @@ pub fn this_os_toml() -> String {
         .to_string()
 }
 
-/// The refusal of the machine `machine_id`, an entry with no `remote` and
-/// no `side` whose hostname is `hostname` and which declares a system of
-/// the kind `declares`, where the test runs: every front end says it in
+/// The refusal of the machine `machine_id`, an entry with no `remote`,
+/// no `side` and no `vm` whose hostname is `hostname` and which declares
+/// `arch` and `os`, where the test runs: every front end says it in
 /// these words. The roads it offers are the ones that entry has in the
-/// build under test: a `remote` and the dev VM for a Linux entry in a
-/// build for Linux, and this machine's hostname for an entry of the
+/// build under test: a `remote` for a Linux entry in a build for Linux,
+/// the dev VM for one of those that lusid has an image for
+/// ([`has_an_image`]), and this machine's hostname for an entry of the
 /// build's own system.
-pub fn not_this_machine(machine_id: &str, hostname: &str, declares: OsKind) -> String {
+pub fn not_this_machine(machine_id: &str, hostname: &str, arch: Arch, os: &Os) -> String {
     let this_hostname = Hostname::get().expect("read this machine's hostname");
     let set_hostname = format!("set its `hostname` to {this_hostname} if it is this machine");
+    let declares = os.kind();
     let run_there = match declares {
         OsKind::Macos => "Run lusid on that Mac",
         OsKind::Linux | OsKind::Windows => "Run lusid on that machine",
     };
     let roads = match (OsKind::BUILT_FOR, declares) {
-        (OsKind::Linux, OsKind::Linux) => format!(
+        (OsKind::Linux, OsKind::Linux) if has_an_image(arch, os) => format!(
             "Give its entry a `remote` to reach it from here, use its dev VM in its place, or \
              {set_hostname}"
         ),
+        (OsKind::Linux, OsKind::Linux) => {
+            format!("Give its entry a `remote` to reach it from here, or {set_hostname}")
+        }
         (built_for, declares) if built_for == declares => format!("{run_there}, or {set_hostname}"),
         _ => run_there.to_owned(),
     };
@@ -2549,6 +2555,22 @@ pub fn not_this_machine(machine_id: &str, hostname: &str, declares: OsKind) -> S
          takes it to be the machine lusid runs on, but its hostname is {hostname} and \
          this machine's is {this_hostname}. {roads}"
     )
+}
+
+/// Whether `vm/images.toml`, the list `lusid-vm` compiles in, holds an
+/// image of `arch` and `os`. It is read from the file and not from
+/// `lusid`, so a refusal is held to the images themselves.
+fn has_an_image(arch: Arch, os: &Os) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Listed {
+        arch: Arch,
+        os: Os,
+    }
+    let listed: BTreeMap<String, Listed> =
+        toml::from_str(include_str!("../../../vm/images.toml")).expect("read vm/images.toml");
+    listed
+        .values()
+        .any(|image| image.arch == arch && image.os == *os)
 }
 
 /// A plan that holds the directory at `path` present, and manages nothing

@@ -10,7 +10,7 @@ use rmcp::{
 };
 use serde_json::{Value, json};
 
-use lusid_system::OsKind;
+use lusid_system::{Arch, Linux, Os, OsKind};
 
 use crate::approved_apply::on_change;
 use crate::harness::{
@@ -1241,13 +1241,19 @@ set = "lusid-test"
         format!("{no_run}machine id not found: nowhere"),
         "{run}"
     );
-    // The words the command line gives a Linux entry in the build under
-    // test, which name no flag.
+    // The words the command line gives the entry in the build under
+    // test, which name no flag. lusid has no image of an Arch on
+    // aarch64, so no build offers the entry its dev VM.
     assert_eq!(
         refusal(&not_here),
         format!(
             "{no_run}{}",
-            not_this_machine("elsewhere", "lusid-test-no-such-host", OsKind::Linux)
+            not_this_machine(
+                "elsewhere",
+                "lusid-test-no-such-host",
+                Arch::Aarch64,
+                &Os::Linux(Linux::Arch)
+            )
         ),
         "{run}"
     );
