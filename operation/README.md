@@ -26,4 +26,4 @@ Process-spawning families (apt, pacman, command, git) expose the child's `ChildS
 
 ## Exit status
 
-Every family that shells out starts its command with `spawn::spawn_checked`, or with `spawn::spawn_read` where it reads one exit as more than a failure, so a command that fails is an operation that fails. `src/spawn.rs` says what its future resolves to.
+Every family that shells out starts its command with `spawn::spawn_checked`, or with `spawn::spawn_read` where it reads one exit as more than a failure, so a command that fails is an operation that fails. `src/spawn.rs` says what its future resolves to. One that passes its command's output on into streams of its own, since it runs more than one command or reads whether its command printed, starts it with `spawn::streamed` or `spawn::passed_on`.

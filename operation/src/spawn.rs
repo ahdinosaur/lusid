@@ -17,10 +17,12 @@ pub type CommandFuture<E> = Pin<Box<dyn Future<Output = Result<(), E>> + Send + 
 /// command does not exit successfully, so the worker reports the operation
 /// failed and runs none that need it.
 ///
-/// Every operation that shells out goes through here, or through
+/// Every operation that shells out goes through here, through
 /// [`spawn_read`] where one exit of its command says more than that it
-/// failed. A command whose non-zero exit is a fact to read, such as a
-/// probe, uses [`Command::outcome`] or [`Command::handle`] instead.
+/// failed, or through [`streamed`] and [`passed_on`] where it passes
+/// its command's output on. A command whose non-zero exit is a fact to
+/// read, such as a probe, uses [`Command::outcome`] or
+/// [`Command::handle`] instead.
 ///
 /// `E` is the caller's `ApplyError`, which each operation family maps
 /// `CommandError` into.
@@ -65,8 +67,9 @@ where
 }
 
 /// How many bytes of a command's output wait for the worker to read
-/// them, in an operation that runs more than one command and passes
-/// each one's output on.
+/// them, in an operation that passes its commands' output on: one that
+/// runs more than one command, or that reads whether its command
+/// printed.
 pub(crate) const PIPE: usize = 64 * 1024;
 
 /// Run `command` to its end, its output passed on into `stdout` and
@@ -74,25 +77,68 @@ pub(crate) const PIPE: usize = 64 * 1024;
 /// operation and an upgrade of Homebrew's do. A command that does not
 /// exit successfully is an error.
 pub(crate) async fn streamed(
-    command: Command,
+    mut command: Command,
     stdout: &mut DuplexStream,
     stderr: &mut DuplexStream,
 ) -> Result<(), CommandError> {
-    let (status, child_stdout, child_stderr) = spawn_checked::<CommandError>(command).await?;
-    let (status, _, _) = tokio::join!(
+    let PassedOn { status, .. } = passed_on(&mut command, stdout, stderr).await?;
+    if !status.success() {
+        let command = command.to_string();
+        return Err(CommandError::Status { command, status });
+    }
+    Ok(())
+}
+
+/// How a command that [`passed_on`] ran to its end ended.
+pub(crate) struct PassedOn {
+    pub status: ExitStatus,
+
+    /// Whether the command wrote no byte on its stdout and none on its
+    /// stderr. It is `false` where a stream was not passed on to its
+    /// end, since nothing then says what the command wrote.
+    pub printed_nothing: bool,
+}
+
+/// Start `command` and run it to its end, its output passed on into
+/// `stdout` and `stderr`. However it exits is the caller's to read:
+/// [`streamed`] is the one for a command whose every unsuccessful exit
+/// is a failure.
+pub(crate) async fn passed_on(
+    command: &mut Command,
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<PassedOn, CommandError> {
+    let CommandOutput {
+        stdout: child_stdout,
+        stderr: child_stderr,
+        stdin,
+        status,
+        id: _,
+    } = command.output().await?;
+    // Nothing writes to the command, so it reads end of input at once.
+    drop(stdin);
+    let (status, on_stdout, on_stderr) = tokio::join!(
         status,
         pass_on(child_stdout, stdout),
         pass_on(child_stderr, stderr),
     );
-    status
+    let printed_nothing = on_stdout == Some(0) && on_stderr == Some(0);
+    Ok(PassedOn {
+        status: status?,
+        printed_nothing,
+    })
 }
 
-/// Pass a command's output on to the operation's stream. A stream the
-/// worker stopped reading is the worker's to report: the command's pipe
-/// is let go then, as it would be were the worker reading it directly,
-/// so the command is never left blocked on a full one.
-async fn pass_on(mut from: impl AsyncRead + Unpin, to: &mut (impl AsyncWrite + Unpin)) {
-    let _ = tokio::io::copy(&mut from, to).await;
+/// Pass a command's output on to the operation's stream, and give how
+/// many bytes it was, or `None` where it was not passed on to its end.
+/// A stream the worker stopped reading is the worker's to report: the
+/// command's pipe is let go then, as it would be were the worker reading
+/// it directly, so the command is never left blocked on a full one.
+async fn pass_on(
+    mut from: impl AsyncRead + Unpin,
+    to: &mut (impl AsyncWrite + Unpin),
+) -> Option<u64> {
+    tokio::io::copy(&mut from, to).await.ok()
 }
 
 #[cfg(test)]

@@ -12,7 +12,8 @@ use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::winget::{
-        Package, SOURCE, WingetOperation, WingetScope, export, export_asks, list,
+        Ends, Package, SOURCE, STARTS, Start, WingetOperation, WingetScope, ended_silently, export,
+        export_asks, list, until_it_runs,
     },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
@@ -245,14 +246,6 @@ pub fn installed(code: Option<i32>) -> Result<WingetState, NoAnswer> {
     }
 }
 
-/// How `winget` exits where it fails before it reads its command, and
-/// where it crashes: 0x8A150001, `APPINSTALLER_CLI_ERROR_INTERNAL_ERROR`
-/// (`src/AppInstallerSharedLib/Public/AppInstallerErrors.h` of
-/// `microsoft/winget-cli` v1.30.320), as a Windows exit code reads as a
-/// signed number. It is no code of those endings alone:
-/// [`ended_silently`].
-pub const INTERNAL_ERROR: i32 = -1978335231;
-
 /// How one start of a `winget` ended: its exit code, and what it
 /// printed. The code is held as a number: only a Windows exit status
 /// holds one of winget's whole, so nothing here reads a status.
@@ -279,66 +272,22 @@ impl From<CommandOutcome> for Ended {
     }
 }
 
-/// Whether a `winget` that ended as `ended` left nothing to read: it
-/// exited with [`INTERNAL_ERROR`] and printed nothing at all. A reading
-/// starts such a `winget` again ([`asked`]): it reads and changes
-/// nothing, so a second start is safe whatever the first came to.
-///
-/// Read in `microsoft/winget-cli` at v1.30.320 (`e83fda9`):
-///
-/// - **winget ends so where it fails before it reads its arguments.**
-///   The last `catch` of `CoreMain` returns the code and prints nothing
-///   (`src/AppInstallerCLICore/Core.cpp`, line 234).
-/// - **Its log is one way there.** Each start opens a log of its own
-///   before it reads an argument (`FileLogger::Add`, line 137 there),
-///   in one directory for each user, named by the local time to the
-///   millisecond (`GetCurrentTimeForFilename` in
-///   `src/AppInstallerSharedLib/DateTime.cpp`), and opens it so that
-///   no other process may write it. Where it cannot, it throws
-///   (`OpenFileLoggerStream` in
-///   `src/AppInstallerCommonCore/FileLogger.cpp`). So of the `winget`
-///   of one user that come there in one millisecond, one takes the
-///   name and each other ends so, with no log of its own. Nothing
-///   moves the log: the directory is that of winget's own package for
-///   the user (`PathName::DefaultLogLocation` in
-///   `src/AppInstallerCommonCore/Runtime.cpp`), and no argument and no
-///   setting names another.
-/// - **It ends so where it aborts, too,** at any point
-///   (`abort_signal_handler`, line 62 there). A listing and a resource
-///   of winget's for DSC print their answer last, so one that crashed
-///   in the middle of its reading ends the same way.
-/// - **A `winget` that ran and failed prints.** A listing prints why,
-///   and a resource for DSC writes its code on its stderr. The code is
-///   also that of failures in the middle of an install and of an
-///   import, which no reading starts.
-///
-/// Read on Windows 11, in a standard user's session: of 120 `winget
-/// --version` started four at an instant, 28 ended so, and of 60
-/// exports started three at an instant, 20. Each wrote no byte, and
-/// each other exited 0. Of 100 started one after another, about 14
-/// milliseconds apart, none did. A `winget` started with no
-/// `SystemRoot` in its environment ends the same way, at every start.
-pub(crate) fn ended_silently(ended: &Ended) -> bool {
-    let Ended {
-        code,
-        stdout,
-        stderr,
-    } = ended;
-    *code == Some(INTERNAL_ERROR) && stdout.is_empty() && stderr.is_empty()
+impl Ends for Ended {
+    /// Whether the `winget` left nothing to read: it exited with
+    /// 0x8A150001 and printed nothing at all ([`ended_silently`], which
+    /// has what winget's source and a Windows machine say of that
+    /// ending). A reading starts such a `winget` again ([`asked`]): it
+    /// reads and changes nothing, so a second start is safe whatever
+    /// the first came to.
+    fn silently(&self) -> bool {
+        let Ended {
+            code,
+            stdout,
+            stderr,
+        } = self;
+        ended_silently(*code, stdout.is_empty() && stderr.is_empty())
+    }
 }
-
-/// The most starts of one `winget` that only reads: the first, and
-/// four more of one that ended with nothing to read
-/// ([`ended_silently`]).
-///
-/// Note(cc): a count is what tells a `winget` that cannot start from
-/// one that started beside another, since both end the same way: the
-/// second runs at a later start, and the first at none. The first
-/// `winget` of a millisecond always opens its log, so of those that
-/// meet only each other one more runs at each start, and five starts
-/// are enough for five. Trigger: a reading that fails so on a machine
-/// whose `winget` starts when it is started alone.
-const STARTS: usize = 5;
 
 /// Why a `winget` that only reads gave nothing to read.
 #[derive(Error, Debug)]
@@ -401,17 +350,10 @@ fn exit(code: &Option<i32>) -> String {
 /// The ending is that of the first start that ended any other way,
 /// whatever its code, which its caller reads. Where each of
 /// [`STARTS`] ended so, the reading fails as a `winget` that cannot
-/// start ([`until_it_runs`]).
+/// start ([`first_that_ran`]).
 pub(crate) async fn asked(command: &mut Command, asks: Option<&str>) -> Result<Ended, AskError> {
     let named = command.to_string();
-    until_it_runs(&named, &mut Asked { command, asks }).await
-}
-
-/// What starts a `winget` that only reads, once at each call: the
-/// seam [`until_it_runs`] starts one through, so that a test gives the
-/// endings a machine gave.
-trait Start {
-    fn start(&mut self) -> impl Future<Output = Result<Ended, CommandError>> + Send;
+    first_that_ran(&named, &mut Asked { command, asks }).await
 }
 
 /// The `winget` of [`asked`]: `command`, told `asks` on its stdin where
@@ -422,6 +364,8 @@ struct Asked<'asked> {
 }
 
 impl Start for Asked<'_> {
+    type Ended = Ended;
+
     async fn start(&mut self) -> Result<Ended, CommandError> {
         let outcome = match self.asks {
             Some(asks) => self.command.outcome_given(asks.as_bytes()).await,
@@ -433,22 +377,15 @@ impl Start for Asked<'_> {
 
 /// How the first of `winget`'s starts that left something to read
 /// ended, of [`STARTS`] at most, and the failure of a `command` whose
-/// every start left nothing ([`asked`]).
-async fn until_it_runs(command: &str, winget: &mut impl Start) -> Result<Ended, AskError> {
-    for started in 1..=STARTS {
-        let ended = winget.start().await?;
-        if !ended_silently(&ended) {
-            return Ok(ended);
-        }
-        debug!(
-            command,
-            started,
-            of = STARTS,
-            "winget ended with nothing to read, as one started beside another"
-        );
-    }
+/// every start left nothing ([`asked`]). The starts are those of every
+/// `winget` lusid starts ([`until_it_runs`]).
+async fn first_that_ran(
+    command: &str,
+    winget: &mut impl Start<Ended = Ended>,
+) -> Result<Ended, AskError> {
+    let ended = until_it_runs(command, winget).await?;
     let command = command.to_owned();
-    Err(AskError::Silent { command })
+    ended.ok_or(AskError::Silent { command })
 }
 
 /// What a `winget` that only reads printed on its stdout, where its
@@ -1079,6 +1016,8 @@ mod reading_tests {
 // machine gave. On every system: nothing here starts a `winget`.
 #[cfg(test)]
 mod asked_tests {
+    use lusid_operation::operations::winget::INTERNAL_ERROR;
+
     use super::*;
 
     /// How one start ended, as a test writes it: its code, and what it
@@ -1127,6 +1066,8 @@ mod asked_tests {
     }
 
     impl Start for Gave {
+        type Ended = Ended;
+
         async fn start(&mut self) -> Result<Ended, CommandError> {
             let ending = self.endings.get(self.starts);
             self.starts += 1;
@@ -1139,7 +1080,7 @@ mod asked_tests {
     async fn started(endings: &[Ending]) -> (Result<Ended, AskError>, usize) {
         let endings = endings.to_vec();
         let mut gave = Gave { endings, starts: 0 };
-        let read = until_it_runs("winget list --id jqlang.jq", &mut gave).await;
+        let read = first_that_ran("winget list --id jqlang.jq", &mut gave).await;
         (read, gave.starts)
     }
 
@@ -1152,7 +1093,7 @@ mod asked_tests {
     #[test]
     fn a_winget_that_exited_with_0x8a150001_and_printed_nothing_ended_silently_and_no_other_did() {
         assert_eq!(INTERNAL_ERROR.cast_unsigned(), 0x8A15_0001);
-        assert!(ended_silently(&ended(BESIDE_ANOTHER)));
+        assert!(ended(BESIDE_ANOTHER).silently());
 
         for ran in [
             LISTED,
@@ -1164,13 +1105,13 @@ mod asked_tests {
             (-2147024891, "", ""),
             (1, "", ""),
         ] {
-            assert!(!ended_silently(&ended(ran)), "{ran:?}");
+            assert!(!ended(ran).silently(), "{ran:?}");
         }
         let no_code = Ended {
             code: None,
             ..ended(BESIDE_ANOTHER)
         };
-        assert!(!ended_silently(&no_code));
+        assert!(!no_code.silently());
     }
 
     /// A `winget` started beside another is started again, and its

@@ -1,15 +1,15 @@
-use std::{fmt::Display, pin::Pin};
+use std::{fmt::Display, pin::Pin, process::ExitStatus};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream};
-use tracing::info;
+use tracing::{debug, info};
 
 use lusid_cmd::{Command, CommandError};
 use lusid_ctx::Context;
 
-use crate::spawn::{PIPE, spawn_checked, streamed};
+use crate::spawn::{PIPE, PassedOn, passed_on};
 use crate::{Offline, OperationType, Waiting};
 
 /// The source every `winget` lusid starts names: winget's community
@@ -249,6 +249,151 @@ fn upgrade(scope: WingetScope, waiting: &Waiting) -> Command {
     cmd
 }
 
+/// How `winget` exits where it fails before it reads its command, and
+/// where it crashes: 0x8A150001, `APPINSTALLER_CLI_ERROR_INTERNAL_ERROR`
+/// (`src/AppInstallerSharedLib/Public/AppInstallerErrors.h` of
+/// `microsoft/winget-cli` v1.30.320), as a Windows exit code reads as a
+/// signed number. It is no code of those endings alone:
+/// [`ended_silently`].
+pub const INTERNAL_ERROR: i32 = -1978335231;
+
+/// Whether a `winget` that exited with `code` ended with nothing to
+/// read: it exited with [`INTERNAL_ERROR`] and `printed_nothing`, no
+/// byte on its stdout and none on its stderr. Such a `winget` read no
+/// argument, or stopped before it ran an installer or an uninstaller,
+/// so it is started again, [`STARTS`] at most: one that only reads by
+/// a probe or a version list, and one that changes a package by its
+/// operation ([`Winget::apply`]).
+///
+/// Read in `microsoft/winget-cli` at v1.30.320 (`e83fda9`), under
+/// `src/AppInstallerCLICore` where no other directory is named:
+///
+/// - **winget ends so where it fails before it reads its arguments.**
+///   The last `catch` of `CoreMain` returns the code and prints nothing
+///   (`Core.cpp`, line 234).
+/// - **Its log is one way there.** Each start opens a log of its own
+///   before it reads an argument (`FileLogger::Add`, line 137 there),
+///   in one directory for each user, named by the local time to the
+///   millisecond (`GetCurrentTimeForFilename` in
+///   `src/AppInstallerSharedLib/DateTime.cpp`), and opens it so that
+///   no other process may write it. Where it cannot, it throws
+///   (`OpenFileLoggerStream` in
+///   `src/AppInstallerCommonCore/FileLogger.cpp`). So of the `winget`
+///   of one user that come there in one millisecond, one takes the
+///   name and each other ends so, with no log of its own. Nothing
+///   moves the log: the directory is that of winget's own package for
+///   the user (`PathName::DefaultLogLocation` in
+///   `src/AppInstallerCommonCore/Runtime.cpp`), and no argument and no
+///   setting names another.
+/// - **It ends so where it aborts, too,** at any point
+///   (`abort_signal_handler`, line 62 of `Core.cpp`). A listing and a
+///   resource of winget's for DSC print their answer last, so one that
+///   crashed in the middle of its reading ends the same way.
+/// - **A `winget` that ran and failed prints.** A listing prints why,
+///   and a resource for DSC writes its code on its stderr. The code is
+///   also that of failures in the middle of an install, which has
+///   printed its package by then, and of an import, which lusid starts
+///   none of.
+/// - **A `winget` that changes a package prints the package first.**
+///   An install and an upgrade of one package come to
+///   `InstallSinglePackage` (`InstallOrUpgradeSinglePackage` in
+///   `Workflows/UpdateFlow.cpp`, line 369), which checks its arguments
+///   and then prints "Found", the package's name, its id and the
+///   version, before the steps that install what the package depends
+///   on, download its installer and run it
+///   (`Workflows/InstallFlow.cpp`, lines 652 to 664). An uninstall
+///   prints "Found", the installed package's name and its id before it
+///   reads how to uninstall it and runs that (`UninstallSinglePackageVersion` in
+///   `Workflows/UninstallFlow.cpp`, lines 160 to 172). Each line goes
+///   to `std::cout` and ends with `std::endl`, which hands it to the
+///   pipe before the next step starts (`ReportIdentity` in
+///   `Workflows/WorkflowBase.cpp`, lines 110 to 132, and
+///   `Reporter::Reporter` in `ExecutionReporter.cpp`, line 66). No
+///   argument lusid gives turns the line off: it is of the level
+///   `Info`, and `--ignore-warnings` alone turns a level off
+///   (`Context::UpdateForArgs` in `ExecutionContext.cpp`, line 142).
+///   So a `winget` that printed nothing ran no installer and no
+///   uninstaller, of the package or of one it depends on, whatever
+///   ended it. It may have brought its own copy of the source's index
+///   up to date, as any `winget` that opens the source may
+///   (`Source::Open` in
+///   `src/AppInstallerRepositoryCore/RepositorySource.cpp`).
+///
+/// Note(cc): that an operation's `winget` prints before it changes
+/// anything is read at v1.30.320 alone, and nothing here reads the
+/// machine's version. A release that runs an installer or an
+/// uninstaller before it prints, and then ends so, would have that
+/// change started a second time. Trigger: a release that changes
+/// `InstallSinglePackage` or `UninstallSinglePackageVersion`, read
+/// before the tell is trusted for it.
+///
+/// Read on Windows 11, in a standard user's session: of 120 `winget
+/// --version` started four at an instant, 28 ended so, and of 60
+/// exports started three at an instant, 20. Each wrote no byte, and
+/// each other exited 0. Of 100 started one after another, about 14
+/// milliseconds apart, none did. A `winget` started with no
+/// `SystemRoot` in its environment ends the same way, at every start.
+pub fn ended_silently(code: Option<i32>, printed_nothing: bool) -> bool {
+    code == Some(INTERNAL_ERROR) && printed_nothing
+}
+
+/// The most starts of one `winget`: the first, and four more of one
+/// that ended with nothing to read ([`ended_silently`]).
+///
+/// Note(cc): a count is what tells a `winget` that cannot start from
+/// one that started beside another, since both end the same way: the
+/// second runs at a later start, and the first at none. The first
+/// `winget` of a millisecond always opens its log, so of those that
+/// meet only each other one more runs at each start, and five starts
+/// are enough for five. Trigger: a reading or an operation that fails
+/// so on a machine whose `winget` starts when it is started alone.
+pub const STARTS: usize = 5;
+
+/// How one start of a `winget` ended, to what starts it again.
+pub trait Ends {
+    /// Whether the start left nothing to read ([`ended_silently`]).
+    fn silently(&self) -> bool;
+}
+
+/// What starts one `winget`, once at each call: the seam
+/// [`until_it_runs`] starts one through, so that a test gives the
+/// endings a machine gave.
+pub trait Start {
+    /// How one start ended.
+    type Ended: Ends;
+
+    fn start(&mut self) -> impl Future<Output = Result<Self::Ended, CommandError>> + Send;
+}
+
+/// How the first of `winget`'s starts that left something to read
+/// ended, of [`STARTS`] at most, and `None` where each start left
+/// nothing: a `winget` that cannot start, which its caller fails by
+/// name. Every `winget` lusid starts is started here: one that only
+/// reads, and one of an operation.
+///
+/// A `winget` that ended with nothing to read ([`Ends::silently`])
+/// is started again, at once: the millisecond that named its log is
+/// past. The ending is that of the first start that ended any other
+/// way, whatever its code, which its caller reads.
+pub async fn until_it_runs<W: Start>(
+    command: &str,
+    winget: &mut W,
+) -> Result<Option<W::Ended>, CommandError> {
+    for started in 1..=STARTS {
+        let ended = winget.start().await?;
+        if !ended.silently() {
+            return Ok(Some(ended));
+        }
+        debug!(
+            command,
+            started,
+            of = STARTS,
+            "winget ended with nothing to read, as one started beside another"
+        );
+    }
+    Ok(None)
+}
+
 /// Operations against the Windows Package Manager's `winget`: an
 /// install and an uninstall of one package in one scope, and an upgrade
 /// of the packages of one scope that a `winget-upgrade` item's change
@@ -363,23 +508,50 @@ impl Display for WingetOperation {
     }
 }
 
+/// Why one `winget` of an operation failed.
+#[derive(Error, Debug)]
+pub enum WingetCommandError {
+    /// It could not be started, or it ran and did not exit
+    /// successfully.
+    #[error("{0}")]
+    Command(#[from] CommandError),
+
+    /// It ended with nothing to read at each of its starts
+    /// ([`ended_silently`]), so none of them installed or removed
+    /// anything. One such start is another `winget` of the same user
+    /// that started in the same millisecond and took the name of its
+    /// log. One at each start is a `winget` that cannot start, or that
+    /// crashes each time before it comes to the package. The fix is on
+    /// the machine: start the command by hand in the session the run
+    /// was started in, with that session's environment.
+    #[error(
+        "`{command}` exited with 0x8A150001 and printed nothing at each of {} starts, so it \
+         installed and removed nothing and is safe to run again: winget ends so with no \
+         `SystemRoot` in its environment, with no log it can write, and where it crashes \
+         before it finds the package",
+        STARTS
+    )]
+    Silent { command: String },
+}
+
 #[derive(Error, Debug)]
 pub enum WingetApplyError {
+    /// The one command of an install or of an uninstall failed.
     #[error(transparent)]
-    Command(#[from] CommandError),
+    Command(#[from] WingetCommandError),
 
     /// Some of an upgrade's packages were not upgraded: each command
     /// that failed, in the order they ran. The rest were upgraded.
     #[error("{} of the {of} upgrades failed: {}", .failed.len(), each(.failed))]
     Upgrades {
         of: usize,
-        failed: Vec<CommandError>,
+        failed: Vec<WingetCommandError>,
     },
 }
 
 /// Each error's words, with `; ` between.
-fn each(failed: &[CommandError]) -> String {
-    let said: Vec<String> = failed.iter().map(CommandError::to_string).collect();
+fn each(failed: &[WingetCommandError]) -> String {
+    let said: Vec<String> = failed.iter().map(WingetCommandError::to_string).collect();
     said.join("; ")
 }
 
@@ -408,32 +580,58 @@ impl OperationType for Winget {
     type ApplyStdout = Pin<Box<dyn AsyncRead + Send + 'static>>;
     type ApplyStderr = Pin<Box<dyn AsyncRead + Send + 'static>>;
 
-    /// An install and an uninstall are one command, whose own output is
-    /// the operation's. An upgrade runs a command for each package, one
-    /// after another, each one's output passed on into the operation's
-    /// ([`each_in_turn`]).
+    /// An install and an uninstall are one command. An upgrade runs a
+    /// command for each package, one after another ([`each_in_turn`]).
     async fn apply(
         _ctx: &mut Context,
         operation: &Self::Operation,
     ) -> Result<(Self::ApplyOutput, Self::ApplyStdout, Self::ApplyStderr), Self::ApplyError> {
         info!("[winget] {operation}");
-        if let Some(command) = operation.command() {
-            let (output, stdout, stderr) = spawn_checked(command).await?;
-            return Ok((output, Box::pin(stdout), Box::pin(stderr)));
-        }
-        let commands = operation.commands();
-        let (stdout, mut stdout_in) = tokio::io::duplex(PIPE);
-        let (stderr, mut stderr_in) = tokio::io::duplex(PIPE);
-        let output = Box::pin(async move {
-            let result = each_in_turn(commands, &mut stdout_in, &mut stderr_in).await;
-            // End both streams, which the worker reads to their ends. A
-            // stream the worker stopped reading is the worker's to report.
-            let _ = stdout_in.shutdown().await;
-            let _ = stderr_in.shutdown().await;
-            result
-        });
-        Ok((output, Box::pin(stdout), Box::pin(stderr)))
+        let runs = match operation.command() {
+            Some(command) => Runs::One(Box::new(command)),
+            None => Runs::EachInTurn(operation.commands()),
+        };
+        Ok(output_of(runs))
     }
+}
+
+/// The commands an operation runs: the one of an install or of an
+/// uninstall, or those of an upgrade.
+enum Runs {
+    One(Box<Command>),
+    EachInTurn(Vec<Command>),
+}
+
+/// What an apply gives: the operation's future, its stdout and its
+/// stderr.
+type Applied = (
+    <Winget as OperationType>::ApplyOutput,
+    <Winget as OperationType>::ApplyStdout,
+    <Winget as OperationType>::ApplyStderr,
+);
+
+/// The future and the two streams of an operation that runs `runs`.
+/// Every command's output is passed on into the operation's, so that
+/// the operation knows whether its `winget` printed anything ([`run`]).
+fn output_of(runs: Runs) -> Applied {
+    let (stdout, mut stdout_in) = tokio::io::duplex(PIPE);
+    let (stderr, mut stderr_in) = tokio::io::duplex(PIPE);
+    let output = Box::pin(async move {
+        let result = match runs {
+            Runs::One(command) => run(*command, &mut stdout_in, &mut stderr_in)
+                .await
+                .map_err(WingetApplyError::from),
+            Runs::EachInTurn(commands) => {
+                each_in_turn(commands, &mut stdout_in, &mut stderr_in).await
+            }
+        };
+        // End both streams, which the worker reads to their ends. A
+        // stream the worker stopped reading is the worker's to report.
+        let _ = stdout_in.shutdown().await;
+        let _ = stderr_in.shutdown().await;
+        result
+    });
+    (output, Box::pin(stdout), Box::pin(stderr))
 }
 
 /// Run `commands` one after another, each one's output passed on into
@@ -448,13 +646,99 @@ async fn each_in_turn(
     let of = commands.len();
     let mut failed = Vec::new();
     for command in commands {
-        if let Err(error) = streamed(command, stdout, stderr).await {
+        if let Err(error) = run(command, stdout, stderr).await {
             failed.push(error);
         }
     }
     match failed.is_empty() {
         true => Ok(()),
         false => Err(WingetApplyError::Upgrades { of, failed }),
+    }
+}
+
+/// Run one `winget` of an operation to its end, its output passed on
+/// into `stdout` and `stderr`. One that does not exit successfully is
+/// an error, and one that ended with nothing to read is started again
+/// first ([`came_to`]).
+async fn run(
+    command: Command,
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<(), WingetCommandError> {
+    let named = command.to_string();
+    let mut winget = PassedOnInto {
+        command,
+        stdout,
+        stderr,
+    };
+    came_to(&named, &mut winget).await
+}
+
+/// How one start of an operation's `winget` ended. The code is held as
+/// a number beside the status: only a Windows exit status holds one of
+/// winget's whole, so a test on another system gives the code a
+/// Windows machine gave.
+struct Ended {
+    code: Option<i32>,
+    printed_nothing: bool,
+    status: ExitStatus,
+}
+
+impl Ends for Ended {
+    fn silently(&self) -> bool {
+        ended_silently(self.code, self.printed_nothing)
+    }
+}
+
+/// The `winget` of [`run`]: `command`, its output passed on into the
+/// operation's two streams. A start whose output was not passed on
+/// whole is read as one that printed, and is never started again:
+/// nothing says what it wrote.
+struct PassedOnInto<'run> {
+    command: Command,
+    stdout: &'run mut DuplexStream,
+    stderr: &'run mut DuplexStream,
+}
+
+impl Start for PassedOnInto<'_> {
+    type Ended = Ended;
+
+    async fn start(&mut self) -> Result<Ended, CommandError> {
+        let PassedOn {
+            status,
+            printed_nothing,
+        } = passed_on(&mut self.command, self.stdout, self.stderr).await?;
+        let code = status.code();
+        Ok(Ended {
+            code,
+            printed_nothing,
+            status,
+        })
+    }
+}
+
+/// What the starts of an operation's `winget` came to
+/// ([`until_it_runs`]): nothing where the first that left something to
+/// read exited successfully, and the failure of `command` where it did
+/// not.
+///
+/// A start that ended with nothing to read printed nothing, so it
+/// installed and removed nothing ([`ended_silently`]), and the start
+/// after it is the operation's first that does anything. Nothing of
+/// such a start is in the operation's output. Where every start ended
+/// so, the operation fails as a `winget` that cannot start.
+async fn came_to(
+    command: &str,
+    winget: &mut impl Start<Ended = Ended>,
+) -> Result<(), WingetCommandError> {
+    let ended = until_it_runs(command, winget).await?;
+    let command = command.to_owned();
+    match ended {
+        None => Err(WingetCommandError::Silent { command }),
+        Some(Ended { status, .. }) if !status.success() => {
+            Err(CommandError::Status { command, status }.into())
+        }
+        Some(_) => Ok(()),
     }
 }
 
@@ -465,6 +749,14 @@ mod tests {
     fn package(id: &str, scope: WingetScope) -> Package {
         let id = id.to_owned();
         Package { id, scope }
+    }
+
+    /// `git` with `words`: the program every machine of the suite has,
+    /// in the place of `winget`.
+    fn git(words: &[&str]) -> Command {
+        let mut command = Command::new("git");
+        command.args(words.iter().copied());
+        command
     }
 
     /// The one command of an install or of an uninstall, as text.
@@ -653,11 +945,6 @@ mod tests {
      {
         use tokio::io::AsyncReadExt;
 
-        let git = |words: &[&str]| {
-            let mut cmd = Command::new("git");
-            cmd.args(words.iter().copied());
-            cmd
-        };
         let commands = vec![
             git(&["hash-object", "--stdin", "--no-filters"]),
             git(&["no-such-verb"]),
@@ -700,6 +987,286 @@ mod tests {
             .await
             .expect("the command ends in time");
         fine.expect("it ran");
+    }
+
+    /// How one start of a `winget` ended: its exit code, and what it
+    /// printed.
+    type Gives = (i32, &'static str);
+
+    /// How a `winget install` of a package no source holds ended on a
+    /// Windows 11 machine with winget v1.30.320, in a standard user's
+    /// session over SSH, where it was started in one millisecond with
+    /// another `winget` of the same user: it exited with 0x8A150001
+    /// and wrote no byte on its stdout and none on its stderr. Of 100
+    /// started four at an instant, 42 ended so, and so did an
+    /// uninstall and an upgrade started the same way.
+    const BESIDE_ANOTHER: Gives = (-1978335231, "");
+
+    /// How each other of those 100 ended: it ran, found no package
+    /// and exited with 0x8A150014.
+    const NO_SUCH_PACKAGE: Gives = (-1978335212, "No package found matching input criteria.\r\n");
+
+    /// A `winget` that exited 0 having printed the package it found:
+    /// the line is the first a `winget download` wrote into a pipe on
+    /// that machine, by the step an install prints its package with.
+    const RAN: Gives = (0, "Found shfmt [mvdan.shfmt] Version 3.15.0\r\n");
+
+    /// A `winget` whose starts end as `endings`, in their order, with
+    /// how many starts were made of it.
+    struct Gave {
+        endings: Vec<Gives>,
+        starts: usize,
+    }
+
+    impl Start for Gave {
+        type Ended = Ended;
+
+        async fn start(&mut self) -> Result<Ended, CommandError> {
+            let ending = self.endings.get(self.starts);
+            self.starts += 1;
+            let (code, printed) = *ending.expect("no start past the last ending");
+            Ok(Ended {
+                code: Some(code),
+                printed_nothing: printed.is_empty(),
+                status: lusid_cmd::exited_with(code),
+            })
+        }
+    }
+
+    const INSTALL: &str = "winget install --id mvdan.shfmt";
+
+    /// What an operation's `winget` comes to whose starts end as
+    /// `endings`, with how many starts were made of it.
+    async fn started(endings: &[Gives]) -> (Result<(), WingetCommandError>, usize) {
+        let endings = endings.to_vec();
+        let mut gave = Gave { endings, starts: 0 };
+        let came_to = came_to(INSTALL, &mut gave).await;
+        (came_to, gave.starts)
+    }
+
+    /// An operation's `winget` that exits with 0x8A150001 and prints
+    /// nothing is started again, and the operation comes to what the
+    /// first start that ran came to: nothing where that one exited 0,
+    /// and its failure where it did not. A start that ran is the last.
+    #[tokio::test]
+    async fn an_operation_s_winget_started_beside_another_is_started_again_until_a_start_runs() {
+        let (came_to, starts) = started(&[BESIDE_ANOTHER, BESIDE_ANOTHER, RAN]).await;
+        came_to.expect("the third start ran, and exited 0");
+        assert_eq!(starts, 3);
+
+        let (came_to, starts) = started(&[BESIDE_ANOTHER, NO_SUCH_PACKAGE, RAN]).await;
+        let error = came_to.expect_err("the second start ran, and failed");
+        assert_eq!(starts, 2);
+        let WingetCommandError::Command(CommandError::Status { command, status }) = &error else {
+            panic!("{error}");
+        };
+        assert_eq!(command, INSTALL);
+        assert_eq!(*status, lusid_cmd::exited_with(NO_SUCH_PACKAGE.0));
+
+        // One that printed and exited with the same code ran, and
+        // failed: nothing says how far it came, so it is started once.
+        // So is one that printed nothing and exited with any other
+        // code, 0 among them.
+        let printed = (BESIDE_ANOTHER.0, RAN.1);
+        let exited_0 = (0, "");
+        let none_found = (NO_SUCH_PACKAGE.0, "");
+        for ran in [RAN, NO_SUCH_PACKAGE, printed, exited_0, none_found] {
+            let (came_to, starts) = started(&[ran, RAN]).await;
+            assert_eq!(came_to.is_ok(), ran.0 == 0, "{ran:?}");
+            assert_eq!(starts, 1, "{ran:?}");
+        }
+    }
+
+    /// A `winget` that ends so at each of five starts is no `winget`
+    /// started beside another: the operation fails by name, with the
+    /// command, that no start installed or removed anything and that
+    /// it is safe to run again, and no sixth start is made. Four such starts and a
+    /// fifth that runs are an operation that ran.
+    #[tokio::test]
+    async fn an_operation_whose_winget_ends_silently_at_each_of_five_starts_fails_by_name_as_safe_to_run_again()
+     {
+        let (came_to, starts) = started(&[BESIDE_ANOTHER; 9]).await;
+        let error = came_to.expect_err("no start ran");
+        assert_eq!(starts, 5);
+        assert_eq!(
+            error.to_string(),
+            "`winget install --id mvdan.shfmt` exited with 0x8A150001 and printed nothing at \
+             each of 5 starts, so it installed and removed nothing and is safe to run again: \
+             winget ends so with no `SystemRoot` in its environment, with no log it can write, \
+             and where it crashes before it finds the package"
+        );
+
+        let at_the_fifth = [
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+            RAN,
+        ];
+        let (came_to, starts) = started(&at_the_fifth).await;
+        came_to.expect("the fifth ran");
+        assert_eq!(starts, 5);
+    }
+
+    /// An operation knows whether its command printed, from what it
+    /// passed on: one that printed on its stdout or on its stderr did,
+    /// and one that printed on neither did not, however it exited.
+    /// What it printed is the operation's output. One that printed
+    /// into a stream the worker stopped reading is read as one that
+    /// printed. Held with `git`, which every machine of the suite has,
+    /// in the place of `winget`.
+    #[tokio::test]
+    async fn an_operation_knows_from_what_it_passed_on_whether_its_command_printed() {
+        use tokio::io::AsyncReadExt;
+
+        // Longer than a start of `git` takes on a busy machine.
+        let limit = std::time::Duration::from_secs(120);
+        // On its stdout alone, on its stderr alone, and on neither,
+        // with each way to exit: the words, whether it printed
+        // nothing, and whether it exited successfully.
+        let cases: [(&[&str], bool, bool); 4] = [
+            (&["--version"], false, true),
+            (&["no-such-verb"], false, false),
+            (&["check-ref-format", "refs/heads/main"], true, true),
+            (&["check-ref-format", "refs/heads/a..b"], true, false),
+        ];
+        for (words, printed_nothing, exited_successfully) in cases {
+            let (mut stdout, mut stdout_in) = tokio::io::duplex(PIPE);
+            let (mut stderr, mut stderr_in) = tokio::io::duplex(PIPE);
+            let mut winget = PassedOnInto {
+                command: git(words),
+                stdout: &mut stdout_in,
+                stderr: &mut stderr_in,
+            };
+            let ended = tokio::time::timeout(limit, winget.start())
+                .await
+                .expect("the command ends in time")
+                .expect("it started");
+            assert_eq!(ended.printed_nothing, printed_nothing, "{words:?}");
+            assert_eq!(ended.status.success(), exited_successfully, "{words:?}");
+            assert_eq!(ended.code, ended.status.code(), "{words:?}");
+
+            drop((stdout_in, stderr_in));
+            let mut passed_on = Vec::new();
+            stdout.read_to_end(&mut passed_on).await.expect("read it");
+            stderr.read_to_end(&mut passed_on).await.expect("read it");
+            assert_eq!(passed_on.is_empty(), printed_nothing, "{words:?}");
+        }
+
+        // The worker stopped reading both streams: one that printed
+        // on either is read as one that printed.
+        for words in [&["--version"][..], &["no-such-verb"]] {
+            let (stdout, mut stdout_in) = tokio::io::duplex(PIPE);
+            let (stderr, mut stderr_in) = tokio::io::duplex(PIPE);
+            drop((stdout, stderr));
+            let mut winget = PassedOnInto {
+                command: git(words),
+                stdout: &mut stdout_in,
+                stderr: &mut stderr_in,
+            };
+            let ended = tokio::time::timeout(limit, winget.start())
+                .await
+                .expect("the command ends in time")
+                .expect("it started");
+            assert!(!ended.printed_nothing, "{words:?}");
+        }
+    }
+
+    /// An operation of one command, as an install and an uninstall
+    /// are, runs that command: what it printed is the operation's
+    /// output, each stream as the command wrote it, and
+    /// the operation fails where the command does, by its status. Held
+    /// with `git`, which every machine of the suite has, in the place
+    /// of `winget`.
+    #[tokio::test]
+    async fn an_operation_of_one_command_runs_it_passes_on_each_stream_and_fails_where_it_fails() {
+        use tokio::io::AsyncReadExt;
+
+        // Longer than a start of `git` takes on a busy machine.
+        let limit = std::time::Duration::from_secs(120);
+        // What an operation whose one command is `git` with `words`
+        // came to, with its stdout and its stderr.
+        let applied = async |words: &[&str]| {
+            let (output, mut stdout, mut stderr) = output_of(Runs::One(Box::new(git(words))));
+            let (mut on_stdout, mut on_stderr) = (String::new(), String::new());
+            let (came_to, read, read_err) = tokio::time::timeout(limit, async {
+                tokio::join!(
+                    output,
+                    stdout.read_to_string(&mut on_stdout),
+                    stderr.read_to_string(&mut on_stderr),
+                )
+            })
+            .await
+            .expect("the operation ends in time");
+            read.expect("read its stdout");
+            read_err.expect("read its stderr");
+            (came_to, on_stdout, on_stderr)
+        };
+
+        let (came_to, on_stdout, on_stderr) = applied(&["--version"]).await;
+        came_to.expect("it exited 0");
+        assert!(on_stdout.starts_with("git version "), "{on_stdout}");
+        assert_eq!(on_stderr, "");
+
+        let (came_to, on_stdout, on_stderr) = applied(&["no-such-verb"]).await;
+        let error = came_to.expect_err("it failed");
+        let WingetApplyError::Command(WingetCommandError::Command(CommandError::Status {
+            command,
+            ..
+        })) = &error
+        else {
+            panic!("{error}");
+        };
+        assert_eq!(command, "git no-such-verb");
+        assert_eq!(on_stdout, "");
+        assert!(on_stderr.contains("no-such-verb"), "{on_stderr}");
+    }
+
+    /// A command that exits with 0x8A150001 and prints nothing is
+    /// started again by the operation that runs it, an install's one
+    /// command and each of an upgrade's alike, and one that ends so at
+    /// each start fails the operation as a `winget` that cannot start.
+    /// Held with `cmd`, which exits with the code it is told, in the
+    /// place of `winget`.
+    //
+    // Only a Windows exit status holds one of winget's codes whole.
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn an_operation_starts_a_command_again_that_exited_with_0x8a150001_and_printed_nothing() {
+        let silent = || {
+            let mut command = Command::new("cmd");
+            command.args(["/d", "/c", "exit", "-1978335231"]);
+            command
+        };
+        // Longer than ten starts of `cmd` take on a busy machine.
+        let limit = std::time::Duration::from_secs(120);
+
+        let (output, _stdout, _stderr) = output_of(Runs::One(Box::new(silent())));
+        let error = tokio::time::timeout(limit, output)
+            .await
+            .expect("the operation ends in time")
+            .expect_err("no start ran");
+        assert!(
+            matches!(
+                error,
+                WingetApplyError::Command(WingetCommandError::Silent { .. })
+            ),
+            "{error}"
+        );
+        assert!(error.to_string().contains("at each of 5 starts"), "{error}");
+
+        let (output, _stdout, _stderr) = output_of(Runs::EachInTurn(vec![silent()]));
+        let error = tokio::time::timeout(limit, output)
+            .await
+            .expect("the operation ends in time")
+            .expect_err("no start ran");
+        let WingetApplyError::Upgrades { of: 1, failed } = &error else {
+            panic!("{error}");
+        };
+        assert!(
+            matches!(failed[..], [WingetCommandError::Silent { .. }]),
+            "{error}"
+        );
     }
 
     /// An epoch's operations stay one `winget` each, in their order.
