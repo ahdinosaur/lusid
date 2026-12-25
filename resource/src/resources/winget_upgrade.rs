@@ -131,7 +131,6 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::CommandError;
 use lusid_ctx::Context;
 use lusid_operation::{
     LeftPackage, Operation, Waiting,
@@ -143,7 +142,7 @@ use lusid_system::OsKind;
 use crate::{
     AtomKey, ChangeKind, Fetch, First, Left, Made, NotPinned, Offline, ResourceChangeTrait,
     ResourceType, Scope, Undo, UndoReach,
-    resources::winget::{self, WingetState, WingetStateError, WingetVersionsError},
+    resources::winget::{self, AskError, WingetState, WingetStateError, WingetVersionsError},
     versions::{Refreshed, VersionStep, VersionSteps, Versions, VersionsError},
 };
 
@@ -268,14 +267,15 @@ pub enum WingetUpgradeStateError {
     )]
     NoVersion { id: String, version: String },
 
-    /// `winget dscv3 package --get` could not be run, or failed.
+    /// `winget dscv3 package --get` could not be started, ended with
+    /// nothing to read at each of its starts, or ran and failed.
     #[error(
         "winget did not say whether an upgrade waits for {id} (`winget dscv3 package --get`): {error}"
     )]
     Get {
         id: String,
         #[source]
-        error: CommandError,
+        error: AskError,
     },
 
     /// What `winget dscv3 package --get` printed is no JSON object that
@@ -506,7 +506,7 @@ async fn probe(scope: WingetScope) -> Result<WingetUpgradeState, WingetUpgradeSt
     let ids: BTreeSet<String> = versions.keys().cloned().collect();
     let newest = index::newest(&ids).await?;
     let asked = async |id: &str| {
-        let got = get().run_given(get_asks(id).as_bytes()).await;
+        let got = winget::answer(&mut get(), &get_asks(id)).await;
         let got = got.map_err(|error| {
             let id = id.to_owned();
             WingetUpgradeStateError::Get { id, error }
@@ -815,6 +815,7 @@ mod a_machine_gave {
 
 #[cfg(test)]
 mod tests {
+    use lusid_cmd::CommandError;
     use lusid_operation::operations::winget::WingetOperation;
 
     use super::a_machine_gave::{ANSWERED, EXPORTED, NEWEST, NOT_THERE, state};
@@ -1302,7 +1303,7 @@ mod tests {
     #[tokio::test]
     async fn a_winget_upgrade_atom_cannot_be_probed_yet_where_winget_is_not_there() {
         cannot_probe_yet_without_its_program(|error| {
-            let list = VersionsError::Winget(WingetVersionsError::Command(error));
+            let list = VersionsError::Winget(WingetVersionsError::Command(error.into()));
             WingetUpgrade::cannot_probe_yet(&list.into())
         })
         .await;
@@ -1314,7 +1315,7 @@ mod tests {
         assert!(!WingetUpgrade::cannot_probe_yet(&no_answer));
         let asked = WingetUpgradeStateError::Get {
             id: "Git.Git".to_owned(),
-            error: not_there(),
+            error: not_there().into(),
         };
         assert!(!WingetUpgrade::cannot_probe_yet(&asked));
     }

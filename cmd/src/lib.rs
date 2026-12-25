@@ -914,25 +914,24 @@ impl Command {
         }
     }
 
-    /// Run the command to completion as [`Self::run`] does, with `input`
-    /// written to its stdin, which is then closed: for a program that
-    /// takes what it is asked on its stdin and reads that to its end, as
-    /// `winget dscv3` does.
+    /// Run the command to completion as [`Self::outcome`] does, with
+    /// `input` written to its stdin, which is then closed: for a program
+    /// that takes what it is asked on its stdin and reads that to its
+    /// end, as `winget dscv3` does.
     ///
     /// The input is written while what the program prints is read, so a
     /// program that prints before it has read everything does not hold
-    /// the write. A program that failed is a [`CommandError::Failure`]
-    /// with its stderr, whatever became of the write: one that exits
-    /// before it reads refuses the write, and its own words say more.
-    /// One that succeeded where the write was refused is a
-    /// [`CommandError::WriteStdin`], since its answer is to another
-    /// input.
+    /// the write. A program that failed is given as it ended, whatever
+    /// became of the write: one that exits before it reads refuses the
+    /// write, and its own code and words say more. One that succeeded
+    /// where the write was refused is a [`CommandError::WriteStdin`],
+    /// since its answer is to another input.
     ///
     /// A write that was taken does not say the program read it: an
     /// input that fits in the pipe is written whether or not it is
     /// read. So a caller whose input is short, as winget's is, tells
     /// from the answer itself whether its input was read.
-    pub async fn run_given(&mut self, input: &[u8]) -> Result<Vec<u8>, CommandError> {
+    pub async fn outcome_given(&mut self, input: &[u8]) -> Result<CommandOutcome, CommandError> {
         let CommandOutput {
             stdout,
             stderr,
@@ -951,17 +950,15 @@ impl Command {
         };
         let (written, status, stdout, stderr) =
             tokio::try_join!(given, status, drain_stdout(stdout), drain_stderr(stderr))?;
-        if !status.success() {
-            return Err(CommandError::Failure {
-                command: self.to_string(),
-                stderr: String::from_utf8_lossy(&stderr).to_string(),
-            });
-        }
         match written {
-            Ok(()) => Ok(stdout),
-            Err(error) => Err(CommandError::WriteStdin {
+            Err(error) if status.success() => Err(CommandError::WriteStdin {
                 command: self.to_string(),
                 error,
+            }),
+            _ => Ok(CommandOutcome {
+                status,
+                stdout,
+                stderr,
             }),
         }
     }
@@ -1341,11 +1338,12 @@ mod tests {
     async fn a_command_given_its_stdin_reads_it_to_the_end_and_its_answer_is_returned() {
         let mut hash = Command::new("git");
         hash.args(["hash-object", "--stdin"]);
-        let named = tokio::time::timeout(GIT_TIMEOUT, hash.run_given(b"b\na\n\0\xff"))
+        let named = tokio::time::timeout(GIT_TIMEOUT, hash.outcome_given(b"b\na\n\0\xff"))
             .await
             .expect("the stdin is closed, so git ends")
-            .expect("git succeeds");
-        let named = String::from_utf8(named).expect("text");
+            .expect("git runs");
+        assert!(named.status.success(), "{:?}", named.status);
+        let named = String::from_utf8(named.stdout).expect("text");
         assert_eq!(named.trim_end(), "42fb37109e37b4276b4e25791f6dcdd9d355b8f9");
     }
 
@@ -1353,21 +1351,22 @@ mod tests {
     /// program that exits with none of it read refuses the write.
     const MORE_THAN_A_PIPE_HOLDS: usize = 4 * 1024 * 1024;
 
-    /// A program that fails is told by its own words, where it exited
-    /// with its stdin not read and the write was refused: `git` refuses
-    /// an option it does not know before it reads anything.
+    /// A program that fails is given as it ended, with its code and its
+    /// own words, where it exited with its stdin not read and the write
+    /// was refused: `git` refuses an option it does not know before it
+    /// reads anything, and exits 129.
     #[tokio::test]
-    async fn a_command_given_its_stdin_that_fails_is_a_failure_with_what_it_said() {
+    async fn a_command_given_its_stdin_that_fails_is_given_as_it_ended_with_what_it_said() {
         let input = vec![b'a'; MORE_THAN_A_PIPE_HOLDS];
         let mut hash = Command::new("git");
         hash.args(["hash-object", "--no-such-option"]);
-        let failed = tokio::time::timeout(GIT_TIMEOUT, hash.run_given(&input))
+        let failed = tokio::time::timeout(GIT_TIMEOUT, hash.outcome_given(&input))
             .await
-            .expect("git ends");
-        let Err(CommandError::Failure { command, stderr }) = failed else {
-            panic!("a git that fails is a failure");
-        };
-        assert_eq!(command, "git hash-object --no-such-option");
+            .expect("git ends")
+            .expect("a git that fails is no error of the run's");
+        assert_eq!(failed.status.code(), Some(129), "{:?}", failed.status);
+        assert!(failed.stdout.is_empty(), "{:?}", failed.stdout);
+        let stderr = String::from_utf8_lossy(&failed.stderr);
         assert!(stderr.contains("no-such-option"), "git says why: {stderr}");
     }
 
@@ -1379,7 +1378,7 @@ mod tests {
         let input = vec![b'a'; MORE_THAN_A_PIPE_HOLDS];
         let mut version = Command::new("git");
         version.arg("--version");
-        let answered = tokio::time::timeout(GIT_TIMEOUT, version.run_given(&input))
+        let answered = tokio::time::timeout(GIT_TIMEOUT, version.outcome_given(&input))
             .await
             .expect("git ends");
         let Err(CommandError::WriteStdin { command, error: _ }) = answered else {

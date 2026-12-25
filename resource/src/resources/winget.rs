@@ -7,7 +7,7 @@ use thiserror::Error;
 use tracing::debug;
 
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::CommandError;
+use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -209,9 +209,10 @@ pub enum NoAnswer {
 ///
 /// - 0: an installed package of that scope matches the id.
 /// - [`NO_PACKAGES_FOUND`]: none does.
-/// - Any other ending is no answer, and fails the probe: a `winget`
-///   that did not start as it should, a source it could not open, an
-///   agreement it was not given.
+/// - Any other ending of a listing that ran is no answer, and fails
+///   the probe: a source it could not open, an agreement it was not
+///   given. One that left nothing to read is started again first
+///   ([`asked`]).
 ///
 /// winget finds an installed program by an id only through its own
 /// match of that program to a package of the source: the id of an
@@ -244,10 +245,244 @@ pub fn installed(code: Option<i32>) -> Result<WingetState, NoAnswer> {
     }
 }
 
+/// How `winget` exits where it fails before it reads its command, and
+/// where it crashes: 0x8A150001, `APPINSTALLER_CLI_ERROR_INTERNAL_ERROR`
+/// (`src/AppInstallerSharedLib/Public/AppInstallerErrors.h` of
+/// `microsoft/winget-cli` v1.30.320), as a Windows exit code reads as a
+/// signed number. It is no code of those endings alone:
+/// [`ended_silently`].
+pub const INTERNAL_ERROR: i32 = -1978335231;
+
+/// How one start of a `winget` ended: its exit code, and what it
+/// printed. The code is held as a number: only a Windows exit status
+/// holds one of winget's whole, so nothing here reads a status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Ended {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+impl From<CommandOutcome> for Ended {
+    fn from(outcome: CommandOutcome) -> Self {
+        let CommandOutcome {
+            status,
+            stdout,
+            stderr,
+        } = outcome;
+        let code = status.code();
+        Ended {
+            code,
+            stdout,
+            stderr,
+        }
+    }
+}
+
+/// Whether a `winget` that ended as `ended` left nothing to read: it
+/// exited with [`INTERNAL_ERROR`] and printed nothing at all. A reading
+/// starts such a `winget` again ([`asked`]): it reads and changes
+/// nothing, so a second start is safe whatever the first came to.
+///
+/// Read in `microsoft/winget-cli` at v1.30.320 (`e83fda9`):
+///
+/// - **winget ends so where it fails before it reads its arguments.**
+///   The last `catch` of `CoreMain` returns the code and prints nothing
+///   (`src/AppInstallerCLICore/Core.cpp`, line 234).
+/// - **Its log is one way there.** Each start opens a log of its own
+///   before it reads an argument (`FileLogger::Add`, line 137 there),
+///   in one directory for each user, named by the local time to the
+///   millisecond (`GetCurrentTimeForFilename` in
+///   `src/AppInstallerSharedLib/DateTime.cpp`), and opens it so that
+///   no other process may write it. Where it cannot, it throws
+///   (`OpenFileLoggerStream` in
+///   `src/AppInstallerCommonCore/FileLogger.cpp`). So of the `winget`
+///   of one user that come there in one millisecond, one takes the
+///   name and each other ends so, with no log of its own. Nothing
+///   moves the log: the directory is that of winget's own package for
+///   the user (`PathName::DefaultLogLocation` in
+///   `src/AppInstallerCommonCore/Runtime.cpp`), and no argument and no
+///   setting names another.
+/// - **It ends so where it aborts, too,** at any point
+///   (`abort_signal_handler`, line 62 there). A listing and a resource
+///   of winget's for DSC print their answer last, so one that crashed
+///   in the middle of its reading ends the same way.
+/// - **A `winget` that ran and failed prints.** A listing prints why,
+///   and a resource for DSC writes its code on its stderr. The code is
+///   also that of failures in the middle of an install and of an
+///   import, which no reading starts.
+///
+/// Read on Windows 11, in a standard user's session: of 120 `winget
+/// --version` started four at an instant, 28 ended so, and of 60
+/// exports started three at an instant, 20. Each wrote no byte, and
+/// each other exited 0. Of 100 started one after another, about 14
+/// milliseconds apart, none did. A `winget` started with no
+/// `SystemRoot` in its environment ends the same way, at every start.
+pub(crate) fn ended_silently(ended: &Ended) -> bool {
+    let Ended {
+        code,
+        stdout,
+        stderr,
+    } = ended;
+    *code == Some(INTERNAL_ERROR) && stdout.is_empty() && stderr.is_empty()
+}
+
+/// The most starts of one `winget` that only reads: the first, and
+/// four more of one that ended with nothing to read
+/// ([`ended_silently`]).
+///
+/// Note(cc): a count is what tells a `winget` that cannot start from
+/// one that started beside another, since both end the same way: the
+/// second runs at a later start, and the first at none. The first
+/// `winget` of a millisecond always opens its log, so of those that
+/// meet only each other one more runs at each start, and five starts
+/// are enough for five. Trigger: a reading that fails so on a machine
+/// whose `winget` starts when it is started alone.
+const STARTS: usize = 5;
+
+/// Why a `winget` that only reads gave nothing to read.
+#[derive(Error, Debug)]
+pub enum AskError {
+    /// `winget` could not be started, what it printed could not be
+    /// read, or what it was asked could not be written to it.
+    #[error("{0}")]
+    Command(#[from] CommandError),
+
+    /// `winget` ended with nothing to read at each of its starts
+    /// ([`ended_silently`]). One such start is another `winget` of the
+    /// same user that started in the same millisecond and took the
+    /// name of its log. One at each start is a `winget` that cannot
+    /// start, or that crashes each time. The fix is on the machine:
+    /// start the command by hand in the session the run was started
+    /// in, with that session's environment.
+    #[error(
+        "`{command}` exited with 0x8A150001 and printed nothing at each of {} starts: winget \
+         ends so with no `SystemRoot` in its environment, with no log it can write, and \
+         where it crashes",
+        STARTS
+    )]
+    Silent { command: String },
+
+    /// `winget` ran and did not exit 0, in a reading whose answer is
+    /// what it prints. `said` is what it printed, on its stdout and
+    /// then its stderr.
+    #[error("`{command}` {}{}", exit(.code), after_a_line(.said))]
+    Failed {
+        command: String,
+        code: Option<i32>,
+        said: String,
+    },
+}
+
+impl AskError {
+    /// Whether `winget` was never started because it is not on this
+    /// machine ([`CommandError::program_not_found`]).
+    pub fn program_not_found(&self) -> bool {
+        matches!(self, AskError::Command(error) if error.program_not_found())
+    }
+}
+
+/// How a program that exited with `code` ended, with the code as
+/// winget's page of return codes writes one.
+fn exit(code: &Option<i32>) -> String {
+    match code {
+        Some(code) => format!("exited with {:#010X}", code.cast_unsigned()),
+        None => "ended with no exit code".to_owned(),
+    }
+}
+
+/// How a `winget` that only reads ended: `command`, told `asks` on its
+/// stdin where it reads what it is asked there. Every `winget` a probe
+/// or a version list starts is started here, and none that changes a
+/// package is.
+///
+/// A `winget` that ended with nothing to read ([`ended_silently`]) is
+/// started again, at once: the millisecond that named its log is past.
+/// The ending is that of the first start that ended any other way,
+/// whatever its code, which its caller reads. Where each of
+/// [`STARTS`] ended so, the reading fails as a `winget` that cannot
+/// start ([`until_it_runs`]).
+pub(crate) async fn asked(command: &mut Command, asks: Option<&str>) -> Result<Ended, AskError> {
+    let named = command.to_string();
+    until_it_runs(&named, &mut Asked { command, asks }).await
+}
+
+/// What starts a `winget` that only reads, once at each call: the
+/// seam [`until_it_runs`] starts one through, so that a test gives the
+/// endings a machine gave.
+trait Start {
+    fn start(&mut self) -> impl Future<Output = Result<Ended, CommandError>> + Send;
+}
+
+/// The `winget` of [`asked`]: `command`, told `asks` on its stdin where
+/// it reads what it is asked there.
+struct Asked<'asked> {
+    command: &'asked mut Command,
+    asks: Option<&'asked str>,
+}
+
+impl Start for Asked<'_> {
+    async fn start(&mut self) -> Result<Ended, CommandError> {
+        let outcome = match self.asks {
+            Some(asks) => self.command.outcome_given(asks.as_bytes()).await,
+            None => self.command.outcome().await,
+        };
+        outcome.map(Ended::from)
+    }
+}
+
+/// How the first of `winget`'s starts that left something to read
+/// ended, of [`STARTS`] at most, and the failure of a `command` whose
+/// every start left nothing ([`asked`]).
+async fn until_it_runs(command: &str, winget: &mut impl Start) -> Result<Ended, AskError> {
+    for started in 1..=STARTS {
+        let ended = winget.start().await?;
+        if !ended_silently(&ended) {
+            return Ok(ended);
+        }
+        debug!(
+            command,
+            started,
+            of = STARTS,
+            "winget ended with nothing to read, as one started beside another"
+        );
+    }
+    let command = command.to_owned();
+    Err(AskError::Silent { command })
+}
+
+/// What a `winget` that only reads printed on its stdout, where its
+/// answer is what it prints and it exited 0 ([`asked`]). Any other
+/// exit of one that ran fails the reading, by its code.
+pub(crate) async fn answer(command: &mut Command, asks: &str) -> Result<Vec<u8>, AskError> {
+    let ended = asked(command, Some(asks)).await?;
+    answered(&command.to_string(), ended)
+}
+
+/// The stdout of a `command` that ended as `ended`, where it exited 0,
+/// and the failure of one that ended any other way.
+fn answered(command: &str, ended: Ended) -> Result<Vec<u8>, AskError> {
+    let Ended {
+        code,
+        stdout,
+        stderr,
+    } = ended;
+    if code == Some(0) {
+        return Ok(stdout);
+    }
+    Err(AskError::Failed {
+        command: command.to_owned(),
+        code,
+        said: printed(&stdout, &stderr),
+    })
+}
+
 #[derive(Error, Debug)]
 pub enum WingetStateError {
-    #[error(transparent)]
-    Command(#[from] CommandError),
+    /// `winget list` could not be started, or ended with nothing to
+    /// read at each of its starts.
+    #[error("{0}")]
+    Command(#[from] AskError),
 
     /// `winget list` ended in a way that says neither that the package
     /// is installed nor that it is not. `said` is what it printed, on
@@ -286,10 +521,11 @@ fn printed(stdout: &[u8], stderr: &[u8]) -> String {
 /// Why winget's version list did not read.
 #[derive(Error, Debug)]
 pub enum WingetVersionsError {
-    /// `winget dscv3 package --export` could not be started, or ended
-    /// with a code other than 0.
+    /// `winget dscv3 package --export` could not be started, ended with
+    /// nothing to read at each of its starts, or ran and ended with a
+    /// code other than 0.
     #[error("the export failed: {0}")]
-    Command(#[from] CommandError),
+    Command(#[from] AskError),
 
     /// A line of what the export printed is no JSON object with an id,
     /// a source and a version, each of text. A line with no version is
@@ -391,16 +627,16 @@ struct Exported {
 /// in winget's cache. So where that cache is cold the reading needs
 /// the source's server in reach.
 ///
-/// Note(cc): any ending but 0 fails the reading. By winget's source an
-/// export exits 0x8A150014 on a machine where it finds no installed
-/// program at all (`EnsureMatchesFromSearchResult` in
+/// Note(cc): any ending but 0 of an export that ran fails the reading
+/// ([`answer`]). By winget's source an export exits 0x8A150014 on a
+/// machine where it finds no installed program at all
+/// (`EnsureMatchesFromSearchResult` in
 /// `src/AppInstallerCLICore/Workflows/WorkflowBase.cpp`), which no
 /// machine gave: a Windows that runs winget holds winget's own package.
 /// Trigger: a machine whose export ends so.
 pub(crate) async fn versions() -> Result<Versions, VersionsError> {
-    let failed = |error: CommandError| VersionsError::Winget(error.into());
-    let asks = export_asks();
-    let stdout = export().run_given(asks.as_bytes()).await;
+    let failed = |error: AskError| VersionsError::Winget(error.into());
+    let stdout = answer(&mut export(), &export_asks()).await;
     read_versions(&stdout.map_err(failed)?)
 }
 
@@ -477,12 +713,12 @@ pub(crate) fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
 /// index where that is older than winget's interval.
 pub(crate) async fn installed_in(package: &Package) -> Result<WingetState, WingetStateError> {
     let mut command = list(package);
-    let listing = command.outcome().await?;
+    let listing = asked(&mut command, None).await?;
     let said = printed(&listing.stdout, &listing.stderr);
     // What winget printed decides nothing, and is kept for a person:
     // a source that failed in a search is a warning here alone.
-    debug!(command = %command, status = %listing.status, said = %said, "winget listed");
-    installed(listing.status.code()).map_err(|no_answer| WingetStateError::Listing {
+    debug!(command = %command, code = ?listing.code, said = %said, "winget listed");
+    installed(listing.code).map_err(|no_answer| WingetStateError::Listing {
         command: command.to_string(),
         no_answer,
         said,
@@ -788,9 +1024,9 @@ mod reading_tests {
 
     /// Any other ending is no answer, and the probe fails by name with
     /// the code as winget's page writes it: a source's agreements not
-    /// accepted (0x8A150046), a `winget` started with no `SystemRoot`
-    /// in its environment (0x8A150001, read on Windows 11), a plain 1,
-    /// and an ending with no code. None reads as a package that is not
+    /// accepted (0x8A150046), a `winget` that failed in the middle of
+    /// its command (0x8A150001, with its own words), a plain 1, and an
+    /// ending with no code. None reads as a package that is not
     /// installed, and none says the atom cannot be probed yet.
     #[test]
     fn a_listing_that_ended_any_other_way_gives_no_answer_and_fails_the_probe_by_its_code() {
@@ -818,7 +1054,7 @@ mod reading_tests {
             };
             // What winget printed stands on a line after the words, its
             // stdout and then its stderr, and nothing where it printed
-            // nothing, as a `winget` that did not start as it should.
+            // nothing.
             let told = error(printed(
                 b"Failed when opening source(s)\r\n",
                 b" Access is denied.\n",
@@ -836,6 +1072,204 @@ mod reading_tests {
             );
             assert!(!Winget::cannot_probe_yet(&error));
         }
+    }
+}
+
+// How a `winget` that only reads is started, over the endings a Windows
+// machine gave. On every system: nothing here starts a `winget`.
+#[cfg(test)]
+mod asked_tests {
+    use super::*;
+
+    /// How one start ended, as a test writes it: its code, and what it
+    /// printed on its stdout and on its stderr.
+    type Ending = (i32, &'static str, &'static str);
+
+    fn ended((code, stdout, stderr): Ending) -> Ended {
+        Ended {
+            code: Some(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    /// How a `winget` ended that was started in one millisecond with
+    /// another of the same user, on a Windows 11 machine with winget
+    /// v1.30.320, in a standard user's session over SSH
+    /// ([`ended_silently`] has the readings): it exited with
+    /// 0x8A150001 and wrote no byte on its stdout and none on its
+    /// stderr.
+    const BESIDE_ANOTHER: Ending = (-1978335231, "", "");
+
+    /// What the export printed on its stderr on the same machine, told
+    /// a source that is not there: it ran, and exited with 0x8A150012.
+    const NO_SUCH_SOURCE: Ending = (-1978335214, "", "Terminating context: 0x8a150012");
+
+    /// One line of the export's, with which it exited 0.
+    const LISTED: Ending = (
+        0,
+        "{\"id\":\"Git.Git\",\"source\":\"winget\",\"version\":\"2.56.1.2\"}\r\n",
+        "",
+    );
+
+    /// A listing that found no package.
+    const NONE_FOUND: Ending = (
+        NO_PACKAGES_FOUND,
+        "No installed package found matching input criteria.\r\n",
+        "",
+    );
+
+    /// A `winget` whose starts end as `endings`, in their order, with
+    /// how many starts were made of it.
+    struct Gave {
+        endings: Vec<Ending>,
+        starts: usize,
+    }
+
+    impl Start for Gave {
+        async fn start(&mut self) -> Result<Ended, CommandError> {
+            let ending = self.endings.get(self.starts);
+            self.starts += 1;
+            Ok(ended(*ending.expect("no start past the last ending")))
+        }
+    }
+
+    /// What a reading comes to whose starts end as `endings`: the
+    /// ending it reads, or why it fails, with how many starts it made.
+    async fn started(endings: &[Ending]) -> (Result<Ended, AskError>, usize) {
+        let endings = endings.to_vec();
+        let mut gave = Gave { endings, starts: 0 };
+        let read = until_it_runs("winget list --id jqlang.jq", &mut gave).await;
+        (read, gave.starts)
+    }
+
+    /// A `winget` with nothing to read is one that exited with
+    /// 0x8A150001 and printed nothing at all. One that printed anything
+    /// ran, whatever its code: a listing that found nothing, an export
+    /// told a source that is not there, a listing that failed with the
+    /// same code and its own words. So did one that exited with any
+    /// other code and printed nothing, and one that ended with no code.
+    #[test]
+    fn a_winget_that_exited_with_0x8a150001_and_printed_nothing_ended_silently_and_no_other_did() {
+        assert_eq!(INTERNAL_ERROR.cast_unsigned(), 0x8A15_0001);
+        assert!(ended_silently(&ended(BESIDE_ANOTHER)));
+
+        for ran in [
+            LISTED,
+            (0, "", ""),
+            NONE_FOUND,
+            NO_SUCH_SOURCE,
+            (-1978335231, "Failed when opening source(s)\r\n", ""),
+            (-1978335231, "", "\r\n"),
+            (-2147024891, "", ""),
+            (1, "", ""),
+        ] {
+            assert!(!ended_silently(&ended(ran)), "{ran:?}");
+        }
+        let no_code = Ended {
+            code: None,
+            ..ended(BESIDE_ANOTHER)
+        };
+        assert!(!ended_silently(&no_code));
+    }
+
+    /// A `winget` started beside another is started again, and its
+    /// answer is that of the first start that ran: the two starts
+    /// before it are not read. A start that ran is the last, whether it
+    /// exited 0 or failed.
+    #[tokio::test]
+    async fn a_winget_started_beside_another_is_started_again_until_a_start_runs() {
+        let (read, starts) = started(&[BESIDE_ANOTHER, BESIDE_ANOTHER, LISTED]).await;
+        assert_eq!(read.expect("the third start ran"), ended(LISTED));
+        assert_eq!(starts, 3);
+
+        for runs in [LISTED, NONE_FOUND, NO_SUCH_SOURCE] {
+            let (read, starts) = started(&[runs, LISTED]).await;
+            assert_eq!(read.expect("it ran"), ended(runs));
+            assert_eq!(starts, 1);
+        }
+    }
+
+    /// A `winget` that ends so at each of five starts is no `winget`
+    /// started beside another, and is told from one: the reading fails
+    /// by name, with the command and the ways winget ends so each
+    /// time, and no sixth start is made. Four such starts and a fifth
+    /// that runs are a reading.
+    #[tokio::test]
+    async fn a_winget_that_ends_silently_at_each_of_five_starts_fails_by_name_as_one_that_cannot_start()
+     {
+        let (read, starts) = started(&[BESIDE_ANOTHER; 9]).await;
+        let error = read.expect_err("no start ran");
+        assert_eq!(starts, 5);
+        assert_eq!(
+            error.to_string(),
+            "`winget list --id jqlang.jq` exited with 0x8A150001 and printed nothing at each of \
+             5 starts: winget ends so with no `SystemRoot` in its environment, with no log it \
+             can write, and where it crashes"
+        );
+        assert!(!error.program_not_found());
+        assert!(!Winget::cannot_probe_yet(&error.into()));
+
+        let at_the_fifth = [
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+            NONE_FOUND,
+        ];
+        let (read, starts) = started(&at_the_fifth).await;
+        assert_eq!(read.expect("the fifth ran"), ended(NONE_FOUND));
+        assert_eq!(starts, 5);
+    }
+
+    /// A `winget` that is on no machine is handed on, through the start
+    /// a probe makes, as a program that is not there: its atom cannot
+    /// be probed yet.
+    #[tokio::test]
+    async fn a_program_that_is_not_on_the_machine_is_handed_on_by_the_start_as_not_there() {
+        for asks in [None, Some("{}")] {
+            let mut missing = Command::new("lusid-test-no-such-program");
+            let error = asked(&mut missing, asks).await.expect_err("no start");
+            assert!(error.program_not_found(), "{error}");
+            assert!(Winget::cannot_probe_yet(&error.into()));
+        }
+    }
+
+    /// A reading whose answer is what winget printed takes the stdout
+    /// of a `winget` that exited 0. One that ran and exited any other
+    /// way fails the reading by its code, as winget's page writes one,
+    /// with what it printed on a line after: the export told a source
+    /// that is not there, one that printed nothing, and one that ended
+    /// with no code.
+    #[test]
+    fn a_winget_that_ran_and_did_not_exit_0_fails_a_reading_of_what_it_printed_by_its_code() {
+        let export = "winget dscv3 package --export";
+        let read = |ending: Ending| answered(export, ended(ending));
+        let said = |failed: Result<Vec<u8>, AskError>| {
+            let error = failed.expect_err("it did not exit 0");
+            assert!(!error.program_not_found(), "{error}");
+            error.to_string()
+        };
+
+        let no_code = Ended {
+            code: None,
+            ..ended((0, "", ""))
+        };
+
+        assert_eq!(read(LISTED).expect("it exited 0"), LISTED.1.as_bytes());
+        assert_eq!(
+            said(read(NO_SUCH_SOURCE)),
+            "`winget dscv3 package --export` exited with 0x8A150012\n\
+             Terminating context: 0x8a150012"
+        );
+        assert_eq!(
+            said(read((-2147024891, "", ""))),
+            "`winget dscv3 package --export` exited with 0x80070005"
+        );
+        assert_eq!(
+            said(answered(export, no_code)),
+            "`winget dscv3 package --export` ended with no exit code"
+        );
     }
 }
 
@@ -1270,7 +1704,10 @@ mod unknown_tests {
     /// the atom cannot be probed yet.
     #[tokio::test]
     async fn a_winget_atom_cannot_be_probed_yet_where_winget_is_not_there() {
-        cannot_probe_yet_without_its_program(|error| Winget::cannot_probe_yet(&error.into())).await;
+        cannot_probe_yet_without_its_program(|error| {
+            Winget::cannot_probe_yet(&AskError::from(error).into())
+        })
+        .await;
     }
 
     #[test]

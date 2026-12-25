@@ -534,6 +534,44 @@ setup: (params, system) =>
         }
     }
 
+    /// A standard user's preview of thirty `winget` items in one epoch
+    /// reads each package. The worker probes the atoms of an epoch
+    /// together, so it starts thirty `winget list` at once, and of the
+    /// `winget` that start in one millisecond one alone runs: each
+    /// other ends having read nothing, and the worker starts it again.
+    /// So the preview shows every package as one to install. On a
+    /// Windows 11 machine 6 of 25 such previews came to a `winget` that
+    /// was started again. It installs nothing: no test of the suite
+    /// does.
+    ///
+    /// Rests on winget and on its source's index, as the preview above
+    /// does.
+    #[test]
+    fn a_standard_user_s_preview_of_thirty_winget_items_in_one_epoch_reads_each_package() {
+        let scratch = Scratch::new();
+        let ids: Vec<String> = (0..30).map(|n| format!("lusid.NoSuchPackage{n}")).collect();
+        let mut plan =
+            String::from("name: \"scratch\"\nversion: \"0.1.0\"\n\nsetup: (params, system) =>\n");
+        for (n, id) in ids.iter().enumerate() {
+            plan.push_str(&format!(
+                "  - module: \"@resource/winget\"\n    id: \"package{n}\"\n    params:\n      id: \"{id}\"\n"
+            ));
+        }
+
+        let preview = scratch.run(&plan, &["--rights", "standard", "--preview"]);
+        assert_eq!(preview.code, Some(0), "{preview}");
+        let mut installs: Vec<&str> = preview
+            .events_named("ResourceChangesNode")
+            .into_iter()
+            .filter_map(|change| change["change"]["Winget"]["Install"]["package"]["id"].as_str())
+            .collect();
+        installs.sort_unstable();
+        let mut wanted: Vec<&str> = ids.iter().map(String::as_str).collect();
+        wanted.sort_unstable();
+        assert_eq!(installs, wanted, "{preview}");
+        assert!(preview.events_named("OperationApplyStart").is_empty());
+    }
+
     /// This machine's own winget, read as a run reads it ahead of its
     /// first `winget` operation and again as it ends, gives a version
     /// list: each package at a version, winget's own package among
@@ -545,9 +583,10 @@ setup: (params, system) =>
     /// which carries `winget` and which winget's source holds.
     #[test]
     fn this_machine_s_own_winget_reads_as_a_version_list_that_holds_winget_s_own_package() {
-        // Longer than one start of `winget` takes: one took 13 seconds
-        // on a machine where winget first fetched what it lacked of its
-        // source.
+        // Longer than the reading takes: one start of `winget` took 13
+        // seconds on a machine where winget first fetched what it
+        // lacked of its source, and one that starts in the same
+        // millisecond as another test's `winget` is started again.
         let limit = Duration::from_secs(300);
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -557,7 +596,7 @@ setup: (params, system) =>
         let read = async { tokio::time::timeout(limit, PackageManager::Winget.versions()).await };
         let versions = runtime
             .block_on(read)
-            .expect("one start of winget ends in time")
+            .expect("the reading of winget ends in time")
             .expect("this machine's winget reads");
 
         let own = versions.get("Microsoft.AppInstaller");
