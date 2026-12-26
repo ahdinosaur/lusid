@@ -2398,7 +2398,9 @@ async fn run(
         if !offline {
             let took = authenticate(&mut stops, epochs_count, again, redactor).await?;
             held = took
-                .map(|password| HeldPassword::hold(password.expose_secret()))
+                .map(|password| {
+                    HeldPassword::hold(ctx.paths().runtime_dir(), password.expose_secret())
+                })
                 .transpose()?;
         }
         info!(
@@ -2596,7 +2598,7 @@ async fn run(
         // run starts itself was granted nothing: the run answers each of
         // those from the password `sudo` took, and asks nobody again.
         held = took
-            .map(|password| HeldPassword::hold(password.expose_secret()))
+            .map(|password| HeldPassword::hold(ctx.paths().runtime_dir(), password.expose_secret()))
             .transpose()?;
     }
     // A listed machine's apply with no change set makes its whole change

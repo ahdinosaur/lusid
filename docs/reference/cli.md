@@ -446,6 +446,15 @@ A preview keeps no set, and runs, but where the description stopped naming a sec
 
 The helper asks a person only at that start. At a later step whose `sudo` asks again, it gives the password the run holds, once for each `sudo`. An AUR build's own `sudo` is answered the same way: `paru` starts it, so it finds nothing of what the run's worker was granted, and lusid starts `paru` with the helper named and has it start `sudo` with `-A`. The `sudo` that `paru` starts before the build and through it runs `true`, as the run's start does, and not `sudo -v`, so it is granted wherever the run's start was.
 
+The run gives the password only to what it started itself: the helper of its own `sudo`, and of a `sudo` that `paru` starts.
+
+- **Another program that runs as you is given nothing**, though it asks as the helper does, and neither is a `sudo` it starts with lusid's helper named. Its helper prints the lines below. [Where plaintext lives](../guides/secrets.md#where-plaintext-lives) says how the run tells what it started, and what gets past that in a dev VM whose login has a password.
+- **The helper asks at a socket**, a file in a directory only you can enter, which the run makes and removes.
+  - On Linux the directory is under lusid's runtime directory: `$XDG_RUNTIME_DIR/lusid`, or `/run/user/<uid>/lusid` where the variable is not set. It is outside your home and outside `/tmp`, so a sandboxed app or a container that was handed either does not reach the socket.
+  - On macOS it is under your own directory for temporary files.
+- **On Linux such a run needs the runtime directory.** A login session makes the directory it lies in. Where there is none, as for a user that a systemd unit runs as and that never logged in, the run ends as it starts, with nothing probed or changed, and the error names the path and `XDG_RUNTIME_DIR`. Start the run from a login session of that user, or name a directory of that user's alone in `XDG_RUNTIME_DIR`, of a path short enough for a socket: about 80 characters.
+- **A worker that is killed outright leaves the socket and its directory.** They hold no password and nothing answers there. On Linux they go with the runtime directory.
+
 A `sudo` that does not take the password the run holds asks its helper a second time, and is given nothing: the run hands one `sudo` no password twice, and asks nobody. That step fails with what the helper and `sudo` wrote, and nothing waits:
 
 ```text

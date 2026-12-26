@@ -16,15 +16,15 @@ use lusid_apply_stdio::{AppUpdate, Sequenced};
 
 use crate::{
     harness::{
-        Run, Say, Scratch, Worker, built_worker, password, password_line, path_with_programs,
-        read_as_far_as, read_with, records, run_worker_with_programs,
+        Gate, Held, Run, Say, Scratch, Worker, built_worker, password, password_line,
+        path_with_programs, read_as_far_as, read_with, records, run_worker_with_programs,
         run_worker_with_programs_answering, start_read, start_worker, wait_for, within_budget,
     },
     preview::{answer, change_set},
 };
 // Used by tests that rest on Linux alone.
 #[cfg(target_os = "linux")]
-use crate::harness::{RUNS_AS_ROOT, ScratchVarLib, Who};
+use crate::harness::{RUNS_AS_ROOT, ScratchVarLib, Who, start_worker_leading_a_session};
 
 /// A `sudo` that grants the command a run authenticates with, `true`, and
 /// refuses every other: it starts nothing and exits 1, as `sudo` does
@@ -1408,7 +1408,8 @@ fn a_worker_that_finds_the_helper_s_mark_and_not_one_argument_refuses_by_name_an
 ///   `timestamp_timeout=0`: it asks at every call. Where it is true it
 ///   keeps what it granted for the process that started it.
 /// - At a later call it takes `later`, and at the run's start
-///   [`PASSWORD`].
+///   [`PASSWORD`]. It writes the mark of a later call, whole, to `asked`
+///   with `.mark` after it.
 /// - `-v` runs nothing once it has granted.
 ///
 /// The helper is its own child, as a real `sudo`'s is, and not a child of
@@ -1425,6 +1426,7 @@ if [ {keeps} = false ] || [ ! -e \"$granted\" ]; then
   kind=${{LUSID_ASKPASS%%:*}}
   want='{PASSWORD}'
   [ \"$kind\" = run ] && want='{later}'
+  [ \"$kind\" = run ] && echo \"$LUSID_ASKPASS\" > '{asked}'.mark
   wrong=0
   while :; do
     \"$SUDO_ASKPASS\" '{PROMPT}' > '{asked}'.said.$$
@@ -1716,6 +1718,333 @@ fn a_wrong_password_at_the_start_is_asked_again_and_the_password_sudo_refused_is
         "{run}"
     );
     assert!(message.contains("gave none"), "{run}");
+}
+
+/// A `command` under `sudo: true` whose install waits at `gate`: a step
+/// of a run that goes on for as long as a test holds it.
+fn command_that_waits_at(gate: &Gate) -> String {
+    format!(
+        r#"  - module: "@resource/command"
+    id: "tool"
+    params:
+      status: "install"
+      is_installed: "false"
+      install: "{}"
+      sudo: true
+"#,
+        gate.wait_command()
+    )
+}
+
+/// How the worker of [`a_run_that_holds_a_password`] is started.
+#[derive(Clone, Copy)]
+enum Started {
+    /// As a person starts one by hand, with `--answers`: it makes no
+    /// session, and takes the password on its stdin.
+    ByHand,
+
+    /// As [`Started::ByHand`], by a program that made a session and then
+    /// became the worker: the worker leads a session it did not make.
+    // Rests on `setsid` of util-linux, which a Mac does not have.
+    #[cfg(target_os = "linux")]
+    LeadingASessionItDidNotMake,
+
+    /// As `lusid` starts one on its own machine, with `--carry-on`: it
+    /// makes a session of its own, and takes the password by its road,
+    /// from a worker in its reading mode that follows the run.
+    ToCarryOn,
+}
+
+/// A run that holds [`PASSWORD`] and stands in its one step, at a gate.
+struct HoldsAPassword {
+    worker: Worker,
+
+    /// The front end that gave the password by the run's road, which
+    /// follows the run to its end.
+    front_end: Option<Worker>,
+
+    /// The run's hold at its gate.
+    held: Held,
+
+    /// The mark the `sudo` of the step was started with.
+    mark: String,
+
+    /// Where the stub `sudo` writes what it asked.
+    asked: std::path::PathBuf,
+}
+
+impl HoldsAPassword {
+    /// Let the run go, which then goes to its end well: the worker's log.
+    fn goes_to_its_end(self) -> String {
+        drop(self.held);
+        let (code, stdout, stderr) = wait_for(self.worker);
+        assert_eq!(code, Some(0), "{stdout}\n{stderr}");
+        if let Some(front_end) = self.front_end {
+            let (code, _, logged) = wait_for(front_end);
+            assert_eq!(code, Some(0), "{logged}");
+        }
+        stderr
+    }
+}
+
+/// A run that holds [`PASSWORD`] and stands in its one step, whose `sudo`
+/// it has answered from what it holds, as it answered its probe's.
+fn a_run_that_holds_a_password(started: Started, scratch: &Scratch, gate: &Gate) -> HoldsAPassword {
+    let asked = scratch.dir.path().join("asked");
+    let sudo = asks_as_the_mark_says(&asked, false, PASSWORD);
+    let path = path_with_programs(scratch.dir.path(), &[("sudo", &sudo)]);
+    let path = path.into_string().expect("a PATH of text");
+    let plan = format!("{PLAN}{}", command_that_waits_at(gate));
+    let env = [("PATH", path)];
+    let by_hand = |mut worker: Worker| {
+        let (_, _, ask) = read_as_far_as(&worker, ASKS);
+        let token = ask["token"].as_str().expect("a token");
+        say(&mut worker, &password_line(token, PASSWORD));
+        worker
+    };
+    let (worker, front_end) = match started {
+        Started::ByHand => {
+            let args = ["--yes", "--answers"];
+            let worker = start_worker(scratch.dir.path(), &plan, &args, &env);
+            (by_hand(worker), None)
+        }
+        #[cfg(target_os = "linux")]
+        Started::LeadingASessionItDidNotMake => {
+            let args = ["--yes", "--answers"];
+            let worker = start_worker_leading_a_session(scratch.dir.path(), &plan, &args, &env);
+            (by_hand(worker), None)
+        }
+        Started::ToCarryOn => {
+            let args = ["--yes", "--carry-on"];
+            let worker = start_worker(scratch.dir.path(), &plan, &args, &env);
+            // The run's record is there once the run has named itself.
+            read_as_far_as(&worker, "RunStarted");
+            let (mut front_end, ask) = attached_at_the_password_s_ask(scratch);
+            let token = ask["token"].as_str().expect("a token");
+            say(&mut front_end, &password_line(token, PASSWORD));
+            (worker, Some(front_end))
+        }
+    };
+    let held = gate.held(&worker);
+    assert_eq!(
+        fs::read_to_string(&asked).expect("what the stub asked"),
+        format!(
+            "{}{}{}",
+            handed(PASSWORD),
+            the_run_gave(PASSWORD),
+            the_run_gave(PASSWORD)
+        )
+    );
+    let mark = fs::read_to_string(asked.with_extension("mark")).expect("the stub wrote the mark");
+    HoldsAPassword {
+        worker,
+        front_end,
+        held,
+        mark: mark.trim_end().to_owned(),
+        asked,
+    }
+}
+
+/// Start the worker as the helper of a `sudo` whose mark is `mark`, as
+/// any program of the user can.
+fn asks_as_a_helper_does(mark: &str) -> Command {
+    let mut helper = Command::new(built_worker());
+    helper
+        .arg(PROMPT)
+        .env_clear()
+        .env("LUSID_ASKPASS", mark)
+        .stdin(Stdio::null());
+    helper
+}
+
+/// What asks here is this test's own process and a `sudo` it starts:
+/// programs of the worker's user that the run did not start. The run's
+/// own `sudo`s were answered before it ([`a_run_that_holds_a_password`]).
+/// The worker's log says `why` of each that was given nothing, which
+/// tells the way the worker told its own.
+fn a_program_the_run_did_not_start_is_given_nothing(started: Started, why: &str) {
+    let scratch = Scratch::where_a_program_runs();
+    let gate = Gate::new(scratch.dir.path());
+    let run = a_run_that_holds_a_password(started, &scratch, &gate);
+    let given_to_the_run_s_own = fs::read_to_string(&run.asked).expect("what the stub asked");
+
+    let mut helper = asks_as_a_helper_does(&run.mark);
+    let output = within_budget("the helper to end", move || {
+        helper.output().expect("start the worker as the helper")
+    });
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("it wrote no password"), "{stderr}");
+
+    // A `sudo` of someone else's, started with the run's helper and its
+    // mark: its helper asks the run, and `sudo` is given nothing.
+    let mut sudo = Command::new(scratch.dir.path().join("bin/sudo"));
+    sudo.args(["-A", "true"])
+        .env("SUDO_ASKPASS", built_worker())
+        .env("LUSID_ASKPASS", &run.mark)
+        .stdin(Stdio::null());
+    let output = within_budget("the sudo to end", move || {
+        sudo.output().expect("start the stub sudo")
+    });
+    assert_eq!(output.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("it wrote no password"), "{stderr}");
+    assert_eq!(
+        fs::read_to_string(&run.asked).expect("what the stub asked"),
+        format!("{given_to_the_run_s_own}{THE_RUN_GAVE_NOTHING}")
+    );
+
+    let log = run.goes_to_its_end();
+    assert_eq!(log.matches(why).count(), 2, "{log}");
+}
+
+/// The worker made no session, as one started by hand: it tells its own
+/// by their parents.
+#[test]
+fn a_program_of_the_worker_s_own_user_that_the_run_did_not_start_is_given_nothing_by_a_run_that_holds_a_password_and_nor_is_a_sudo_it_starts_with_the_run_s_helper_named()
+ {
+    a_program_the_run_did_not_start_is_given_nothing(
+        Started::ByHand,
+        "it does not descend from the worker",
+    );
+}
+
+/// The worker made a session of its own, as one `lusid` starts on its
+/// own machine does: it tells its own by that session, which this test
+/// is not in.
+#[test]
+fn a_program_of_another_session_than_the_one_the_worker_made_is_given_nothing_by_a_run_that_holds_a_password_and_nor_is_a_sudo_it_starts_with_the_run_s_helper_named()
+ {
+    a_program_the_run_did_not_start_is_given_nothing(
+        Started::ToCarryOn,
+        "is not in the worker's session",
+    );
+}
+
+/// The worker leads a session that was there before it, which may hold
+/// what its maker started: it tells its own by their parents, and not by
+/// that session. What asks here is in neither. A program that the
+/// session's maker started before it became the worker is in both, and
+/// no test holds it: the worker's README says that gap.
+// Rests on `setsid` of util-linux, which a Mac does not have.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_worker_that_leads_a_session_it_did_not_make_tells_its_own_by_their_parents_and_gives_nothing_to_a_program_the_run_did_not_start()
+ {
+    a_program_the_run_did_not_start_is_given_nothing(
+        Started::LeadingASessionItDidNotMake,
+        "it does not descend from the worker",
+    );
+}
+
+/// The inodes of the sockets the process `pid` holds open, as the system
+/// links each of its descriptors: `socket:[<inode>]` (`proc_pid_fd(5)`).
+// Rests on `/proc`, which Linux alone has.
+#[cfg(target_os = "linux")]
+fn sockets_of(pid: u32) -> Vec<String> {
+    fs::read_dir(format!("/proc/{pid}/fd"))
+        .expect("list the worker's descriptors")
+        .filter_map(|entry| fs::read_link(entry.expect("a descriptor").path()).ok())
+        .filter_map(|link| {
+            let link = link.to_str()?;
+            let inode = link.strip_prefix("socket:[")?.strip_suffix(']')?;
+            Some(inode.to_owned())
+        })
+        .collect()
+}
+
+/// What this machine lists of each socket of `inodes` that has a name:
+/// its path, or for one with a name and no file an `@` and that name
+/// (`unix(7)`, "abstract"). A line of `/proc/net/unix` holds the inode
+/// seventh and the name after it, where the socket has one.
+// Rests on `/proc/net/unix`, which Linux alone has.
+#[cfg(target_os = "linux")]
+fn names_of(inodes: &[String]) -> Vec<String> {
+    let listed = fs::read_to_string("/proc/net/unix").expect("read the machine's sockets");
+    listed
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_ascii_whitespace().skip(6);
+            let inode = fields.next()?;
+            let name = fields.next()?;
+            inodes
+                .iter()
+                .any(|own| own == inode)
+                .then(|| name.to_owned())
+        })
+        .collect()
+}
+
+// Rests on `/proc/net/unix`, which Linux alone has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_run_that_holds_a_password_answers_at_a_socket_that_is_a_file_in_its_runtime_directory_and_holds_no_socket_with_a_name_and_no_file_and_the_file_is_gone_once_the_run_has_ended()
+ {
+    use std::os::unix::fs::FileTypeExt;
+
+    let scratch = Scratch::where_a_program_runs();
+    let gate = Gate::new(scratch.dir.path());
+    let run = a_run_that_holds_a_password(Started::ToCarryOn, &scratch, &gate);
+
+    let mark = run.mark.clone();
+    let socket = Path::new(mark.strip_prefix("run:").expect("the mark of a run"));
+    let dir = socket.parent().expect("the socket is in a directory");
+    assert_eq!(
+        dir.parent(),
+        Some(scratch.dir.path().join("runtime/lusid").as_path()),
+        "{mark}"
+    );
+    let made = fs::symlink_metadata(socket).expect("the socket is there");
+    assert!(made.file_type().is_socket(), "{mark}");
+    // Every socket of the worker's that has a name has that file's: the
+    // one it listens at, and one it took from a helper and still holds.
+    let names = names_of(&sockets_of(run.worker.id()));
+    assert!(!names.is_empty(), "{mark}");
+    for name in names {
+        assert_eq!(name, socket.display().to_string());
+    }
+
+    run.goes_to_its_end();
+    assert!(!socket.exists(), "{mark}");
+    assert!(!dir.exists(), "{mark}");
+}
+
+/// The peer is started as a sandbox starts an app handed the whole home
+/// and the host's network: in a mount namespace in which an empty
+/// directory stands over the runtime directory, and the home is as it
+/// was.
+// Rests on a user namespace and a mount namespace (`unshare`), which
+// Linux alone has.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_peer_that_sees_the_user_s_whole_home_and_not_the_runtime_directory_cannot_reach_the_socket_of_a_run_that_holds_a_password()
+ {
+    let scratch = Scratch::where_a_program_runs();
+    let gate = Gate::new(scratch.dir.path());
+    let run = a_run_that_holds_a_password(Started::ToCarryOn, &scratch, &gate);
+    let home = scratch.dir.path().join("home");
+    fs::write(home.join("seen"), "").expect("write a file of the home");
+
+    let mut peer = Command::new("unshare");
+    peer.args(["--user", "--map-root-user", "--mount", "--", "sh", "-c"])
+        .arg(r#"mount -t tmpfs tmpfs "$1" && [ -e "$2" ] && exec "$3" "$4""#)
+        .arg("sh")
+        .arg(scratch.dir.path().join("runtime"))
+        .arg(home.join("seen"))
+        .arg(built_worker())
+        .arg(PROMPT)
+        .env("LUSID_ASKPASS", &run.mark)
+        .stdin(Stdio::null());
+    let output = within_budget("the peer to end", move || {
+        peer.output().expect("start unshare")
+    });
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "");
+    assert!(stderr.contains("it could not be reached"), "{stderr}");
+
+    run.goes_to_its_end();
 }
 
 /// A helper that is told to ask a run, where no run answers: one that

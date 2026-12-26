@@ -16,7 +16,11 @@
 //! takes it out of a job, so that is `lusid`'s to do.
 
 #[cfg(unix)]
-use std::{fs::OpenOptions, os::fd::AsFd};
+use std::{
+    fs::OpenOptions,
+    os::fd::AsFd,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 #[cfg(unix)]
 use nix::{
@@ -61,10 +65,30 @@ pub struct OwnSessionError {
 #[cfg(unix)]
 pub fn own_session() -> Result<(), OwnSessionError> {
     match setsid() {
-        Ok(_) => Ok(()),
+        Ok(_) => {
+            MADE_ITS_SESSION.store(true, Ordering::Relaxed);
+            Ok(())
+        }
         Err(errno) if has_a_terminal() => Err(OwnSessionError { errno }),
         Err(_) => Ok(()),
     }
+}
+
+/// Whether [`own_session`] made this process a session.
+#[cfg(unix)]
+static MADE_ITS_SESSION: AtomicBool = AtomicBool::new(false);
+
+/// Whether this process leads a session it made itself, by
+/// [`own_session`]. Such a session held this process alone as it was
+/// made, so every other process in it was started by this one, or by one
+/// this one started (`credentials(7)`, `setsid(2)`).
+///
+/// A session this process leads and did not make says less: whatever
+/// made it, and then became this program, may have started others in it
+/// first.
+#[cfg(unix)]
+pub(crate) fn made_its_session() -> bool {
+    MADE_ITS_SESSION.load(Ordering::Relaxed)
 }
 
 /// Whether this process has a terminal. `/dev/tty` is the terminal of the

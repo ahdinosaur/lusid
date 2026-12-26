@@ -1370,6 +1370,13 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
 /// the directories of the user who runs the suite. A program of the
 /// machine's own that a worker starts may still write there, as winget
 /// writes its log.
+//
+// Note(cc): a run that holds a password makes its socket under the
+// runtime directory, `<dir>/runtime/lusid/<16 letters>/s`, and a socket's
+// address holds 107 bytes on Linux. Under cargo's own temp dir that
+// leaves a checkout's path 52: in a deeper one such a test fails, and the
+// run's error names the path. Trigger: a checkout that deep runs the
+// suite.
 fn scratch_variables(dir: &Path) -> Vec<(&'static str, PathBuf)> {
     match OsKind::BUILT_FOR {
         OsKind::Linux | OsKind::Macos => vec![
@@ -2308,6 +2315,31 @@ pub(crate) fn start_worker_under(
     umask: Option<&str>,
 ) -> Worker {
     Worker::start(worker_over(dir, plan, args, env, umask))
+}
+
+/// A worker started as [`start_worker`] starts one, which leads a session
+/// it did not make itself, as the command an SSH session's shell becomes
+/// does.
+///
+/// The program `setsid` makes the session and then becomes the worker,
+/// as for [`run_leading_a_session`]: it is no leader of a process group
+/// as the test starts it, so it makes no process of its own to do so
+/// (`setsid(1)`).
+// Rests on `setsid` of util-linux, which a Mac does not have.
+#[cfg(target_os = "linux")]
+pub(crate) fn start_worker_leading_a_session(
+    dir: &Path,
+    plan: &str,
+    args: &[&str],
+    env: &[(&str, String)],
+) -> Worker {
+    let worker = worker_over(dir, plan, args, env, None);
+    let mut command = Command::new("setsid");
+    command.arg(worker.get_program()).args(worker.get_args());
+    in_scratch(&mut command, dir, Stdio::piped());
+    let mut command = command.into_std();
+    command.envs(env.iter().map(|(name, value)| (name, value)));
+    Worker::start(command)
 }
 
 /// A worker started as [`start_worker`] starts one, with `stdout` and

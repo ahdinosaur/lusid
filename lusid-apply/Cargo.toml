@@ -22,7 +22,8 @@ clap.workspace = true
 futures-util = "0.3.32"
 getrandom = "0.4.2"
 jiff.workspace = true
-nix.workspace = true
+# `socket` pins the helper of a `sudo` that asks the run: `SO_PEERPIDFD`.
+nix = { workspace = true, features = ["socket"] }
 rimu.workspace = true
 rimu-interop = { path = "../rimu-interop", version = "0.2" }
 secrecy.workspace = true
