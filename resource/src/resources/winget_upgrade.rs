@@ -52,7 +52,9 @@
 //! in `src/AppInstallerRepositoryCore/PinningData.cpp`, under
 //! `PinBehavior::ConsiderPins`), so a package whose every newer version
 //! a pin holds back reads as not waiting, and is not named: no reading
-//! gives a pin as data. Read in winget's source: no machine held a pin.
+//! gives a pin as data. Read in winget's source, and on one machine: two
+//! packaged apps that waited there were named by a preview until a test
+//! gave each a plain pin, and by none while the pins stood.
 //!
 //! Note(cc): four kinds of package the item names differ from what
 //! `winget upgrade --all` would do, and a fifth is named twice:
@@ -100,8 +102,10 @@
 //! (`PinningIndex::OpenIfExists`, called in `PinningData.cpp`). Reading
 //! it would name a pinned package as left, and would have lusid hold a
 //! version to a range, which is to order two versions of winget's.
-//! Trigger: the first machine that holds a pin. What a manifest asks is
-//! in no file the machine keeps: `winget pin list` prints a table.
+//! Trigger: the first machine that holds a pin. One machine has held
+//! two for some minutes, a test's own, and its `pinning.db` was not
+//! read: whether that fires the trigger is open. What a manifest asks
+//! is in no file the machine keeps: `winget pin list` prints a table.
 //! Trigger for the whole reading: a release of winget that prints what
 //! waits as data, which is the trigger of [`index`] too.
 //!

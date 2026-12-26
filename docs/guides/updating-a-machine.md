@@ -235,7 +235,7 @@ One plan file holds both scopes, under one update entry with no `side`:
 - **Each person applies it once, in their own session**, for the packages of their own. **An administrator applies it once, in an administrator's session**, for the machine's. Each run says what it leaves to the other.
 - **There is no refresh item.** winget fetches its own index where its copy is more than about 15 minutes old.
 - **An upgrade may install or upgrade a package no preview named**, one a new version depends on. The run's record holds it.
-- **No apply of the item has run on a Windows machine yet**, so watch the first.
+- **One apply of the item has run on a Windows machine**, and it upgraded one portable program of a user's own. No packaged app, no program with an installer and nothing of the machine's has been upgraded by it yet, so watch the first of each.
 
 Yours by hand:
 
