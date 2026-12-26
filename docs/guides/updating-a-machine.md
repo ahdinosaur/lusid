@@ -208,7 +208,7 @@ Yours by hand:
 - **The refresh moves Homebrew itself** to its newest version, which no preview names, and Homebrew may migrate a package as it does. To see the real versions in the first preview: `lusid apply mac-update --select brew-refresh:homebrew`.
 - **An upgrade may install a package no preview named**, one a new version depends on. The run's record holds it.
 - **An upgrade may quit an application that is running**, and opens it again after.
-- **No apply of either item has run on a Mac yet**, so watch the first.
+- **Each item has been applied on one Mac**, over a Homebrew made for the proof, outside Homebrew's standard place. The refresh moved Homebrew and one tap, and the upgrade moved one formula and left a pinned one. No application has been upgraded by it yet, and nothing in a Homebrew in its standard place, so watch the first of each.
 
 Yours by hand:
 

@@ -844,7 +844,7 @@ The item takes no param, so it may leave `params` out.
   Homebrew 7.0.22
   ```
 
-  - What `brew update` prints does not say it, where Homebrew goes to a tag. Run over Homebrew 7.0.11, it took Homebrew to 7.0.22 and printed `Already up-to-date.`
+  - What `brew update` prints does not say it, where Homebrew goes to a tag. Run over Homebrew 7.0.11 on Linux, it took Homebrew to 7.0.22 and printed `Already up-to-date.`
   - The version is read after a refresh that failed too, which may have moved Homebrew all the same. It is text of the operation's output, and no event of its own holds it.
   - A `brew --version` that fails fails the item: the first before anything is refreshed.
 - **It fails where a fetch failed**, on Homebrew's usual road: a `git fetch` of Homebrew's own repository or of a tap that fails, and a download of the package data that fails, each end `brew update` with exit code 1. The run then ends as failed, with Homebrew's own errors in the operation's output, and nothing behind the item starts. So an upgrade behind a refresh does not run from package data an outage left as it was, on that road. A tap that cannot be reached fails the refresh too: mend it or `brew untap` it, and apply again.
@@ -867,7 +867,12 @@ The item takes no param, so it may leave `params` out.
 - **On a locked machine the item is refused**, by its name, before anything is probed: a lock holds no package of Homebrew's.
 - **It is the user's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): `brew` never runs as root, and never under `sudo`. A run whose worker is root is refused the item, by name, before any probe. On a Mac with two accounts it is applied by the run of the account that owns Homebrew.
 - **Its entry in the managed set** has the key, the item's path, and `changed` as what lusid did first. Nothing undoes a refresh, and the atom never reads as made: where the description stops naming the item, the entry is forgotten.
-- **No apply of the item has run on a Mac.** Its operation was run over Homebrew 7.0.11 on Linux, in a Homebrew made for that run: it took Homebrew to 7.0.22, and with every fetch refused it failed, with Homebrew moved all the same to the newest tag it had fetched before. Of what Homebrew does beside fetching, only the download of its own Ruby was seen there: the rest is read in its source.
+- **The item has been applied on one Mac**, a macOS 26.6.2 on arm64, on 2026-12-27, three times, over a Homebrew made for the proof: a clone of Homebrew at 7.0.11 in a directory of its own, outside Homebrew's standard place, with one tap of two formulae.
+  - The first apply took Homebrew to 7.0.22 and the tap to its newest commit, and two formulae of the tap then waited. `brew update` printed `Updated 1 tap` and no word of Homebrew's own move. The run's two version lists were equal.
+  - The two applies after it found Homebrew at its newest: `brew update` printed `Already up-to-date.`, and the version was 7.0.22 before and after.
+  - No apply has refreshed a Homebrew in its standard place, one that holds a cask, or one with a package to migrate.
+  - The operation was also run over Homebrew 7.0.11 on Linux, in a Homebrew made for that run: it took Homebrew to 7.0.22, and with every fetch refused it failed, with Homebrew moved all the same to the newest tag it had fetched before.
+  - Of what Homebrew does beside fetching, only the download of its own Ruby was seen, on Linux and on the Mac: the rest is read in its source.
 
 ---
 
@@ -927,7 +932,11 @@ The item takes no param, so it may leave `params` out.
 - **On a locked machine the item is refused**, by its name, before anything is probed: a lock holds no package of Homebrew's.
 - **It is the user's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): `brew` never runs as root, and never under `sudo`. A run whose worker is root is refused the item, by name, before any probe. On a Mac with two accounts it is applied by the run of the account that owns Homebrew.
 - **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
-- **No apply of the item has run on a Mac.** Its commands are read in Homebrew's manual and source.
+- **The item has been applied on one Mac**, a macOS 26.6.2 on arm64, on 2026-12-27, over a Homebrew made for the proof: Homebrew 7.0.22 in a directory of its own, outside Homebrew's standard place, with one tap of two formulae, each of which installs one script and depends on nothing.
+  - The first apply upgraded one formula from 1.0 to 1.1. The run's two version lists differed in that formula alone, as `1.0 -> 1.0 1.1`.
+  - It left the other formula, which was pinned, at 1.0, and named it as left with 1.1 waiting.
+  - A second apply upgraded nothing, and named the pinned formula as left again.
+  - No apply has upgraded a cask, a formula that comes as a bottle or one with dependencies, and none has run over a Homebrew in its standard place. What Homebrew does with those is read in its manual and source.
 
 ### A refresh on a Mac
 

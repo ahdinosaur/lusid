@@ -128,8 +128,9 @@ where
 /// version of Homebrew itself and of each tap beside its package data.
 ///
 /// Read in Homebrew 7.0.11, `Library/Homebrew/cmd/update.sh`, and run
-/// under [`QUIET`] over that version on Linux, in a Homebrew made for
-/// the run. It was run on no Mac.
+/// under [`QUIET`] over that version on Linux and on a Mac, each time
+/// in a Homebrew made for the run. It was run over no Homebrew in
+/// Homebrew's standard place.
 ///
 /// - **[`QUIET`] does not stop it.** `HOMEBREW_NO_AUTO_UPDATE` is read by
 ///   `auto-update` in `utils/auto-update.sh` and by `fetch_api_files!`
@@ -142,8 +143,8 @@ where
 ///   of the package data that fails writes "Failed to download <url>!"
 ///   there (`fetch_api_file`). `homebrew-update` then sets
 ///   `HOMEBREW_UPDATE_FAILED`, and `brew update-report` sets
-///   `Homebrew.failed` for it. Run with a proxy that refused every
-///   connection, it printed both lines and exited 1, with Homebrew
+///   `Homebrew.failed` for it. Run on Linux with a proxy that refused
+///   every connection, it printed both lines and exited 1, with Homebrew
 ///   moved all the same to the newest tag it had fetched before: a
 ///   failed refresh may be part done. Four things are no failure to
 ///   it: the fetch from a mirror that `HOMEBREW_BREW_GIT_REMOTE` or
@@ -159,10 +160,12 @@ where
 ///   none of the three and takes none out: which Homebrew a Mac
 ///   follows is its owner's.
 /// - **What it prints does not say that Homebrew moved**, on the road
-///   to a tag. Run so, it took Homebrew from 7.0.11 to 7.0.22 and
-///   printed "Already up-to-date.": `merge_or_rebase` checks the newest
-///   tag out before it reads the revision it started from. So the
-///   operation reads Homebrew's version itself ([`own_version`]).
+///   to a tag. Run so on Linux, it took Homebrew from 7.0.11 to 7.0.22
+///   and printed "Already up-to-date.": `merge_or_rebase` checks the
+///   newest tag out before it reads the revision it started from. On
+///   the Mac, where a tap moved with it, it printed "Updated 1 tap" and
+///   no word of Homebrew's own move. So the operation reads Homebrew's
+///   version itself ([`own_version`]).
 /// - **It does more than fetch.** `docs/reference/resources.md`,
 ///   `@resource/brew-refresh`, lists what was read: a package Homebrew
 ///   renamed or moved to another tap is migrated, which may install
