@@ -1866,6 +1866,13 @@ impl Unnamed {
     /// forgotten, what waits, what is left, what the plan names to
     /// forget, what another set holds and what an apply removes.
     pub fn words(&self) -> Vec<String> {
+        self.words_naming(self.removing.len())
+    }
+
+    /// [`Unnamed::words`], where the line of what an apply removes, the
+    /// last, names only the first `most` things. The line still counts
+    /// them all, so a reader short of room can say how many it leaves out.
+    pub fn words_naming(&self, most: usize) -> Vec<String> {
         let Self {
             no_set,
             forgotten,
@@ -1936,7 +1943,7 @@ impl Unnamed {
                 "the description stopped naming {} thing(s) lusid made, which an apply \
                  removes once that is approved, in this order: {}",
                 removing.len(),
-                listed(removing)
+                listed(&removing[..most.min(removing.len())])
             ));
         }
         words
@@ -4727,6 +4734,24 @@ mod tests {
             unnamed.words(),
             [
                 "the description stopped naming 1 thing(s) lusid made, which an apply removes \
+              once that is approved, in this order: file:/etc/motd (web/motd)"
+            ]
+        );
+        // Short of room, its line names the first and still counts them all.
+        let two = Unnamed {
+            removing: vec![
+                motd.clone(),
+                UnnamedKey {
+                    key: key("/etc/issue"),
+                    ..motd.clone()
+                },
+            ],
+            ..Unnamed::default()
+        };
+        assert_eq!(
+            two.words_naming(1),
+            [
+                "the description stopped naming 2 thing(s) lusid made, which an apply removes \
               once that is approved, in this order: file:/etc/motd (web/motd)"
             ]
         );

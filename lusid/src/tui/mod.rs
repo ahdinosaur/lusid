@@ -2638,13 +2638,22 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
             Some((ask_title(summary), under_the_time_left(text), half))
         }
         (None, None, Some(why)) => Some((CANCEL_NOT_SENT, Text::from(why.clone()), half)),
-        (None, None, None) => view.change_set.as_ref().map(|change_set| {
-            let differing = app.tree.differing.as_ref();
-            let since = differing.map(|differing| (&differing.differs, differing.whole));
-            let text = change_set_text(change_set, view, since);
-            ("change set", text, usize::from(frame.area().height / 3))
-        }),
+        (None, None, None) => None,
     };
+    let of_a_preview = view.change_set.as_ref().filter(|_| pane.is_none());
+    let of_a_preview = of_a_preview.map(|change_set| {
+        let differing = app.tree.differing.as_ref();
+        let since = differing.map(|differing| (&differing.differs, differing.whole));
+        NamesRemovals {
+            count: change_set.removals().len(),
+            naming: Box::new(move |most| change_set_text(change_set, view, most)),
+            under: since
+                .into_iter()
+                .flat_map(|(differs, whole)| since_approved(differs, whole))
+                .map(|(name, value)| field_line(name, &value))
+                .collect(),
+        }
+    });
     // Below it, once the run is over, what it leaves owed: a stop's pane
     // may stand above it, as for a run that stopped in a later epoch than
     // the change that owes a handler. It may take a quarter of the screen.
@@ -2660,19 +2669,17 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
     // came of each removal.
     let another = view.set_names_another_plan.as_ref();
     let unnamed = view.set_holds_unnamed.as_ref();
-    let of_the_set: Vec<Line<'static>> = another
-        .map(lusid_apply_stdio::AnotherPlan::words)
-        .into_iter()
-        .chain(
-            unnamed
-                .into_iter()
-                .flat_map(lusid_apply_stdio::Unnamed::words),
-        )
+    let of_the_set = NamesRemovals {
+        count: unnamed.map_or(0, |unnamed| unnamed.removing.len()),
+        naming: Box::new(move |most| {
+            let another = another.map(lusid_apply_stdio::AnotherPlan::words);
+            let unnamed = unnamed.map(|unnamed| unnamed.words_naming(most));
+            let lines = another.into_iter().chain(unnamed.into_iter().flatten());
+            lines.map(Line::from).collect()
+        }),
         // What came of each removal, under what the run was to remove.
-        .chain(view.removals.iter().map(lusid_apply_stdio::Removal::words))
-        .map(Line::from)
-        .collect();
-    let of_the_set = (!of_the_set.is_empty()).then(|| (SET_PANE, Text::from(of_the_set), quarter));
+        under: view.removals.iter().map(|r| r.words().into()).collect(),
+    };
     // Below what is owed, from a package manager's list after on: the
     // packages whose versions the run moved.
     let versions = versions_text(&view.version_lists, inner_width, quarter.saturating_sub(2))
@@ -2681,8 +2688,13 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         let height = wrapped_rows(&text, inner_width) + 2;
         (title, text, height.min(most) as u16)
     };
-    let of_the_set = of_the_set.map(sized);
-    let pane = pane.map(sized);
+    let set_text = of_the_set.whole();
+    let set_pane = (!set_text.lines.is_empty()).then(|| sized((SET_PANE, set_text, quarter)));
+    let third = usize::from(frame.area().height / 3);
+    let of_a_change_set = of_a_preview
+        .as_ref()
+        .map(|names| ("change set", names.whole(), third));
+    let pane = pane.or(of_a_change_set).map(sized);
     let owed = owed.map(sized);
     let versions = versions.map(sized);
     let height_of = |pane: &Option<(_, _, u16)>| pane.as_ref().map_or(0, |(_, _, height)| *height);
@@ -2690,9 +2702,9 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
         .direction(Direction::Vertical)
         .constraints(
             [
-                Constraint::Length(1),                      // header strip
-                Constraint::Length(1),                      // tab strip
-                Constraint::Length(height_of(&of_the_set)), // what the run read of its set
+                Constraint::Length(1),                    // header strip
+                Constraint::Length(1),                    // tab strip
+                Constraint::Length(height_of(&set_pane)), // what the run read of its set
                 Constraint::Length(height_of(&pane)), // a stop, an ask, or a preview's change set
                 Constraint::Length(height_of(&owed)), // what the run leaves owed
                 Constraint::Length(height_of(&versions)), // the versions the run moved
@@ -2705,17 +2717,30 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
 
     draw_header(frame, layout[0], app, outcome);
     draw_tab_strip(frame, layout[1], app);
-    for (pane, area) in [
-        (of_the_set, layout[2]),
-        (pane, layout[3]),
-        (owed, layout[4]),
-        (versions, layout[5]),
+    for (pane, names, area) in [
+        (set_pane, Some(of_the_set), layout[2]),
+        (pane, of_a_preview, layout[3]),
+        (owed, None, layout[4]),
+        (versions, None, layout[5]),
     ] {
-        if let Some((title, text, _)) = pane {
-            let widget = Paragraph::new(text)
-                .block(Block::default().borders(Borders::ALL).title(title))
-                .wrap(Wrap { trim: false });
-            frame.render_widget(widget, area);
+        let Some((title, whole, _)) = pane else {
+            continue;
+        };
+        let block = Block::default().borders(Borders::ALL).title(title);
+        let inner = block.inner(area);
+        frame.render_widget(block, area);
+        // Fitted to the rows the pane got, which may be fewer than it asked
+        // for: the screen may not hold every pane.
+        let cut = names.and_then(|names| names.cut_to(inner.width, inner.height));
+        let (text, count) = cut.map_or((whole, None), |(text, count)| (text, Some(count)));
+        let [text_area, count_area] = Layout::vertical([
+            Constraint::Min(0),
+            Constraint::Length(count.iter().len() as u16),
+        ])
+        .areas(inner);
+        frame.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), text_area);
+        if let Some(count) = count {
+            frame.render_widget(count, count_area);
         }
     }
     let body = layout[6];
@@ -2730,19 +2755,64 @@ fn draw_ui(frame: &mut ratatui::Frame, app: &mut TuiApp, outcome: Option<&Result
     }
 }
 
+/// What a pane above the pages holds, where it names the things an apply
+/// removes. A yes approves each, and no row of the Tree page names one, so
+/// the pane says how many it has no rows for.
+///
+/// It is fitted as it is drawn, to the rows the layout gave its pane, and
+/// one line of it may hold every name. [`fit_items`] fits whole lines, to
+/// the rows a pane may take at most.
+struct NamesRemovals<'a> {
+    /// How many things there are to name.
+    count: usize,
+
+    /// The pane's lines down to the last name, where it names the first
+    /// so many of the things.
+    naming: Box<dyn Fn(usize) -> Vec<Line<'static>> + 'a>,
+
+    /// The lines under those, for which a pane that is short of rows for
+    /// the names has none.
+    under: Vec<Line<'static>>,
+}
+
+impl NamesRemovals<'_> {
+    /// The pane's text, with every removal named.
+    fn whole(&self) -> Text<'static> {
+        let mut lines = (self.naming)(self.count);
+        lines.extend(self.under.iter().cloned());
+        Text::from(lines)
+    }
+
+    /// The pane's text and the count of the removals it does not name,
+    /// which takes the last of its rows, where the pane is `width` columns
+    /// by `height` rows inside and they do not all fit. `None` where they
+    /// do. The count is apart from the text, so that a text too long for
+    /// the pane is what is cut, and never the count.
+    ///
+    /// The count says nothing of whether the things are removed yet: the
+    /// `set` pane stands in an apply that has removed them too.
+    fn cut_to(&self, width: u16, height: u16) -> Option<(Text<'static>, Line<'static>)> {
+        let naming = |named: usize| Text::from((self.naming)(named));
+        let fits =
+            |named: usize, rows: u16| wrapped_rows(&naming(named), width) <= usize::from(rows);
+        if self.count == 0 || fits(self.count, height) {
+            return None;
+        }
+        let above = height.saturating_sub(1);
+        let named = (1..self.count).take_while(|named| fits(*named, above));
+        let named = named.last().unwrap_or(0);
+        let rest = self.count - named;
+        let count = Line::from(format!("  and {rest} more removal(s) not named here"));
+        Some((naming(named), count))
+    }
+}
+
 /// What a preview found, as the pane above the pages holds it: the digest
 /// of its change set, then the counts and that nothing was changed, then
-/// what the selection covers where the preview was given one. The plain
-/// log's `[change set]` and `[selection]` lines say the same.
-///
-/// `since` is what a preview made after an apply stopped differs in from
-/// the change set that was approved, and whether the Tree page shows the
-/// whole preview: the pane then says so too ([`since_approved`]).
-fn change_set_text(
-    change_set: &ChangeSet,
-    view: &AppView,
-    since: Option<(&ChangeSetDiff, bool)>,
-) -> Text<'static> {
+/// what the selection covers where the preview was given one, then the
+/// first `most` of the things an apply would remove. The plain log's
+/// `[change set]` and `[selection]` lines say the same.
+fn change_set_text(change_set: &ChangeSet, view: &AppView, most: usize) -> Vec<Line<'static>> {
     let mut lines = vec![
         Line::from(change_set.digest().to_string()),
         Line::from(format!(
@@ -2753,21 +2823,11 @@ fn change_set_text(
     if let Some(covers) = plain::change_set_covers(change_set, view) {
         lines.push(field_line("selection", &covers));
     }
-    // A removed thing is of no row of the Tree page, so the pane that
-    // holds what a yes approves names each.
-    lines.extend(change_set.removals().iter().map(|removed| {
+    lines.extend(change_set.removals().iter().take(most).map(|removed| {
         let thing = format!("{} ({})", removed.key, plain::paths_of(&removed.paths));
         field_line(&thing, &Found::Removed(removed).words())
     }));
-    if let Some((differs, whole)) = since {
-        let since = since_approved(differs, whole);
-        lines.extend(
-            since
-                .into_iter()
-                .map(|(name, value)| field_line(name, &value)),
-        );
-    }
-    Text::from(lines)
+    lines
 }
 
 /// What a preview made after an apply stopped differs in from the change
@@ -13729,6 +13789,162 @@ mod tests {
                 "Apply this change set? · ↵/y apply  Esc abort",
             ] {
                 assert!(shown.contains(said), "{said:?}:\n{shown}");
+            }
+        }
+    }
+
+    /// The screen of a preview whose apply would remove the file at each
+    /// of `paths`: its set holds each as a thing to remove, under
+    /// `unnamed`, and its change set each removal.
+    fn preview_that_removes(paths: &[String], unnamed: lusid_apply_stdio::Unnamed) -> TuiApp {
+        let removed: Vec<RemovedChange> = paths
+            .iter()
+            .map(|path| {
+                let change = lusid_resource::ResourceChange::File(
+                    lusid_resource::file::FileChange::Remove {
+                        path: FilePath::new(path),
+                        sudo: false,
+                    },
+                );
+                let key = format!("file:{path}").parse().expect("a key");
+                RemovedChange::new(key, vec!["web/old".parse().expect("a path")], change)
+            })
+            .collect();
+        let removing = removed.iter().map(|removed| lusid_apply_stdio::UnnamedKey {
+            key: removed.key.clone(),
+            paths: removed.paths.clone(),
+        });
+        let unnamed = lusid_apply_stdio::Unnamed {
+            removing: removing.collect(),
+            ..unnamed
+        };
+        let b = AtomAnswer::new(&atom_of("/b"), false, None);
+        let change_set = web_change_set(None, b).with_removals(removed);
+
+        let mut events = preview_begins(web_selection(), web_tree(), WEB_EPOCHS);
+        events.push(AppUpdate::SetHoldsUnnamed(unnamed));
+        events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/a") });
+        events.push(AppUpdate::ResourceStatesNodeStart { atom: key("/b") });
+        events.extend(preview_ends(change_set));
+        app_after_run("preview web", events)
+    }
+
+    /// Eight paths, the last `/etc/{stem}-8`.
+    fn eight_paths(stem: &str) -> Vec<String> {
+        (1..=8).map(|n| format!("/etc/{stem}-{n}")).collect()
+    }
+
+    /// The rows inside the pane `title` of the whole screen, drawn on a
+    /// terminal of `size`, and that screen.
+    fn pane_at(size: (u16, u16), app: &mut TuiApp, title: &str) -> (Vec<String>, String) {
+        let screen = drawn(size, app, |frame, _, app| {
+            draw_ui(frame, app, Some(&Ok(())))
+        });
+        let top = format!("┌{title}─");
+        let rows = screen.lines().skip_while(|row| !row.starts_with(&top));
+        let rows = rows.skip(1).take_while(|row| !row.starts_with('└'));
+        let rows = rows.map(|row| row.trim_matches(['│', ' ']).to_owned());
+        (rows.collect(), screen)
+    }
+
+    /// How many of `paths` `rows` name whole, each with its item.
+    fn named_in(rows: &[String], paths: &[String]) -> usize {
+        let text = flat(&rows.join(" "));
+        let named = |path: &&String| text.contains(&format!("file:{path} (web/old)"));
+        paths.iter().filter(named).count()
+    }
+
+    /// The pane `title` at 80 by 24 names some of the eight `paths` and
+    /// its last row counts the rest. At 80 by 80 it names each, and no
+    /// pane counts any.
+    fn counts_what_it_does_not_name(app: &mut TuiApp, title: &str, paths: &[String]) {
+        let (rows, screen) = pane_at((80, 24), app, title);
+        let named = named_in(&rows, paths);
+        assert!((1..8).contains(&named), "{named} named:\n{screen}");
+        assert_eq!(rows.last(), Some(&count_of(8 - named)), "\n{screen}");
+
+        let (rows, screen) = pane_at((80, 80), app, title);
+        assert_eq!(named_in(&rows, paths), 8, "\n{screen}");
+        assert!(!screen.contains("not named here"), "{screen}");
+    }
+
+    /// The row that says `rest` removals are not named.
+    fn count_of(rest: usize) -> String {
+        format!("and {rest} more removal(s) not named here")
+    }
+
+    /// On a terminal of 24 rows the change set's pane has no room for
+    /// eight removals, each of which a yes approves: it names as many as
+    /// fit, and its last row counts the rest. Where all eight fit, it
+    /// names each and counts none.
+    #[test]
+    fn the_change_set_s_pane_counts_the_removals_it_has_no_rows_for() {
+        let paths = eight_paths("old");
+        let mut app = preview_that_removes(&paths, Default::default());
+        counts_what_it_does_not_name(&mut app, "change set", &paths);
+    }
+
+    /// The `set` pane does the same with the one line that names each
+    /// thing an apply removes, whose names take several rows. What came
+    /// of a removal stands under them all, and never above the count.
+    #[test]
+    fn the_set_s_pane_counts_the_removals_it_has_no_rows_for() {
+        let paths = eight_paths("a-directory-with-a-long-name/a-file-with-a-long-name");
+        let mut app = preview_that_removes(&paths, Default::default());
+        counts_what_it_does_not_name(&mut app, SET_PANE, &paths);
+
+        let of_the_set = app.app_view.set_holds_unnamed.as_ref().expect("the set");
+        let removed = |thing: &lusid_apply_stdio::UnnamedKey| lusid_apply_stdio::Removal {
+            key: thing.key.clone(),
+            paths: thing.paths.clone(),
+            came: lusid_apply_stdio::RemovalCame::Removed {},
+        };
+        app.app_view.removals = of_the_set.removing.iter().map(removed).collect();
+        for height in 15..=40 {
+            let (rows, screen) = pane_at((80, height), &mut app, SET_PANE);
+            let named = named_in(&rows, &paths);
+            if named < 8 {
+                assert_eq!(rows.last(), Some(&count_of(8 - named)), "\n{screen}");
+                assert!(
+                    !rows.iter().any(|row| row.starts_with("removed ")),
+                    "{screen}"
+                );
+            }
+        }
+    }
+
+    /// On a terminal of 15 rows or more the count is never the row that
+    /// is cut: it is there where what stands above the removals takes
+    /// every row, and where the panes together are too tall for the
+    /// screen, so that each gets fewer rows than it may take. A shorter
+    /// terminal may leave a pane no row inside its borders.
+    #[test]
+    fn the_count_of_the_removals_a_pane_does_not_name_is_not_cut_on_15_rows_or_more() {
+        let paths = eight_paths("old");
+        let forgotten = (1..=9).map(|n| lusid_apply_stdio::UnnamedKey {
+            key: format!("file:/etc/found-{n}").parse().expect("a key"),
+            paths: vec!["web/found".parse().expect("a path")],
+        });
+        let unnamed = lusid_apply_stdio::Unnamed {
+            forgotten: forgotten.collect(),
+            ..Default::default()
+        };
+        let mut app = preview_that_removes(&paths, unnamed);
+        let (rows, screen) = pane_at((80, 24), &mut app, SET_PANE);
+        assert_eq!(named_in(&rows, &paths), 0, "\n{screen}");
+        assert_eq!(rows.last(), Some(&count_of(8)), "\n{screen}");
+
+        // What the run carried in as owed has a pane of its own, so the
+        // panes ask for more rows than there are.
+        app.app_view.owed = (1..=9)
+            .map(|n| format!("web-{n}").parse().expect("a path"))
+            .collect();
+        for height in 15..=40 {
+            for title in [SET_PANE, "change set"] {
+                let (rows, screen) = pane_at((80, height), &mut app, title);
+                let named = named_in(&rows, &paths);
+                let counted = rows.last() == Some(&count_of(8 - named));
+                assert!(named == 8 || counted, "{title}, {named}:\n{screen}");
             }
         }
     }
