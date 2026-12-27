@@ -1511,7 +1511,7 @@ fn a_package_whose_upgrade_would_replace_it_is_left_where_it_is_and_the_preview_
 /// A conflict that waits fails the probe, and no change is offered.
 /// With a new version of `app` that conflicts with `other`, which the
 /// machine holds, pacman's print names the upgrade all the same, and
-/// its `pacman -Su --noconfirm` would fail with nothing changed. So the
+/// its `pacman -Su --noconfirm` would fail with no package changed. So the
 /// preview's answer for the item's atom is a failed probe that names
 /// both packages, and it changes nothing. Its way out is `sudo pacman
 /// -Syu`: a preview leaves the machine's databases old, so a `pacman

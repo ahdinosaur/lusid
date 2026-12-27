@@ -77,6 +77,7 @@
 use std::path::{Path, PathBuf};
 
 use lusid_cmd::{Command, CommandError};
+use lusid_system::{OsKind, is_absolute};
 use thiserror::Error;
 use tracing::warn;
 
@@ -179,10 +180,13 @@ fn configured(word: &str) -> Command {
 
 /// The path of pacman's databases, from what `pacman-conf DBPath`
 /// printed: its one line, a path from the root.
+///
+/// The text is held to Linux's rule by name, as pacman writes it there,
+/// so a build for any system reads it the same way.
 fn read_dbpath(stdout: &str) -> Result<PathBuf, FetchError> {
-    let path = Path::new(stdout.trim());
-    match path.is_absolute() {
-        true => Ok(path.to_owned()),
+    let path = stdout.trim();
+    match is_absolute(OsKind::Linux, path) {
+        true => Ok(PathBuf::from(path)),
         false => Err(FetchError::NoDbPath {
             said: stdout.to_owned(),
         }),
@@ -550,6 +554,9 @@ mod tests {
     /// a link to the machine's, and the fetch asks nothing, is told the
     /// directory, and writes no line to pacman's log. The removal names
     /// the directory after `--`.
+    // Rests on `/` as the separator of a path on the machine lusid runs
+    // on: each `local` is put together by `Path::join`.
+    #[cfg(unix)]
     #[test]
     fn each_command_of_a_fetch_names_the_directory_of_that_fetch() {
         let dbpath = Path::new("/var/lib/lusid/pacman/0123456789abcdef");
@@ -579,6 +586,9 @@ mod tests {
     /// A file that is there is there, and one that is not is not. A
     /// path the system refuses to look under is neither: it is an
     /// error, so no caller takes it for a file that is absent.
+    // Rests on the error a Unix gives for a path under a file, `ENOTDIR`:
+    // Windows says there that nothing is found.
+    #[cfg(unix)]
     #[test]
     fn a_path_that_cannot_be_read_is_never_taken_for_one_that_is_not_there() {
         let dir = tempfile::tempdir().expect("a scratch directory");
@@ -662,6 +672,9 @@ mod tests {
     /// A file is copied beside its place with its time kept, and then
     /// renamed over it. A signature the fetch did not leave is removed,
     /// there or not.
+    // Rests on `/` as the separator of a path on the machine lusid runs
+    // on: each file's path is put together by `Path::join`.
+    #[cfg(unix)]
     #[test]
     fn a_database_is_copied_beside_the_machine_s_own_with_its_time_kept_and_renamed_over_it() {
         let from = Path::new("/var/lib/lusid/pacman/0123456789abcdef/sync");

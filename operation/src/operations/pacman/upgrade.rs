@@ -557,7 +557,7 @@ impl Display for Conflict {
 
 /// The conflicts of an upgrade that would fail: under `--noconfirm`
 /// pacman removes no package for one, lusid has it replace none, and
-/// nothing would be changed.
+/// no package would be changed.
 #[derive(Error, Debug, Clone, PartialEq, Eq)]
 pub struct Conflicts(pub Vec<Conflict>);
 
