@@ -24,8 +24,8 @@
 //!   for the directory. It starts no `winget` and fetches nothing: it
 //!   reads the copy the machine has, opened to be read alone, and
 //!   writes nothing. Every `winget` that uses the source looks for a
-//!   newer index first where its copy is older than
-//!   `source.autoUpdateIntervalInMinutes`, 15 by default
+//!   newer index first where its copy and its last look for one are
+//!   both older than `source.autoUpdateIntervalInMinutes`, 15 by default
 //!   (`doc/Settings.md` of `microsoft/winget-cli` v1.30.320). Nothing
 //!   in the file says how old the machine's copy is: `lastwritetime`
 //!   of its `metadata` is when the index was written at its source,

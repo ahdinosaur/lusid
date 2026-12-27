@@ -12,8 +12,8 @@ use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
     operations::winget::{
-        Ends, Package, SOURCE, STARTS, Start, WingetOperation, WingetScope, ended_silently, export,
-        export_asks, list, until_it_runs,
+        Came, Ends, Package, SOURCE, STARTS, Start, WingetOperation, WingetScope, ended_silently,
+        export, export_asks, list, read_across_a_deployment, until_it_runs,
     },
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
@@ -212,8 +212,8 @@ pub enum NoAnswer {
 /// - [`NO_PACKAGES_FOUND`]: none does.
 /// - Any other ending of a listing that ran is no answer, and fails
 ///   the probe: a source it could not open, an agreement it was not
-///   given. One that left nothing to read is started again first
-///   ([`asked`]).
+///   given. One that left nothing to read, or that read across a
+///   deployment, is started again first ([`asked`]).
 ///
 /// winget finds an installed program by an id only through its own
 /// match of that program to a package of the source: the id of an
@@ -272,13 +272,11 @@ impl From<CommandOutcome> for Ended {
     }
 }
 
-impl Ends for Ended {
+impl Ended {
     /// Whether the `winget` left nothing to read: it exited with
     /// 0x8A150001 and printed nothing at all ([`ended_silently`], which
     /// has what winget's source and a Windows machine say of that
-    /// ending). A reading starts such a `winget` again ([`asked`]): it
-    /// reads and changes nothing, so a second start is safe whatever
-    /// the first came to.
+    /// ending).
     fn silently(&self) -> bool {
         let Ended {
             code,
@@ -286,6 +284,27 @@ impl Ends for Ended {
             stderr,
         } = self;
         ended_silently(*code, stdout.is_empty() && stderr.is_empty())
+    }
+
+    /// Whether the `winget` read the installed packages while Windows
+    /// was putting one in place: it exited with 0x80071130, whatever
+    /// it printed ([`read_across_a_deployment`], which has what
+    /// winget's source and a Windows machine say of that ending).
+    fn across_a_deployment(&self) -> bool {
+        read_across_a_deployment(self.code)
+    }
+}
+
+impl Ends for Ended {
+    /// A reading starts a `winget` again that ended in either way
+    /// ([`asked`]): it reads and changes nothing, so a second start is
+    /// safe whatever the first came to.
+    fn again(&self) -> bool {
+        self.silently() || self.across_a_deployment()
+    }
+
+    fn code(&self) -> Option<i32> {
+        self.code
     }
 }
 
@@ -312,6 +331,33 @@ pub enum AskError {
     )]
     Silent { command: String },
 
+    /// `winget` ended as one to start again at each of its starts, and
+    /// at `starts` of them it exited with 0x80071130
+    /// ([`read_across_a_deployment`]): at each other it ended with
+    /// nothing to read, which the words say where there is one
+    /// ([`at_the_others`]). One such start read while another `winget`
+    /// brought winget's source up to date. One at each start is a
+    /// deployment that outlasts the starts, or a machine whose
+    /// packaged apps Windows cannot read. `said` is what it printed at
+    /// the last such start, on its stdout and then its stderr. The
+    /// fix is to run again, once whatever puts packaged apps in place
+    /// has ended. Where each run fails so, the fault is the machine's:
+    /// start the command by hand in the session the run was started
+    /// in, and read winget's own log of it.
+    #[error(
+        "`{command}` gave no answer at any of {} starts, and exited with 0x80071130 at {starts} \
+         of them: winget has ended so where it read the user's packaged apps as Windows put one \
+         in place, which another `winget` does as it brings winget's source up to date{}{}",
+        STARTS,
+        at_the_others(.starts),
+        after_a_line(.said)
+    )]
+    AcrossADeployment {
+        command: String,
+        starts: usize,
+        said: String,
+    },
+
     /// `winget` ran and did not exit 0, in a reading whose answer is
     /// what it prints. `said` is what it printed, on its stdout and
     /// then its stderr.
@@ -331,6 +377,20 @@ impl AskError {
     }
 }
 
+/// How the starts of a reading ended that did not exit with
+/// 0x80071130, where `across` of its [`STARTS`] did: each with
+/// nothing to read ([`ended_silently`]). Nothing where every start
+/// exited with that code.
+fn at_the_others(across: &usize) -> String {
+    match STARTS - across {
+        0 => String::new(),
+        others => format!(
+            ". At the other {others} it exited with 0x8A150001 and printed nothing, as one does \
+             that starts in the same millisecond as another"
+        ),
+    }
+}
+
 /// How a program that exited with `code` ended, with the code as
 /// winget's page of return codes writes one.
 fn exit(code: &Option<i32>) -> String {
@@ -347,13 +407,15 @@ fn exit(code: &Option<i32>) -> String {
 ///
 /// A `winget` that ended with nothing to read ([`ended_silently`]) is
 /// started again, at once: the millisecond that named its log is past.
-/// The ending is that of the first start that ended any other way,
-/// whatever its code, which its caller reads. Where each of
-/// [`STARTS`] ended so, the reading fails as a `winget` that cannot
-/// start ([`first_that_ran`]).
+/// So is one that read across a deployment
+/// ([`read_across_a_deployment`]), as where another `winget` brought
+/// winget's source up to date. The ending is that of the first start
+/// that ended any other way, whatever its code, which its caller
+/// reads. Where each of [`STARTS`] ended in one of the two ways, the
+/// reading fails by name ([`none_stands`]).
 pub(crate) async fn asked(command: &mut Command, asks: Option<&str>) -> Result<Ended, AskError> {
     let named = command.to_string();
-    first_that_ran(&named, &mut Asked { command, asks }).await
+    first_that_stands(&named, &mut Asked { command, asks }).await
 }
 
 /// The `winget` of [`asked`]: `command`, told `asks` on its stdin where
@@ -375,22 +437,44 @@ impl Start for Asked<'_> {
     }
 }
 
-/// How the first of `winget`'s starts that left something to read
-/// ended, of [`STARTS`] at most, and the failure of a `command` whose
-/// every start left nothing ([`asked`]). The starts are those of every
-/// `winget` lusid starts ([`until_it_runs`]).
-async fn first_that_ran(
+/// How the first of `winget`'s starts ended that a reading does not
+/// make again, of [`STARTS`] at most ([`asked`]). A `command` that a
+/// reading made again after each of them fails. The starts are those
+/// of every `winget` lusid starts ([`until_it_runs`]).
+async fn first_that_stands(
     command: &str,
     winget: &mut impl Start<Ended = Ended>,
 ) -> Result<Ended, AskError> {
-    let ended = until_it_runs(command, winget).await?;
+    match until_it_runs(command, winget).await? {
+        Came::Stands(ended) => Ok(ended),
+        Came::Never(endings) => Err(none_stands(command, &endings)),
+    }
+}
+
+/// Why a reading failed whose `command` ended as `endings`, each one
+/// to start again. Where any read across a deployment the failure
+/// says how many did, with what the last of them printed. Where none
+/// did, each ended with nothing to read: a `winget` that cannot start.
+fn none_stands(command: &str, endings: &[Ended]) -> AskError {
     let command = command.to_owned();
-    ended.ok_or(AskError::Silent { command })
+    let across: Vec<&Ended> = endings
+        .iter()
+        .filter(|ended| ended.across_a_deployment())
+        .collect();
+    match across.last() {
+        None => AskError::Silent { command },
+        Some(Ended { stdout, stderr, .. }) => AskError::AcrossADeployment {
+            command,
+            starts: across.len(),
+            said: printed(stdout, stderr),
+        },
+    }
 }
 
 /// What a `winget` that only reads printed on its stdout, where its
-/// answer is what it prints and it exited 0 ([`asked`]). Any other
-/// exit of one that ran fails the reading, by its code.
+/// answer is what it prints and it exited 0. Any other exit fails the
+/// reading, by its code, once [`asked`] has made again each start it
+/// makes again.
 pub(crate) async fn answer(command: &mut Command, asks: &str) -> Result<Vec<u8>, AskError> {
     let ended = asked(command, Some(asks)).await?;
     answered(&command.to_string(), ended)
@@ -416,8 +500,8 @@ fn answered(command: &str, ended: Ended) -> Result<Vec<u8>, AskError> {
 
 #[derive(Error, Debug)]
 pub enum WingetStateError {
-    /// `winget list` could not be started, or ended with nothing to
-    /// read at each of its starts.
+    /// `winget list` could not be started, or ended as one to start
+    /// again at each of its starts.
     #[error("{0}")]
     Command(#[from] AskError),
 
@@ -458,9 +542,9 @@ fn printed(stdout: &[u8], stderr: &[u8]) -> String {
 /// Why winget's version list did not read.
 #[derive(Error, Debug)]
 pub enum WingetVersionsError {
-    /// `winget dscv3 package --export` could not be started, ended with
-    /// nothing to read at each of its starts, or ran and ended with a
-    /// code other than 0.
+    /// `winget dscv3 package --export` could not be started, ended as
+    /// one to start again at each of its starts, or ran and ended with
+    /// a code other than 0.
     #[error("the export failed: {0}")]
     Command(#[from] AskError),
 
@@ -559,13 +643,15 @@ struct Exported {
 ///
 /// What it writes is winget's own and nothing a plan manages: a log
 /// under winget's own directory and its copy of the source's index
-/// where that is older than winget's interval, as the probe's
-/// `winget` does, and the files it fetches of each package it lists,
+/// where that and its last look for a newer one are both older than
+/// winget's interval, as the probe's `winget` does, and the files it
+/// fetches of each package it lists,
 /// in winget's cache. So where that cache is cold the reading needs
 /// the source's server in reach.
 ///
-/// Note(cc): any ending but 0 of an export that ran fails the reading
-/// ([`answer`]). By winget's source an export exits 0x8A150014 on a
+/// Note(cc): any ending but 0 of an export fails the reading, but for
+/// the two a reading is started again for ([`answer`]). By winget's
+/// source an export exits 0x8A150014 on a
 /// machine where it finds no installed program at all
 /// (`EnsureMatchesFromSearchResult` in
 /// `src/AppInstallerCLICore/Workflows/WorkflowBase.cpp`), which no
@@ -647,7 +733,8 @@ pub(crate) fn read_versions(stdout: &[u8]) -> Result<Versions, VersionsError> {
 ///
 /// What it writes is winget's own and nothing a plan manages: a log of
 /// the run under winget's own directory, and its copy of the source's
-/// index where that is older than winget's interval.
+/// index where that and its last look for a newer one are both older
+/// than winget's interval.
 pub(crate) async fn installed_in(package: &Package) -> Result<WingetState, WingetStateError> {
     let mut command = list(package);
     let listing = asked(&mut command, None).await?;
@@ -1016,7 +1103,7 @@ mod reading_tests {
 // machine gave. On every system: nothing here starts a `winget`.
 #[cfg(test)]
 mod asked_tests {
-    use lusid_operation::operations::winget::INTERNAL_ERROR;
+    use lusid_operation::operations::winget::{FAST_CACHE_DATA_NOT_FOUND, INTERNAL_ERROR};
 
     use super::*;
 
@@ -1058,6 +1145,21 @@ mod asked_tests {
         "",
     );
 
+    /// How a `winget list` of a package no source holds ended on the
+    /// same machine while another `winget` of the same user brought
+    /// winget's source up to date: it exited with 0x80071130 and
+    /// printed these four lines, as the probe's failure held them.
+    /// By winget's source a listing prints them on its stdout
+    /// ([`read_across_a_deployment`] has the readings).
+    const ACROSS_A_DEPLOYMENT: Ending = (
+        -2147020496,
+        "Failed in attempting to update the source: winget\r\n\
+         Failed to open the predefined source; please report to WinGet maintainers.\r\n\
+         An unexpected error occurred while executing the command:\r\n\
+         0x80071130 : Fast Cache data not found.\r\n",
+        "",
+    );
+
     /// A `winget` whose starts end as `endings`, in their order, with
     /// how many starts were made of it.
     struct Gave {
@@ -1080,7 +1182,7 @@ mod asked_tests {
     async fn started(endings: &[Ending]) -> (Result<Ended, AskError>, usize) {
         let endings = endings.to_vec();
         let mut gave = Gave { endings, starts: 0 };
-        let read = first_that_ran("winget list --id jqlang.jq", &mut gave).await;
+        let read = first_that_stands("winget list --id jqlang.jq", &mut gave).await;
         (read, gave.starts)
     }
 
@@ -1161,6 +1263,99 @@ mod asked_tests {
         let (read, starts) = started(&at_the_fifth).await;
         assert_eq!(read.expect("the fifth ran"), ended(NONE_FOUND));
         assert_eq!(starts, 5);
+    }
+
+    /// A `winget` that read while another brought winget's source up
+    /// to date is started again, and its answer is that of the first
+    /// start that ran: the listing a machine gave, with its exit code
+    /// 0x80071130 and winget's words, then one that found no package,
+    /// reads as a package that is not installed. The code is the tell,
+    /// whatever was printed: three of the four lines are winget's, in
+    /// the machine's language, and the fourth is Windows's. A start
+    /// that ended so and one that ended silently are each one of the
+    /// five.
+    #[tokio::test]
+    async fn a_winget_that_exited_with_0x80071130_as_the_source_was_brought_up_to_date_is_started_again_until_a_start_runs()
+     {
+        assert_eq!(FAST_CACHE_DATA_NOT_FOUND.cast_unsigned(), 0x8007_1130);
+        assert_eq!(ACROSS_A_DEPLOYMENT.0, FAST_CACHE_DATA_NOT_FOUND);
+
+        let (read, starts) = started(&[ACROSS_A_DEPLOYMENT, NONE_FOUND, LISTED]).await;
+        let listing = read.expect("the second start ran");
+        assert_eq!(listing, ended(NONE_FOUND));
+        assert_eq!(installed(listing.code), Ok(WingetState::NotInstalled));
+        assert_eq!(starts, 2);
+
+        let in_no_words = (FAST_CACHE_DATA_NOT_FOUND, "", "");
+        let in_other_words = (FAST_CACHE_DATA_NOT_FOUND, "", "Terminating context\r\n");
+        for again in [in_no_words, in_other_words] {
+            let (read, starts) = started(&[again, LISTED]).await;
+            assert_eq!(
+                read.expect("the second start ran"),
+                ended(LISTED),
+                "{again:?}"
+            );
+            assert_eq!(starts, 2, "{again:?}");
+        }
+
+        let at_the_fifth = [
+            BESIDE_ANOTHER,
+            ACROSS_A_DEPLOYMENT,
+            ACROSS_A_DEPLOYMENT,
+            BESIDE_ANOTHER,
+            LISTED,
+        ];
+        let (read, starts) = started(&at_the_fifth).await;
+        assert_eq!(read.expect("the fifth ran"), ended(LISTED));
+        assert_eq!(starts, 5);
+    }
+
+    /// A `winget` that ends so at each of five starts is none that
+    /// read beside one deployment: the reading fails by name, with the
+    /// command, the code, how winget comes to end so and what it
+    /// printed at the last such start, and no sixth start is made. So
+    /// does one whose five starts ended so or silently, with how many
+    /// ended so and how the others ended. No such failure says the
+    /// atom cannot be probed yet.
+    #[tokio::test]
+    async fn a_winget_that_exits_with_0x80071130_at_each_of_five_starts_fails_by_name_with_what_it_printed()
+     {
+        let (read, starts) = started(&[ACROSS_A_DEPLOYMENT; 9]).await;
+        let error = read.expect_err("no start ran");
+        assert_eq!(starts, 5);
+        assert_eq!(
+            error.to_string(),
+            "`winget list --id jqlang.jq` gave no answer at any of 5 starts, and exited with \
+             0x80071130 at 5 of them: winget has ended so where it read the user's packaged \
+             apps as Windows put one in place, which another `winget` does as it brings \
+             winget's source up to date\n\
+             Failed in attempting to update the source: winget\r\n\
+             Failed to open the predefined source; please report to WinGet maintainers.\r\n\
+             An unexpected error occurred while executing the command:\r\n\
+             0x80071130 : Fast Cache data not found."
+        );
+        assert!(!error.program_not_found());
+        assert!(!Winget::cannot_probe_yet(&error.into()));
+
+        let in_no_words = (FAST_CACHE_DATA_NOT_FOUND, "", "");
+        let both = [
+            ACROSS_A_DEPLOYMENT,
+            BESIDE_ANOTHER,
+            in_no_words,
+            BESIDE_ANOTHER,
+            BESIDE_ANOTHER,
+        ];
+        let (read, starts) = started(&both).await;
+        let error = read.expect_err("no start ran");
+        assert_eq!(starts, 5);
+        assert_eq!(
+            error.to_string(),
+            "`winget list --id jqlang.jq` gave no answer at any of 5 starts, and exited with \
+             0x80071130 at 2 of them: winget has ended so where it read the user's packaged \
+             apps as Windows put one in place, which another `winget` does as it brings \
+             winget's source up to date. At the other 3 it exited with 0x8A150001 and printed \
+             nothing, as one does that starts in the same millisecond as another"
+        );
     }
 
     /// A `winget` that is on no machine is handed on, through the start

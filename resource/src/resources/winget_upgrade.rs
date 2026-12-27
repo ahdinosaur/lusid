@@ -118,8 +118,9 @@
 //!
 //! The probe refreshes nothing by lusid's own doing, and winget may:
 //! each `winget` that uses the source looks for a newer index first
-//! where its copy is older than `source.autoUpdateIntervalInMinutes`,
-//! 15 by default (`doc/Settings.md`). It installs and removes nothing.
+//! where its copy and its last look for one are both older than
+//! `source.autoUpdateIntervalInMinutes`, 15 by default
+//! (`doc/Settings.md`). It installs and removes nothing.
 //! What it writes is winget's own: its log, its copy of the index, and
 //! in its cache under the user's temporary directory the files it
 //! fetches of each package it lists or is asked about.
@@ -276,8 +277,8 @@ pub enum WingetUpgradeStateError {
     )]
     NoVersion { id: String, version: String },
 
-    /// `winget dscv3 package --get` could not be started, ended with
-    /// nothing to read at each of its starts, or ran and failed.
+    /// `winget dscv3 package --get` could not be started, ended as one
+    /// to start again at each of its starts, or ran and failed.
     #[error(
         "winget did not say whether an upgrade waits for {id} (`winget dscv3 package --get`): {error}"
     )]

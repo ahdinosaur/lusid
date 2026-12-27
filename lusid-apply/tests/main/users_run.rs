@@ -544,6 +544,10 @@ setup: (params, system) =>
     /// was started again. It installs nothing: no test of the suite
     /// does.
     ///
+    /// The worker starts a `winget list` again too where it exits with
+    /// 0x80071130, as one may that reads while another `winget` of the
+    /// user brings winget's source up to date.
+    ///
     /// Rests on winget and on its source's index, as the preview above
     /// does.
     #[test]

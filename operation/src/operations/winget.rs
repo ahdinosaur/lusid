@@ -337,8 +337,93 @@ pub fn ended_silently(code: Option<i32>, printed_nothing: bool) -> bool {
     code == Some(INTERNAL_ERROR) && printed_nothing
 }
 
+/// How `winget` exits where Windows fails its reading of the user's
+/// packaged apps with 0x80071130, "Fast Cache data not found.", as a
+/// Windows exit code reads as a signed number. The code is Windows's
+/// and none of winget's own: [`read_across_a_deployment`].
+pub const FAST_CACHE_DATA_NOT_FOUND: i32 = -2147020496;
+
+/// Whether a `winget` that exited with `code` read the installed
+/// packages while Windows was putting a packaged app (MSIX) of the
+/// user's in place, a deployment: it exited with
+/// [`FAST_CACHE_DATA_NOT_FOUND`], whatever it printed. A `winget` that
+/// only reads is started again where it ended so, [`STARTS`] at most.
+/// One that changes a package is not: [`Ends::again`].
+///
+/// Read in `microsoft/winget-cli` at v1.30.320 (`e83fda9`), under
+/// `src/AppInstallerCLICore` where no other directory is named:
+///
+/// - **Every `winget` lusid starts opens the installed packages**,
+///   after winget's own source: a listing (`ListCommand.cpp`, line 97),
+///   an install, an uninstall and an upgrade (`InstallCommand.cpp`,
+///   line 145, `UninstallCommand.cpp`, line 107, and
+///   `UpgradeCommand.cpp`, line 164), the `--get` of the resource for
+///   DSC (`DscPackageResource.cpp`, line 124) and its export
+///   (`SearchSourceForPackageExport` in
+///   `Workflows/ConfigurationFlow.cpp`). Each does so by
+///   `OpenCompositeSource`, before it finds its package.
+/// - **The open reads the user's packaged apps from Windows**, for
+///   every scope but the machine's: `PopulateIndexFromMSIX` in
+///   `src/AppInstallerRepositoryCore/Microsoft/PredefinedInstalledSourceFactory.cpp`
+///   asks `PackageManager::FindPackagesForUserWithPackageTypes` for
+///   them, and each package for its signature, its id and its path. It
+///   catches one error of the first, `E_NOT_SET`, and those of a
+///   package's display name, and no other. For the machine's scope it
+///   asks for the packages provisioned for every user.
+/// - **An error there ends the `winget` with Windows's code.**
+///   `OpenPredefinedSource` in `Workflows/WorkflowBase.cpp` reports
+///   "Failed to open the predefined source; please report to WinGet
+///   maintainers." and throws on. `HandleException` there reports "An
+///   unexpected error occurred while executing the command:" and the
+///   code with Windows's words for it, and the code is how the
+///   `winget` exits (`Execute` in `Command.cpp`).
+/// - **What is printed is no tell.** A listing prints those lines on
+///   its stdout, the first two in the machine's language and the last
+///   in Windows's. A resource for DSC prints none of them there: its
+///   reporter's channel is JSON's (`DscCommandBase::ExecuteInternal`,
+///   and `Reporter::GetBasicOutputStream` in `ExecutionReporter.cpp`).
+///   So the code is the tell, for each of the three readings.
+/// - **A source that is due is brought up to date by a deployment.**
+///   A `winget` that opens winget's source where its package and the
+///   last look for a newer one are both older than the interval, 15
+///   minutes unless a setting says another (`ShouldUpdateBeforeOpen`
+///   in `src/AppInstallerRepositoryCore/Microsoft/PreIndexedPackageSourceFactory.cpp`),
+///   looks for a newer package of the source's, downloads it and has
+///   Windows put it in place (`AddPackage` in
+///   `src/AppInstallerCommonCore/Deployment.cpp`).
+///
+/// Read on Windows 11 with winget v1.30.320, in a standard user's
+/// session over SSH, in winget's own logs of three previews of thirty
+/// `winget` items, each beside other `winget` of lusid's suite:
+///
+/// - Each time one `winget` of another test's found the source due
+///   and put its newer package in place, which took 0.9 to 1.2
+///   seconds. Each other that found it due lost the update, logged
+///   `Failed to update source: winget` and read on.
+/// - 8, 4 and 9 of the thirty listings exited with the code, 21 in
+///   all. Each had logged "Reading MSI UpgradeCodes", which comes
+///   before the packaged apps, and each ended between 0.15 seconds
+///   before the deployment's end and 0.41 seconds after it. Other
+///   listings that ended in the same half second ended rightly, and
+///   so did every `winget` after it.
+/// - A listing started alone took about a third of a second, and one
+///   of thirty started together 1 to 2.2 seconds.
+///
+/// So, by those times, the second start of a listing that ended so,
+/// or the third, ends after the half second, and five starts are
+/// enough for what was seen. No start that was made again across a
+/// deployment has been timed on a machine.
+///
+/// Note(cc): nothing was seen but the deployment of winget's own
+/// source, by another `winget`. Any deployment for the user may end a
+/// `winget` so, as an update of an app from the Store: not read.
+/// Trigger: a reading that fails so with no `winget` beside it.
+pub fn read_across_a_deployment(code: Option<i32>) -> bool {
+    code == Some(FAST_CACHE_DATA_NOT_FOUND)
+}
+
 /// The most starts of one `winget`: the first, and four more of one
-/// that ended with nothing to read ([`ended_silently`]).
+/// that ended as one to make again ([`Ends::again`]).
 ///
 /// Note(cc): a count is what tells a `winget` that cannot start from
 /// one that started beside another, since both end the same way: the
@@ -347,12 +432,49 @@ pub fn ended_silently(code: Option<i32>, printed_nothing: bool) -> bool {
 /// meet only each other one more runs at each start, and five starts
 /// are enough for five. Trigger: a reading or an operation that fails
 /// so on a machine whose `winget` starts when it is started alone.
+///
+/// The five hold a reading's starts across a deployment too, and
+/// [`read_across_a_deployment`] says why they are enough for the ones
+/// a machine gave.
 pub const STARTS: usize = 5;
 
 /// How one start of a `winget` ended, to what starts it again.
 pub trait Ends {
-    /// Whether the start left nothing to read ([`ended_silently`]).
-    fn silently(&self) -> bool;
+    /// Whether the start is made again: it gave its caller nothing
+    /// and changed nothing, and a later start may end another way.
+    ///
+    /// - Any `winget` that left nothing to read ([`ended_silently`]).
+    /// - A `winget` that only reads and read across a deployment
+    ///   ([`read_across_a_deployment`]): it changes nothing, so a
+    ///   second start is safe whatever the first came to.
+    ///
+    /// An operation's `winget` that exited with that code is started
+    /// once. It printed, and the code is Windows's: nothing read says
+    /// that only the open of the installed packages gives it, so
+    /// nothing says that such a `winget` stopped before its installer.
+    ///
+    /// Note(cc): an install, an uninstall and an upgrade open the
+    /// installed packages as a listing does, before they find their
+    /// package, so one beside a deployment can fail its operation.
+    /// Trigger: an operation that fails so on a machine, with a tell
+    /// that it changed nothing, read in winget's source first.
+    fn again(&self) -> bool;
+
+    /// The code the start exited with, for the log's line of a start
+    /// that is made again: it says which of the endings it was.
+    fn code(&self) -> Option<i32>;
+}
+
+/// What the starts of one `winget` came to ([`until_it_runs`]).
+#[derive(Debug)]
+pub enum Came<E> {
+    /// A start's ending stands, since it is none to make again: how
+    /// it ended, which its caller reads.
+    Stands(E),
+
+    /// Each of [`STARTS`] ended as one to make again
+    /// ([`Ends::again`]): how each ended, in their order.
+    Never(Vec<E>),
 }
 
 /// What starts one `winget`, once at each call: the seam
@@ -365,33 +487,41 @@ pub trait Start {
     fn start(&mut self) -> impl Future<Output = Result<Self::Ended, CommandError>> + Send;
 }
 
-/// How the first of `winget`'s starts that left something to read
-/// ended, of [`STARTS`] at most, and `None` where each start left
-/// nothing: a `winget` that cannot start, which its caller fails by
-/// name. Every `winget` lusid starts is started here: one that only
-/// reads, and one of an operation.
+/// How the first of `winget`'s starts ended that is not one to make
+/// again ([`Ends::again`]), of [`STARTS`] at most, and how each ended
+/// where every one is, which its caller fails by name. Every `winget`
+/// lusid starts is started here: one that only reads, and one of an
+/// operation.
 ///
-/// A `winget` that ended with nothing to read ([`Ends::silently`])
-/// is started again, at once: the millisecond that named its log is
-/// past. The ending is that of the first start that ended any other
-/// way, whatever its code, which its caller reads.
+/// The next start is made at once. The millisecond that named a log
+/// is past by then ([`ended_silently`]), and a deployment is most
+/// likely past after a start or two ([`read_across_a_deployment`]).
+/// The ending is that of the first start that ended any other way,
+/// whatever its code, which its caller reads.
 pub async fn until_it_runs<W: Start>(
     command: &str,
     winget: &mut W,
-) -> Result<Option<W::Ended>, CommandError> {
+) -> Result<Came<W::Ended>, CommandError> {
+    let mut never = Vec::with_capacity(STARTS);
     for started in 1..=STARTS {
         let ended = winget.start().await?;
-        if !ended.silently() {
-            return Ok(Some(ended));
+        if !ended.again() {
+            return Ok(Came::Stands(ended));
         }
+        let code = ended
+            .code()
+            .map(|code| format!("{:#010X}", code.cast_unsigned()));
         debug!(
             command,
             started,
             of = STARTS,
-            "winget ended with nothing to read, as one started beside another"
+            code,
+            "winget ended as one to start again: with nothing to read where its code is \
+             0x8A150001, and across a deployment where it is 0x80071130"
         );
+        never.push(ended);
     }
-    Ok(None)
+    Ok(Came::Never(never))
 }
 
 /// Operations against the Windows Package Manager's `winget`: an
@@ -685,8 +815,12 @@ struct Ended {
 }
 
 impl Ends for Ended {
-    fn silently(&self) -> bool {
+    fn again(&self) -> bool {
         ended_silently(self.code, self.printed_nothing)
+    }
+
+    fn code(&self) -> Option<i32> {
+        self.code
     }
 }
 
@@ -731,14 +865,14 @@ async fn came_to(
     command: &str,
     winget: &mut impl Start<Ended = Ended>,
 ) -> Result<(), WingetCommandError> {
-    let ended = until_it_runs(command, winget).await?;
+    let came = until_it_runs(command, winget).await?;
     let command = command.to_owned();
-    match ended {
-        None => Err(WingetCommandError::Silent { command }),
-        Some(Ended { status, .. }) if !status.success() => {
+    match came {
+        Came::Never(_) => Err(WingetCommandError::Silent { command }),
+        Came::Stands(Ended { status, .. }) if !status.success() => {
             Err(CommandError::Status { command, status }.into())
         }
-        Some(_) => Ok(()),
+        Came::Stands(_) => Ok(()),
     }
 }
 
@@ -1066,11 +1200,26 @@ mod tests {
         // One that printed and exited with the same code ran, and
         // failed: nothing says how far it came, so it is started once.
         // So is one that printed nothing and exited with any other
-        // code, 0 among them.
+        // code, 0 among them. And so is one that exited with
+        // 0x80071130, with the words a listing printed there or with
+        // none: a reading alone starts such a `winget` again.
         let printed = (BESIDE_ANOTHER.0, RAN.1);
         let exited_0 = (0, "");
         let none_found = (NO_SUCH_PACKAGE.0, "");
-        for ran in [RAN, NO_SUCH_PACKAGE, printed, exited_0, none_found] {
+        let across_a_deployment = (
+            FAST_CACHE_DATA_NOT_FOUND,
+            "Failed to open the predefined source; please report to WinGet maintainers.\r\n",
+        );
+        let across_one_in_no_words = (FAST_CACHE_DATA_NOT_FOUND, "");
+        for ran in [
+            RAN,
+            NO_SUCH_PACKAGE,
+            printed,
+            exited_0,
+            none_found,
+            across_a_deployment,
+            across_one_in_no_words,
+        ] {
             let (came_to, starts) = started(&[ran, RAN]).await;
             assert_eq!(came_to.is_ok(), ran.0 == 0, "{ran:?}");
             assert_eq!(starts, 1, "{ran:?}");
