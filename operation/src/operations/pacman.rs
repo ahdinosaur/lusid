@@ -11,10 +11,12 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWriteExt, DuplexStream};
 use tracing::info;
 
+use self::fetched::{FetchError, Fetched, PutError};
 use self::upgrade::NotAList;
 use crate::spawn::{PIPE, spawn_checked, streamed};
 use crate::{Offline, OperationType, Waiting};
 
+pub mod fetched;
 pub mod upgrade;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -25,14 +27,18 @@ pub enum PacmanOperation {
     RefreshAndUpgrade,
 
     /// Upgrade every package pacman holds, a `pacman-upgrade` item's
-    /// change: `pacman -Su`, which fetches no database (`upgrade`).
+    /// change: the machine's databases brought up to date, and then
+    /// `pacman -Su`, which fetches none (`upgrade`).
     ///
     /// `packages` are those the upgrade was approved to install, each
-    /// with the version it comes to. The operation reads what pacman
-    /// would install once more before it starts the upgrade, and starts
-    /// none where that is another version of one, or a package they do
-    /// not hold: pacman's databases were fetched again since the probe,
-    /// or the machine's packages changed.
+    /// with the version it comes to. The operation fetches pacman's
+    /// databases into a directory of its own (`fetched`) and reads there
+    /// what pacman would install, before it starts the upgrade. Where
+    /// that is another version of one, or a package they do not hold,
+    /// it copies nothing and starts no upgrade: the servers hold newer
+    /// versions than the probe read, or the machine's packages changed.
+    /// Else it puts the databases it read in place as the machine's
+    /// own, and upgrades from them.
     Upgrade {
         packages: Vec<Waiting>,
     },
@@ -207,6 +213,30 @@ pub enum PacmanApplyError {
     /// conflict, so pacman would fail on it. Nothing was upgraded.
     #[error("{0}")]
     UpgradeConflicts(#[from] upgrade::Conflicts),
+
+    /// The fetch an upgrade's check reads from failed. Nothing was
+    /// copied, and nothing was upgraded.
+    #[error(
+        "pacman's databases could not be fetched, so what pacman would upgrade cannot be held to \
+         what was approved. The machine's databases are as they were, and nothing was upgraded: \
+         {0}"
+    )]
+    UpgradeNotFetched(#[from] FetchError),
+
+    /// The databases an upgrade's check read could not be put in place
+    /// as the machine's own. Nothing was upgraded.
+    #[error("{0}")]
+    UpgradeNotPutInPlace(#[from] PutError),
+
+    /// The upgrade failed once the machine's databases were brought up
+    /// to date: the machine stands fetched and not upgraded.
+    #[error(
+        "the upgrade failed after the machine's databases were brought up to date, so the \
+         machine stands fetched and not upgraded, which Arch does not support: its databases \
+         are newer than its packages. Install nothing there until `sudo pacman -Su`, typed on \
+         the machine, has made the upgrade or said why it cannot: {0}"
+    )]
+    FetchedAndNotUpgraded(#[source] CommandError),
 }
 
 impl From<upgrade::ReadError> for PacmanApplyError {
@@ -327,23 +357,41 @@ impl OperationType for Pacman {
 }
 
 /// Upgrade what waits of `approved`, the packages an upgrade's change
-/// named, the command's output passed on into `stdout` and `stderr`.
+/// named, the upgrade's output passed on into `stdout` and `stderr`.
 ///
-/// It reads what pacman would install once more first, as the worker's
-/// user, and runs the command of that reading (`upgrade::checked`),
-/// which is none where it is more than was approved, and none where
-/// nothing waits by now.
+/// It fetches pacman's databases into a directory of its own first,
+/// which is removed however the upgrade ended (`Fetched::with`).
 async fn upgrade_what_waits(
     approved: &[Waiting],
     stdout: &mut DuplexStream,
     stderr: &mut DuplexStream,
 ) -> Result<(), PacmanApplyError> {
+    Fetched::with(async |fetched| upgrade_from(fetched, approved, stdout, stderr).await).await
+}
+
+/// Upgrade what waits of `approved` by the databases of `fetched`.
+///
+/// It reads there what pacman would install, as the worker's user, and
+/// takes the command of that reading (`upgrade::checked`), which is
+/// none where it is more than was approved, and none where nothing
+/// waits by now: either way nothing is copied, and no `pacman` that
+/// writes is started. Where there is one, the databases that were read
+/// are put in place as the machine's own, and the command then runs
+/// from them. No database is fetched after the reading.
+async fn upgrade_from(
+    fetched: &Fetched,
+    approved: &[Waiting],
+    stdout: &mut DuplexStream,
+    stderr: &mut DuplexStream,
+) -> Result<(), PacmanApplyError> {
     let installed = upgrade::installed().await?;
-    let now = upgrade::read(&installed).await?;
-    if let Some(command) = upgrade::checked(approved, &now)? {
-        streamed(command.sudo(), stdout, stderr).await?;
-    }
-    Ok(())
+    let now = upgrade::read(&installed, fetched).await?;
+    let Some(command) = upgrade::checked(approved, &now)? else {
+        return Ok(());
+    };
+    fetched.put_in_place().await?;
+    let upgraded = streamed(command.sudo(), stdout, stderr).await;
+    upgraded.map_err(PacmanApplyError::FetchedAndNotUpgraded)
 }
 
 #[cfg(test)]
@@ -383,8 +431,9 @@ mod tests {
             said(&PacmanOperation::RefreshAndUpgrade),
             "pacman -Syu --noconfirm '--color=never'"
         );
-        // An item's upgrade reads before it runs: `upgrade` has its
-        // command, and it says how many packages it was approved for.
+        // An item's upgrade fetches and reads before it runs: `upgrade`
+        // has its command, and it says how many packages it was
+        // approved for.
         let upgrade = PacmanOperation::Upgrade {
             packages: vec![waiting("app", "1.1-1")],
         };
@@ -461,6 +510,26 @@ mod tests {
             PacmanOperation::Upgrade { packages }
                 if *packages == [waiting("app", "1.1-1"), waiting("other", "1.0-2")]
         ));
+    }
+
+    /// A fetch that failed ahead of an upgrade's check says that nothing
+    /// was copied and nothing upgraded, and then why.
+    #[test]
+    fn a_fetch_that_failed_ahead_of_an_upgrade_s_check_says_that_the_machine_s_databases_are_as_they_were()
+     {
+        let not_fetched = FetchError::NotFetched {
+            repository: "extra".to_owned(),
+        };
+        let said = PacmanApplyError::from(not_fetched).to_string();
+        assert!(
+            said.starts_with(
+                "pacman's databases could not be fetched, so what pacman would upgrade cannot be \
+                 held to what was approved. The machine's databases are as they were, and \
+                 nothing was upgraded: pacman's fetch ended well and left no database for the \
+                 repository extra"
+            ),
+            "{said}"
+        );
     }
 
     /// What `pacman -R --cascade --print --print-format %n -- lib-shared`

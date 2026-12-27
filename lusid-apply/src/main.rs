@@ -401,7 +401,9 @@ struct Cli {
     /// asked and no operation is run. Emits what the whole plan would
     /// change as one `ChangeSet` event, with its digest, before the final
     /// event. A probe is a read, but for a `@resource/command` item, whose
-    /// probe runs the plan's own `is_installed`.
+    /// probe runs the plan's own `is_installed`, and a
+    /// `@resource/pacman-upgrade` item, whose probe fetches pacman's
+    /// databases into a directory of lusid's own.
     ///
     /// One thing a preview may ask: where it covers an atom that is probed
     /// under `sudo`, and `sudo` wants a password, it asks for that, before

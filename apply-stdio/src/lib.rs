@@ -319,7 +319,11 @@ pub use versions::{PackageManager, Taken, VersionList, VersionLists, VersionMove
 /// `WingetUpgrade`, an upgrade of every package winget holds in one
 /// scope, and a winget operation may be an `Upgrade` that holds its
 /// scope and its packages.
-pub const STREAM_VERSION: u32 = 86;
+///
+/// From 87 on the `refreshed` of an upgrade's state may be
+/// `ByTheReading`: the probe fetched its lists itself, as a
+/// `PacmanUpgrade`'s does.
+pub const STREAM_VERSION: u32 = 87;
 
 /// One line of the stream: an event, its place in the run's stream, and
 /// when it was written.

@@ -117,7 +117,7 @@ lusid --config ./lusid.toml ssh   my-server   # shell on the target
 
 > ⓘ Host-key verification is trust-on-first-use against `~/.ssh/known_hosts`: the first connection pins whatever key the server presents (matching OpenSSH's `StrictHostKeyChecking=accept-new`), and subsequent connections refuse mismatches. **The first apply assumes the network path between you and the target is clean** - if there's any doubt (apply across the public internet, captive Wi-Fi, fresh cloud VM), verify the target's `/etc/ssh/ssh_host_ed25519_key.pub` out-of-band and seed `~/.ssh/known_hosts` yourself before the first run.
 
-**Preview first.** `preview` names a machine and reaches it as `apply` does. It probes everything the plan manages and shows a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation, so it needs no `-y`, and it changes nothing the plan manages. One probe is no free read: a `@resource/command` item's runs the command its plan gives as `is_installed`.
+**Preview first.** `preview` names a machine and reaches it as `apply` does. It probes everything the plan manages and shows a digest that names the set of changes an apply would make, then each of those changes. It asks nothing and runs no operation, so it needs no `-y`, and it changes nothing the plan manages. One probe is no free read: a `@resource/command` item's runs the command its plan gives as `is_installed`. And one fetches: a `@resource/pacman-upgrade` item's brings pacman's databases into a directory of lusid's own, under `sudo`, and leaves the machine's own as they were.
 
 ```sh
 lusid --config ./lusid.toml preview my-server

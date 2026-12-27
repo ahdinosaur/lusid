@@ -238,7 +238,7 @@ What each type's probe does where what it rests on is not there:
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing, then `apt-cache show --no-all-versions` for each installed package, which gives the version apt would install and keeps no cache: a newer one that the upgrade does not install is a package it leaves. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query`, `apt-get` or `apt-cache` is not on the machine. |
 | `aur`, `pacman` | Runs `pacman -Q <package>`, and reads the package by its own name: a package that only provides the name is another package, so the item's is not installed. Then a `pacman` that only prints what it would do (`--print`), which changes nothing, where a `pacman` atom would install the package or either would remove it. A package that is not installed is an answer, and so is one pacman's databases do not hold yet. Where an installed package only provides a `pacman` item's name, and the print of the install names no package of that name, the probe fails by both names. Where the machine holds nothing under a `pacman` item's name and the print names other packages alone, `pacman -Sgq` says whether the name is a group's, and the probe fails by the group's packages or by what the print names. The removal of a dropped item of such a name runs `pacman -Q` once more, for each installed package, and fails while the machine holds one its install added. | `pacman` is not on the machine. |
-| `pacman-upgrade` | Runs `pacman -Q`, for the version each package is installed at, then `pacman -Su --print`, pacman's own print of what an upgrade would install, which takes no lock and changes nothing, and `pacman -Qqu`, the names pacman counts as out of date, each as the run's user and never under `sudo`. Where a package of the print would replace an installed one, the print is made again with that one ignored, with a `pacman -T` first where the print's `replaces` holds a version, and where `pacman.conf` holds a package back, one more print names the version that waits for it. Where a package of the print names another in its `conflicts`, a `pacman -T` says which of those the machine meets, and a `pacman -Qq` of each one met names the installed package that meets it. It runs no `pacman -Sy`, so it reads the databases pacman has. Nothing waiting is an answer. A line of a print that is no package at a version fails the probe, and so does a conflict, by both packages. | `pacman` is not on the machine. |
+| `pacman-upgrade` | Asks `pacman-conf` for the path of pacman's databases and for its repositories, as the run's user. Fetches pacman's databases into a new directory of lusid's own under `/var/lib/lusid/pacman`, with `pacman -Sy --dbpath <that directory>` under `sudo`, and removes the directory once it has read from it. The machine's own databases are not written. It then runs `pacman -Q`, for the version each package is installed at, `pacman -Su --print --dbpath <that directory>`, pacman's own print of what an upgrade would install, which takes no lock and changes nothing, and `pacman -Qqu --dbpath <that directory>`, the names pacman counts as out of date, each as the run's user. Where a package of the print would replace an installed one, the print is made again with that one ignored, with a `pacman -T` first where the print's `replaces` holds a version, and where `pacman.conf` holds a package back, one more print names the version that waits for it. Where a package of the print names another in its `conflicts`, a `pacman -T` says which of those the machine meets, and a `pacman -Qq` of each one met names the installed package that meets it. A fetch that fails ends the probe by pacman's words, and so does one that brings no database for a repository pacman lists, by the repository's name: nothing is read after either. Nothing waiting is an answer. A line of a print that is no package at a version fails the probe, and so does a conflict, by both packages. | `pacman` or `sudo` is not on the machine. |
 | `brew` | Runs `brew info --json=v2 --installed`, Homebrew's inventory of what is installed, as the run's user and never under `sudo`. A package the inventory does not hold is an answer: not installed. Output that is not that JSON fails the probe. | `brew` is not on the machine. |
 | `brew-refresh` | Starts no `brew`, reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that Homebrew does not tell when it was last refreshed, and it holds no version of Homebrew. | Never. |
 | `brew-upgrade` | Runs `brew list --versions --json`, for the versions each package is installed at, then `brew outdated --json=v2`, Homebrew's list of what waits, each as the run's user and never under `sudo`. It runs no `brew update`, so it reads the package data Homebrew has. Nothing waiting is an answer. Output that is not that JSON fails the probe, and so does a package that waits and that the list of installed packages does not hold. | `brew` is not on the machine. |
@@ -1408,8 +1408,8 @@ Same-epoch atoms merge into a single `pacman -S ...` invocation, and those that 
 **An install upgrades the machine.** Ahead of its `pacman -S`, an install runs `pacman -Syu`, which fetches pacman's databases again and upgrades every package the machine holds. So a run that installs one package may move many, and its record holds each: [the version lists](./cli.md#the-versions-before-and-after) from before and after name every package whose version moved. A run that finds each package installed upgrades nothing.
 
 - **No change names what that upgrade moves, and no yes is held to it.** A preview shows the install alone. It is pacman's own way to install on Arch, where a package is built against the versions the databases hold that day.
-- **It is not the [`pacman-upgrade`](#resourcepacman-upgrade) item's upgrade**, which names each package with both versions, fetches no database and replaces no package. An install's `pacman -Syu` is held to none of that: where a package of the databases replaces an installed one, it takes pacman's own answer, and replaces it.
-- **Beside a `pacman-upgrade` item of the same epoch** the item's upgrade runs first, to the versions its change named. The install's `pacman -Syu` then fetches the databases again and upgrades whatever they bring.
+- **It is not the [`pacman-upgrade`](#resourcepacman-upgrade) item's upgrade**, which names each package with both versions, installs from the databases it checked and replaces no package. An install's `pacman -Syu` is held to none of that: where a package of the databases replaces an installed one, it takes pacman's own answer, and replaces it.
+- **Beside a `pacman-upgrade` item of the same epoch** the item's upgrade runs first, to the versions its change named. The install's `pacman -Syu` then fetches the machine's databases again and upgrades whatever they bring.
 
 With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
 
@@ -1504,7 +1504,8 @@ The item takes no param, so it may leave `params` out.
   - A package the upgrade adds, since a new version depends on it, reads `added at`.
   - The change holds every package, and an apply is held to exactly those versions. The plain log's line names them all and is never cut. No ask names them all: read them [as an `apt-upgrade` item's](#resourceapt-upgrade), before a yes.
   - Nothing waiting is no change.
-- **What it installs is what pacman's own print names**: `pacman -Su --noconfirm --print --print-format '%n %v %R / %H / %P'`, which prints each package an upgrade would install, with its version, what it replaces, what it conflicts with and what it provides, and changes nothing. The installed version is the one `pacman -Q` holds.
+- **It names the versions pacman's servers hold as the preview runs.** The probe fetches pacman's databases itself, into a directory of lusid's own, and leaves the machine's own databases as they were: [below](#what-a-preview-fetches). So the first preview names the real versions, and one yes updates the machine.
+- **What it installs is what pacman's own print names**: `pacman -Su --noconfirm --print --print-format '%n %v %R / %H / %P' --dbpath <the directory the probe fetched into>`, which prints each package an upgrade would install, with its version, what it replaces, what it conflicts with and what it provides, and changes nothing. The installed version is the one `pacman -Q` holds.
 - **It replaces no package, and names the one it leaves.** Where a package of pacman's databases names an installed one in its `replaces`, as a package that was renamed does, `pacman -Su` asks whether to replace it, and under `--noconfirm` takes pacman's own answer, a yes: the installed package is removed. lusid has pacman ignore that installed package, with `--ignore`, so it stays where it is, neither replaced nor taken to a newer version of its own. A preview and an apply name it, with the version it stays at and the package that waits to replace it:
 
   ```
@@ -1512,7 +1513,7 @@ The item takes no param, so it may leave `params` out.
   [would leave] pacman-upgrade:packages PacmanUpgrade: not upgraded: other stays at 1.0-1, where newother 2.0-1 waits to replace it
   ```
 
-  - **The replacement is yours to make, by hand**: `pacman -Su`, which asks before it replaces.
+  - **The replacement is yours to make, by hand**: `sudo pacman -Syu`, which asks before it replaces. A preview leaves the machine's own databases as they were, so a `pacman -Su` there would find nothing of what the preview named.
   - **The rest of the upgrade is made without it, where pacman can make it.** Arch Linux supports no machine that is upgraded in part, so make the replacement soon: a package built against the one that replaces may not run beside the one left. Whether the item should upgrade nothing at all where a replacement waits is not settled.
   - **Where the upgrade installs the replacing package all the same, it is installed beside the one left.** That is a replacing package another package of the upgrade depends on, or a new version of a package the machine holds that another was merged into. Where the two conflict, the probe fails and names both, as for any conflict, below.
   - **lusid leaves a package pacman itself would not replace, too.** pacman's print names what a package replaces, and not whether this upgrade would replace it. pacman does not replace a package that a repository ahead of the replacing one still holds, or one `IgnorePkg` names. Where the replacing package is in the upgrade for another reason, lusid cannot tell those from a replacement, and leaves the package in each: it is named the same, and a newer version of its own is not installed.
@@ -1525,63 +1526,95 @@ The item takes no param, so it may leave `params` out.
 
   - The packages left stand beside the change and are no part of it, as [an `apt-upgrade` item's](#resourceapt-upgrade) are: an item that changes nothing and leaves a package reads `[left]` and never `[ok]`, its `on_change` does not fire, and an apply held to a preview stops where it would leave another package than the preview named.
   - Each line says which of the two a package is left for, and the stream holds it as the package's `reason`: `Replaced` or `Ignored`.
-  - **A package that is left and that the rest of the upgrade needs fails the probe.** Where a new version of one package depends on a newer version of a package that is left, pacman cannot make the upgrade, and says so: `unable to satisfy dependency 'lib-a>=2' required by app`. The probe fails by those words, and nothing is upgraded until the package is held back no longer. Typed on the machine, `pacman -Su` asks whether to skip the package that needs it, which lusid's does not answer.
+  - **A package that is left and that the rest of the upgrade needs fails the probe.** Where a new version of one package depends on a newer version of a package that is left, pacman cannot make the upgrade, and says so: `unable to satisfy dependency 'lib-a>=2' required by app`. The probe fails by those words, and nothing is upgraded until the package is held back no longer. Typed on the machine, `sudo pacman -Syu` asks whether to skip the package that needs it, which lusid's does not answer.
   - **A replacement `pacman.conf` holds back may not be named.** With the replaced package or the replacing one in `IgnorePkg`, and the replacing one in the upgrade for the replacement alone, pacman passes the replacement over and no reading names it, so the item may read as up to date.
 - **A conflict fails the probe, and names both packages.** Where a package the upgrade installs conflicts with one the machine holds, pacman asks whether to remove that one, and under `--noconfirm` takes its own answer, a no: the upgrade fails by pacman's words, "unresolvable package conflicts detected", and nothing is changed. pacman's print does not look for conflicts, so lusid reads them off the print's `conflicts`. A preview then offers no change for the item, and its answer is a failed probe:
 
   ```
-  this upgrade would fail: newlib 1.0-1 conflicts with other, which the machine holds. pacman removes no package for a conflict unless a person says yes, and lusid has it replace none, so nothing would be changed. `pacman -Su`, typed on the machine, asks before it removes or replaces a package the machine holds
+  this upgrade would fail: newlib 1.0-1 conflicts with other, which the machine holds. pacman removes no package for a conflict unless a person says yes, and lusid has it replace none, so nothing would be changed. `sudo pacman -Syu`, typed on the machine, asks before it removes or replaces a package the machine holds
   ```
 
   The last sentence is there where each conflict is with a package the machine holds.
 
-  - **Nothing is upgraded until the conflict is gone**, and an apply ends at the probe. Where the words read `which the machine holds`, the upgrade is yours to run by hand: `pacman -Su` asks whether to remove that package, or to replace it where lusid left it for a replacement.
+  - **Nothing is upgraded until the conflict is gone**, and an apply ends at the probe. Where the words read `which the machine holds`, the upgrade is yours to run by hand: `sudo pacman -Syu` asks whether to remove that package, or to replace it where lusid left it for a replacement.
   - **A package the machine holds conflicts by its name or by a name it provides**, at a version the entry holds it to: `jack<2` beside a `jack2` that provides `jack=1.5`. The words then hold the entry, as ``(`jack<2`)``. lusid asks pacman which entries the machine meets, with `pacman -T`, and which installed package meets each, with `pacman -Qq -- <entry>`.
   - **A package lusid leaves for a replacement, and one `pacman.conf` holds back, conflicts as any other the machine holds.**
-  - **Two packages of the same upgrade conflict too**, where one names the other, or a name the other provides, with no version. The words read `which the upgrade installs too`, and name no `pacman -Su`: pacman asks nothing for those, typed or not, and fails.
+  - **Two packages of the same upgrade conflict too**, where one names the other, or a name the other provides, with no version. The words read `which the upgrade installs too`, and name no `pacman -Syu`: pacman asks nothing for those, typed or not, and fails.
   - **A package pacman may drop from the upgrade is in no conflict.** Where two packages of the upgrade conflict and one provides the other's name, pacman may make the upgrade without the one whose name is provided. So lusid reads no conflict for or against such a package. The preview's change still names it, as pacman's print does, and the upgrade then installs one package fewer than the change named.
   - **A package never conflicts with its own older version**, as one that provides a name and conflicts with it.
-  - **Four conflicts are not read.** The preview then names the upgrade as a change, and the apply fails by pacman's words with nothing changed:
+  - **Four conflicts are not read.** The preview then names the upgrade as a change, and the apply fails by pacman's words with no package changed. The machine's databases are by then the fetched ones, so it stands fetched and not upgraded, as below:
     - a conflict of a package pacman may drop, where the upgrade fails all the same, as on the version of it the machine holds, on a third package of the upgrade, or on a package that needs the dropped one at a version;
     - an entry with a version, as `other>=2`, against a package the same upgrade installs;
     - an entry in the `conflicts` of a package the machine holds, which names a package the upgrade installs, or a name it provides;
     - a second package that meets an entry, where the one pacman names is the entry's own package or one the upgrade installs.
-- **The probe fetches nothing.** It runs `pacman -Q`, then the print, then `pacman -Qqu`, each as the run's user. Where a `replaces` holds a version it runs a `pacman -T` too, and where a package of the print has a `conflicts`, a `pacman -T` and then a `pacman -Qq` for each entry the machine meets. Where no package is out of date `pacman -Qqu` exits 1 and prints nothing, which lusid reads as none, whatever warning pacman wrote beside it. It runs no `pacman -Sy`. See [A refresh on Arch](#a-refresh-on-arch).
-  - So its answer is as old as the databases pacman has. pacman gives no reading of when they were last fetched, and the probed state says that it cannot tell.
-  - A newer version that pacman's databases do not hold yet is no change.
+- **The probe reads what waits from databases it fetched itself.** After its fetch, [below](#what-a-preview-fetches), it runs `pacman -Q`, then the print, then `pacman -Qqu`, each as the run's user, and the last two told the fetch's directory with `--dbpath`. Where a `replaces` holds a version it runs a `pacman -T` too, and where a package of the print has a `conflicts`, a `pacman -T` and then a `pacman -Qq` for each entry the machine meets: those read what is installed, and are told no directory. Where no package is out of date `pacman -Qqu` exits 1 and prints nothing, which lusid reads as none, whatever warning pacman wrote beside it.
   - **A database pacman cannot open fails the probe**, by pacman's own words: `error: could not open file`. pacman itself exits as if nothing waited there, so lusid reads the error it writes.
-  - **On a machine whose databases were never fetched the item reads as up to date.** To pacman nothing waits there, and it says so with no error.
   - A line of a print that is no package at a version fails the probe by the line.
-- **The command is `pacman -Su`**, with no `-y`, under `sudo`:
+- **An apply brings the machine's own databases up to date, and then runs `pacman -Su`**, in one operation. Its fetch, its copy and its upgrade each run under `sudo`, and its reading as the run's user:
+  - It fetches into a directory of its own, as the probe does, and makes pacman's print there once more.
+  - **It installs the versions the change named, or nothing.** Where pacman would by then install another version of a package, or a package the change did not name, the operation fails, with the machine's databases and its packages as they were: preview again. Where fewer packages wait than the change named, it goes on, since each version it installs was approved. Where nothing waits by then, it copies nothing and starts no `pacman`.
+  - **It puts the databases it read in place as the machine's own.** Each repository's `<repository>.db` is copied beside the machine's own with its time kept, and renamed over it, so no `pacman` reads half a file. Its `<repository>.db.sig` goes with it where the fetch left one, and where it left none, the machine's own is removed: it is the old database's.
+  - **It then upgrades from those databases**, with no `-y`, so nothing is fetched after the check:
 
-  ```
-  pacman -Su --noconfirm --ignore <each package it leaves for a replacement> --color=never
-  ```
+    ```
+    pacman -Su --noconfirm --ignore <each package it leaves for a replacement> --color=never
+    ```
 
   - **It removes no package**, and replaces none.
   - **It answers no prompt.** A configuration file someone changed stays as it is, and pacman puts the package's new one beside it, as `<file>.pacnew`.
   - **It may add a package** that a new version depends on. pacman holds such a package as installed as a dependency. No entry of the [managed set](./lusid-toml.md#set) holds it, so lusid never removes it.
-- **It installs the versions the change named, or nothing.** The operation makes pacman's print once more just before it runs. Where pacman would by then install another version of a package, or a package the change did not name, the operation fails and nothing is upgraded: preview again. Where fewer packages wait than the change named, it goes on, since each version it installs was approved. Where nothing waits by then, it starts no `pacman`.
+  - **Where pacman's own lock is there**, `db.lck` under the path of its databases, nothing is copied and the operation fails by the file's name: a `pacman` is running, or one was killed. Where none is running, remove the file, and apply again.
+  - **An upgrade that fails after the copy leaves the machine fetched and not upgraded.** Its databases are then newer than its packages, which Arch calls a partial upgrade and does not support. A download that fails does that, and so does a conflict the preview did not show. The run's words say so: install nothing there until `sudo pacman -Su`, typed on the machine, has made the upgrade or said why it cannot.
+  - **What each ending leaves of the machine's own databases:**
+
+    | How the apply ended | The machine's own databases |
+    | --- | --- |
+    | It stopped at the check, or nothing waited | As they were. |
+    | Its fetch failed | As they were. |
+    | pacman's lock was there | As they were. |
+    | A copy failed | Some may be the fetched ones, and a copy that was not renamed, `.lusid.<repository>.db`, may lie beside them, which is safe to remove. The run's words say so, and name `sudo pacman -Syu`. |
+    | The upgrade failed | The fetched ones, newer than the packages. |
+    | The upgrade was made | The fetched ones. |
+
+  - **Nothing of lusid's closes the moment between the check and the upgrade** against what is not lusid's: a `pacman -Sy` someone types there, or an edit of `pacman.conf`, changes what the upgrade reads. Two applies of lusid's never run at once on a machine.
 - **An apply held to a preview stops at a newer version, and names the package**, as [an `apt-upgrade` item's](#resourceapt-upgrade) does: [Approving an apply](./cli.md#approving-an-apply) says what each approval holds an upgrade to.
 - **Beside a `pacman` item that installs a package**, the item's upgrade runs first, and the install's own `pacman -Syu` after it: see [`pacman`](#resourcepacman).
 - **A package no database holds is not upgraded**, as one built from the AUR: see [AUR packages](#aur-packages).
 - **Its `on_change` fires where a package was upgraded**, and not where nothing waited.
 - **The run's record holds pacman's version list from before the upgrade and the one from after**: see [The versions before and after](./cli.md#the-versions-before-and-after).
 - **On a locked machine the item is refused**, by its name, before anything is probed: a lock holds no package of pacman's.
-- **It is the machine's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): pacman runs under `sudo`.
+- **It is the machine's side**, where a machine's description is applied as [two sides](./lusid-toml.md#side): its probe's fetch and its upgrade each run under `sudo`.
 - **Its entry in the managed set** has the key, the item's path, and `found` or `changed` as what lusid did first. Nothing undoes an upgrade, and the atom never reads as made: where the description stops naming the item, the entry is forgotten and every package stays at its version.
+
+### What a preview fetches
+
+The probe of a `pacman-upgrade` item, in a preview and in an apply, fetches pacman's databases into a directory of lusid's own, and reads what waits from there.
+
+- **Each fetch has a directory of its own**: a new one under `/var/lib/lusid/pacman`, under a name made up at random. It is root's, written by root alone and read by all, so the run's user reads the databases there and cannot change them. Its `local` is a link to the machine's own, under the path `pacman-conf DBPath` gives. lusid makes it under `sudo`, and removes it under `sudo` once the readings it was fetched for have ended, however they ended.
+- **The fetch is `pacman -Sy --noconfirm --dbpath <that directory> --logfile /dev/null`**, under `sudo`: pacman grants a fetch to root alone, and under `sudo` it runs as Arch ships it, with its download sandbox on. The machine needs no package beyond the `sudo` an apply there needs already.
+- **The machine's own databases are not written**: not a byte of them, and pacman's log gains no line. So `pacman -Qu`, typed on the machine after a preview, still names what the machine's own last fetch brought.
+- **The probed state says that its databases were fetched by the reading itself**: its `refreshed` is `ByTheReading`. It holds no time of its own: the run's record times the event that holds the state.
+- **A preview with the item starts `sudo`.** On a machine whose `sudo` asks for a password, the run asks for it as it starts: see [A step that needs root](./cli.md#a-step-that-needs-root). A person `sudo` grants nothing cannot preview such a plan.
+- **A preview with the item needs the network.** A fetch that reaches no server fails the probe by pacman's own words, `failed to synchronize all databases`, and nothing is read after it. So the item never reads as up to date for want of a server.
+- **A server pacman gave up on fails nothing** where a later one answered. pacman then writes an `error:` line and exits 0, and a fetch fails by its exit code alone.
+- **A repository pacman does not refresh fails the probe**, by its name. One whose `Usage` in `pacman.conf` holds no `Sync` is in `pacman-conf --repo-list`, and a fetch brings no database for it. Give it `Sync`, or drop the item from the plan. Any other fetch that ends well and brings less than the list fails the same way.
+- **A server that lags is read as it is.** A fetch takes what the first server that answers holds. Where that is older than what the machine last fetched, a preview names older versions than `pacman -Qu` on the machine, or none.
+- **Each fetch is whole**: about 9 MB for `core` and `extra`, three times for one `lusid apply` on a terminal, which previews, probes again and then upgrades.
+- **Nothing keeps two fetches apart, since they share nothing.** A preview beside an apply, and two previews at once, each fetch into a directory of their own.
+- **A run that is killed leaves its directory**, with its databases, until someone removes it: `sudo rm -r /var/lib/lusid/pacman/<name>`. A run that fails or is canceled removes its own.
 
 ### A refresh on Arch
 
-pacman's refresh is `pacman -Sy`: it fetches a fresh copy of each database from the servers `pacman.conf` names, and changes no package. The upgrade item never runs it, so the item names what the machine's last refresh brought, and no version newer than that.
+pacman's refresh is `pacman -Sy`: it fetches a fresh copy of each database from the servers `pacman.conf` names, and changes no package.
 
 - **No item of lusid's refreshes alone.** apt and Homebrew each have a refresh item, and pacman has none. On Arch a refresh does not stand alone: Arch's own page on maintaining a system says to never run `pacman -Sy`, and to always run `pacman -Syu`. After a refresh with no upgrade behind it, the databases name newer versions than the machine holds, and a package installed then, by `pacman -S <package>`, is built against versions the machine does not have.
-- **What fetches the databases today:**
+- **The upgrade item needs none.** Its preview reads [databases it fetched apart](#what-a-preview-fetches), and its apply brings the machine's own up to date in the operation that upgrades. So nothing of lusid's leaves a machine refreshed and not upgraded, but an upgrade that fails after the copy: the item's section says what the run then says.
+- **lusid runs `pacman -Sy` only with a `--dbpath` of its own**, and never on the machine's databases.
+- **What fetches the machine's own databases:**
+  - The apply of the upgrade item, where something waits, just ahead of its `pacman -Su`.
   - An install by a [`pacman`](#resourcepacman) item, whose `pacman -Syu` then upgrades the machine, to versions no change named.
   - A `pacman -Syu` typed on the machine, which upgrades it too.
-  - A `pacman -Sy` typed on the machine, just before the apply of a plan that holds the upgrade item. The preview then names the real versions, and the apply upgrades to them. Until that apply the machine stands as Arch's page says it should not: install nothing by hand there.
-- **So on a machine that is kept as Arch asks, the item most often finds nothing waiting.** How lusid is to read fresh versions on Arch, and fetch the machine's databases only as it upgrades, is not built.
-- **Behind a change that fetches the databases**, the upgrade item answers a preview from the databases as they are, marked `follows a change`, as [an `apt-upgrade` item answers from apt's lists](#behind-a-refresh).
+- **Behind a `pacman` item that installs a package**, which the upgrade item requires, the item answers a preview from the databases its own probe fetched, marked `follows a change`, as [an `apt-upgrade` item behind a refresh](#behind-a-refresh) is. The install's `pacman -Syu` then upgrades the machine, and the item's apply finds nothing left, which is as approved.
 
 ### AUR packages
 

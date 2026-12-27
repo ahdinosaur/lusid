@@ -331,9 +331,10 @@ pub struct Entry {
     /// The keys of the atoms this one required directly, in that apply.
     pub requires: Vec<AtomKey>,
 
-    /// Whether the atom was probed and changed under `sudo` by its item's
-    /// own word, `sudo: true`, in that apply: the one thing an undo needs
-    /// that neither the key nor a probe says.
+    /// Whether the atom was probed under `sudo` in that apply: by its
+    /// item's own word, `sudo: true`, which is the one thing an undo
+    /// needs that neither the key nor a probe says, or by its type, as
+    /// a `pacman-upgrade` atom is always, whose undo reads no entry.
     pub sudo: bool,
 
     /// What lusid did first to the thing: the reading of the first apply

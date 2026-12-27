@@ -70,7 +70,7 @@ set = "my-project-update"
 
    - The `apt-upgrade` line names every package, however many wait. The ask on the terminal names none.
    - A `[would leave]` line names a package the upgrade would not move. That one is yours, by hand.
-   - The preview refreshes nothing, so it names what the machine knew of at its last refresh. To see today's versions, run the refresh alone first: `lusid apply desk-update --select apt-refresh:lists`.
+   - For apt the preview refreshes nothing, so it names what the machine knew of at its last refresh. To see today's versions, run the refresh alone first: `lusid apply desk-update --select apt-refresh:lists`. On Arch the item's preview fetches for itself, and names today's versions: [On Arch Linux](#on-arch-linux).
 
 3. **Approve.** On a terminal this previews once more and asks once. On a yes it brings each package the preview named to the version it named:
 
@@ -88,7 +88,7 @@ set = "my-project-update"
      lusid apply desk-update --change-set preview.jsonl
      ```
 
-     This needs no terminal where the machine's `sudo` asks for no password. Where it does ask, the apply [waits ten minutes for someone to type it](../reference/cli.md#a-step-that-needs-root), then ends with nothing changed.
+     This needs no terminal where the machine's `sudo` asks for no password. Where it does ask, the apply [waits ten minutes for someone to type it](../reference/cli.md#a-step-that-needs-root), then ends with nothing changed. On Arch the preview waits that way too, before the apply: its fetch runs under `sudo`.
    - `--yes` shows nobody a version.
 
 4. **Read what moved**, in the run's record:
@@ -147,11 +147,11 @@ Hang them on the upgrade item, as its [`on_change`](./hooks.md):
 | | The upgrade | The refresh ahead of it | Who applies it |
 | --- | --- | --- | --- |
 | [Debian, Ubuntu](#on-debian-and-ubuntu) | `@resource/apt-upgrade` | `@resource/apt-refresh` | someone with `sudo` |
-| [Arch Linux](#on-arch-linux) | `@resource/pacman-upgrade` | none: by hand | someone with `sudo` |
+| [Arch Linux](#on-arch-linux) | `@resource/pacman-upgrade` | none: the item fetches for itself | someone with `sudo` |
 | [macOS](#on-a-mac) | `@resource/brew-upgrade` | `@resource/brew-refresh` | the account that owns Homebrew |
 | [Windows](#on-windows) | `@resource/winget-upgrade` | none: winget's own | an administrator, and each user |
 
-No manager says as data when it was last refreshed, so no preview says how old its answer is.
+No manager says as data when it was last refreshed, so a preview of apt's, Homebrew's or winget's item does not say how old its answer is. One of pacman's item does: it fetched pacman's databases itself, as it ran.
 
 ### On Debian and Ubuntu
 
@@ -172,23 +172,26 @@ The plan file holds one item:
     id: "upgrade"
 ```
 
-**There is no refresh item.** Arch says to never run `pacman -Sy` by itself: until the upgrade behind it has run, a package you install is built against versions the machine does not have. So type it only with the apply straight after:
+**There is no refresh item, and you type no refresh.** Arch says to never run `pacman -Sy` by itself: until the upgrade behind it has run, a package you install is built against versions the machine does not have. So the item fetches for itself, and one yes updates the machine:
 
 ```sh
-sudo pacman -Sy
 lusid apply arch-desk-update
 ```
 
-- Install nothing by hand between the two. Where you say no to the apply, finish the upgrade another way: `sudo pacman -Syu`.
+- **The preview names today's versions.** It fetches pacman's databases into a directory of lusid's own and reads them there. The machine's own databases stay as they were, so a no leaves the machine as it was.
+- **The apply brings the machine's own databases up to date just ahead of its `pacman -Su`**, and only where the versions are still the ones you approved.
+- **A preview asks for the `sudo` password**, as it starts, on a machine whose `sudo` asks for one: its fetch runs under `sudo`. `lusid apply` on a terminal asks once for its preview and its apply, so you type it before the preview and not after your yes. With no terminal, as under `--no-tui` or `--json`, the preview [waits ten minutes for someone to type it](../reference/cli.md#a-step-that-needs-root), then ends with nothing read.
+- **A preview needs the network.** With no server reached it fails by pacman's own words, and never reads as up to date.
+- **Where the upgrade itself fails**, as on a download, the machine's databases are already the new ones. The run says so: install nothing until `sudo pacman -Su` has made the upgrade or said why it cannot.
 - **An install under the machine's other entry upgrades the machine too.** A `pacman` item that installs a package runs `pacman -Syu` first, to versions no preview named. The run's record holds them.
 
-[A refresh on Arch](../reference/resources.md#a-refresh-on-arch) has the reasons.
+[What a preview fetches](../reference/resources.md#what-a-preview-fetches) and [A refresh on Arch](../reference/resources.md#a-refresh-on-arch) have the reasons.
 
 Yours by hand:
 
-- **A package another one replaces**, named as left: `sudo pacman -Su` asks before it replaces. Do it soon, since Arch supports no machine that is upgraded in part.
+- **A package another one replaces**, named as left: `sudo pacman -Syu` asks before it replaces. Do it soon, since Arch supports no machine that is upgraded in part.
 - **A package `pacman.conf` holds back**, named as left.
-- **An upgrade pacman says conflicts.** The preview fails and names the two packages, and nothing is upgraded until the conflict is gone. Where its words say the machine holds one of them, `sudo pacman -Su` asks whether to remove it. [The reference](../reference/resources.md#resourcepacman-upgrade) has the conflicts a preview does not show: the apply then fails with nothing changed.
+- **An upgrade pacman says conflicts.** The preview fails and names the two packages, and nothing is upgraded until the conflict is gone. Where its words say the machine holds one of them, `sudo pacman -Syu` asks whether to remove it. [The reference](../reference/resources.md#resourcepacman-upgrade) has the conflicts a preview does not show: the apply then fails with no package changed and the machine's databases already the new ones, as where the upgrade itself fails, above.
 - **AUR packages.** No item upgrades one, and none is named: use your helper.
 - **A configuration file you changed**: the new one is `<file>.pacnew`.
 

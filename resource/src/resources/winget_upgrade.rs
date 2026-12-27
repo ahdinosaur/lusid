@@ -231,10 +231,15 @@ pub struct WingetUpgradeState {
 
 impl Display for WingetUpgradeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Refreshed::CannotTell = self.refreshed;
+        let by = match self.refreshed {
+            Refreshed::CannotTell => {
+                "by winget's copy of its source's index as it is: winget does not tell when it last fetched it"
+            }
+            Refreshed::ByTheReading => "by an index this reading fetched itself",
+        };
         write!(
             f,
-            "WingetUpgrade::Waiting({} package(s), and {} left where they are at a version winget cannot tell, by winget's copy of its source's index as it is: winget does not tell when it last fetched it)",
+            "WingetUpgrade::Waiting({} package(s), and {} left where they are at a version winget cannot tell, {by})",
             self.waits.len(),
             self.left.len()
         )

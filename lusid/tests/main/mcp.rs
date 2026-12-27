@@ -909,7 +909,9 @@ fn each_tool_that_reaches_a_machine_says_what_that_does_each_way() {
             "plan_preview",
             "The run is a preview: it probes every atom of every epoch and runs no operation. \
              A probe reads the machine, and the probe of a `@resource/command` atom runs \
-             the command the plan gives it as `is_installed`.",
+             the command the plan gives it as `is_installed`. \
+             The probe of a `@resource/pacman-upgrade` atom fetches pacman's databases into a \
+             directory of lusid's own, under `sudo`, and leaves the machine's own as they were.",
         ),
     ];
     // The three tools that read a machine's records start no run, and each

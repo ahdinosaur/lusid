@@ -1719,11 +1719,14 @@ impl Resource {
     /// exhaustive `match`, so that a new type says which it is on purpose.
     ///
     /// A package, a user, a group, an apt repository, a refresh of apt's
-    /// lists and an upgrade of apt's packages or of pacman's are probed
+    /// lists and an upgrade of apt's packages are probed
     /// as the worker's user and changed under `sudo`, always. An AUR package is one of
     /// them: its helper calls `sudo` itself. A unit and a flatpak are,
     /// but the user's own. An item
-    /// with `sudo: true` is probed and changed under `sudo`. A Homebrew
+    /// with `sudo: true` is probed and changed under `sudo`. So is an
+    /// upgrade of pacman's packages, always, with no word of its item's:
+    /// its probe fetches pacman's databases, which pacman grants root
+    /// alone. A Homebrew
     /// package is neither, though it is a package: `brew` runs as the
     /// worker's user. A `defaults` item with `sudo: true` is a setting of
     /// the machine's, read and written under `sudo`. A `launchd` job of the
@@ -1751,9 +1754,11 @@ impl Resource {
             | Resource::AptUpgrade(_)
             | Resource::Aur(_)
             | Resource::Pacman(_)
-            | Resource::PacmanUpgrade(_)
             | Resource::User(_)
             | Resource::Group(_) => change(true),
+            // Its probe fetches pacman's databases into a directory of
+            // lusid's own, under `sudo`.
+            Resource::PacmanUpgrade(_) => both(true),
             // Never: Homebrew refuses root ([`Resource::never_as_root`]).
             Resource::Brew(_)
             | Resource::BrewRefresh(_)
@@ -3031,7 +3036,6 @@ mod dispatch_tests {
             json!({ "Apt": { "Absent": { "package": "curl", "with": ["libcurl4t64"] } } }),
             json!({ "Pacman": { "Present": { "package": "curl" } } }),
             json!({ "Pacman": { "Absent": { "package": "curl", "with": ["libcurl"] } } }),
-            json!({ "PacmanUpgrade": {} }),
             json!({ "Aur": { "Present": { "package": "paru-bin" } } }),
             json!({ "Aur": { "Absent": { "package": "paru-bin", "with": [] } } }),
             json!({ "AptRepo": { "Present": {
@@ -3058,8 +3062,10 @@ mod dispatch_tests {
         ] {
             assert_eq!(under_sudo(written.clone()), (false, true), "{written}");
         }
-        // An item with `sudo: true`: both.
+        // An item with `sudo: true`: both. And an upgrade of pacman's
+        // packages, by its type: its probe fetches under `sudo`.
         for written in [
+            json!({ "PacmanUpgrade": {} }),
             json!({ "File": { "Absent": { "path": "/etc/motd", "sudo": true } } }),
             json!({ "Directory": { "Absent": { "path": "/etc/app", "sudo": true } } }),
             json!({ "Podman": { "Absent": { "name": "redis", "sudo": true } } }),

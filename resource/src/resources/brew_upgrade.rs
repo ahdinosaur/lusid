@@ -86,10 +86,15 @@ pub struct BrewUpgradeState {
 
 impl Display for BrewUpgradeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Refreshed::CannotTell = self.refreshed;
+        let by = match self.refreshed {
+            Refreshed::CannotTell => {
+                "by Homebrew's package data as it is: Homebrew does not tell when it was last refreshed"
+            }
+            Refreshed::ByTheReading => "by package data this reading fetched itself",
+        };
         write!(
             f,
-            "BrewUpgrade::Waiting({} package(s), and {} pinned and left where they are, by Homebrew's package data as it is: Homebrew does not tell when it was last refreshed)",
+            "BrewUpgrade::Waiting({} package(s), and {} pinned and left where they are, {by})",
             self.waits.len(),
             self.left.len()
         )

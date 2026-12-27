@@ -751,6 +751,21 @@ impl ScratchVarLib {
         args: &[&str],
         sudo: &str,
     ) -> Command {
+        self.worker_with_programs(set, name, who, plan, args, &[("sudo", sudo)])
+    }
+
+    /// [`worker_of_set`](Self::worker_of_set), on a machine that holds
+    /// each of `programs`, a name and the `sh` script of that name,
+    /// first on the worker's `PATH`: its `sudo` is one of them.
+    fn worker_with_programs(
+        &self,
+        set: &str,
+        name: &str,
+        who: Who,
+        plan: &str,
+        args: &[&str],
+        programs: &[(&str, &str)],
+    ) -> Command {
         let dir = self.dir_of(name);
         let root = dir.join("project");
         fs::create_dir_all(&root).expect("create the scratch project");
@@ -770,8 +785,25 @@ impl ScratchVarLib {
             .args(["--system", &declared(), "--set", set])
             .args(args);
         in_scratch(&mut command, &dir, Stdio::piped());
-        command.env("PATH", path_with_programs(&dir, &[("sudo", sudo)]));
+        command.env("PATH", path_with_programs(&dir, programs));
         command
+    }
+
+    /// Run the worker named `name` over `plan` as `who`, to its end, on
+    /// a machine that holds each of `programs`, its `sudo` among them,
+    /// answered with `answers` as [`run_worker`] is: for a machine with
+    /// a stand-in for a program that writes under `/var/lib`.
+    pub(crate) fn run_with_programs(
+        &self,
+        name: &str,
+        who: Who,
+        plan: &str,
+        args: &[&str],
+        programs: &[(&str, &str)],
+        answers: &[Say],
+    ) -> Run {
+        let worker = self.worker_with_programs(SET, name, who, plan, args, programs);
+        read_run(wait_on(worker, answers))
     }
 
     /// Run the worker named `name` over `plan` as `who`, to its end,

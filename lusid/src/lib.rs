@@ -485,7 +485,9 @@ pub enum Cmd {
     /// Every atom is probed, nothing is asked and no operation is run, so
     /// nothing a plan manages is changed. A probe is a read, except the
     /// probe of a `@resource/command` item, which runs the plan's own
-    /// `is_installed`. On a terminal the terminal UI shows the whole
+    /// `is_installed`, and of a `@resource/pacman-upgrade` item, which
+    /// fetches pacman's databases into a directory of lusid's own. On a
+    /// terminal the terminal UI shows the whole
     /// preview. With none, or under --no-tui, the plain log is printed on
     /// stderr. Its last lines are the change set, which is its digest,
     /// each atom that would change and each handler that would fire, and

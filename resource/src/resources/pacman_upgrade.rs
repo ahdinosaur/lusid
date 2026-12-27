@@ -8,8 +8,11 @@
 //! reading of pacman's, the command and the check that holds it to the
 //! change.
 //!
-//! The probe asks pacman what an upgrade would install and fetches no
-//! database: its answer is as old as the databases pacman has. A
+//! The probe fetches pacman's databases into a directory of lusid's
+//! own, under `sudo`, and asks pacman what an upgrade would install by
+//! them: its answer is as old as the probe, and the machine's own
+//! databases are as they were
+//! (`operation/src/operations/pacman/fetched.rs`). A
 //! package the upgrade would replace, and one `pacman.conf` has pacman
 //! ignore, is one the upgrade leaves where it is
 //! ([`PacmanUpgrade::leaves`]). A package the upgrade installs that
@@ -30,6 +33,7 @@ use lusid_operation::{
     LeftPackage, LeftReason, Operation, Waiting,
     operations::pacman::{
         PacmanOperation,
+        fetched::{FetchError, Fetched},
         upgrade::{
             Conflicts, NotAList, Printed, ReadError, Reading, out_of_date, read, versions_to_come,
         },
@@ -51,7 +55,7 @@ use crate::{
 pub struct PacmanUpgradeParams {}
 
 impl DeclaredParams for PacmanUpgradeParams {
-    const MEANS: &'static str = "Every package pacman holds on an Arch Linux machine, upgraded to the version pacman's databases hold, with `pacman -Su`. It replaces and removes no package, leaves one `pacman.conf` has pacman ignore, and fetches no database.";
+    const MEANS: &'static str = "Every package pacman holds on an Arch Linux machine, upgraded to the version pacman's servers hold as the preview reads them. A preview fetches pacman's databases into a directory of lusid's own, under `sudo`, and leaves the machine's own as they were. An apply brings the machine's own up to date and runs `pacman -Su`. It replaces and removes no package, and leaves one `pacman.conf` has pacman ignore.";
 
     const SHAPES: &'static [Shape] = &[Shape::of(&[], &[])];
 
@@ -78,7 +82,7 @@ impl Display for PacmanUpgradeResource {
     }
 }
 
-/// What an upgrade would install, as pacman's databases stand.
+/// What an upgrade would install, by databases the probe fetched.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PacmanUpgradeState {
     /// Each package the upgrade installs, in the order of the names: one
@@ -95,10 +99,15 @@ pub struct PacmanUpgradeState {
 
 impl Display for PacmanUpgradeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Refreshed::CannotTell = self.refreshed;
+        let by = match self.refreshed {
+            Refreshed::CannotTell => {
+                "by pacman's databases as they are: pacman does not tell when they were last fetched"
+            }
+            Refreshed::ByTheReading => "by databases this reading fetched itself",
+        };
         write!(
             f,
-            "PacmanUpgrade::Waiting({} package(s), and {} left where they are, by pacman's databases as they are: pacman does not tell when they were last fetched)",
+            "PacmanUpgrade::Waiting({} package(s), and {} left where they are, {by})",
             self.waits.len(),
             self.left.len()
         )
@@ -107,6 +116,12 @@ impl Display for PacmanUpgradeState {
 
 #[derive(Error, Debug)]
 pub enum PacmanUpgradeStateError {
+    /// pacman's databases could not be fetched into a directory of
+    /// lusid's own. Where the fetch itself failed, it holds pacman's
+    /// own words. Nothing was read after it.
+    #[error("pacman's databases could not be fetched, so what waits was not read: {0}")]
+    Fetch(#[from] FetchError),
+
     /// A `pacman` of the reading could not be run, or failed.
     #[error("what pacman would upgrade could not be read: {0}")]
     Command(#[from] CommandError),
@@ -217,6 +232,27 @@ fn found(
     Ok((waits, left))
 }
 
+/// The packages that wait and the packages the upgrade leaves, by the
+/// databases of `fetched`: pacman's version list, its print of the
+/// upgrade ([`read`]), and the names it counts as out of date, each as
+/// the worker's user. Where `pacman.conf` holds a package back, one
+/// more print names the version that waits for it. A conflict among
+/// what the print names fails the reading by both packages: pacman
+/// would fail on it, so it is no change to offer.
+async fn waits_by(
+    fetched: &Fetched,
+) -> Result<(Vec<Waiting>, Vec<LeftPackage>), PacmanUpgradeStateError> {
+    let versions = pacman::versions().await?;
+    let installed: BTreeSet<String> = versions.keys().cloned().collect();
+    let reading = read(&installed, fetched).await?;
+    let held = held_back(&reading, &out_of_date(fetched).await?);
+    let to_come = match held.is_empty() {
+        true => Vec::new(),
+        false => versions_to_come(&held, fetched).await?,
+    };
+    found(&reading, &versions, &held, &to_come)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PacmanUpgradeChange {
     /// Install `packages`, each at the version it names, and no other:
@@ -324,46 +360,38 @@ impl ResourceType for PacmanUpgrade {
     type State = PacmanUpgradeState;
     type StateError = PacmanUpgradeStateError;
 
-    /// The probe starts `pacman`.
+    /// The probe starts `pacman-conf` and `pacman`, and `sudo`.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
         match error {
-            PacmanUpgradeStateError::Command(error)
+            PacmanUpgradeStateError::Fetch(FetchError::Command(error))
+            | PacmanUpgradeStateError::Command(error)
             | PacmanUpgradeStateError::Versions(VersionsError::Pacman(
                 PacmanStateError::Command(error),
             )) => error.program_not_found(),
-            PacmanUpgradeStateError::Versions(_)
+            PacmanUpgradeStateError::Fetch(_)
+            | PacmanUpgradeStateError::Versions(_)
             | PacmanUpgradeStateError::NotAList(_)
             | PacmanUpgradeStateError::NoVersion { .. }
             | PacmanUpgradeStateError::Conflicts(_) => false,
         }
     }
 
-    /// What an upgrade would install, and what it would leave: pacman's
-    /// version list, its print of the upgrade ([`read`]), and the names
-    /// it counts as out of date, each as the worker's user and never
-    /// under `sudo`. Where `pacman.conf` holds a package back, one more
-    /// print names the version that waits for it. A conflict among
-    /// what the print names fails the probe by both packages: pacman
-    /// would fail on it, so it is no change to offer. No `pacman -Sy` runs,
-    /// so it reads the databases pacman has, and says that pacman does
-    /// not tell how old they are.
+    /// What an upgrade would install, and what it would leave, by
+    /// databases this probe fetches: a fetch into a directory of its
+    /// own, under `sudo`, and then each reading ([`waits_by`]), by
+    /// [`Fetched::with`]. A fetch that fails ends the probe, and nothing
+    /// is read after it. The directory is removed however the readings
+    /// ended. The machine's own databases are never written, and the
+    /// state says that its databases were fetched by this reading.
     async fn state(
         _ctx: &mut Context,
         _resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
-        let versions = pacman::versions().await?;
-        let installed: BTreeSet<String> = versions.keys().cloned().collect();
-        let reading = read(&installed).await?;
-        let held = held_back(&reading, &out_of_date().await?);
-        let to_come = match held.is_empty() {
-            true => Vec::new(),
-            false => versions_to_come(&held).await?,
-        };
-        let (waits, left) = found(&reading, &versions, &held, &to_come)?;
+        let (waits, left) = Fetched::with(waits_by).await?;
         Ok(PacmanUpgradeState {
             waits,
             left,
-            refreshed: Refreshed::CannotTell,
+            refreshed: Refreshed::ByTheReading,
         })
     }
 
@@ -473,7 +501,7 @@ mod tests {
         PacmanUpgradeState {
             waits,
             left: Vec::new(),
-            refreshed: Refreshed::CannotTell,
+            refreshed: Refreshed::ByTheReading,
         }
     }
 
@@ -517,10 +545,12 @@ mod tests {
         );
     }
 
-    /// The probe reads as the worker's user, and the upgrade runs under
-    /// `sudo`: the atom is the machine's side, as a `pacman` atom is.
+    /// The probe fetches pacman's databases under `sudo`, and the
+    /// upgrade runs under `sudo`: a run that covers the atom
+    /// authenticates as it starts, a preview too. The atom is the
+    /// machine's side, as a `pacman` atom is.
     #[test]
-    fn a_pacman_upgrade_atom_probes_as_the_user_and_upgrades_under_sudo() {
+    fn a_pacman_upgrade_atom_is_probed_under_sudo_and_changed_under_sudo() {
         let atom = PacmanUpgradeResource {};
         let waits = vec![waiting("app", Some("1.0-1"), "1.1-1")];
         let change = PacmanUpgrade::change(&atom, &state(waits)).expect("a change");
@@ -531,7 +561,7 @@ mod tests {
         assert_eq!(
             atom.under_sudo(),
             UnderSudo {
-                probe: false,
+                probe: true,
                 change: true
             }
         );
@@ -734,17 +764,17 @@ mod tests {
     }
 
     /// The state says how many packages wait and how many are left, and
-    /// that pacman does not tell how old its databases are.
+    /// that its databases were fetched by the reading itself.
     #[test]
-    fn the_state_says_that_pacman_does_not_tell_how_old_its_answer_is() {
+    fn the_state_says_that_its_databases_were_fetched_by_the_reading_itself() {
         let state = state(vec![waiting("app", Some("1.0-1"), "1.1-1")]);
         assert_eq!(
             state.to_string(),
-            "PacmanUpgrade::Waiting(1 package(s), and 0 left where they are, by pacman's databases as they are: pacman does not tell when they were last fetched)"
+            "PacmanUpgrade::Waiting(1 package(s), and 0 left where they are, by databases this reading fetched itself)"
         );
         assert_eq!(
             serde_json::to_value(&state).expect("encode")["refreshed"],
-            "CannotTell"
+            "ByTheReading"
         );
     }
 
@@ -795,14 +825,24 @@ mod tests {
     }
 
     /// Lusid's probe starts `pacman`: a machine without it is one where
-    /// the atom cannot be probed yet, whichever reading finds it gone. A
-    /// reading that is no list is one that was made.
+    /// the atom cannot be probed yet, whichever reading finds it gone,
+    /// the fetch among them. A reading that is no list is one that was
+    /// made, and so is a fetch that brought no database for a
+    /// repository.
     #[tokio::test]
     async fn a_pacman_upgrade_atom_cannot_be_probed_yet_where_pacman_is_not_there() {
         cannot_probe_yet_without_its_program(|error| {
             PacmanUpgrade::cannot_probe_yet(&error.into())
         })
         .await;
+        cannot_probe_yet_without_its_program(|error| {
+            PacmanUpgrade::cannot_probe_yet(&FetchError::Command(error).into())
+        })
+        .await;
+        let not_fetched = FetchError::NotFetched {
+            repository: "extra".to_owned(),
+        };
+        assert!(!PacmanUpgrade::cannot_probe_yet(&not_fetched.into()));
         cannot_probe_yet_without_its_program(|error| {
             let list = VersionsError::Pacman(PacmanStateError::Command(error));
             PacmanUpgrade::cannot_probe_yet(&list.into())

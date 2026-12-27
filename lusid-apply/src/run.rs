@@ -2448,8 +2448,9 @@ impl Run {
             key: key.clone(),
             paths: paths.clone(),
             requires: required.map(|&required| self.key_of(required)).collect(),
-            // A probe runs under `sudo` only by its item's own word,
-            // `sudo: true`: no type's probe is always under it.
+            // A probe runs under `sudo` by its item's own word, `sudo:
+            // true`, or always, as a `pacman-upgrade` atom's does: that
+            // atom never reads as made, so no undo reads its entry.
             sudo: resource.under_sudo().probe,
             first: resource.first(state),
             wrote: resource.wrote(state),

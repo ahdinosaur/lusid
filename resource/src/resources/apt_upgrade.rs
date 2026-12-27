@@ -90,10 +90,15 @@ pub struct AptUpgradeState {
 
 impl Display for AptUpgradeState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Refreshed::CannotTell = self.refreshed;
+        let by = match self.refreshed {
+            Refreshed::CannotTell => {
+                "by apt's lists as they are: apt does not tell when they were last refreshed"
+            }
+            Refreshed::ByTheReading => "by lists this reading fetched itself",
+        };
         write!(
             f,
-            "AptUpgrade::Waiting({} package(s), and {} left where they are, by apt's lists as they are: apt does not tell when they were last refreshed)",
+            "AptUpgrade::Waiting({} package(s), and {} left where they are, {by})",
             self.waits.len(),
             self.left.len()
         )

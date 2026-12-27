@@ -69,11 +69,16 @@ pub struct AptRefreshState {
 
 impl Display for AptRefreshState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Refreshed::CannotTell = self.refreshed;
-        write!(
-            f,
-            "AptRefresh::CannotTell(apt does not tell when its lists were last refreshed)"
-        )
+        match self.refreshed {
+            Refreshed::CannotTell => write!(
+                f,
+                "AptRefresh::CannotTell(apt does not tell when its lists were last refreshed)"
+            ),
+            Refreshed::ByTheReading => write!(
+                f,
+                "AptRefresh::ByTheReading(this reading refreshed apt's lists itself)"
+            ),
+        }
     }
 }
 
@@ -186,8 +191,9 @@ impl ResourceType for AptRefresh {
     /// names an age is a reading of it that apt documents, or a
     /// decision on a stamp of lusid's own.
     fn change(_resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
-        let Refreshed::CannotTell = state.refreshed;
-        Some(AptRefreshChange::Refresh)
+        match state.refreshed {
+            Refreshed::CannotTell | Refreshed::ByTheReading => Some(AptRefreshChange::Refresh),
+        }
     }
 
     /// One operation of apt's, [`AptOperation::Refresh`]: an update

@@ -5,16 +5,28 @@
 //! Every reading here is of pacman 7.0.0 with libalpm 15.0.0: read in
 //! `pacman(8)` and `pacman.conf(5)`, and run as a user who is not root,
 //! over a scratch root and a scratch repository. An upgrade itself was
-//! run there under `fakeroot`.
+//! run there under `fakeroot`. The fetch each reading follows, and what
+//! pacman 7.1.0 on Arch made of a reading under `--dbpath`, are in
+//! [`super::fetched`].
 //!
+//! - **Each reading of what waits is of databases lusid fetched**, into
+//!   a directory of that reading's own ([`Fetched`]), by `--dbpath`: the
+//!   print of the upgrade, `pacman -Qqu`, and the print that names a
+//!   held-back package's version. They run as the worker's user. A
+//!   reading of what is installed alone, `pacman -Q`, `pacman -T` and
+//!   `pacman -Qq -- <entry>`, takes no `--dbpath`: it reads `local`,
+//!   which is the machine's either way.
 //! - **The command is `pacman -Su`**, with no `-y`: "Upgrades all
 //!   packages that are out-of-date. Each currently-installed package
 //!   will be examined and upgraded if a newer package exists", and
 //!   "Dependencies are automatically resolved at this level and will be
 //!   installed/upgraded if necessary". So it may add a package a new
-//!   version depends on. It reads the databases pacman last fetched and
+//!   version depends on. It reads the machine's own databases and
 //!   fetches none: `-y` is what has pacman "Download a fresh copy of
-//!   the master package databases".
+//!   the master package databases". The operation puts the databases
+//!   it checked in place as the machine's own before it
+//!   ([`Fetched::put_in_place`]), so the upgrade installs from the very
+//!   databases the check read.
 //! - **What it would install is its own print** ([`simulated`]):
 //!   `--print` has pacman "Only print the targets instead of performing
 //!   the actual operation", and `--print-format` gives each target's
@@ -89,13 +101,13 @@
 //!   replacing package beside it. Where the two conflict, the reading
 //!   fails by both, as below.
 //!
-//! How old the databases are, pacman does not tell: no page gives a
-//! reading of when `-y` last ran. Over a root whose databases were
-//! never fetched the print named nothing and exited 0, and `pacman
-//! -Qqu` exited 1 with a warning, "database file for 'scratch' does not
-//! exist (use '-Sy' to download)": to pacman nothing waits there, and
-//! so the item reads. A database pacman could not open is another
-//! matter, which [`said_error`] has.
+//! Over a root whose databases were never fetched the print named
+//! nothing and exited 0, and `pacman -Qqu` exited 1 with a warning,
+//! "database file for 'scratch' does not exist (use '-Sy' to
+//! download)": to pacman nothing waits there. No reading of lusid's is
+//! made over such a directory: a fetch that leaves no database for a
+//! repository fails before one (`super::fetched`). A database pacman
+//! could not open is another matter, which [`said_error`] has.
 //!
 //! - **An entry of `replaces` may hold a version**, as `other<2`, and
 //!   pacman replaces nothing for one the installed package does not
@@ -173,8 +185,10 @@
 //!
 //! Note(cc): four conflicts are not read, and such an upgrade still
 //! shows in a preview as a change and fails in its apply by pacman's
-//! own words, with nothing changed. Trigger to read each: the first
-//! report of one.
+//! own words, with no package changed. The apply's copy has run by
+//! then, so the machine stands fetched and not upgraded
+//! (`PacmanApplyError::FetchedAndNotUpgraded`). Trigger to read each:
+//! the first report of one.
 //! - A conflict of a package pacman may drop from the upgrade, above,
 //!   where the upgrade fails all the same. Three were run. With a new
 //!   `app` that provides `other` and conflicts with it, and a new
@@ -204,13 +218,14 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt::Display,
+    path::Path,
 };
 
 use lusid_cmd::{Command, CommandError};
 use thiserror::Error;
 use tracing::warn;
 
-use super::{PacmanApplyError, listed};
+use super::{PacmanApplyError, fetched::Fetched, listed};
 use crate::Waiting;
 
 /// What each line of a printed upgrade holds: the package, its version,
@@ -268,17 +283,27 @@ fn upgrade(ignored: &BTreeSet<String>) -> Command {
     command
 }
 
-/// The `pacman` that only says what an upgrade would install, and
-/// changes nothing: a line for each package, by [`read_printed`]. It
-/// runs as the worker's user.
-pub fn simulated(ignored: &BTreeSet<String>) -> Command {
+/// Have `command`, a reading of what waits, read the databases of the
+/// fetch's directory `dbpath`, and what is installed through its link
+/// to the machine's own.
+fn from_the_fetch(command: &mut Command, dbpath: &Path) {
+    command.arg("--dbpath").arg(dbpath);
+}
+
+/// The `pacman` that only says what an upgrade would install, by the
+/// databases of the fetch's directory `dbpath`, and changes nothing: a
+/// line for each package, by [`read_printed`]. It runs as the worker's
+/// user.
+pub fn simulated(ignored: &BTreeSet<String>, dbpath: &Path) -> Command {
     let mut command = upgrade(ignored);
     command.args(["--print", "--print-format", UPGRADE_FORMAT]);
+    from_the_fetch(&mut command, dbpath);
     command
 }
 
 /// The `pacman` that upgrades every package but `ignored`, before
-/// `sudo`.
+/// `sudo`. It is told no `--dbpath`: it reads the machine's own
+/// databases, and takes the machine's own lock.
 pub fn command(ignored: &BTreeSet<String>) -> Command {
     let mut command = upgrade(ignored);
     command.arg("--color=never");
@@ -292,12 +317,13 @@ fn installed_names() -> Command {
     command
 }
 
-/// The `pacman` that names each installed package the databases hold a
-/// newer version of, one to a line, a package `pacman.conf` has it
-/// ignore among them.
-fn names_out_of_date() -> Command {
+/// The `pacman` that names each installed package the databases of
+/// the fetch's directory `dbpath` hold a newer version of, one to a
+/// line, a package `pacman.conf` has it ignore among them.
+fn names_out_of_date(dbpath: &Path) -> Command {
     let mut command = pacman();
     command.arg("-Qqu");
+    from_the_fetch(&mut command, dbpath);
     command
 }
 
@@ -318,10 +344,10 @@ pub fn read_out_of_date(succeeded: bool, stdout: &str, stderr: &str) -> Option<V
     }
 }
 
-/// The name of each installed package pacman's databases hold a newer
-/// version of, as the worker's user.
-pub async fn out_of_date() -> Result<Vec<String>, CommandError> {
-    let mut command = names_out_of_date();
+/// The name of each installed package the databases of `fetched` hold
+/// a newer version of, as the worker's user.
+pub async fn out_of_date(fetched: &Fetched) -> Result<Vec<String>, CommandError> {
+    let mut command = names_out_of_date(fetched.dbpath());
     let outcome = command.outcome().await?;
     let stdout = String::from_utf8_lossy(&outcome.stdout);
     let stderr = String::from_utf8_lossy(&outcome.stderr);
@@ -336,15 +362,16 @@ pub async fn out_of_date() -> Result<Vec<String>, CommandError> {
 }
 
 /// The `pacman` that prints the version an install of each of
-/// `packages` would bring, and changes nothing: a line for each, by
-/// [`read_printed`]. It looks at no dependency, so it names `packages`
-/// alone.
-fn named(packages: &[String]) -> Command {
+/// `packages` would bring, by the databases of the fetch's directory
+/// `dbpath`, and changes nothing: a line for each, by [`read_printed`].
+/// It looks at no dependency, so it names `packages` alone.
+fn named(packages: &[String], dbpath: &Path) -> Command {
     let mut command = pacman();
     command
         .args(["-S", "--noconfirm", "--nodeps", "--nodeps"])
-        .args(["--print", "--print-format", NAMED_FORMAT, "--"])
-        .args(packages);
+        .args(["--print", "--print-format", NAMED_FORMAT]);
+    from_the_fetch(&mut command, dbpath);
+    command.arg("--").args(packages);
     command
 }
 
@@ -549,8 +576,8 @@ impl Display for Conflicts {
         match self.0.iter().all(|conflict| conflict.with_at.is_none()) {
             true => write!(
                 f,
-                ". `pacman -Su`, typed on the machine, asks before it removes or replaces a \
-                 package the machine holds"
+                ". `sudo pacman -Syu`, typed on the machine, asks before it removes or replaces \
+                 a package the machine holds"
             ),
             false => Ok(()),
         }
@@ -837,13 +864,18 @@ async fn conflicts_of(installs: &[Printed]) -> Result<Vec<Conflict>, CommandErro
 }
 
 /// The version an install of each of `packages` would bring, by
-/// [`named`], as the worker's user.
-pub async fn versions_to_come(packages: &[String]) -> Result<Vec<Printed>, ReadError> {
-    Ok(read_printed(&printed_by(named(packages)).await?)?)
+/// [`named`] over the databases of `fetched`, as the worker's user.
+pub async fn versions_to_come(
+    packages: &[String],
+    fetched: &Fetched,
+) -> Result<Vec<Printed>, ReadError> {
+    let named = named(packages, fetched.dbpath());
+    Ok(read_printed(&printed_by(named).await?)?)
 }
 
 /// Read what an upgrade would do on a machine that holds `installed`,
-/// by pacman's own print, which changes nothing.
+/// by pacman's own print over the databases of `fetched`, which changes
+/// nothing.
 ///
 /// A print is made again with each installed package that the one
 /// before would replace ignored, until one names no more: what it
@@ -856,10 +888,10 @@ pub async fn versions_to_come(packages: &[String]) -> Result<Vec<Printed>, ReadE
 /// The print pacman would act on is then read for a conflict
 /// ([`conflicts_of`]), and one fails the reading by both packages: the
 /// upgrade would fail, so it is no change to show or to start.
-pub async fn read(installed: &BTreeSet<String>) -> Result<Reading, ReadError> {
+pub async fn read(installed: &BTreeSet<String>, fetched: &Fetched) -> Result<Reading, ReadError> {
     let mut reading = Reading::default();
     loop {
-        let stdout = printed_by(simulated(&reading.ignored)).await?;
+        let stdout = printed_by(simulated(&reading.ignored, fetched.dbpath())).await?;
         let printed = read_printed(&stdout)?;
         reading.unmet = unmet(&Reading::versioned(&printed, installed)).await?;
         if reading.take(printed, installed) {
@@ -880,8 +912,9 @@ pub(super) async fn installed() -> Result<BTreeSet<String>, CommandError> {
 }
 
 /// The command of an upgrade whose change named `approved`, where `now`
-/// is a reading made just before it runs: `pacman -Su` with the
-/// packages of that reading ignored. An error, and so no command, where
+/// is a reading made just before it runs, of databases fetched for it:
+/// `pacman -Su` with the packages of that reading ignored. An error,
+/// and so no command, where
 /// `now` would have the upgrade do more than was approved
 /// ([`does_more`]). `None` where nothing waits by now: no `pacman` is
 /// started for nothing.
@@ -936,8 +969,9 @@ pub(super) fn format_does_more(moved: &[String], added: &[String]) -> String {
         ));
     }
     format!(
-        "pacman would now {}, so nothing was upgraded: pacman's databases or the machine's \
-         packages have changed since the upgrade was read. Preview again",
+        "pacman would now {}, so nothing was upgraded, and the machine's databases are as they \
+         were: what pacman's servers hold or the machine's packages have changed since the \
+         upgrade was read. Preview again",
         more.join(", and ")
     )
 }
@@ -1244,9 +1278,9 @@ mod tests {
         assert_eq!(conflicts(&installs, &holders(&[])), []);
         let said = "this upgrade would fail: newlib 1.0-1 conflicts with other, which the machine \
                     holds. pacman removes no package for a conflict unless a person says yes, and \
-                    lusid has it replace none, so nothing would be changed. `pacman -Su`, typed \
-                    on the machine, asks before it removes or replaces a package the machine \
-                    holds";
+                    lusid has it replace none, so nothing would be changed. `sudo pacman -Syu`, \
+                    typed on the machine, asks before it removes or replaces a package the \
+                    machine holds";
         assert_eq!(Conflicts(found.clone()).to_string(), said);
         // The operation's reading fails by the same words.
         let unread = PacmanApplyError::from(ReadError::Conflicts(Conflicts(found)));
@@ -1336,7 +1370,7 @@ mod tests {
         named_at_a_version[1].conflicts = owned(&["newlib<2"]);
         assert_eq!(conflicts(&named_at_a_version, &held), []);
         // One conflict with a package of the upgrade beside one with a
-        // package the machine holds: the words name no `pacman -Su`.
+        // package the machine holds: the words name no `pacman -Syu`.
         let mut mixed = read(readings::TWO_OF_THE_UPGRADE_CONFLICT);
         mixed[2].conflicts = owned(&["other"]);
         let said = Conflicts(conflicts(&mixed, &held)).to_string();
@@ -1412,16 +1446,21 @@ mod tests {
     }
 
     /// Each command: the print that reads an upgrade and the upgrade
-    /// itself are one `pacman -Su` that asks nothing and refreshes
-    /// nothing, with each ignored package named once, and only the
-    /// print is told to print. The queries change nothing, and the
-    /// print of named packages looks at no dependency.
+    /// itself are one `pacman -Su` that asks nothing and holds no `-y`,
+    /// with each ignored package named once, and only the print is told
+    /// to print. Each reading of what waits is told the fetch's
+    /// directory, and the upgrade itself and each reading of what is
+    /// installed alone are told none. The queries change nothing, and
+    /// the print of named packages looks at no dependency.
     #[test]
-    fn each_command_of_an_upgrade_is_a_pacman_that_asks_nothing_and_refreshes_nothing() {
+    fn each_reading_of_what_waits_is_told_the_fetch_s_directory_and_the_upgrade_itself_is_told_none()
+     {
         let none = BTreeSet::new();
+        let dbpath = Path::new("/var/lib/lusid/pacman/0123456789abcdef");
         assert_eq!(
-            simulated(&none).to_string(),
-            "pacman -Su --noconfirm --print --print-format '%n %v %R / %H / %P'"
+            simulated(&none, dbpath).to_string(),
+            "pacman -Su --noconfirm --print --print-format '%n %v %R / %H / %P' --dbpath \
+             /var/lib/lusid/pacman/0123456789abcdef"
         );
         assert_eq!(
             command(&none).to_string(),
@@ -1429,19 +1468,23 @@ mod tests {
         );
         let ignored = names(&["other", "lib-a"]);
         assert_eq!(
-            simulated(&ignored).to_string(),
+            simulated(&ignored, dbpath).to_string(),
             "pacman -Su --noconfirm --ignore lib-a,other --print --print-format '%n %v %R / %H \
-             / %P'"
+             / %P' --dbpath /var/lib/lusid/pacman/0123456789abcdef"
         );
         assert_eq!(
             command(&ignored).to_string(),
             "pacman -Su --noconfirm --ignore lib-a,other '--color=never'"
         );
-        assert_eq!(names_out_of_date().to_string(), "pacman -Qqu");
+        assert_eq!(
+            names_out_of_date(dbpath).to_string(),
+            "pacman -Qqu --dbpath /var/lib/lusid/pacman/0123456789abcdef"
+        );
         assert_eq!(installed_names().to_string(), "pacman -Qq");
         assert_eq!(
-            named(&["app".to_owned(), "linux".to_owned()]).to_string(),
-            "pacman -S --noconfirm --nodeps --nodeps --print --print-format '%n %v' -- app linux"
+            named(&["app".to_owned(), "linux".to_owned()], dbpath).to_string(),
+            "pacman -S --noconfirm --nodeps --nodeps --print --print-format '%n %v' --dbpath \
+             /var/lib/lusid/pacman/0123456789abcdef -- app linux"
         );
     }
 
@@ -1546,8 +1589,8 @@ mod tests {
         assert_eq!(
             said(&[printed("app", "1.2-1", &[]), all[2].clone()]),
             "pacman would now install app 1.2-1, where 1.1-1 was approved, so nothing was \
-             upgraded: pacman's databases or the machine's packages have changed since the \
-             upgrade was read. Preview again"
+             upgraded, and the machine's databases are as they were: what pacman's servers hold \
+             or the machine's packages have changed since the upgrade was read. Preview again"
         );
         let added = said(&[all[1].clone(), printed("lib-c", "3.0-1", &[])]);
         assert!(

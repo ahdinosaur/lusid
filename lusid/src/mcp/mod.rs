@@ -3020,6 +3020,8 @@ impl<V: DevVms> Server<V> {
             The run is a preview: it probes every atom of every epoch and runs no operation. \
             A probe reads the machine, and the probe of a `@resource/command` atom runs \
             the command the plan gives it as `is_installed`. \
+            The probe of a `@resource/pacman-upgrade` atom fetches pacman's databases into a directory \
+            of lusid's own, under `sudo`, and leaves the machine's own as they were. \
             With `select`, the atoms the preview covers are the only ones it probes. \
             The run asks for no approval, and this tool can give none. \
             Where `sudo` on the machine asks for a password, which no tool gives, \

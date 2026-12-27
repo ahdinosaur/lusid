@@ -114,14 +114,22 @@ pub fn left_steps(left: Option<&Left>) -> VersionSteps {
 /// data among the lines of `brew config`, which its manual gives for a
 /// bug report and in no form it promises.
 ///
-/// Note(cc): one variant, since no manager with an upgrade item tells.
-/// The first manager whose own pages give a reading of its last refresh
-/// adds the variant that holds it.
+/// So a state says an age only where lusid made the fetch itself, as a
+/// `pacman-upgrade` item's probe does.
+///
+/// Note(cc): no variant holds a time a manager gave, since no manager
+/// with an upgrade item tells. The first manager whose own pages give a
+/// reading of its last refresh adds the variant that holds it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Refreshed {
     /// The package manager does not tell, so the answer may be of any
     /// age.
     CannotTell,
+
+    /// The reading fetched the lists itself, just before it read them,
+    /// so the answer is as old as the reading. It holds no time of its
+    /// own: the run's record times the event that holds the state.
+    ByTheReading,
 }
 
 /// A package manager lusid reads a version list of.

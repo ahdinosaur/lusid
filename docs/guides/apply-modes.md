@@ -149,6 +149,7 @@ A preview probes everything the plan manages and shows a digest that names the s
 
 - It reaches the machine as the apply does, so a preview under `--dev` boots the VM, and a preview over SSH connects and stages lusid's own files on the target.
 - A probe reads the machine, with one exception: the probe of a `@resource/command` item runs the command its plan gives as `is_installed`. Write one that only reads.
+- One probe fetches. A [`@resource/pacman-upgrade`](../reference/resources.md#what-a-preview-fetches) item's brings pacman's databases into a directory of lusid's own, under `sudo`, and removes it. The machine's own databases stay as they were.
 - A change marked `follows a change` is a prediction. The thing was probed before an earlier change of the same plan was made, and an apply probes it again after that change.
 - Add `--json` for a program: the change set is then an event of the stream on stdout.
 

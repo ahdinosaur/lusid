@@ -73,11 +73,16 @@ pub struct BrewRefreshState {
 
 impl Display for BrewRefreshState {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Refreshed::CannotTell = self.refreshed;
-        write!(
-            f,
-            "BrewRefresh::CannotTell(Homebrew does not tell when it was last refreshed)"
-        )
+        match self.refreshed {
+            Refreshed::CannotTell => write!(
+                f,
+                "BrewRefresh::CannotTell(Homebrew does not tell when it was last refreshed)"
+            ),
+            Refreshed::ByTheReading => write!(
+                f,
+                "BrewRefresh::ByTheReading(this reading refreshed Homebrew itself)"
+            ),
+        }
     }
 }
 
@@ -201,8 +206,9 @@ impl ResourceType for BrewRefresh {
     /// for an item that names an age is such a reading, or a decision
     /// on a stamp of lusid's own.
     fn change(_resource: &Self::Resource, state: &Self::State) -> Option<Self::Change> {
-        let Refreshed::CannotTell = state.refreshed;
-        Some(BrewRefreshChange::Refresh)
+        match state.refreshed {
+            Refreshed::CannotTell | Refreshed::ByTheReading => Some(BrewRefreshChange::Refresh),
+        }
     }
 
     /// One operation of Homebrew's, [`BrewOperation::Refresh`], so a run
