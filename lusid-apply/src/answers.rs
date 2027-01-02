@@ -72,6 +72,12 @@
 //! before an answer came, or the time has run out, the ask is unanswered,
 //! and the run ends as one that needs approval.
 //!
+//! That a front end left the road is learned by a look, which reads the
+//! road: a read says that nobody holds it. A Mac's wait between two looks
+//! does not tell a leaving by the road. So on Linux and on a Mac the wait
+//! at an ask ends after [`LOOK_AGAIN`] at the latest, and the run looks
+//! again.
+//!
 //! Whoever can write on the road can approve a change to this machine, and
 //! can stop a run. The road is a FIFO of mode `0600` in the records'
 //! directory, which is the worker's user's alone, so the user the run is
@@ -607,10 +613,16 @@ impl Answers {
 
     /// Wait until a front end that is there has written something, or has
     /// left, or `wake` is readable or closed, which `true` says, or
-    /// `limit` has passed, where there is one. This is the one wait of the
+    /// `limit` has passed, where there is one: what is left of the ask
+    /// that stands, and none between asks. This is the one wait of the
     /// run on its front ends.
+    ///
+    /// At an ask of a run that reads a road it ends sooner, for the run
+    /// to look again ([`until_the_next_look`]): a Mac's wait does not
+    /// tell a leaving by the road.
     #[cfg(unix)]
     fn wait(&self, wake: &PipeReader, limit: Option<Duration>) -> io::Result<bool> {
+        let limit = until_the_next_look(limit, self.road.is_some());
         let fronts = [
             self.stdin.as_ref(),
             self.road.as_ref().map(|road| &road.front),
@@ -777,6 +789,34 @@ fn is_taken(instance: &File) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(nobody) if nobody.raw_os_error() == Some(ERROR_BAD_PIPE as i32) => Ok(false),
         Err(error) => Err(error),
+    }
+}
+
+/// How long a run that reads a road waits at an ask before it looks
+/// again ([`until_the_next_look`]): how soon, at the latest, it learns
+/// that the last front end on the road has left.
+///
+/// A look reads the road, and a read says that nobody holds it. The wait
+/// does not on a Mac: `poll` there says nothing of a FIFO whose last
+/// writer closed with nothing written, so a front end that left after the
+/// run's look would keep an ask about a change for the rest of
+/// [`ASK_LIMIT`]. Linux's `poll` does say it, and a run there looks again
+/// all the same: one wait for every Unix. A look costs a read of the
+/// road, and an open of it where nobody holds it ([`Road::take`]).
+///
+/// Between asks the wait has no such end: no ask waits on who is there,
+/// and the next ask's first look reads the road.
+#[cfg(any(unix, test))]
+const LOOK_AGAIN: Duration = Duration::from_millis(100);
+
+/// How long one wait lasts at most, where `limit` is what is left of the
+/// ask that stands, and `None` between asks: at an ask of a run that
+/// reads a road, no longer than [`LOOK_AGAIN`].
+#[cfg(any(unix, test))]
+fn until_the_next_look(limit: Option<Duration>, reads_a_road: bool) -> Option<Duration> {
+    match limit {
+        Some(limit) if reads_a_road => Some(limit.min(LOOK_AGAIN)),
+        limit => limit,
     }
 }
 
@@ -3138,6 +3178,50 @@ mod door_tests {
         leaving.join().unwrap();
     }
 
+    /// A clock that says each time it is read, so a test knows how far an
+    /// ask has come. [`Answers::attend`] reads it once as the ask is
+    /// written, and next once a look has found someone there.
+    struct Telling {
+        clock: Monotonic,
+        read: mpsc::Sender<()>,
+    }
+
+    impl Clock for Telling {
+        fn now(&self) -> Duration {
+            // Nobody listens once the test has heard what it waited for.
+            let _ = self.read.send(());
+            self.clock.now()
+        }
+    }
+
+    /// A front end is there at the run's look, and leaves with no answer
+    /// once the run has looked: the wait is what has to end, and nobody is
+    /// left. A Mac's `poll` says nothing of that leaving, so the wait
+    /// there ends by its time (`LOOK_AGAIN`).
+    #[test]
+    fn a_front_end_that_leaves_once_the_run_has_looked_and_found_it_there_leaves_nobody_there() {
+        let (dir, run, road) = a_road();
+        let (read, readings) = mpsc::channel();
+        let clock = Telling {
+            clock: Monotonic::start(),
+            read,
+        };
+        let mut answers = Bounded::over(Answers::of(None, Some(road), clock));
+        let front_end = attach_at(dir.path(), &run)
+            .unwrap()
+            .expect("a road to attach to");
+        let leaving = std::thread::spawn(move || {
+            for reading in ["as the ask was written", "once a look found someone there"] {
+                readings
+                    .recv_timeout(BUDGET)
+                    .unwrap_or_else(|_| panic!("the clock was not read {reading}"));
+            }
+            drop(front_end);
+        });
+        assert_eq!(answers.next(1), Answered::Nobody);
+        leaving.join().unwrap();
+    }
+
     /// A road that is gone from under its run cannot be opened again, so no
     /// wait on it could end: the run reads it no more.
     // Rests on a road that is a FIFO, a file beside the run's record,
@@ -3750,13 +3834,14 @@ mod door_tests {
         assert_eq!(answers.heard_for_a_password(1), Heard::Cancel);
     }
 
-    /// The limit of the run's wait is what is left of the time, by the
-    /// clock's two readings alone. Once it has run out the wait is given
-    /// no time, and ends at once for the next look to end the ask.
+    /// What is left of the time is read off the clock's two readings
+    /// alone. Once it has run out the wait is given no time, and ends at
+    /// once for the next look to end the ask. `poll` is given no less
+    /// than the limit it is handed.
     // Rests on `poll`, whose timeout Unix's wait is given.
     #[cfg(unix)]
     #[test]
-    fn what_is_left_of_the_time_is_read_off_the_clock_and_the_wait_is_never_shorter_than_it() {
+    fn what_is_left_of_the_time_is_read_off_the_clock_and_poll_is_given_no_less_than_its_limit() {
         let written = Duration::from_secs(7);
         assert_eq!(left_of_the_ask(written, written), Some(ASK_LIMIT));
         assert_eq!(
@@ -3772,6 +3857,23 @@ mod door_tests {
         assert_eq!(waited(TICK), Some(2));
         assert_eq!(waited(Duration::from_micros(1)), Some(1));
         assert_eq!(waited(ASK_LIMIT), Some(ASK_LIMIT.as_millis() + 1));
+    }
+
+    /// At an ask a run that reads a road waits no longer than
+    /// [`LOOK_AGAIN`] before it looks again, however much is left of the
+    /// ask, and a run with no road waits what is left. Between asks
+    /// neither wait has an end. Unix's wait is given this, since a Mac's
+    /// `poll` says nothing of a road's last front end leaving.
+    #[test]
+    fn at_an_ask_a_run_that_reads_a_road_looks_again_within_a_tenth_of_a_second_and_between_asks_no_wait_has_an_end()
+     {
+        assert_eq!(LOOK_AGAIN, Duration::from_millis(100));
+        let left = Some(ASK_LIMIT);
+        assert_eq!(until_the_next_look(left, true), Some(LOOK_AGAIN));
+        assert_eq!(until_the_next_look(Some(TICK), true), Some(TICK));
+        assert_eq!(until_the_next_look(left, false), left);
+        assert_eq!(until_the_next_look(None, true), None);
+        assert_eq!(until_the_next_look(None, false), None);
     }
 
     /// What a test asks of a [`Listener`], bounded: a look or an ask that

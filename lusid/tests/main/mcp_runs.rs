@@ -964,13 +964,21 @@ fn bytes_each_worker_wrote(server: &Run) -> Vec<usize> {
 /// run's lines those are what it carried in and the final event. So this
 /// record, read a result at a time, is moved once, and each line of it
 /// still stands in one entry.
+///
+/// The record is long by the length of its lines, and holds few of them:
+/// each line of a record is a write of the worker's, and a busy machine
+/// is slow at each. An entry holds how much an operation printed and none
+/// of it, so long lines fill no list. The output is under what the stream
+/// holds of one before it cuts it.
 // Rests on `command`, a resource type for Linux and macOS alone.
 #[cfg(unix)]
 #[test]
 fn a_call_of_the_events_tool_over_a_record_of_many_times_one_result_s_bound_has_the_worker_write_no_more_than_its_window_and_the_lines_that_say_how_the_run_ended()
  {
     let project = ScratchProject::new();
-    project.write_plan(&printing_plan(100_000));
+    // 650 lines of 1,000 bytes and a newline, each a number.
+    let long_lines = "seq -f '%01000g' 1 650";
+    project.write_plan(&printing_plan(650).replace("seq 1 650", long_lines));
     let applied = project.lusid(&["--no-tui", "apply", MACHINE, "--yes"]);
     assert_eq!(applied.code, Some(0), "{applied}");
     let (run, lines) = only_record(&project);
