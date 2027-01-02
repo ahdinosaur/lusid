@@ -75,6 +75,11 @@ jobs:
         with:
           shared-key: test
 
+      # The script runs only where the tests are red, so its examples run
+      # on every push.
+      - name: Test the script that writes the failed tests
+        run: python3 -B -m doctest .github/failed-tests.py
+
       - name: Install just
         run: sudo apt-get update && sudo apt-get install --yes --no-install-recommends just
 
@@ -92,9 +97,16 @@ jobs:
           cargo nextest --version
 
       # Builds the `lusid-apply` worker for this runner first, which the
-      # tests that run the `lusid` binary need (see the justfile).
+      # tests that run the `lusid` binary need (see the justfile). The
+      # profile `ci` is in `.config/nextest.toml`.
       - name: just test
-        run: just test
+        id: test
+        run: just test --profile ci
+
+      # For a reader who is not signed in: the script's head says why.
+      - name: Write the failed tests as annotations
+        if: failure() && steps.test.outcome == 'failure'
+        run: python3 .github/failed-tests.py target/nextest/ci/junit.xml
 
   licenses:
     name: Licenses

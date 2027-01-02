@@ -1,0 +1,9 @@
+# The profile CI runs the tests under: `just test --profile ci`.
+[profile.ci]
+# The run goes on after a test fails, so a red run holds every failed test.
+fail-fast = false
+
+# The run's report, `target/nextest/ci/junit.xml`, which
+# `.github/failed-tests.py` reads where the run is red.
+[profile.ci.junit]
+path = "junit.xml"

@@ -151,6 +151,20 @@ just licenses
 
 The tests under `lusid/tests/main/` are one test program, a module per file. They run the built `lusid` binary over a scratch project in a temp dir, so they need that worker. Run outside `just test` they fail and say so, since a worker staged in `./embed/` may be older than the code.
 
+### CI
+
+A push to `main` and a pull request run [`ci.yml`](../.github/workflows/ci.yml) on GitHub's hosted runner for Ubuntu 24.04, a job for each of `cargo check`, `just test --profile ci`, `just licenses`, `cargo fmt --all -- --check` and `cargo clippy`.
+
+The profile `ci`, in `.config/nextest.toml`, goes on after a test fails, and writes a report of the run. Where that run is red, `.github/failed-tests.py` writes the failed tests as annotations of the job: an error names each one, and a notice holds each thing they said as they failed. The script's head says how the two are read together, what GitHub keeps of them, and what is in the job's log alone. The job runs the script's examples first, as `python3 -B -m doctest .github/failed-tests.py` does.
+
+Only someone signed in to GitHub reads a job's log. Anyone reads its annotations, from GitHub's API:
+
+```sh
+curl -fsS 'https://api.github.com/repos/ahdinosaur/lusid/actions/workflows/ci.yml/runs?branch=main&per_page=1' | jq '.workflow_runs[0] | {id, head_sha, conclusion}'
+curl -fsS 'https://api.github.com/repos/ahdinosaur/lusid/actions/runs/<run id>/jobs' | jq '.jobs[] | {id, name, conclusion}'
+curl -fsS 'https://api.github.com/repos/ahdinosaur/lusid/check-runs/<job id>/annotations' | jq -r '.[] | .title, .message'
+```
+
 ### Licenses and notices
 
 `just licenses` holds two things, and CI runs it. It needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) and `jq`: `cargo install cargo-deny --version 0.20.2 --locked`, the release CI takes.
