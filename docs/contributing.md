@@ -155,6 +155,8 @@ The tests under `lusid/tests/main/` are one test program, a module per file. The
 
 A push to `main` and a pull request run [`ci.yml`](../.github/workflows/ci.yml) on GitHub's hosted runner for Ubuntu 24.04, a job for each of `cargo check`, `just test --profile ci`, `just licenses`, `cargo fmt --all -- --check` and `cargo clippy`.
 
+A test that needs root, a second user or a mount of its own gets it in a user namespace, with `unshare`, where the suite is not root. Ubuntu 24.04 denies a program with no AppArmor profile every capability in a user namespace it makes, so those tests fail there. The job `Test` lifts the restriction on its runner first, with `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`. The same line does it on a machine of your own, until it boots again: [Ubuntu's release notes](https://discourse.ubuntu.com/t/ubuntu-24-04-lts-noble-numbat-release-notes/39890), "Unprivileged user namespace restrictions", say what the restriction is for.
+
 The profile `ci`, in `.config/nextest.toml`, goes on after a test fails, and writes a report of the run. Where that run is red, `.github/failed-tests.py` writes the failed tests as annotations of the job: an error names each one, and a notice holds each thing they said as they failed. The script's head says how the two are read together, what GitHub keeps of them, and what is in the job's log alone. The job runs the script's examples first, as `python3 -B -m doctest .github/failed-tests.py` does.
 
 Only someone signed in to GitHub reads a job's log. Anyone reads its annotations, from GitHub's API:

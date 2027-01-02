@@ -96,6 +96,13 @@ jobs:
           tar -xzf "$RUNNER_TEMP/cargo-nextest.tar.gz" -C "${CARGO_HOME:-$HOME/.cargo}/bin" cargo-nextest
           cargo nextest --version
 
+      # Ubuntu 24.04 denies a program with no AppArmor profile every
+      # capability in a user namespace it makes, and the tests that get
+      # root, a second user or a mount of their own in one need them:
+      # `docs/contributing.md`, "CI". The setting is gone with the runner.
+      - name: Let a user namespace keep its capabilities
+        run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
       # Builds the `lusid-apply` worker for this runner first, which the
       # tests that run the `lusid` binary need (see the justfile). The
       # profile `ci` is in `.config/nextest.toml`.
