@@ -225,7 +225,7 @@ use lusid_cmd::{Command, CommandError};
 use thiserror::Error;
 use tracing::warn;
 
-use super::{PacmanApplyError, fetched::Fetched, listed};
+use super::{PacmanApplyError, fetched::Fetched, listed, refused_memory};
 use crate::Waiting;
 
 /// What each line of a printed upgrade holds: the package, its version,
@@ -252,7 +252,8 @@ fn pacman() -> Command {
 }
 
 /// Whether pacman wrote an error to its stderr: a line that opens
-/// `error:`, as pacman 7.0.0 labels one under `LC_ALL=C`.
+/// `error:`, as pacman 7.0.0 labels one under `LC_ALL=C`, or one that
+/// says it was refused memory ([`refused_memory`]).
 ///
 /// pacman exits 0 where it could not open a database. Over a database
 /// cut short, and over one the user may not read, the print of an
@@ -267,7 +268,7 @@ fn pacman() -> Command {
 /// one that holds nothing new. The trigger to drop this is a pacman
 /// that exits with a failure for a database it cannot open.
 fn said_error(stderr: &str) -> bool {
-    stderr.lines().any(|line| line.starts_with("error:"))
+    refused_memory(stderr) || stderr.lines().any(|line| line.starts_with("error:"))
 }
 
 /// The `pacman` that upgrades every package but `ignored`, as far as
@@ -327,8 +328,9 @@ fn names_out_of_date(dbpath: &Path) -> Command {
     command
 }
 
-/// The names [`names_out_of_date`] listed, from how it exited and what
-/// it wrote, and `None` where it failed.
+/// The names [`names_out_of_date`] listed, from the code it exited with
+/// and what it wrote, and `None` where it failed. It has no code where
+/// a signal ended it, which is a failure whatever it wrote.
 ///
 /// pacman 7.0.0 exits 1 and prints nothing where no package is out of
 /// date, and a warning on its stderr then says nothing of that: it
@@ -336,11 +338,14 @@ fn names_out_of_date(dbpath: &Path) -> Command {
 /// know, and with one of a database that was never fetched. So an exit
 /// of 1 with nothing printed is a list of none beside a warning. Beside
 /// an error it is a failure ([`said_error`]), and so is a list.
-pub fn read_out_of_date(succeeded: bool, stdout: &str, stderr: &str) -> Option<Vec<String>> {
-    match (succeeded, stdout.trim().is_empty(), said_error(stderr)) {
-        (_, _, true) | (false, false, false) => None,
-        (true, _, false) => Some(read_names(stdout)),
-        (false, true, false) => Some(Vec::new()),
+pub fn read_out_of_date(code: Option<i32>, stdout: &str, stderr: &str) -> Option<Vec<String>> {
+    if said_error(stderr) {
+        return None;
+    }
+    match (code, stdout.trim().is_empty()) {
+        (Some(0), _) => Some(read_names(stdout)),
+        (Some(1), true) => Some(Vec::new()),
+        _ => None,
     }
 }
 
@@ -354,7 +359,7 @@ pub async fn out_of_date(fetched: &Fetched) -> Result<Vec<String>, CommandError>
     if !stderr.trim().is_empty() {
         warn!(%stderr, "[pacman] the query of what is out of date wrote to its stderr");
     }
-    let read = read_out_of_date(outcome.status.success(), &stdout, &stderr);
+    let read = read_out_of_date(outcome.status.code(), &stdout, &stderr);
     read.ok_or_else(|| CommandError::Failure {
         command: command.to_string(),
         stderr: stderr.into_owned(),
@@ -1165,16 +1170,18 @@ mod tests {
             Some(names.iter().map(|name| (*name).to_owned()).collect())
         };
         assert_eq!(
-            read_out_of_date(true, readings::OUT_OF_DATE, ""),
+            read_out_of_date(Some(0), readings::OUT_OF_DATE, ""),
             names(&["app", "other"])
         );
-        assert_eq!(read_out_of_date(false, "", ""), names(&[]));
+        assert_eq!(read_out_of_date(Some(1), "", ""), names(&[]));
         assert_eq!(
-            read_out_of_date(false, "\n", readings::A_WARNING),
+            read_out_of_date(Some(1), "\n", readings::A_WARNING),
             names(&[])
         );
-        assert_eq!(read_out_of_date(true, "", ""), names(&[]));
-        assert_eq!(read_out_of_date(false, readings::OUT_OF_DATE, ""), None);
+        assert_eq!(read_out_of_date(Some(0), "", ""), names(&[]));
+        assert_eq!(read_out_of_date(Some(1), readings::OUT_OF_DATE, ""), None);
+        // A signal ended it: it says nothing of what is out of date.
+        assert_eq!(read_out_of_date(None, "", ""), None);
     }
 
     /// pacman exits 0 where it could not open a database, and says so
@@ -1189,6 +1196,7 @@ mod tests {
         assert!(said_error(readings::AN_ERROR));
         assert!(!said_error(readings::A_WARNING));
         assert!(!said_error(""));
+        assert!(said_error("alloc failure: could not allocate 40 bytes\n"));
 
         let printed = readings::TWO_WAIT.to_owned();
         assert_eq!(read_print(true, printed.clone(), ""), Ok(printed.clone()));
@@ -1203,9 +1211,9 @@ mod tests {
             Err(format!("{failed}{unmet}"))
         );
 
-        assert_eq!(read_out_of_date(false, "", readings::AN_ERROR), None);
+        assert_eq!(read_out_of_date(Some(1), "", readings::AN_ERROR), None);
         assert_eq!(
-            read_out_of_date(true, readings::OUT_OF_DATE, readings::AN_ERROR),
+            read_out_of_date(Some(0), readings::OUT_OF_DATE, readings::AN_ERROR),
             None
         );
     }

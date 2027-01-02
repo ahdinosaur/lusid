@@ -102,15 +102,50 @@ impl PacmanOperation {
     }
 }
 
+/// Whether pacman wrote that it was refused memory: a line that opens
+/// `alloc failure:`, as pacman 7.0.0 writes one. The catalogs of words
+/// that Arch's pacman 7.1.0 ships for other locales do not hold it, so
+/// it is the same in each.
+///
+/// Such a pacman goes on with what it could read, and its code does not
+/// say so. Under a limit on its address space, a print of a package its
+/// databases hold exited 1, as of one they do not.
+///
+/// Note(cc): under some limits it wrote no such line, and then reads as
+/// if it had answered:
+///
+/// - A print said that it could not open a database (`No memory`) or
+///   read one, and then that the package was not found.
+/// - A query of an installed package said that it was not found.
+/// - A query of every package wrote nothing and exited 1, which is a
+///   list of none ([`listing`]).
+///
+/// The kernel refuses a process memory only under such a limit, or
+/// where the machine does not overcommit: elsewhere it ends one by a
+/// signal. Trigger: a machine of either kind that meets it.
+pub fn refused_memory(stderr: &str) -> bool {
+    stderr
+        .lines()
+        .any(|line| line.starts_with("alloc failure:"))
+}
+
 /// What `pacman -Q` wrote where it found no package to list, or
 /// failed: `Some` with its stdout for a list, and `None` where it
 /// failed. pacman 7.0.0 wrote nothing to either stream and exited 1
 /// over a database that holds no package: that is a list of none, and
-/// no failure.
-pub fn listing<'a>(succeeded: bool, stdout: &'a str, stderr: &str) -> Option<&'a str> {
-    match (succeeded, stdout.is_empty() && stderr.is_empty()) {
-        (true, _) | (false, true) => Some(stdout),
-        (false, false) => None,
+/// no failure. `code` is what it exited with, and `None` where a signal
+/// ended it, which is a failure whatever it wrote.
+///
+/// So is one that was refused memory ([`refused_memory`]): under a
+/// limit on its address space that pacman listed some of the packages
+/// it held, and exited 0.
+pub fn listing<'a>(code: Option<i32>, stdout: &'a str, stderr: &str) -> Option<&'a str> {
+    if refused_memory(stderr) {
+        return None;
+    }
+    match (code, stdout.is_empty() && stderr.is_empty()) {
+        (Some(0), _) | (Some(1), true) => Some(stdout),
+        _ => None,
     }
 }
 
@@ -121,7 +156,7 @@ pub async fn listed(mut command: Command) -> Result<String, CommandError> {
     let outcome = command.outcome().await?;
     let stdout = String::from_utf8_lossy(&outcome.stdout);
     let stderr = String::from_utf8_lossy(&outcome.stderr);
-    match listing(outcome.status.success(), &stdout, &stderr) {
+    match listing(outcome.status.code(), &stdout, &stderr) {
         Some(listed) => Ok(listed.to_owned()),
         None => Err(CommandError::Failure {
             command: command.to_string(),

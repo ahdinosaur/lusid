@@ -90,12 +90,14 @@ use crate::set::set_file;
 /// - `-Q <package>` prints the package and its version. Where no
 ///   package of that name is installed and one that provides the name
 ///   is, it prints that one and its version. Else it fails with
-///   `error: package '<package>' was not found`.
+///   `error: package '<package>' was not found`, and under any locale
+///   but `LC_ALL=C` in German, by the words of the catalog Arch's pacman
+///   7.1.0 ships.
 /// - `-Q` alone prints every installed package and its version, in the
 ///   order of the names. Where none is installed it prints nothing and
 ///   exits 1, as that pacman did over a database that holds no package.
 ///   `-Qq` prints the names alone, and `-Qq -- <package>` that name, or
-///   fails as `-Q <package>` does.
+///   fails as `-Q <package>` does under `LC_ALL=C`.
 /// - `-Sgq -- <group>` prints each package the databases list in the
 ///   group, and prints nothing and exits 1 where they list none.
 /// - `-T -- <package>` prints each package that is not installed and
@@ -204,7 +206,13 @@ case $op in
       exit $none
     fi
     for t in $targets; do
-      installed "$t" || provided "$t" || { echo "error: package '$t' was not found" >&2; exit 1; }
+      installed "$t" || provided "$t" || {
+        case $LC_ALL in
+          C) echo "error: package '$t' was not found" >&2 ;;
+          *) echo "Fehler: Paket »$t« wurde nicht gefunden" >&2 ;;
+        esac
+        exit 1
+      }
       installed "$t" && by=$t
       echo "$by $(version_of "$by")"
     done ;;
@@ -613,6 +621,44 @@ impl ScratchPacman {
         fs::write(self.dir().join("servers").join(named), said).expect("write how a fetch answers");
     }
 
+    /// Have each call of the stand-in count those at work: it writes, as
+    /// it starts, how many there are, itself among them, as a line of
+    /// the file this returns. It then answers as before.
+    fn counts_calls_at_work(&mut self) -> PathBuf {
+        let at_work = self.dir().join("calls-at-work");
+        fs::create_dir(&at_work).expect("make the directory of the calls at work");
+        let counts = self.dir().join("calls-counted");
+        let script = self.pacman.strip_prefix("#!/bin/sh\n");
+        let script = script.expect("a sh script");
+        // The answer is given in a subshell, which its `exit` ends, so
+        // this shell is there to take the mark away.
+        self.pacman = format!(
+            "#!/bin/sh\n\
+             mkdir '{at_work}'/$$ || exit 9\n\
+             ls '{at_work}' | wc -l >> '{counts}'\n\
+             (\n{script})\n\
+             code=$?\n\
+             rmdir '{at_work}'/$$\n\
+             exit $code\n",
+            at_work = at_work.display(),
+            counts = counts.display(),
+        );
+        counts
+    }
+
+    /// Have a signal end each print of the stand-in before it prints a
+    /// word, as the kernel ends a process where the machine runs out of
+    /// memory. Every other call is answered as before.
+    fn print_is_killed(&mut self) {
+        let script = self.pacman.strip_prefix("#!/bin/sh\n");
+        let script = script.expect("a sh script");
+        self.pacman = format!(
+            "#!/bin/sh\n\
+             case \" $* \" in *' --print '*) kill -KILL $$ ;; esac\n\
+             {script}"
+        );
+    }
+
     /// The version the stand-in holds `package` at.
     fn version(&self, package: &str) -> String {
         let held = fs::read_to_string(self.dir().join("versions").join(package));
@@ -930,6 +976,81 @@ fn a_pacman_item_s_word_takes_a_package_that_requires_its_own_and_shows_it() {
         ["-R --noconfirm --color=never -- lib-shared other"]
     );
     assert!(machine.installed().is_empty(), "{removed}");
+}
+
+/// A preview of a machine that lacks many packages asks pacman of each
+/// and has it print the install of each, for what it would add, and one
+/// `pacman` is at work at a time, however many packages there are. A
+/// print holds the packages of pacman's databases in its own memory, so
+/// the probes of an epoch take the memory of one. An `aur` item's probe
+/// and a removal's start `pacman` too, and wait in the same line.
+#[test]
+fn a_preview_of_many_pacman_packages_that_are_not_installed_has_one_print_at_work_at_a_time() {
+    let mut machine = ScratchPacman::holding(&["old-1", "old-2", "old-3"]);
+    let missing: Vec<String> = (1..=12).map(|nth| format!("more-{nth}")).collect();
+    for name in &missing {
+        machine.publish(name, "1.0-1");
+    }
+    machine.fetched();
+    let counts = machine.counts_calls_at_work();
+    let mut items: Vec<(&str, &str, &str)> = missing
+        .iter()
+        .map(|name| ("pacman", name.as_str(), ""))
+        .collect();
+    items.extend(["built-1", "built-2", "built-3"].map(|name| ("aur", name, "")));
+    let absent = "state: \"absent\"";
+    items.push(("pacman", "old-1", absent));
+    items.extend(["old-2", "old-3"].map(|name| ("aur", name, absent)));
+
+    let preview = machine.run(&plan_of(&items), &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    for name in &missing {
+        let found = &answer(change_set(&preview), &format!("pacman:{name}"))["answer"]["Change"];
+        assert_eq!(
+            found["change"],
+            json!({ "Pacman": { "Install": { "package": name } } }),
+            "{preview}"
+        );
+    }
+    let calls = machine.calls();
+    let prints = calls.iter().filter(|call| call.contains(" --print "));
+    assert_eq!(prints.count(), missing.len() + 3, "{calls:?}");
+    let counted = fs::read_to_string(&counts).expect("read the counts");
+    let at_work: Vec<&str> = counted.lines().map(str::trim).collect();
+    assert_eq!(at_work, vec!["1"; calls.len()], "{preview}");
+}
+
+/// A print that a signal ended said nothing of what its install would
+/// add: the kernel ends a process so where the machine runs out of
+/// memory. Its probe fails, by the signal, in a preview and in an
+/// apply, and is never read as an install that adds nothing: the apply
+/// starts no operation.
+#[test]
+fn a_print_that_a_signal_ended_fails_its_probe_and_is_not_read_as_an_install_that_adds_nothing() {
+    let mut machine = ScratchPacman::holding(&[]);
+    machine.print_is_killed();
+    let plan = plan_of(&[("pacman", "app", "")]);
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(1), "{preview}");
+    let found = answer(change_set(&preview), "pacman:app");
+    let error = found["answer"]["Failed"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the probe failed: {preview}"));
+    assert!(error.contains("SIGKILL"), "{error}");
+
+    let apply = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(apply.code, Some(1), "{apply}");
+    let message = refusal(&apply);
+    assert!(message.contains("SIGKILL"), "{message}");
+    assert!(
+        apply.events_named("OperationApplyStart").is_empty(),
+        "{apply}"
+    );
+    assert!(machine.installed().is_empty(), "{apply}");
 }
 
 /// A package is installed where pacman holds it by its own name. On a

@@ -1,18 +1,19 @@
-use std::fmt::Display;
+use std::{fmt::Display, process::ExitStatus};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::pacman::{PacmanOperation, listed, print, printed},
+    operations::pacman::{PacmanOperation, listed, print, printed, refused_memory},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
 use lusid_system::OsKind;
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use super::apt::named_by_a_removal;
@@ -237,7 +238,7 @@ impl Removal {
     /// removal names those `with` holds, so never a package lusid did
     /// not add. The second prints what the removal of those names
     /// takes: each, and every package that requires one.
-    pub(crate) async fn read(package: &str, with: &[String]) -> Result<Self, CommandError> {
+    pub(crate) async fn read(package: &str, with: &[String]) -> Result<Self, PacmanStateError> {
         let package = package.to_owned();
         let packages = if with.is_empty() {
             vec![package]
@@ -265,10 +266,89 @@ impl Display for Removal {
     }
 }
 
-/// What a `pacman` that only prints names, by [`print`].
-async fn read_print(words: &[&str], packages: &[String]) -> Result<Vec<String>, CommandError> {
-    let stdout = print(words, packages).run().await?;
-    Ok(printed(&String::from_utf8_lossy(&stdout)))
+/// Held by the one atom whose probe asks pacman, of all the worker has
+/// out: [`Pacman::state`] and the `aur` type's take it first.
+///
+/// The probes of an epoch start together, and each starts a `pacman`
+/// for its package: a query, and a print where the package would
+/// change. A print of an install holds every package of pacman's
+/// databases in its own memory: one of pacman 7.0.0 over Arch's `core`
+/// and `extra` took 57 MB and a fifth of a second, whatever it
+/// installed, and 16 at once took about 750 MB. So a machine that lacks
+/// n packages would run n of them at once. One probe at a time, they
+/// take the memory of one `pacman`.
+///
+/// Note(cc): the upgrade item's probe starts each `pacman` of its own
+/// outside this (`pacman_upgrade.rs`), one after another. So one more
+/// may be at work beside these, and never more, a run having one such
+/// atom. Trigger: a second probe that prints for each package, or a
+/// machine that runs out of memory with two.
+pub(crate) static PROBING: Mutex<()> = Mutex::const_new(());
+
+/// The code pacman exits with where it read its databases and could not
+/// do as it was asked. No page of pacman's gives its codes. pacman 7.0.0 exited so at a print of a
+/// name its databases do not hold (`target not found`), of a package
+/// that needs one they do not hold, and at a query of a package it does
+/// not hold. It exited with 255 where it could not start on its
+/// databases (`failed to initialize alpm library`).
+const PACMAN_ERROR: i32 = 1;
+
+/// What a `pacman` that only prints names, by [`print`], as
+/// [`read_ended_print`] reads it.
+async fn read_print(words: &[&str], packages: &[String]) -> Result<Vec<String>, PacmanStateError> {
+    let mut command = print(words, packages);
+    let outcome = command.outcome().await?;
+    read_ended_print(&command.to_string(), &outcome)
+}
+
+/// Read the packages `command`, a print of pacman's, named, from how it
+/// ended, and from what it printed where it ran to its end well.
+///
+/// One that exited with [`PACMAN_ERROR`] was refused by pacman,
+/// whatever the error. Any other ending is no answer: a signal, which
+/// is how the kernel ends a process where the machine runs out of
+/// memory, or another code, as the 130 it exited with at a `SIGINT`.
+///
+/// A print that says it was refused memory is no answer either,
+/// whatever its code ([`refused_memory`], with what it does not see).
+fn read_ended_print(
+    command: &str,
+    outcome: &CommandOutcome,
+) -> Result<Vec<String>, PacmanStateError> {
+    let command = command.to_owned();
+    let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+    match outcome.status.code() {
+        Some(0) if !refused_memory(&stderr) => {
+            Ok(printed(&String::from_utf8_lossy(&outcome.stdout)))
+        }
+        Some(PACMAN_ERROR) if !refused_memory(&stderr) => {
+            Err(PacmanStateError::PrintRefused { command, stderr })
+        }
+        _ => Err(PacmanStateError::GaveNoAnswer {
+            command,
+            status: outcome.status,
+            stderr,
+        }),
+    }
+}
+
+/// What a print of an install says for an atom that wants the package
+/// installed: `None` where pacman refused it, which says nothing of the
+/// install and is no failure of the probe. pacman knows no package its
+/// databases do not hold, and the install refreshes them first. Any
+/// other failure fails the probe: a print that gave no answer is never
+/// read as an install that adds nothing.
+fn install_print(
+    read: Result<Vec<String>, PacmanStateError>,
+) -> Result<Option<Vec<String>>, PacmanStateError> {
+    match read {
+        Ok(adds) => Ok(Some(adds)),
+        Err(PacmanStateError::PrintRefused { command, stderr }) => {
+            debug!(%command, %stderr, "[pacman] a printed install said nothing");
+            Ok(None)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 impl Display for PacmanState {
@@ -347,6 +427,28 @@ pub enum PacmanStateError {
         by: String,
         version: String,
         still: Vec<String>,
+    },
+
+    /// A print of pacman's exited with [`PACMAN_ERROR`], with pacman's
+    /// words for it in `stderr`: any error that has that code, as a
+    /// package its databases do not hold. Those words say
+    /// what to mend.
+    #[error("pacman's print failed: {command}\n{stderr}")]
+    PrintRefused { command: String, stderr: String },
+
+    /// A `pacman` that prints, or the query of a package, gave no
+    /// answer: a signal ended it, it said it was refused memory, or it
+    /// exited in a way that is not one of its answers
+    /// ([`read_ended_print`], [`read_query`]). Nothing is read from what
+    /// it printed, and `stderr` holds what it wrote there for a person.
+    /// The kernel ends a process by a signal where the machine runs out
+    /// of memory, and says so in its log: run again once the machine
+    /// has memory to spare.
+    #[error("pacman gave no answer: {command}: {status}: {stderr}")]
+    GaveNoAnswer {
+        command: String,
+        status: ExitStatus,
+        stderr: String,
     },
 }
 
@@ -465,17 +567,41 @@ fn read_held(package: &str, stdout: &str) -> Result<Held, PacmanStateError> {
 }
 
 /// What pacman's database of this machine holds under `package`'s name.
+/// That it holds nothing is read from pacman's words, which pacman
+/// gives in the locale's language, so it is asked under `LC_ALL=C`.
 async fn held(package: &str) -> Result<Held, PacmanStateError> {
-    Command::new("pacman")
-        .args(["-Q", package])
-        .handle(
-            |stdout| read_held(package, &String::from_utf8_lossy(stdout)),
-            |stderr| {
-                let stderr = String::from_utf8_lossy(stderr);
-                Ok(stderr.contains("was not found").then_some(Held::Nothing))
-            },
-        )
-        .await?
+    let mut command = Command::new("pacman");
+    command.env("LC_ALL", "C").args(["-Q", package]);
+    let outcome = command.outcome().await?;
+    read_query(package, &command.to_string(), &outcome)
+}
+
+/// Read what `command`, the `pacman -Q` of `package`, says the machine
+/// holds under that name, from how it ended and what it wrote.
+///
+/// One that was refused memory fails the reading, whatever it wrote
+/// beside that ([`refused_memory`]). Over a database that holds the
+/// package and under a limit on its address space, pacman 7.0.0 wrote
+/// `alloc failure:` and then `package '<package>' was not found`.
+fn read_query(
+    package: &str,
+    command: &str,
+    outcome: &CommandOutcome,
+) -> Result<Held, PacmanStateError> {
+    let stderr = String::from_utf8_lossy(&outcome.stderr);
+    match outcome.status.code() {
+        Some(0) if !refused_memory(&stderr) => {
+            read_held(package, &String::from_utf8_lossy(&outcome.stdout))
+        }
+        Some(PACMAN_ERROR) if !refused_memory(&stderr) && stderr.contains("was not found") => {
+            Ok(Held::Nothing)
+        }
+        _ => Err(PacmanStateError::GaveNoAnswer {
+            command: command.to_owned(),
+            status: outcome.status,
+            stderr: stderr.into_owned(),
+        }),
+    }
 }
 
 /// Whether pacman's database of this machine holds `package` as
@@ -487,7 +613,7 @@ pub(crate) async fn is_installed(package: &str) -> Result<bool, PacmanStateError
 
 /// The packages an install of `package` would add, where pacman does
 /// not hold it by its own name: what its print named, and none where
-/// the print failed (`None`).
+/// pacman refused the print (`None`, by [`install_print`]).
 ///
 /// Where the machine holds a package that provides the name, and the
 /// print names no package of that name, the reading fails by both
@@ -590,7 +716,7 @@ fn names(printed: &[String], package: &str) -> bool {
 ///   name reads as a group's only where the print names each package
 ///   of the group.
 ///
-/// Note(cc): a print that fails says nothing of the name, and the
+/// Note(cc): a print pacman refuses says nothing of the name, and the
 /// install is offered ([`install_adds`]). On a machine whose databases
 /// were never fetched pacman then installs a group's packages, or a
 /// package that provides the name, and the next probe fails here or
@@ -813,35 +939,33 @@ impl ResourceType for Pacman {
     /// want, by a print, which changes nothing ([`print`]).
     ///
     /// For an atom that wants the package installed and finds it is
-    /// not: what an install would add ([`install_adds`]). A print that
-    /// fails says nothing, and is no failure of the probe: pacman knows
-    /// no package its databases do not hold, and the install refreshes
-    /// them first. Where the machine holds nothing under the name and
-    /// the print names other packages alone, the probe fails by what
-    /// pacman would install: a group's packages, read from one command
-    /// more, or another package ([`another_name`]).
+    /// not: what an install would add ([`install_adds`]). A print
+    /// pacman refused says nothing, and is no failure of the probe, and
+    /// one that gave no answer fails it ([`install_print`]). Where the
+    /// machine holds nothing under the name and the print names other
+    /// packages alone, the probe fails by what pacman would install: a
+    /// group's packages, read from one command more, or another package
+    /// ([`another_name`]).
     ///
     /// For an atom that wants the package gone and finds it installed:
     /// the removal ([`Removal::read`]). A package that only provides
     /// the name is not the atom's to remove, and an undo there fails
     /// while the machine holds a package its install added
     /// ([`added_still_held`]).
+    ///
+    /// One probe is at work at a time, with each `pacman` it starts
+    /// ([`PROBING`]).
     async fn state(
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
+        let _at_work = PROBING.lock().await;
         let held = held(resource.package()).await?;
         match (resource, held) {
             (PacmanResource::Present { .. }, Held::Package) => Ok(PacmanState::Installed),
             (PacmanResource::Present { package }, held) => {
-                let printed = match read_print(&["-S"], std::slice::from_ref(package)).await {
-                    Ok(adds) => Some(adds),
-                    Err(error) => {
-                        debug!(%package, %error, "[pacman] a printed install said nothing");
-                        None
-                    }
-                };
-                match install_adds(package, held, printed) {
+                let read = read_print(&["-S"], std::slice::from_ref(package)).await;
+                match install_adds(package, held, install_print(read)?) {
                     Err(PacmanStateError::AnotherName { package, adds }) => {
                         let members = group_s_packages(&package).await?;
                         Err(another_name(package, adds, members))
@@ -911,6 +1035,104 @@ impl ResourceType for Pacman {
                 ]
             }
             PacmanChange::Remove(removal) => removal.operations(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod print_tests {
+    use lusid_cmd::exited_with;
+
+    use super::*;
+
+    const COMMAND: &str = "pacman -S --print -- app";
+
+    /// What a print of an install of `app` names.
+    const INSTALL: &str = "lib-a\napp\n";
+
+    /// How pacman 7.0.0 says that it was refused memory.
+    const NO_MEMORY: &str = "alloc failure: could not allocate 40 bytes\n";
+
+    fn ended(code: i32, stdout: &str, stderr: &str) -> CommandOutcome {
+        CommandOutcome {
+            status: exited_with(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    fn read(code: i32, stdout: &str, stderr: &str) -> Result<Vec<String>, PacmanStateError> {
+        read_ended_print(COMMAND, &ended(code, stdout, stderr))
+    }
+
+    /// A query of a package the machine does not hold says so. One that
+    /// was refused memory writes the same words of a package it does
+    /// hold, and fails the reading, as one that was cut does.
+    #[test]
+    fn a_query_that_was_refused_memory_or_cut_does_not_read_as_a_package_that_is_not_installed() {
+        let query = |code, stdout: &str, stderr: &str| {
+            read_query("app", "pacman -Q app", &ended(code, stdout, stderr))
+        };
+        let unknown = "error: package 'app' was not found\n";
+        assert_eq!(query(1, "", unknown).expect("it answered"), Held::Nothing);
+        let held = query(0, "app 1.0-1\n", "").expect("it answered");
+        assert_eq!(held, Held::Package);
+
+        let refused = format!("{NO_MEMORY}{unknown}");
+        for (code, stdout, stderr) in [
+            (1, "", refused.as_str()),
+            (0, "app 1.0-1\n", NO_MEMORY),
+            (137, "", unknown),
+        ] {
+            let error = query(code, stdout, stderr).expect_err("no answer");
+            let message = error.to_string();
+            assert!(message.contains("pacman -Q app"), "{message}");
+            assert!(message.contains(stderr), "{message}");
+        }
+    }
+
+    /// A print that exited well is read for what its install adds, a
+    /// warning beside it or none. One pacman refused, as of a package
+    /// its databases do not hold, says nothing of the install and fails
+    /// no probe.
+    #[test]
+    fn a_print_that_ran_to_its_end_names_what_it_printed_and_one_pacman_refused_says_nothing() {
+        let warning = "warning: config file line 3: directive 'X' not recognized\n";
+        for stderr in ["", warning] {
+            let said = install_print(read(0, INSTALL, stderr)).expect("it answered");
+            assert_eq!(said, Some(vec!["lib-a".to_owned(), "app".to_owned()]));
+        }
+
+        let unknown = "error: target not found: app\n";
+        let refused = read(1, "", unknown);
+        assert!(
+            matches!(
+                &refused,
+                Err(PacmanStateError::PrintRefused { command, stderr })
+                    if command == COMMAND && stderr == unknown
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(install_print(refused).expect("pacman's answer"), None);
+    }
+
+    /// A print that exited with a code that is none of its answers, as
+    /// at an interrupt or a shell's for a program a signal ended, gave
+    /// no answer. Nor did one that was refused memory,
+    /// whatever its code. The probe fails, whatever it printed first,
+    /// by the command and what it wrote on its stderr.
+    #[test]
+    fn a_print_that_was_cut_or_refused_memory_fails_its_probe() {
+        let cut = [(127, "cut\n"), (130, "cut\n"), (137, "cut\n")];
+        for (code, stderr) in cut.into_iter().chain([(0, NO_MEMORY), (1, NO_MEMORY)]) {
+            let error = install_print(read(code, INSTALL, stderr)).expect_err("no answer");
+            assert!(
+                matches!(error, PacmanStateError::GaveNoAnswer { .. }),
+                "{code}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(COMMAND), "{message}");
+            assert!(message.contains(stderr), "{message}");
         }
     }
 }
@@ -1479,14 +1701,19 @@ mod versions_tests {
         // Over a database that holds no package that pacman wrote
         // nothing and exited 1, which reads as a list of no package. A
         // failure that says why is one.
-        let nothing = listing(false, "", "").expect("a list of no package");
+        let nothing = listing(Some(1), "", "").expect("a list of no package");
         assert!(read_versions(nothing).expect("it reads").is_empty());
-        assert_eq!(listing(true, recorded, ""), Some(recorded));
+        assert_eq!(listing(Some(0), recorded, ""), Some(recorded));
         assert_eq!(
-            listing(false, "", "error: failed to initialize alpm library"),
+            listing(Some(1), "", "error: failed to initialize alpm library"),
             None
         );
-        assert_eq!(listing(false, recorded, ""), None);
+        assert_eq!(listing(Some(1), recorded, ""), None);
+        // A signal ended it: it says nothing of what is installed.
+        assert_eq!(listing(None, "", ""), None);
+        // Refused memory, it lists the packages it had memory for.
+        let no_memory = "alloc failure: could not allocate 40 bytes\n";
+        assert_eq!(listing(Some(0), recorded, no_memory), None);
 
         // A name with no version, a line of three words and pacman's own
         // warning: each fails the reading, by pacman's name and with the

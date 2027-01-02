@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use super::pacman::{
-    Pacman, PacmanStateError, Removal, STATE, is_installed, parse_packages, undone,
+    PROBING, Pacman, PacmanStateError, Removal, STATE, is_installed, parse_packages, undone,
 };
 use crate::{
     AtomKey, ChangeKind, First, Made, Offline, ResourceChangeTrait, ResourceType, Undo, UndoReach,
@@ -294,7 +294,8 @@ impl ResourceType for Aur {
     /// ([`is_installed`]): what an AUR helper builds it hands to
     /// pacman, so the helper is not asked. For an atom that wants the
     /// package gone and finds it installed, the removal too, read from
-    /// pacman ([`Removal::read`]).
+    /// pacman ([`Removal::read`]). One probe is at work at a time, of
+    /// this type's and the `pacman` type's together ([`PROBING`]).
     ///
     /// Note(cc): where another installed package only provides the
     /// name, the install is offered with nothing read of what the
@@ -307,6 +308,7 @@ impl ResourceType for Aur {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
+        let _at_work = PROBING.lock().await;
         let installed = is_installed(resource.package()).await?;
         Ok(match (resource, installed) {
             (_, false) => AurState::NotInstalled,
