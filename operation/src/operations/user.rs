@@ -96,6 +96,11 @@ const OUTLIVED: i32 = 3;
 // account's sessions or to its user manager. One that is left makes
 // `userdel` refuse, in its own words. Trigger: an account that is removed
 // while such a container runs outside its sessions.
+//
+// Note(cc): a process that starts another and ends, both as the list is
+// read, is in that list by neither, so the wait can end with the new one
+// left. `userdel` then refuses the account. Trigger: a removal refused so
+// right after this script passed.
 const END_PROCESSES_SCRIPT: &str = r#"
 name=$1
 uid=$2
@@ -115,10 +120,12 @@ running() {
     done
 }
 
-# Leaves in $pids what still runs once it is gone or the time is up.
+# Leaves in $pids what still runs once it is gone or the time is up. The
+# status of `running` is not read: it is a failure where the last process
+# listed, of any account, ended before its read.
 wait_for_the_end() {
     waited=0
-    while pids=$(running) && [ -n "$pids" ] && [ "$waited" -lt "$within" ]; do
+    while pids=$(running); [ -n "$pids" ] && [ "$waited" -lt "$within" ]; do
         sleep 1
         waited=$((waited + 1))
     done
@@ -892,6 +899,82 @@ mod tests {
         assert!(
             matches!(&failed, Err(UserApplyError::LookupUser { .. })),
             "{failed:?}"
+        );
+    }
+
+    /// What the script that ends an account's processes does to ada, who
+    /// runs the process 20 until the script has slept `ends_after` times: its
+    /// exit, and each signal and sleep in turn. Each step is given 2 seconds,
+    /// so a process that ends after `u32::MAX` sleeps outlives them all.
+    ///
+    /// A scratch directory stands in for `/proc`. Where `one_ended`, the last
+    /// entry the script lists there is of a process that ended before its
+    /// read. The programs that would reach this machine are functions here,
+    /// so nothing is signaled and no time passes.
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
+    fn ending_of_ada(ends_after: u32, one_ended: bool) -> (Option<i32>, String) {
+        const STAND_INS: &str = r#"
+loginctl() { :; }
+kill() { echo "kill $*"; }
+slept=0
+sleep() {
+    echo "sleep $*"
+    slept=$((slept + 1))
+    [ "$slept" -ne "$ENDS_AFTER" ] || rm -r ./20
+    # A wait that never gives up ends the script here.
+    [ "$slept" -lt 9 ] || exit 9
+}
+"#;
+        let proc = tempfile::tempdir().expect("a scratch directory is made");
+        process(proc.path(), "20", Some("Uid:\t1001\t1001\t1001\t1001\n"));
+        process(proc.path(), "3", Some("Uid:\t0\t0\t0\t0\n"));
+        if one_ended {
+            process(proc.path(), "4", None);
+        }
+        let script = END_PROCESSES_SCRIPT.replace("/proc/", "./");
+        let output = std::process::Command::new("sh")
+            .args(["-c", &format!("{STAND_INS}{script}")])
+            .args(["sh", "ada", "1001", "2"])
+            .env("ENDS_AFTER", ends_after.to_string())
+            .current_dir(proc.path())
+            .output()
+            .expect("sh starts");
+        let steps = String::from_utf8_lossy(&output.stdout).into_owned();
+        (output.status.code(), steps)
+    }
+
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
+    #[test]
+    fn a_process_of_any_account_that_ends_as_the_list_is_read_does_not_end_the_wait() {
+        assert_eq!(
+            ending_of_ada(1, true),
+            (Some(0), "kill -TERM 20\nsleep 1\n".into())
+        );
+        assert_eq!(
+            ending_of_ada(3, true),
+            (
+                Some(0),
+                "kill -TERM 20\nsleep 1\nsleep 1\nkill -KILL 20\nsleep 1\n".into()
+            )
+        );
+    }
+
+    // Rests on `sh`, which Unix alone has.
+    #[cfg(unix)]
+    #[test]
+    fn the_wait_ends_once_no_process_of_the_account_is_left_and_gives_up_at_its_time() {
+        assert_eq!(
+            ending_of_ada(1, false),
+            (Some(0), "kill -TERM 20\nsleep 1\n".into())
+        );
+        assert_eq!(
+            ending_of_ada(u32::MAX, false),
+            (
+                Some(OUTLIVED),
+                "kill -TERM 20\nsleep 1\nsleep 1\nkill -KILL 20\nsleep 1\nsleep 1\n".into()
+            )
         );
     }
 
