@@ -10,8 +10,8 @@
 //! `DPKG_ROOT`, and an `apt-cache` and an `apt-mark` the same way. The
 //! packages are made here with `dpkg-deb`, and hold no script. So a
 //! test here needs `apt-get`, `apt-cache`, `apt-mark`, `dpkg-deb`,
-//! `dpkg-query` and `sha256sum`, and fails by the program's name on a
-//! machine with none.
+//! `dpkg-query`, `gzip` and `sha256sum`, and fails by the program's name
+//! on a machine with none.
 //!
 //! The scratch archive stands in for a real one in all but three
 //! things, which only a real archive proves: a download over a network,
@@ -107,7 +107,7 @@ impl ScratchApt {
         ] {
             index.push_str(&package(dir, &archive, name, depends, has_conffile));
         }
-        fs::write(archive.join("Packages"), index).expect("write the archive's index");
+        write_index(&archive, &index);
 
         let root = dir.join("root");
         for made in [
@@ -321,8 +321,8 @@ impl ScratchApt {
     /// index is as it was.
     fn publishes_later(&self, name: &str, version: &str) -> String {
         let dir = self.scratch.dir.path();
-        let index = dir.join("archive/Packages");
-        let later = dir.join("archive/Packages.later");
+        let index = dir.join("archive/Packages.gz");
+        let later = dir.join("archive/Packages.gz.later");
         let held = fs::read(&index).expect("read the archive's index");
         self.publish(name, version);
         fs::rename(&index, &later).expect("keep the later index");
@@ -390,10 +390,11 @@ impl ScratchApt {
         let dir = self.scratch.dir.path();
         let archive = dir.join("archive");
         let paragraph = package_of(dir, &archive, name, version, fields, conffile);
-        let index = archive.join("Packages");
-        let mut held = fs::read_to_string(&index).expect("read the archive's index");
+        let mut held = ran(Command::new(real("gzip"))
+            .arg("-dc")
+            .arg(archive.join("Packages.gz")));
         held.push_str(&paragraph);
-        fs::write(&index, held).expect("write the archive's index");
+        write_index(&archive, &held);
     }
 
     /// Write a lock that holds each of `packages`, a name and a version,
@@ -489,6 +490,19 @@ impl ScratchApt {
         let entries = set["entries"].as_array().expect("entries");
         entries.iter().find(|entry| entry["key"] == key).cloned()
     }
+}
+
+/// Write `index` as the archive's index, compressed and with no plain
+/// `Packages` beside it, as a real archive may serve one. apt unpacks a
+/// compressed index into its lists, so they hold what the archive held
+/// at the last `apt-get update`. A plain index of a `file:` source is
+/// not always copied: apt 2.8.4, Ubuntu 24.04's, keeps it as a link to
+/// the archive's own file, and its lists then hold a version from the
+/// moment it is published. apt 3.0.4 copies it.
+fn write_index(archive: &Path, index: &str) {
+    let plain = archive.join("Packages");
+    fs::write(&plain, index).expect("write the archive's index");
+    ran(Command::new(real("gzip")).arg("-nf").arg(&plain));
 }
 
 /// Build the package `name` into `archive`, and return its paragraph of
