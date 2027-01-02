@@ -267,6 +267,51 @@ impl ScratchApt {
         );
     }
 
+    /// Have each simulation of the worker's `apt-get`, and each build of
+    /// apt's cache by its `apt-cache`, end as one that apt refused for
+    /// want of memory: with apt's code for an error, and the words apt
+    /// 3.0.4 wrote for each under a limit of 40 MB on its address
+    /// space. Every other call goes to this machine's own, as before.
+    fn apt_is_refused_memory(&mut self) {
+        for (program, is_refused) in [
+            ("apt-get", "[ \"$1\" = \"-s\" ]"),
+            ("apt-cache", "[ \"$last\" = gencaches ]"),
+        ] {
+            let script = self.stand_in(program);
+            let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
+            *script = format!(
+                "#!/bin/sh\n\
+                 for last; do :; done\n\
+                 if {is_refused}; then\n\
+                 echo \"E: Couldn't make mmap of 25165824 bytes - DynamicMMap (12: Cannot allocate memory)\" >&2\n\
+                 echo 'E: The package lists or status file could not be parsed or opened.' >&2\n\
+                 exit 100\n\
+                 fi\n\
+                 {real}"
+            );
+        }
+    }
+
+    /// Give the machine a sources file apt cannot read, and return its
+    /// path: apt then refuses every command that reads its sources, a
+    /// simulation and the build of its cache among them.
+    fn has_a_sources_file_apt_cannot_read(&self) -> PathBuf {
+        let path = self.root().join("etc/apt/sources.list.d/broken.list");
+        fs::write(&path, "this is no source\n").expect("write the sources file");
+        path
+    }
+
+    /// Have dpkg hold `name` alone, in the `status` dpkg writes for it,
+    /// as `install ok installed`, with `fields` beside it, each a line.
+    fn holds_alone(&self, name: &str, status: &str, fields: &str) {
+        let status = format!(
+            "Package: {name}\nStatus: {status}\nVersion: 1.0\nArchitecture: all\n\
+             Maintainer: lusid's tests <tests@lusid.invalid>\nDescription: scratch\n\
+             {fields}\n"
+        );
+        fs::write(self.root().join("var/lib/dpkg/status"), status).expect("write dpkg's status");
+    }
+
     /// Run the worker over `plan` on this machine, its stdin closed.
     fn run(&self, plan: &str, args: &[&str]) -> Run {
         self.run_answering(plan, args, &[])
@@ -843,6 +888,202 @@ fn a_simulation_that_a_signal_ended_fails_its_probe_and_is_not_read_as_an_instal
         "{apply}"
     );
     assert!(machine.installed().is_empty(), "{apply}");
+}
+
+/// A simulation apt refused for want of memory said nothing of what its
+/// install would add, and exits as one of a package apt does not know
+/// does. apt then cannot build its cache either, which tells the two
+/// apart. Its probe fails, by apt's words, in a preview and in an
+/// apply, and is never read as an install that adds nothing: the apply
+/// starts no operation.
+#[test]
+fn a_simulation_apt_refused_for_want_of_memory_fails_its_probe_and_is_not_read_as_an_install_that_adds_nothing()
+ {
+    let mut machine = ScratchApt::new();
+    machine.apt_is_refused_memory();
+    let plan = plan_of(&[("app", "")]);
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(1), "{preview}");
+    let answer = answer_of(change_set(&preview), "apt:app");
+    let error = answer["answer"]["Failed"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the probe failed: {preview}"));
+    assert!(error.contains("gencaches"), "{error}");
+    assert!(error.contains("Cannot allocate memory"), "{error}");
+
+    let apply = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(apply.code, Some(1), "{apply}");
+    let message = failure(&apply);
+    assert!(message.contains("Cannot allocate memory"), "{message}");
+    assert!(
+        apply.events_named("OperationApplyStart").is_empty(),
+        "{apply}"
+    );
+    assert!(machine.installed().is_empty(), "{apply}");
+
+    // Behind an item that is still to be applied a preview cannot say,
+    // and the apply fails at the probe it makes once the item is applied.
+    let behind = behind_a_command("app", "false", "true");
+    let preview = machine.run(&behind, &["--preview"]);
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(
+        answer_of(change_set(&preview), "apt:app")["answer"],
+        json!({ "Unknown": { "waits_on": ["command:first"] } }),
+        "{preview}"
+    );
+    let apply = machine.run(&behind, &["--yes"]);
+    assert_eq!(apply.code, Some(1), "{apply}");
+    assert_eq!(
+        apply.events_named("OperationApplyStart").len(),
+        1,
+        "the command's operation alone: {apply}"
+    );
+    let message = failure(&apply);
+    assert!(message.contains("Cannot allocate memory"), "{message}");
+    assert!(machine.installed().is_empty(), "{apply}");
+}
+
+/// A plan of the command item `first`, which is applied where
+/// `is_installed` fails and then runs `install`, and of the apt item
+/// of `package`, which requires it.
+fn behind_a_command(package: &str, is_installed: &str, install: &str) -> String {
+    let plan = plan_of(&[(package, "")]);
+    let (head, item) = plan.split_once("=>\n").expect("the plan's items");
+    format!(
+        "{head}=>\n  - module: \"@resource/command\"\n    id: \"first\"\n    params:\n      \
+         status: \"install\"\n      is_installed: \"{is_installed}\"\n      \
+         install: \"{install}\"\n{item}    requires: [\"first\"]\n"
+    )
+}
+
+/// On a machine with a sources file apt cannot read, apt refuses a
+/// simulation and cannot build its cache, so the probe of a package
+/// that is not installed fails, by the file's name, in a preview and in
+/// an apply, which starts no operation. Behind an item that mends the
+/// sources, which the package's item requires, the atom is unknown in a
+/// preview, which names what it waits on, and the apply probes it once
+/// the sources are mended: the package is installed, and its entry
+/// holds what the install added.
+#[test]
+fn a_package_on_a_machine_whose_sources_apt_cannot_read_fails_its_probe_and_is_unknown_behind_an_item_that_mends_them()
+ {
+    let machine = ScratchApt::new();
+    let broken = machine.has_a_sources_file_apt_cannot_read();
+    let alone = plan_of(&[("app", "")]);
+
+    let preview = machine.run(&alone, &["--preview"]);
+
+    assert_eq!(preview.code, Some(1), "{preview}");
+    let answer = answer_of(change_set(&preview), "apt:app");
+    let error = answer["answer"]["Failed"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the probe failed: {preview}"));
+    assert!(error.contains("broken.list"), "{error}");
+
+    let apply = machine.run(&alone, &["--yes"]);
+
+    assert_eq!(apply.code, Some(1), "{apply}");
+    assert!(failure(&apply).contains("broken.list"), "{apply}");
+    assert!(
+        apply.events_named("OperationApplyStart").is_empty(),
+        "{apply}"
+    );
+    assert!(machine.installed().is_empty(), "{apply}");
+
+    let broken = broken.display();
+    let mended = behind_a_command(
+        "app",
+        &format!("test ! -e {broken}"),
+        &format!("rm {broken}"),
+    );
+
+    let preview = machine.run(&mended, &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    assert_eq!(
+        answer_of(change_set(&preview), "apt:app")["answer"],
+        json!({ "Unknown": { "waits_on": ["command:first"] } }),
+        "{preview}"
+    );
+
+    let apply = machine.run(&mended, &["--yes"]);
+
+    assert_eq!(apply.code, Some(0), "{apply}");
+    assert_eq!(
+        machine.installed(),
+        ["app", "lib-a", "lib-shared"],
+        "{apply}"
+    );
+    let app = machine.entry("apt:app").expect("the set holds the package");
+    assert_eq!(
+        app["added"],
+        json!(["lib-a", "lib-shared", "app"]),
+        "{apply}"
+    );
+}
+
+/// A package apt does not know yet is still read as one, and installed
+/// after the install's own update, on a machine whose apt refuses more
+/// than that install: one that holds a package whose dependency is not
+/// met, installed, on hold or essential. apt builds its cache on each,
+/// so the refusal is read as one about the install. A simulation that
+/// names no package is refused on each, and with `--fix-broken` on the
+/// last two, so it says nothing of whether apt can read its data.
+#[test]
+fn a_package_apt_did_not_know_at_its_probe_is_installed_on_a_machine_that_holds_a_package_whose_dependency_is_not_met()
+ {
+    for (status, fields) in [
+        ("install ok installed", "Depends: lib-a\n"),
+        ("hold ok installed", "Depends: lib-a\n"),
+        ("install ok installed", "Essential: yes\nDepends: lib-a\n"),
+    ] {
+        let machine = ScratchApt::with_no_lists();
+        machine.holds_alone("forced", status, fields);
+        let plan = plan_of(&[("lib-a", "")]);
+
+        let preview = machine.run(&plan, &["--preview"]);
+
+        assert_eq!(preview.code, Some(0), "{status}, {fields}: {preview}");
+        assert_eq!(
+            answer_of(change_set(&preview), "apt:lib-a")["answer"]["Change"]["change"],
+            json!({ "Apt": { "Install": { "package": "lib-a" } } }),
+            "{status}, {fields}: {preview}"
+        );
+
+        let apply = machine.run(&plan, &["--yes"]);
+
+        assert_eq!(apply.code, Some(0), "{status}, {fields}: {apply}");
+        let installed = machine.packages();
+        assert_eq!(
+            installed.keys().collect::<Vec<_>>(),
+            ["forced", "lib-a"],
+            "{status}, {fields}: {apply}"
+        );
+    }
+}
+
+/// The probe of a package apt does not know has apt build its cache,
+/// after the simulation apt refused, and a preview that makes it leaves
+/// the root byte for byte as it was: apt keeps no cache of the build,
+/// on a machine that has read no list and on one that has.
+#[test]
+fn a_preview_whose_probe_has_apt_build_its_cache_leaves_the_root_byte_for_byte_as_it_was() {
+    for machine in [ScratchApt::with_no_lists(), ScratchApt::new()] {
+        let before = machine.files();
+
+        let preview = machine.run(&plan_of(&[("no-such-package", "")]), &["--preview"]);
+
+        assert_eq!(preview.code, Some(0), "{preview}");
+        assert_eq!(
+            answer_of(change_set(&preview), "apt:no-such-package")["answer"]["Change"]["change"],
+            json!({ "Apt": { "Install": { "package": "no-such-package" } } }),
+            "{preview}"
+        );
+        assert_eq!(machine.files(), before, "{preview}");
+    }
 }
 
 /// The message a run that failed ended with.

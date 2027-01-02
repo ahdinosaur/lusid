@@ -6,7 +6,7 @@ use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
-    operations::apt::{AptOperation, REMOVES_NO_MORE, Simulated, locked, simulation},
+    operations::apt::{AptOperation, REMOVES_NO_MORE, Simulated, cache_build, locked, simulation},
 };
 use lusid_params::{DeclaredParams, Kind, Param, ParseError, QuotedValue, Shape, StructFields};
 use lusid_system::OsKind;
@@ -451,14 +451,26 @@ pub enum AptStateError {
     #[error("apt's simulation failed: {command}\n{stderr}")]
     SimulationRefused { command: String, stderr: String },
 
-    /// A simulated `apt-get` gave no answer: a signal ended it, or it
-    /// exited with a code that is not `apt-get`'s, which are 0 and
-    /// 100. Nothing is read from what it printed, and
-    /// `stderr` holds what it wrote there for a person. The kernel ends
-    /// a process by a signal where the machine runs out of memory, and
-    /// says so in its log: run again once the machine has memory to
-    /// spare.
-    #[error("apt's simulation `{command}` gave no answer: {status}: {stderr}")]
+    /// apt refused the simulation of an install, and then `command`,
+    /// which only builds its package cache, with the words in `stderr`:
+    /// the machine as it stands stops apt, whatever the install names.
+    /// Those words say what to mend, as a sources file or a list apt
+    /// cannot read, or memory apt was refused. An item of the plan that
+    /// mends it goes ahead of the package's item, which requires it.
+    #[error(
+        "apt refused to simulate an install, and cannot build its package cache: \
+         {command}\n{stderr}"
+    )]
+    CacheNotBuilt { command: String, stderr: String },
+
+    /// A simulated `apt-get`, or the `apt-cache` that builds apt's
+    /// cache, gave no answer: a signal ended it, or it exited with a
+    /// code that is not apt's, which are 0 and 100. Nothing is read from
+    /// what it printed, and `stderr` holds what it wrote there for a
+    /// person. The kernel ends a process by a signal where the machine
+    /// runs out of memory, and says so in its log: run again once the
+    /// machine has memory to spare.
+    #[error("apt's `{command}` gave no answer: {status}: {stderr}")]
     SimulationGaveNoAnswer {
         command: String,
         status: ExitStatus,
@@ -730,7 +742,8 @@ fn behind(held: &[Held], installed: &[Installed]) -> Result<Vec<Differs>, AptSta
 
 /// The code `apt-get` exits with for an error it reports itself:
 /// "apt-get returns zero on normal operation, decimal 100 on error"
-/// (`apt-get(8)` of apt 3.0.4, "Diagnostics").
+/// (`apt-get(8)` of apt 3.0.4, "Diagnostics"). `apt-cache` exits so
+/// too, in the same words (`apt-cache(8)`).
 const APT_ERROR: i32 = 100;
 
 /// Held by the one `apt` atom whose probe is at work, of all the
@@ -738,7 +751,8 @@ const APT_ERROR: i32 = 100;
 ///
 /// The probes of an epoch start together, and each starts a program
 /// for its package: a `dpkg-query`, and a simulated `apt-get` where the
-/// package would change. A simulation builds apt's package cache in its
+/// package would change, with a build of apt's cache behind one apt
+/// refused. A simulation builds apt's package cache in its
 /// own memory, since it keeps no cache file ([`simulation`]): one over
 /// the lists of a Debian 13 took 92 MB and a second. So a machine that
 /// lacks n packages would run n of them at once. One probe at a time,
@@ -786,39 +800,110 @@ fn read_simulation(command: &str, outcome: &CommandOutcome) -> Result<Simulated,
 
 /// The packages an install adds, read from `simulated`, its simulation.
 ///
-/// Two endings say nothing and give none, with no failure of the probe.
-/// A simulation apt refused: apt knows no package its lists do not
-/// hold, and the install runs `apt-get update` first. And an `apt-get`
-/// that is not on the machine, which the install then fails on by name.
-/// Any other ending fails the probe: a simulation that gave no answer
-/// is never read as an install that adds nothing.
-///
-/// TODO(cc): apt's one code covers every error it reports itself, so a
-/// refusal that is not about the package adds none too: lists that do
-/// not parse, and memory apt was refused, as under a limit on its
-/// address space, where apt 3.0.4 exited with 100 on a `mmap` that
-/// failed. A simulation that names no package (`apt-get -s install`)
-/// exited 0 where apt could read its lists and 100 where it could not,
-/// so it would tell the two apart with no message read. It would also
-/// fail the probe of a machine whose sources are broken, which today
-/// fails at the install, so it waits on the operator's word.
+/// An `apt-get` that is not on the machine says nothing and gives none,
+/// with no failure of the probe: the install then fails on it by name.
+/// Any other ending that is no list of packages fails the probe: a
+/// simulation that gave no answer is never read as an install that adds
+/// nothing. apt's refusal is not read here, since its code does not say
+/// what it refused: [`adds_of`] has apt build its cache for that, and
+/// [`adds_where_refused`] reads how that ended.
 fn adds(simulated: Result<Simulated, AptStateError>) -> Result<Vec<String>, AptStateError> {
     match simulated {
         Ok(simulated) => Ok(simulated.installs),
-        Err(AptStateError::SimulationRefused { .. }) => Ok(Vec::new()),
         Err(AptStateError::Command(error)) if error.program_not_found() => Ok(Vec::new()),
         Err(error) => Err(error),
     }
 }
 
+/// The packages an install adds where apt refused its simulation, read
+/// from how `command` ended, the build of apt's package cache
+/// ([`cache_build`]). No message is read.
+///
+/// apt's one code covers every error it reports itself, so the refusal
+/// alone does not say what apt refused. The build says one thing more:
+/// whether apt can read its sources, its lists and dpkg's status, and
+/// hold them in memory.
+///
+/// Where apt builds its cache, the refusal is read as one about the
+/// install, as of a package its lists do not hold, which the install's
+/// own `apt-get update` may bring. It says nothing and gives none, with
+/// no failure of the probe.
+///
+/// Where apt cannot build its cache, it simulates no install on the
+/// machine as it stands, and the probe fails by apt's words
+/// ([`AptStateError::CacheNotBuilt`]). apt 3.0.4 and 2.8.4 refused both
+/// for a sources file, an `apt.conf.d` file, a list and a dpkg status
+/// file that do not parse, for a list file their user may not read, and
+/// for memory they were refused under a limit on the address space, in
+/// words that differed from one limit to the next. A build that gave no
+/// answer fails the probe as a simulation that gave none does.
+///
+/// The build asks less than a simulation that names no package, which
+/// is why it is the tell. apt refused `apt-get -s install` where an
+/// installed package's dependency is not met. With `--fix-broken` it
+/// still refused where that package is on hold or essential, and where
+/// `APT::Default-Release` names a release its lists do not hold yet.
+/// Each is a machine whose install goes through after its own update,
+/// and apt built its cache on each.
+///
+/// Note(cc): the build does not tell every refusal that is not about
+/// the package. Each of these still reads as an install that adds none:
+/// - What stops the simulation and not the build. A preferences file
+///   or apt's `extended_states` that does not parse: the install then
+///   fails by apt's words. A sources file or a lists directory the
+///   worker's user may not read: the install, which is root's, goes
+///   through.
+/// - Memory apt was refused for the simulation alone. In steps of 4 MB
+///   each apt refused the build wherever it refused the simulation. In
+///   steps of 64 KB, apt 2.8.4 refused the simulation and built its
+///   cache at limits from 84.2 to 84.7 MB, over an Ubuntu 24.04's lists.
+///   Memory that came free between the two reads the same.
+///
+/// Trigger: an install's entry that holds none of a package apt knew.
+/// A reading made after the install would mend each, which `AGENTS.md`
+/// holds as the `Note(cc)` on an entry's `added`.
+///
+/// Note(cc): a list apt cannot read fails the probe on two machines
+/// whose apply could go through:
+/// - A package list that does not parse, which the install's own
+///   update would replace once the archive's `Release` file has
+///   changed.
+/// - A list file the worker's user may not read, which the install
+///   reads, being root's. apt writes its lists for every user to read,
+///   under a umask of 077 too, so such a file was closed by hand.
+///
+/// Trigger: a report of either machine.
+fn adds_where_refused(command: &str, built: &CommandOutcome) -> Result<Vec<String>, AptStateError> {
+    let command = command.to_owned();
+    let stderr = String::from_utf8_lossy(&built.stderr).into_owned();
+    match built.status.code() {
+        Some(0) => Ok(Vec::new()),
+        Some(APT_ERROR) => Err(AptStateError::CacheNotBuilt { command, stderr }),
+        _ => Err(AptStateError::SimulationGaveNoAnswer {
+            command,
+            status: built.status,
+            stderr,
+        }),
+    }
+}
+
 /// The packages apt says an install of `word` would add, `word` a
-/// package's name or a name at a version, as [`adds`] reads them.
+/// package's name or a name at a version, as [`adds`] reads them. Where
+/// apt refused the simulation, it is asked to build its cache, and
+/// [`adds_where_refused`] reads the answer from that.
 async fn adds_of(word: &str) -> Result<Vec<String>, AptStateError> {
     let simulated = simulate(&["install", word]).await;
     if let Err(error) = &simulated {
         debug!(%word, %error, "[apt] a simulated install said nothing");
     }
-    adds(simulated)
+    match simulated {
+        Err(AptStateError::SimulationRefused { .. }) => {
+            let mut command = cache_build();
+            let built = command.outcome().await?;
+            adds_where_refused(&command.to_string(), &built)
+        }
+        simulated => adds(simulated),
+    }
 }
 
 /// What a locked machine's change lowers to, for `packages`, each named
@@ -946,9 +1031,20 @@ impl ResourceType for Apt {
     type State = AptState;
     type StateError = AptStateError;
 
-    /// The probe starts `dpkg-query`.
+    /// The probe starts `dpkg-query`. It then starts `apt-get`, which
+    /// reads apt's sources and lists as they stand, and an earlier item
+    /// of the plan may mend what apt refused them for.
+    ///
+    /// [`AptStateError::CacheNotBuilt`] is the one yes that covers what
+    /// no item mends too, as memory apt was refused: apt's code does
+    /// not tell them apart. `resource/README.md`, "Adding a new
+    /// resource", has what that yes costs.
     fn cannot_probe_yet(error: &Self::StateError) -> bool {
-        matches!(error, AptStateError::Command(error) if error.program_not_found())
+        match error {
+            AptStateError::Command(error) => error.program_not_found(),
+            AptStateError::CacheNotBuilt { .. } => true,
+            _ => false,
+        }
     }
 
     /// Whether dpkg holds the package as installed, and then what apt
@@ -956,10 +1052,13 @@ impl ResourceType for Apt {
     /// writes nothing ([`simulation`]).
     ///
     /// For an atom that wants the package installed and finds it is
-    /// not: what an install would add. A simulation apt refused says
-    /// nothing, and is no failure of the probe: apt knows no package
-    /// its lists do not hold, and the install runs `apt-get update`
-    /// first. One that gave no answer fails the probe (`adds`).
+    /// not: what an install would add. A simulation apt refused for its
+    /// package says nothing, and is no failure of the probe: apt knows
+    /// no package its lists do not hold, and the install runs `apt-get
+    /// update` first. One that gave no answer fails the probe (`adds`).
+    /// So does a refusal on a machine where apt then cannot build its
+    /// cache, which writes nothing either ([`cache_build`],
+    /// `adds_where_refused`).
     ///
     /// One probe is at work at a time, with the programs it starts
     /// (`PROBING`).
@@ -1149,6 +1248,31 @@ mod unknown_tests {
     #[tokio::test]
     async fn an_apt_atom_cannot_be_probed_yet_where_dpkg_query_is_not_there() {
         cannot_probe_yet_without_its_program(|error| Apt::cannot_probe_yet(&error.into())).await;
+    }
+
+    /// A machine that stops apt whatever the install names is one an
+    /// earlier item may mend. A refusal of one simulation is not, and
+    /// nor is a simulation that gave no answer.
+    #[test]
+    fn an_apt_atom_cannot_be_probed_yet_where_apt_cannot_build_its_cache() {
+        let command = cache_build().to_string();
+        let stderr = "E: The list of sources could not be read.\n".to_owned();
+        let not_built = AptStateError::CacheNotBuilt {
+            command: command.clone(),
+            stderr: stderr.clone(),
+        };
+        assert!(Apt::cannot_probe_yet(&not_built));
+        let refused = AptStateError::SimulationRefused {
+            command: command.clone(),
+            stderr: stderr.clone(),
+        };
+        assert!(!Apt::cannot_probe_yet(&refused));
+        let no_answer = AptStateError::SimulationGaveNoAnswer {
+            command,
+            status: lusid_cmd::exited_with(137),
+            stderr,
+        };
+        assert!(!Apt::cannot_probe_yet(&no_answer));
     }
 
     #[test]
@@ -1393,12 +1517,16 @@ mod simulation_tests {
         }
     }
 
+    /// What apt 3.0.4 wrote where it was refused memory, under a limit
+    /// on its address space.
+    const NO_MEMORY: &str =
+        "E: Couldn't make mmap of 25165824 bytes - DynamicMMap (12: Cannot allocate memory)\n";
+
     /// A simulation that exited well is read for what its install adds.
-    /// One that exited with apt's code for an error is apt's answer
-    /// that it cannot say, as of a package its lists do not hold: it
-    /// adds none, and fails no probe.
+    /// One that exited with apt's code for an error is apt's refusal,
+    /// by its command and its words.
     #[test]
-    fn a_simulation_that_ran_to_its_end_adds_what_it_printed_and_one_apt_refused_adds_none() {
+    fn a_simulation_that_ran_to_its_end_adds_what_it_printed_and_one_apt_refused_is_its_refusal() {
         let said = read_simulation(COMMAND, &outcome(exited_with(0), INSTALL, ""));
         assert_eq!(adds(said).expect("it answered"), ["lib-a", "app"]);
 
@@ -1412,7 +1540,57 @@ mod simulation_tests {
             ),
             "{refused:?}"
         );
-        assert_eq!(adds(refused).expect("apt's answer"), Vec::<String>::new());
+    }
+
+    /// apt refused the simulation of an install, and then built its
+    /// cache: the refusal was about the install, as of a package its
+    /// lists do not hold. The install adds none, and no probe fails.
+    #[test]
+    fn a_refused_install_adds_none_where_apt_builds_its_cache() {
+        let built = outcome(exited_with(0), "Reading package lists...\n", "");
+        let adds = adds_where_refused(&cache_build().to_string(), &built);
+        assert_eq!(adds.expect("apt's answer"), Vec::<String>::new());
+    }
+
+    /// apt refused the simulation of an install, and then the build of
+    /// its cache, as where it is refused memory: the machine as it
+    /// stands stops apt. The probe fails by the build's command and
+    /// apt's words, and is never read as an install that adds nothing.
+    #[test]
+    fn a_refused_install_fails_its_probe_where_apt_cannot_build_its_cache() {
+        let command = cache_build().to_string();
+        let built = outcome(exited_with(100), "", NO_MEMORY);
+        let error = adds_where_refused(&command, &built).expect_err("apt built no cache");
+        assert!(
+            matches!(
+                &error,
+                AptStateError::CacheNotBuilt { command: failed, stderr }
+                    if *failed == command && stderr == NO_MEMORY
+            ),
+            "{error}"
+        );
+        let message = error.to_string();
+        assert!(message.contains(&command), "{message}");
+        assert!(message.contains("Cannot allocate memory"), "{message}");
+    }
+
+    /// apt refused the simulation of an install, and the build of its
+    /// cache gave no answer, as one that exited with a code that is not
+    /// apt's: the probe fails as for a simulation that gave none.
+    #[test]
+    fn a_refused_install_fails_its_probe_where_the_build_of_apt_s_cache_gave_no_answer() {
+        let command = cache_build().to_string();
+        for code in [1, 127, 137] {
+            let built = outcome(exited_with(code), "", "Killed\n");
+            let error = adds_where_refused(&command, &built).expect_err("no answer of apt's");
+            assert!(
+                matches!(error, AptStateError::SimulationGaveNoAnswer { .. }),
+                "{code}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(&command), "{message}");
+            assert!(message.contains("Killed"), "{message}");
+        }
     }
 
     /// A simulation that exited with a code `apt-get` does not give, as

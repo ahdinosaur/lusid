@@ -192,9 +192,10 @@ pub trait ResourceType {
 
     /// Whether a probe that failed with `error` met something the atom
     /// rests on that is not on the machine, such as the program the probe
-    /// starts. Where something the atom requires is still to be applied,
-    /// the atom cannot be probed yet, and a preview answers unknown for
-    /// it. Where nothing is, the same error is a failed probe.
+    /// starts, or sources apt can read. Where something the atom requires
+    /// is still to be applied, the atom cannot be probed yet, and a
+    /// preview answers unknown for it. Where nothing is, the same error
+    /// is a failed probe.
     ///
     /// The answer is read from what the probe met, as `error` holds it,
     /// and never from a message's text. A probe that can answer for a

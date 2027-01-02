@@ -425,6 +425,24 @@ pub fn simulation() -> Command {
     command
 }
 
+/// The `apt-cache` that has apt build its package cache, from its
+/// sources, its lists and dpkg's status, and do nothing more: "gencaches
+/// creates APT's package cache" (`apt-cache(8)` of apt 3.0.4). It exits
+/// as `apt-get` does, 0 or 100 (the same page, "Diagnostics").
+///
+/// It writes nothing. It is told to take no lock and to keep no cache:
+/// run as root over a Debian 13 and an Ubuntu 24.04, apt 3.0.4 and
+/// 2.8.4, it left the root byte for byte as it was, its lists read or
+/// not. Without `Debug::NoLocking` it opened dpkg's two lock files
+/// there, and as another user it exits with 100 where it may not.
+pub fn cache_build() -> Command {
+    let mut command = Command::new("apt-cache");
+    command.args(["-o", "Debug::NoLocking=true"]);
+    command.args(pin::KEEPS_NO_CACHE);
+    command.arg("gencaches");
+    command
+}
+
 /// What `simulated`, the simulation of a removal approved to take
 /// `takes`, would do beyond that: the packages it would remove that
 /// `takes` does not hold, and every package it would add. `None` where
@@ -1013,6 +1031,17 @@ Conf app (1.0 localhost [all])
             simulation().arg("remove").arg("curl").to_string(),
             "apt-get -s -o 'Debug::NoLocking=true' -o 'Dir::Cache::pkgcache=' -o \
              'Dir::Cache::srcpkgcache=' -o 'Dir::Log::Planner=' remove curl"
+        );
+    }
+
+    /// The build of apt's cache is told to take no lock and to keep no
+    /// cache, so a probe that runs it leaves the machine as it was.
+    #[test]
+    fn a_build_of_apt_s_cache_takes_no_lock_and_keeps_no_cache() {
+        assert_eq!(
+            cache_build().to_string(),
+            "apt-cache -o 'Debug::NoLocking=true' -o 'Dir::Cache::pkgcache=' -o \
+             'Dir::Cache::srcpkgcache=' gencaches"
         );
     }
 
