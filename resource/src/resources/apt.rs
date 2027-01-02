@@ -1,8 +1,8 @@
-use std::{cmp::Ordering, fmt::Display};
+use std::{cmp::Ordering, fmt::Display, process::ExitStatus};
 
 use async_trait::async_trait;
 use lusid_causality::{CausalityMeta, CausalityTree};
-use lusid_cmd::{Command, CommandError};
+use lusid_cmd::{Command, CommandError, CommandOutcome};
 use lusid_ctx::Context;
 use lusid_operation::{
     Operation,
@@ -13,6 +13,7 @@ use lusid_system::OsKind;
 use rimu::{Spanned, Value};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use tokio::sync::Mutex;
 use tracing::debug;
 
 use crate::{
@@ -443,6 +444,26 @@ pub enum AptStateError {
     /// it begins, so the package came to be ahead since.
     #[error("{}", format_came_ahead(ahead))]
     AheadOfLock { ahead: Vec<Differs> },
+
+    /// A simulated `apt-get` exited with its code for an error, with
+    /// apt's words for it in `stderr`: any error apt reports itself, as
+    /// a package its lists do not hold. Those words say what to mend.
+    #[error("apt's simulation failed: {command}\n{stderr}")]
+    SimulationRefused { command: String, stderr: String },
+
+    /// A simulated `apt-get` gave no answer: a signal ended it, or it
+    /// exited with a code that is not `apt-get`'s, which are 0 and
+    /// 100. Nothing is read from what it printed, and
+    /// `stderr` holds what it wrote there for a person. The kernel ends
+    /// a process by a signal where the machine runs out of memory, and
+    /// says so in its log: run again once the machine has memory to
+    /// spare.
+    #[error("apt's simulation `{command}` gave no answer: {status}: {stderr}")]
+    SimulationGaveNoAnswer {
+        command: String,
+        status: ExitStatus,
+        stderr: String,
+    },
 }
 
 /// The message of a run refused as it begins because `ahead` are
@@ -707,23 +728,97 @@ fn behind(held: &[Held], installed: &[Installed]) -> Result<Vec<Differs>, AptSta
     }
 }
 
-/// What a simulated `apt-get` with `args` says it would do.
-async fn simulate(args: &[&str]) -> Result<Simulated, CommandError> {
-    let stdout = simulation().args(args).run().await?;
-    Ok(Simulated::read(&String::from_utf8_lossy(&stdout)))
+/// The code `apt-get` exits with for an error it reports itself:
+/// "apt-get returns zero on normal operation, decimal 100 on error"
+/// (`apt-get(8)` of apt 3.0.4, "Diagnostics").
+const APT_ERROR: i32 = 100;
+
+/// Held by the one `apt` atom whose probe is at work, of all the
+/// worker has out: [`Apt::state`] takes it first.
+///
+/// The probes of an epoch start together, and each starts a program
+/// for its package: a `dpkg-query`, and a simulated `apt-get` where the
+/// package would change. A simulation builds apt's package cache in its
+/// own memory, since it keeps no cache file ([`simulation`]): one over
+/// the lists of a Debian 13 took 92 MB and a second. So a machine that
+/// lacks n packages would run n of them at once. One probe at a time,
+/// they take the memory of one `apt-get`, which is what the install
+/// they come before takes.
+///
+/// Note(cc): the upgrade item's probe starts its one simulation and its
+/// `apt-cache` outside this (`apt_upgrade.rs`), so one more of apt's
+/// programs may be at work beside these, and never more, a run having
+/// one such atom. Trigger: a second probe that simulates for each
+/// package, or a machine that runs out of memory with two.
+static PROBING: Mutex<()> = Mutex::const_new(());
+
+/// What a simulated `apt-get` with `args` says it would do, as
+/// [`read_simulation`] reads it.
+async fn simulate(args: &[&str]) -> Result<Simulated, AptStateError> {
+    let mut command = simulation();
+    command.args(args);
+    let outcome = command.outcome().await?;
+    read_simulation(&command.to_string(), &outcome)
+}
+
+/// Read what `command`, a simulated `apt-get`, says it would do, from
+/// how it ended, and from what it printed where it ran to its end well.
+/// No message is read.
+///
+/// One that exited with apt's own code for an error was refused by
+/// apt, whatever the error: the status does not say which. Any other
+/// ending is no answer of apt's: a signal, which is how the kernel ends
+/// a process where the machine runs out of memory, or a code `apt-get`
+/// does not give.
+fn read_simulation(command: &str, outcome: &CommandOutcome) -> Result<Simulated, AptStateError> {
+    let command = command.to_owned();
+    let stderr = String::from_utf8_lossy(&outcome.stderr).into_owned();
+    match outcome.status.code() {
+        Some(0) => Ok(Simulated::read(&String::from_utf8_lossy(&outcome.stdout))),
+        Some(APT_ERROR) => Err(AptStateError::SimulationRefused { command, stderr }),
+        _ => Err(AptStateError::SimulationGaveNoAnswer {
+            command,
+            status: outcome.status,
+            stderr,
+        }),
+    }
+}
+
+/// The packages an install adds, read from `simulated`, its simulation.
+///
+/// Two endings say nothing and give none, with no failure of the probe.
+/// A simulation apt refused: apt knows no package its lists do not
+/// hold, and the install runs `apt-get update` first. And an `apt-get`
+/// that is not on the machine, which the install then fails on by name.
+/// Any other ending fails the probe: a simulation that gave no answer
+/// is never read as an install that adds nothing.
+///
+/// TODO(cc): apt's one code covers every error it reports itself, so a
+/// refusal that is not about the package adds none too: lists that do
+/// not parse, and memory apt was refused, as under a limit on its
+/// address space, where apt 3.0.4 exited with 100 on a `mmap` that
+/// failed. A simulation that names no package (`apt-get -s install`)
+/// exited 0 where apt could read its lists and 100 where it could not,
+/// so it would tell the two apart with no message read. It would also
+/// fail the probe of a machine whose sources are broken, which today
+/// fails at the install, so it waits on the operator's word.
+fn adds(simulated: Result<Simulated, AptStateError>) -> Result<Vec<String>, AptStateError> {
+    match simulated {
+        Ok(simulated) => Ok(simulated.installs),
+        Err(AptStateError::SimulationRefused { .. }) => Ok(Vec::new()),
+        Err(AptStateError::Command(error)) if error.program_not_found() => Ok(Vec::new()),
+        Err(error) => Err(error),
+    }
 }
 
 /// The packages apt says an install of `word` would add, `word` a
-/// package's name or a name at a version. A simulation that fails says
-/// nothing, and gives none: apt knows no package its lists do not hold.
-async fn adds_of(word: &str) -> Vec<String> {
-    match simulate(&["install", word]).await {
-        Ok(simulated) => simulated.installs,
-        Err(error) => {
-            debug!(%word, %error, "[apt] a simulated install said nothing");
-            Vec::new()
-        }
+/// package's name or a name at a version, as [`adds`] reads them.
+async fn adds_of(word: &str) -> Result<Vec<String>, AptStateError> {
+    let simulated = simulate(&["install", word]).await;
+    if let Err(error) = &simulated {
+        debug!(%word, %error, "[apt] a simulated install said nothing");
     }
+    adds(simulated)
 }
 
 /// What a locked machine's change lowers to, for `packages`, each named
@@ -861,10 +956,13 @@ impl ResourceType for Apt {
     /// writes nothing ([`simulation`]).
     ///
     /// For an atom that wants the package installed and finds it is
-    /// not: what an install would add. A simulation that fails says
+    /// not: what an install would add. A simulation apt refused says
     /// nothing, and is no failure of the probe: apt knows no package
     /// its lists do not hold, and the install runs `apt-get update`
-    /// first.
+    /// first. One that gave no answer fails the probe (`adds`).
+    ///
+    /// One probe is at work at a time, with the programs it starts
+    /// (`PROBING`).
     ///
     /// On a locked machine, for an atom the worker told what the lock
     /// holds: every package dpkg holds as installed, read once, and
@@ -882,6 +980,7 @@ impl ResourceType for Apt {
         _ctx: &mut Context,
         resource: &Self::Resource,
     ) -> Result<Self::State, Self::StateError> {
+        let _at_work = PROBING.lock().await;
         let held = match resource {
             AptResource::Present { .. } | AptResource::Absent { .. } => None,
             AptResource::PresentAt(held) => Some(std::slice::from_ref(held)),
@@ -895,7 +994,7 @@ impl ResourceType for Apt {
                 let is_it =
                     |found: &Installed| found.package == held.package && found.arch == held.arch;
                 if !installed.iter().any(is_it) {
-                    let adds = adds_of(&held.word()).await;
+                    let adds = adds_of(&held.word()).await?;
                     return Ok(AptState::NotInstalled { adds });
                 }
             }
@@ -916,7 +1015,7 @@ impl ResourceType for Apt {
             }
             AptResource::Present { .. } if installed => Ok(AptState::Installed),
             AptResource::Present { package } => Ok(AptState::NotInstalled {
-                adds: adds_of(package).await,
+                adds: adds_of(package).await?,
             }),
             AptResource::Absent { .. } if !installed => {
                 Ok(AptState::NotInstalled { adds: Vec::new() })
@@ -1263,6 +1362,8 @@ mod word_tests {
 
 #[cfg(test)]
 mod simulation_tests {
+    use lusid_cmd::exited_with;
+
     use super::*;
 
     /// A removal names the package and those of the entry's that nothing
@@ -1277,6 +1378,77 @@ mod simulation_tests {
             ["app", "lib-a"]
         );
         assert_eq!(named_by_a_removal("app", &with, &[]), ["app"]);
+    }
+
+    const COMMAND: &str = "apt-get -s install app";
+
+    /// What a simulated install of `app` prints.
+    const INSTALL: &str = "Inst lib-a (1.0 localhost [all])\nInst app (1.0 localhost [all])\n";
+
+    fn outcome(status: ExitStatus, stdout: &str, stderr: &str) -> CommandOutcome {
+        CommandOutcome {
+            status,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    /// A simulation that exited well is read for what its install adds.
+    /// One that exited with apt's code for an error is apt's answer
+    /// that it cannot say, as of a package its lists do not hold: it
+    /// adds none, and fails no probe.
+    #[test]
+    fn a_simulation_that_ran_to_its_end_adds_what_it_printed_and_one_apt_refused_adds_none() {
+        let said = read_simulation(COMMAND, &outcome(exited_with(0), INSTALL, ""));
+        assert_eq!(adds(said).expect("it answered"), ["lib-a", "app"]);
+
+        let unknown = "E: Unable to locate package app\n";
+        let refused = read_simulation(COMMAND, &outcome(exited_with(100), "", unknown));
+        assert!(
+            matches!(
+                &refused,
+                Err(AptStateError::SimulationRefused { command, stderr })
+                    if command == COMMAND && stderr == unknown
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(adds(refused).expect("apt's answer"), Vec::<String>::new());
+    }
+
+    /// A simulation that exited with a code `apt-get` does not give, as
+    /// a shell's for a program a signal ended, gave no answer. Its
+    /// probe fails, whatever it printed first, by the command and what
+    /// it wrote on its stderr.
+    #[test]
+    fn a_simulation_that_exited_with_a_code_that_is_not_apt_s_fails_its_probe() {
+        for code in [1, 127, 137] {
+            let cut = read_simulation(COMMAND, &outcome(exited_with(code), INSTALL, "Killed\n"));
+            let error = adds(cut).expect_err("no answer of apt's");
+            assert!(
+                matches!(error, AptStateError::SimulationGaveNoAnswer { .. }),
+                "{code}: {error}"
+            );
+            let message = error.to_string();
+            assert!(message.contains(COMMAND), "{message}");
+            assert!(message.contains("Killed"), "{message}");
+        }
+    }
+
+    /// An `apt-get` that is not on the machine adds none, and the
+    /// install then fails on it by name. One that is there and could
+    /// not be started fails the probe.
+    #[test]
+    fn an_apt_get_that_is_not_there_adds_none_and_one_that_could_not_be_started_fails_its_probe() {
+        let spawn = |kind: std::io::ErrorKind| {
+            Err(AptStateError::Command(CommandError::Spawn {
+                command: COMMAND.to_owned(),
+                error: kind.into(),
+            }))
+        };
+        let not_there = adds(spawn(std::io::ErrorKind::NotFound));
+        assert_eq!(not_there.expect("no failure"), Vec::<String>::new());
+        let error = adds(spawn(std::io::ErrorKind::OutOfMemory)).expect_err("it was not started");
+        assert!(matches!(error, AptStateError::Command(_)), "{error}");
     }
 }
 

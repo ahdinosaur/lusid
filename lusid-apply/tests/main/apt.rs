@@ -163,6 +163,16 @@ impl ScratchApt {
         self.scratch.dir.path().join("root")
     }
 
+    /// The `sh` script the worker finds as `program`, for a test to
+    /// put its own lines ahead of.
+    fn stand_in(&mut self, program: &str) -> &mut String {
+        let mut programs = self.programs.iter_mut();
+        let (_, script) = programs
+            .find(|(name, _)| *name == program)
+            .expect("the stand-in");
+        script
+    }
+
     /// Have the worker's `dpkg-query` cancel the run that asks it for
     /// the list of every package, the first time it is asked, and then
     /// answer as this machine's own does. It names the run as the newest
@@ -171,11 +181,7 @@ impl ScratchApt {
     /// does. So the cancel is written while the list is read.
     fn list_cancels_the_run(&mut self) {
         let asked = self.scratch.dir.path().join("list-asked");
-        let (_, script) = self
-            .programs
-            .iter_mut()
-            .find(|(name, _)| *name == "dpkg-query")
-            .expect("the stand-in");
+        let script = self.stand_in("dpkg-query");
         let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
         *script = format!(
             "#!/bin/sh\n\
@@ -196,11 +202,7 @@ impl ScratchApt {
     /// goes to this machine's own, as before.
     fn list_fails_from(&mut self, nth: usize) {
         let asked = self.scratch.dir.path().join("lists-asked");
-        let (_, script) = self
-            .programs
-            .iter_mut()
-            .find(|(name, _)| *name == "dpkg-query")
-            .expect("the stand-in");
+        let script = self.stand_in("dpkg-query");
         let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
         *script = format!(
             "#!/bin/sh\n\
@@ -213,6 +215,55 @@ impl ScratchApt {
              fi\n\
              {real}",
             asked = asked.display(),
+        );
+    }
+
+    /// Have the worker's `apt-get`, at each simulation, and its
+    /// `dpkg-query` count those at work: each writes, as it starts, its
+    /// name and how many of the two programs are at work then, itself
+    /// among them, as a line of the file this returns. Every call goes
+    /// on to this machine's own, as before.
+    fn counts_programs_at_work(&mut self) -> PathBuf {
+        let dir = self.scratch.dir.path();
+        let at_work = dir.join("programs-at-work");
+        fs::create_dir(&at_work).expect("make the directory of the programs at work");
+        let counts = dir.join("programs-counted");
+        for (program, is_counted) in [("apt-get", "[ \"$1\" = \"-s\" ]"), ("dpkg-query", "true")] {
+            let script = self.stand_in(program);
+            let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
+            // The real one is started in a subshell, which its `exec`
+            // replaces, so this shell is there to take the mark away.
+            *script = format!(
+                "#!/bin/sh\n\
+                 if {is_counted}; then\n\
+                 mkdir '{at_work}'/$$ || exit 9\n\
+                 echo \"{program} $(ls '{at_work}' | wc -l)\" >> '{counts}'\n\
+                 ( {real} )\n\
+                 code=$?\n\
+                 rmdir '{at_work}'/$$\n\
+                 exit $code\n\
+                 fi\n\
+                 {real}",
+                at_work = at_work.display(),
+                counts = counts.display(),
+            );
+        }
+        counts
+    }
+
+    /// Have a signal end each simulation of the worker's `apt-get`
+    /// before it prints a word, as the kernel ends a process where the
+    /// machine runs out of memory. Every other call goes to this
+    /// machine's own, as before.
+    fn simulation_is_killed(&mut self) {
+        let script = self.stand_in("apt-get");
+        let real = script.strip_prefix("#!/bin/sh\n").expect("a sh script");
+        *script = format!(
+            "#!/bin/sh\n\
+             if [ \"$1\" = \"-s\" ]; then\n\
+             kill -KILL $$\n\
+             fi\n\
+             {real}"
         );
     }
 
@@ -699,6 +750,85 @@ fn answer_of<'found>(change_set: &'found Value, key: &str) -> &'found Value {
     let atoms = change_set["answers"].as_array().expect("answers");
     let mut of_key = atoms.iter().filter(|atom| atom["atom"] == key);
     of_key.next().expect("the change set answers for the atom")
+}
+
+/// A preview of a machine that lacks many packages asks dpkg of each
+/// and simulates the install of each, for what it would add, and one
+/// of those programs is at work at a time, however many packages there
+/// are. A simulation holds apt's package cache in its own memory, so
+/// the probes of an epoch take the memory of one.
+#[test]
+fn a_preview_of_many_packages_that_are_not_installed_has_one_simulation_at_work_at_a_time() {
+    let mut machine = ScratchApt::new();
+    let mut names: Vec<String> = ["lib-a", "lib-shared", "app", "other", "plugin"]
+        .map(str::to_owned)
+        .to_vec();
+    for nth in 1..=11 {
+        let name = format!("more-{nth}");
+        machine.publish(&name, "1.0");
+        names.push(name);
+    }
+    machine.refresh();
+    let counts = machine.counts_programs_at_work();
+    let items: Vec<(&str, &str)> = names.iter().map(|name| (name.as_str(), "")).collect();
+
+    let preview = machine.run(&plan_of(&items), &["--preview"]);
+
+    assert_eq!(preview.code, Some(0), "{preview}");
+    for name in &names {
+        let answer = answer_of(change_set(&preview), &format!("apt:{name}"));
+        assert_eq!(
+            answer["answer"]["Change"]["change"],
+            json!({ "Apt": { "Install": { "package": name } } }),
+            "{preview}"
+        );
+    }
+    let counted = fs::read_to_string(&counts).expect("read the counts");
+    let at_work = |program: &str| -> Vec<&str> {
+        let lines = counted.lines().filter_map(|line| line.split_once(' '));
+        let of_program = lines.filter(|(started, _)| *started == program);
+        of_program.map(|(_, count)| count.trim()).collect()
+    };
+    for program in ["apt-get", "dpkg-query"] {
+        assert_eq!(
+            at_work(program),
+            vec!["1"; names.len()],
+            "one {program} for each package, and none beside another program: {preview}"
+        );
+    }
+}
+
+/// A simulation that a signal ended said nothing of what its install
+/// would add: the kernel ends a process so where the machine runs out
+/// of memory. Its probe fails, by the signal, in a preview and in an
+/// apply, and is never read as an install that adds nothing: the apply
+/// starts no operation.
+#[test]
+fn a_simulation_that_a_signal_ended_fails_its_probe_and_is_not_read_as_an_install_that_adds_nothing()
+ {
+    let mut machine = ScratchApt::new();
+    machine.simulation_is_killed();
+    let plan = plan_of(&[("app", "")]);
+
+    let preview = machine.run(&plan, &["--preview"]);
+
+    assert_eq!(preview.code, Some(1), "{preview}");
+    let answer = answer_of(change_set(&preview), "apt:app");
+    let error = answer["answer"]["Failed"]["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("the probe failed: {preview}"));
+    assert!(error.contains("SIGKILL"), "{error}");
+
+    let apply = machine.run(&plan, &["--yes"]);
+
+    assert_eq!(apply.code, Some(1), "{apply}");
+    let message = failure(&apply);
+    assert!(message.contains("SIGKILL"), "{message}");
+    assert!(
+        apply.events_named("OperationApplyStart").is_empty(),
+        "{apply}"
+    );
+    assert!(machine.installed().is_empty(), "{apply}");
 }
 
 /// The message a run that failed ended with.

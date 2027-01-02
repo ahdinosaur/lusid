@@ -233,7 +233,7 @@ What each type's probe does where what it rests on is not there:
 
 | Resource | Its probe | Its atom can be unknown where |
 | --- | --- | --- |
-| `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
+| `apt` | Runs `dpkg-query`, then `apt-get -s`, a simulation that writes nothing, where the atom would change the package. A package that is not installed is an answer, and so is one apt's lists do not hold yet. A simulation that gave no answer fails the probe: see [`apt`](#resourceapt). | `dpkg-query` is not on the machine, or `apt-get` is not where the atom wants an installed package gone. |
 | `apt-refresh` | Reads nothing off the machine and fetches nothing: nothing says what a refresh would bring but the refresh. Its answer is that apt does not tell when its lists were last refreshed. | Never. |
 | `apt-repo` | Reads the sources file and the key file. A file that is not there is an answer. | Never. |
 | `apt-upgrade` | Runs `dpkg-query`, for the version each package is installed at, then `apt-get -s upgrade --with-new-pkgs`, a simulation that takes no lock and writes nothing, then `apt-cache show --no-all-versions` for each installed package, which gives the version apt would install and keeps no cache: a newer one that the upgrade does not install is a package it leaves. It runs no `apt-get update`, so it reads the lists apt has. Nothing waiting is an answer. A simulation that would remove a package, or take one back to an older version, fails the probe. | `dpkg-query`, `apt-get` or `apt-cache` is not on the machine. |
@@ -477,6 +477,14 @@ Same-epoch atoms merge into a single `apt-get install ...` invocation, and those
 
 An install reads apt's lists again first: the change that installs a package runs `apt-get update` ahead of its `apt-get install`, and a yes to the install covers both. A preview runs neither. An item whose package is installed changes nothing, so it runs no update. Where a source cannot be reached, that update warns and keeps the lists apt has, as apt does, and the install goes on from those. To refresh apt's lists as a change of its own, there is the [`apt-refresh`](#resourceapt-refresh) item, beside which an install's update is the refresh's, and fails there.
 
+The probe of a package that is not installed simulates its install (`apt-get -s install <package>`), for the packages the install would add, which the [managed set](./lusid-toml.md#set) keeps for [its undo](#a-types-undo):
+
+- **One `apt` atom is probed at a time**, its `dpkg-query` and then its simulation, however many packages the plan names and the machine lacks. A simulation holds apt's whole package index in its own memory, 92 MB on a Debian 13, so the `apt` items' probes take the memory of one `apt-get`. Each took about a second there, so a machine that lacks many packages is probed for about that long for each. A cancel, and an apply one of whose probes failed, wait for each probe still in line: a run waits for every probe it has out. The probe of an [`apt-upgrade`](#resourceapt-upgrade) item, of which a run has one, starts its own simulation beside them.
+- **A simulation apt refuses is an answer.** apt knows no package its lists do not hold yet, and exits with 100. The package is installed all the same, after the install's own update, and its entry in the set holds no package beside it. apt exits with 100 for every error it reports itself, and lusid reads no message, so any of them is read so: lists apt cannot parse, and memory apt was refused and said so. The install then fails by apt's own words where apt still cannot run. An `apt-get` that is not on the machine is read so too, and the install fails on it by name.
+- **A simulation that gave no answer fails the probe.** That is one a signal ended, as the kernel ends a process where the machine runs out of memory, and one that exited with any code but `apt-get`'s 0 and 100. It is never read as an install that adds nothing. The message names the command and how it ended. An apply ends there as failed, and a preview marks the atom as failed and goes on: see [A probe that fails](./cli.md#a-probe-that-fails).
+
+The probe of a removal waits its turn among these. A removal's simulation that apt refuses fails its probe: a removal has no answer without one.
+
 With `state: "absent"` each package is removed where it is installed, and nothing is done where it is not:
 
 - **It is a remove and no purge**: the package's configuration files stay. The command is `apt-get remove -y --no-auto-remove --no-purge <package>`, so the machine's own apt configuration cannot make it take more.
@@ -488,7 +496,7 @@ With `state: "absent"` each package is removed where it is installed, and nothin
 
 ### On a locked machine
 
-A machine whose entry names a [lock](./lock.md) holds its packages to the lock's versions. The probe reads what dpkg holds as installed and compares it with the lock. The comparison reads none of apt's lists, and the probe fetches nothing. For a package that is not installed, the probe also simulates the install, which reads the lists apt already has.
+A machine whose entry names a [lock](./lock.md) holds its packages to the lock's versions. The probe reads what dpkg holds as installed and compares it with the lock. The comparison reads none of apt's lists, and the probe fetches nothing. For a package that is not installed, the probe also simulates the install, which reads the lists apt already has, one probe at a time as on any machine.
 
 - **An item's package is installed at the lock's version**, shown as `Apt::Install(curl:amd64=8.14.1-2)`, and with no `:<arch>` for a package whose architecture is `all`. Its [managed set](./lusid-toml.md#set) entry records what the install added, as any install's does.
 - **Installed behind the lock, it is a change** to the lock's version, shown as `Apt::Upgrade(curl:amd64=8.14.1-2)`.
