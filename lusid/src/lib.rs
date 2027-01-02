@@ -178,12 +178,23 @@ impl Cli {
     /// The command line this process was given, read as this build reads
     /// it ([`holds::command_line`]). A line that asks for help, or that
     /// does not read, is answered and the process exits, as clap has it.
+    /// So is one that asks for the notices, which are of this build and of
+    /// no project: no config is read for them.
     pub fn read() -> Self {
         let mut command = holds::command_line(OsKind::BUILT_FOR);
         let matches = command.clone().get_matches();
-        Self::from_arg_matches(&matches).unwrap_or_else(|error| error.format(&mut command).exit())
+        let cli = Self::from_arg_matches(&matches)
+            .unwrap_or_else(|error| error.format(&mut command).exit());
+        if matches!(cli.command, Cmd::Notices) {
+            std::process::exit(lusid_apply::notices::say(NOTICES, 1));
+        }
+        cli
     }
 }
+
+/// What `lusid notices` prints: the file `notices.sh` at the root writes,
+/// and `just licenses` holds to the lock.
+const NOTICES: &[u8] = include_bytes!("../notices.txt");
 
 /// How a command that runs a worker writes what the worker reports. Each
 /// `apply`, `parse` and `preview` takes it. `check` and `machines list`
@@ -612,6 +623,14 @@ pub enum Cmd {
         #[command(subcommand)]
         command: SecretsCommand,
     },
+    /// Print what this `lusid` is built from and under which licenses.
+    ///
+    /// lusid's own license and where its source is, each package this
+    /// build or a worker it holds is made from with the license it
+    /// declares, and the license files of those packages. Whoever hands
+    /// `lusid` on can hand these on with it. Reads no project, so it needs
+    /// no `lusid.toml`.
+    Notices,
     /// Serve the project to an agent over the Model Context Protocol, on
     /// stdin and stdout. Its reading tools change nothing a plan manages,
     /// and its writing tools may.
@@ -1436,6 +1455,9 @@ pub async fn run(cli: Cli, config: Config) -> Result<(), AppError> {
             MachinesCmd::List { json } => cmd_machines_list(config, json).await,
         },
         Cmd::Secrets { command } => cmd_secrets(command, secrets_dir, identity_path).await,
+        // `Cli::read` answers it before a config is read. A command line
+        // read another way is answered the same here.
+        Cmd::Notices => std::process::exit(lusid_apply::notices::say(NOTICES, 1)),
         Cmd::Mcp { reading } => mcp::serve(config, secrets_dir, identity_path, reading)
             .await
             .map_err(AppError::Mcp),

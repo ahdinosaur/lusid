@@ -56,6 +56,7 @@ A build for Windows starts a run on the machine it is on, and reads the machine'
 | --- | --- |
 | [`check`](#check) | Reads the plans, as on every system. |
 | [`machines list`](#machines-list) | Lists the machines. |
+| [`notices`](#notices) | Prints the build's notices, as on every system. |
 | [`secrets ls`, `check`, `cat` and `rekey`](#secrets-subcommand) | Each as on every system. `cat` and `rekey` look for the default identity under `HOME`, which a session over OpenSSH there has: in a session with none, name the identity with `--identity`. |
 | `secrets edit` | Refused: it has no temporary file that its user alone reads. lusid exits `1`. |
 | [`preview --write-lock`](#--write-lock) | Refused: a lock holds apt's packages and sources, so [a Windows entry names none](./lusid-toml.md#lock). lusid exits `1`. |
@@ -1169,6 +1170,23 @@ Manage age-encrypted secrets in the project's `secrets/` directory. See the [sec
 | `lusid secrets rekey [<name>]` | Re-encrypt to the current recipient list. Bulk-rekeys without `<name>`. |
 | `lusid secrets check` | Audit `secrets/` against `lusid-secrets.toml`. Non-zero exit on any finding. |
 
+## `notices`
+
+```
+lusid notices
+```
+
+Print what this `lusid` is built from, and under which licenses, on stdout:
+
+- lusid's own license, the EUPL-1.2, and where lusid's source is.
+- Each package that `lusid`, or a worker it holds, is made from on any system lusid is built for, with the license its manifest declares: those it links, and the macro packages that write code for them.
+- Each line of copyright that a file of those packages holds.
+- The license files of those packages, byte for byte, and the notices of Rust's standard library last, as a web page.
+
+It reads no project, so it needs no `lusid.toml`. It exits 0, or 1 where stdout took no more. Most of those licenses ask that their notice goes with every copy: hand this output on with the `lusid` you hand on.
+
+A worker prints its own with `lusid-apply --notices`, for a worker that is laid on a machine alone. Both are held to the lock by lusid's own checks: [contributing](../contributing.md#licenses-and-notices) says how.
+
 ## `mcp`
 
 Serve the project to an agent over the [Model Context Protocol](https://modelcontextprotocol.io) (MCP), on stdin and stdout.
@@ -1188,7 +1206,7 @@ An MCP client starts this command as a stdio server, for the project `--config` 
 - Stdout carries the protocol's messages, one JSON object per line, and nothing else. lusid's log goes to stderr, at the level `--log` gives.
 - The server takes a client that opens with `server/discover`, as the 2026-07-28 revision of the protocol has it, and one that opens with `initialize`, as the revisions before it do.
 - It runs until the client closes stdin, and then exits `0`, whatever the client asked before: a client may send `server/discover` and go. A stdin that can no longer be read counts as closed. Where an apply the session started is in flight then, the run goes on, and the server names it on stderr as it goes: the session's end is no failure, so the code is `0` and not the `6` of a command that leaves a run.
-- `lusid.toml` is read when the server starts, as for every command, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text, cut where it is long as [A bounded result](#a-bounded-result) says: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) or of [`run_cancel`](#run_cancel-and-dev_run_cancel) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
+- `lusid.toml` is read when the server starts, as for every command but `notices`, and again at each call of a tool that reads the project, so a tool answers for the file as it stands. A tool that fails returns a tool error, a result with `isError` set and the message as its text, cut where it is long as [A bounded result](#a-bounded-result) says: a `lusid.toml` that no longer loads is one. The one exception is a call of [`change_set_apply`](#change_set_apply) or of [`run_cancel`](#run_cancel-and-dev_run_cancel) from a client on revision 2026-07-28 or later that declares no form, which gets the protocol's own error, as the protocol demands. A call of a tool the server does not list, a writing tool under `--reading` among them, is no tool that fails: it gets the protocol's error for an unknown tool.
 - The server starts one worker at a time. A call that needs a run, or a read of a machine's records, waits while another call's goes on. An apply is not waited out: [`change_set_apply`](#change_set_apply) and [`plan_rehearse`](#plan_rehearse) each return once their run has said its name, and later calls go on beside the run.
 - One dev VM boots at a time, and a boot is the server's, and no call's. A call that reaches a dev VM waits up to 180 seconds on its VM's boot, and says so where the VM is not up by then: see [A call that reaches a dev VM](#a-call-that-reaches-a-dev-vm). It waits on its VM before it waits its turn to start a worker, so a call that reaches no dev VM waits on no boot.
 

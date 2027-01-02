@@ -26,6 +26,7 @@ members = [
 
 [workspace.package]
 license = "EUPL-1.2"
+repository = "https://github.com/ahdinosaur/lusid"
 
 [workspace.dependencies]
 age = "0.11.3"

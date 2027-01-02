@@ -521,7 +521,7 @@ Implementation notes:
 
 ### Streaming output protocol
 `lusid-apply` emits **newline-delimited JSON** `AppUpdate` messages to its record, and to stdout: all of them where it was not told to carry on, and else as far as the line that names the run.
-The `lusid` TUI expects this exact protocol. Avoid printing human text to stdout from `lusid-apply`; use tracing/logging to stderr.
+The `lusid` TUI expects this exact protocol. Avoid printing human text to stdout from `lusid-apply`; use tracing/logging to stderr. `--notices` prints text there: it starts no run, and its notices are all it prints.
 
 `lusid --json` passes the stream on to its own stdout, each event's line as the bytes the worker wrote in the run's record, for a program to read, so a line the worker writes is a line of `lusid`'s public output. Every line is one JSON object: declare an event with no fields as `Name {}`, since a unit variant is a bare string on the wire. Under `--json` nothing else goes to `lusid`'s stdout, and `lusid`'s own log goes to stderr always.
 
@@ -909,6 +909,8 @@ The core asks for no operation that no approval covers: every road to `begin_pha
   - `cargo clippy --workspace --all-targets -- -D warnings`
 - Format:
   - `cargo fmt --all`
+- Check the licenses and the notices:
+  - `just licenses`: every package a build takes is under a license `deny.toml` allows, and each binary's `notices.txt` is what the lock gives. Needs `cargo-deny` and `jq`. After a change to `Cargo.lock`, to `rust-toolchain.toml` or to `notices/`, run `just notices` first and commit what it writes. A package whose version moved and that `notices/` keeps a license for is refused until that license is read again. `docs/contributing.md`, "Licenses and notices", has the rest.
 - Build and test on a Mac:
   - `just build-here`, then `just test`, run on a Mac that is reached over SSH from the machine the work is done on, over a copy of the checkout as it stands. That run is the proof of a change on a Mac: `docs/contributing.md`, "On a Mac", has the commands and what a green run proves.
   - The workflow `.github/workflows/macos.yml` runs the same two recipes on GitHub's hosted macOS runner. Beside them it sets the runner up and prints the machine's version and arch. It is started by hand and by no push, so lusid's CI on a push stays Linux alone. A new step for a Mac is a recipe of the `justfile`, never logic in the workflow, so a person on a Mac runs what the runner runs.

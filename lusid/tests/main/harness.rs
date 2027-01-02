@@ -1135,7 +1135,7 @@ const RUNS_OF_A_BUILD: &str = "lusid/runs";
 /// alone, and `LOCALAPPDATA` on Windows. A build for Windows is handed
 /// the home too, which `lusid` looks for an identity under. So no test
 /// writes under the directories of the user who runs the suite.
-fn directories_in(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn directories_in(dir: &Path) -> Vec<(&'static str, PathBuf)> {
     match OsKind::BUILT_FOR {
         OsKind::Linux | OsKind::Macos => vec![
             ("HOME", dir.join("home")),

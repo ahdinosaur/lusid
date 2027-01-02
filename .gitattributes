@@ -2,3 +2,8 @@
 *.png filter=lfs diff=lfs merge=lfs -text
 *.jpg filter=lfs diff=lfs merge=lfs -text
 *.jpeg filter=lfs diff=lfs merge=lfs -text
+# What a binary prints as its notices, and the license files lusid keeps
+# for them: other people's bytes, whose line endings stay as they are.
+/lusid/notices.txt -text
+/lusid-apply/notices.txt -text
+/notices/*/* -text

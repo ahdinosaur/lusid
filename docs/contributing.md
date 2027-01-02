@@ -108,7 +108,7 @@ Most errors carry a `Spanned<T>` or embed a `Span` so diagnostics can point at t
 
 ### Stdout JSON protocol
 
-`lusid-apply` writes only newline-delimited `AppUpdate` JSON to stdout. Tracing goes to stderr. Don't print human-readable text to stdout from apply.
+`lusid-apply` writes only newline-delimited `AppUpdate` JSON to stdout. Tracing goes to stderr. Don't print human-readable text to stdout from apply. `--notices` prints text there: it starts no run, and its notices are all it prints.
 
 `lusid --json` passes that stream on as its own stdout, so the same holds for `lusid` under the flag: nothing but the worker's lines on stdout, and its log on stderr. The stream opens with its version and numbers its lines: see [`apply-stdio`](../apply-stdio/README.md).
 
@@ -144,11 +144,23 @@ cargo build
 just test
 cargo clippy --workspace -- -D warnings
 cargo fmt --all
+just licenses
 ```
 
 `just test` runs the whole suite. It builds `lusid-apply` for your machine alone, embeds it in the `lusid` under test, then runs the workspace's tests under [nextest](https://nexte.st), with any arguments you add passed to `cargo nextest run`, and the doctests under `cargo test --doc`. It needs no cross compiler, and it needs `cargo-nextest`, as the [README's prerequisites](../README.md#development) say. The recipe's comment in the `justfile` says why each test runs in a process of its own.
 
 The tests under `lusid/tests/main/` are one test program, a module per file. They run the built `lusid` binary over a scratch project in a temp dir, so they need that worker. Run outside `just test` they fail and say so, since a worker staged in `./embed/` may be older than the code.
+
+### Licenses and notices
+
+`just licenses` holds two things, and CI runs it. It needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) and `jq`: `cargo install cargo-deny --version 0.20.2 --locked`, the release CI takes.
+
+- **Every package a build of lusid takes is under a license `deny.toml` allows.** That is each package of any system and any feature, and those of the tests. One that is not fails the check, by its name. A license is added to the list only once it is read to let lusid ship the package, in the change that brings the package. A package that `Cargo.lock` names and no build takes is not read.
+- **Each binary's notices are what the lock gives.** `lusid notices` and `lusid-apply --notices` print `lusid/notices.txt` and `lusid-apply/notices.txt`, which `notices.sh` writes: what the binary is made from on any system lusid is built for, and the license files of those packages. The check writes both again and fails where a committed one differs.
+
+So a change to `Cargo.lock`, to `rust-toolchain.toml` or to `notices/` is followed by `just notices`, and the two files go in the same commit.
+
+`notices.sh` picks no license and recognizes no text: it copies the files a package ships whose names say a license, a notice or its authors, and each line of copyright any of its files holds. It refuses a package that ships no such file, by name. The license is then fetched from the package's repository and kept under `notices/`, in a directory named for the package and its version. The words of a notice in a source file are not found either, and are kept there by hand. [`notices/README.md`](../notices/README.md) says how to look for one, how to add one, and where each kept file is from.
 
 ### On a Mac
 

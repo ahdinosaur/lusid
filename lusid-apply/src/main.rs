@@ -7,7 +7,8 @@
 //!
 //! Exit codes:
 //! - `0` on a clean run (apply, `--preview` or `--parse-only`). A preview
-//!   exits `0` whether or not its change set holds a change.
+//!   exits `0` whether or not its change set holds a change. `--notices`
+//!   exits `0` once it has printed, and `2` where stdout took no more.
 //! - `1` on plan / validation / cycle / secrets / host-path errors - the
 //!   plan or its declared targets are wrong.
 //!   Under `--offline`, a run that covers an item that cannot be applied
@@ -182,7 +183,7 @@ const OF_A_RUN: [&str; 25] = [
 /// Every argument a worker started with `--session` takes none of: all
 /// but `--sets`, a test's door, and `--log`. What each of them says comes
 /// in the session's request, or is the box's own to say.
-const NOT_OF_A_SESSION: [&str; 36] = [
+const NOT_OF_A_SESSION: [&str; 37] = [
     "root_path",
     "plan_path",
     "system",
@@ -219,7 +220,12 @@ const NOT_OF_A_SESSION: [&str; 36] = [
     "from",
     "within",
     "answers",
+    "notices",
 ];
+
+/// What `--notices` prints: the file `notices.sh` at the root writes, and
+/// `just licenses` holds to the lock.
+const NOTICES: &[u8] = include_bytes!("../notices.txt");
 
 #[derive(Parser, Debug)]
 #[command(name = "lusid-apply", about = "Apply a Lusid plan.", version)]
@@ -685,6 +691,14 @@ struct Cli {
     #[arg(long = "session", conflicts_with_all = NOT_OF_A_SESSION)]
     session: bool,
 
+    /// Print what this worker is built from and under which licenses, and
+    /// exit: lusid's own license and where its source is, each package
+    /// the worker is made from with the license it declares, and the
+    /// license files of those packages. Whoever hands the worker on can
+    /// hand these on with it. Takes no other argument, and reads nothing.
+    #[arg(long = "notices", exclusive = true)]
+    notices: bool,
+
     /// Log level (e.g., trace, debug, info, warn, error). Default: info.
     #[arg(long = "log", default_value = "info")]
     log: String,
@@ -718,6 +732,11 @@ fn main() {
         }
     }
     let cli = Cli::parse();
+    // The notices are no run: they need no runtime and no directory. A
+    // stdout that takes none is the operator's environment, as exit 2 is.
+    if cli.notices {
+        std::process::exit(lusid_apply::notices::say(NOTICES, 2));
+    }
     // What keeps a set for a worker that is not root is no run: it needs
     // no runtime, and writes its one line of stderr itself.
     if let (Some(name), Some(plan)) = (&cli.keep_set, &cli.of_plan) {

@@ -1409,7 +1409,7 @@ fn in_scratch(command: &mut Command, dir: &Path, stdout: Stdio) {
 // leaves a checkout's path 52: in a deeper one such a test fails, and the
 // run's error names the path. Trigger: a checkout that deep runs the
 // suite.
-fn scratch_variables(dir: &Path) -> Vec<(&'static str, PathBuf)> {
+pub(crate) fn scratch_variables(dir: &Path) -> Vec<(&'static str, PathBuf)> {
     match OsKind::BUILT_FOR {
         OsKind::Linux | OsKind::Macos => vec![
             ("HOME", dir.join("home")),

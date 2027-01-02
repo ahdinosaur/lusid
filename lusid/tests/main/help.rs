@@ -30,7 +30,7 @@ fn help_of_a_build_for_linux_lists_every_command_and_flag_and_closes_with_no_wor
     let top = project.lusid(&["--help"]);
     assert_eq!(top.code, Some(0), "{top}");
     for command in [
-        "check", "preview", "apply", "runs", "ssh", "machines", "secrets", "mcp",
+        "check", "preview", "apply", "runs", "ssh", "machines", "secrets", "notices", "mcp",
     ] {
         let line = format!("\n  {command} ");
         assert!(top.stdout.contains(&line), "no `{command}`: {top}");

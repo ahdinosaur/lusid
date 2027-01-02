@@ -83,6 +83,20 @@ test *args:
   $env:LUSID_APPLY_BINARIES_DIR = $null; $env:LUSID_APPLY_NATIVE_BINARY = '{{ justfile_directory() }}\target\debug\lusid-apply.exe'; cargo nextest run --workspace --exclude lusid-ssh --exclude lusid-vm --all-features --locked {{ args }}
   $env:LUSID_APPLY_BINARIES_DIR = $null; $env:LUSID_APPLY_NATIVE_BINARY = '{{ justfile_directory() }}\target\debug\lusid-apply.exe'; cargo test --doc --workspace --exclude lusid-ssh --exclude lusid-vm --all-features --locked
 
+# `deny.toml` is the list of licenses, and says what a license must let
+# lusid do to be on it. `notices.sh` says how the notices are made, and
+# what it refuses. Needs `cargo-deny` and `jq`. For Linux and for a Mac,
+# as `notices` is.
+
+# Hold each package a build of lusid takes, its tests' among them, to the licenses `deny.toml` allows, and each binary's `notices.txt` to what the lock gives.
+licenses:
+  cargo deny --locked check licenses
+  sh ./notices.sh --check
+
+# Write `lusid/notices.txt` and `lusid-apply/notices.txt` again, which the binaries print: due after a change to `Cargo.lock`, to `notices/` or to the toolchain.
+notices:
+  sh ./notices.sh
+
 # -----------------------------------------------------------------------------
 # Example: examples/nginx-cluster
 #

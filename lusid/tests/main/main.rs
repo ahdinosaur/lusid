@@ -77,6 +77,8 @@
 //! - `examples` holds the example projects for a Mac and for Windows, and
 //!   marks its tests of the macos example's `sh` script. `skill` holds the
 //!   skill's page to the `lusid` it ships beside.
+//! - `notices` holds what `lusid notices` prints where no project is,
+//!   and that it lists what its worker's notices do.
 //! - `check` reads a plan for the system its entry declares, on any
 //!   machine, so a plan it holds names each type and each path as that
 //!   system has them, and proves on Windows what it proves on Linux. It
@@ -119,6 +121,7 @@ mod mcp_reading;
 mod mcp_rehearse;
 mod mcp_runs;
 mod mcp_sudo;
+mod notices;
 mod plan_names;
 mod preview;
 mod record;

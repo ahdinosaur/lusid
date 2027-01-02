@@ -70,6 +70,8 @@
 //! - `set`, `entries`, `unnamed`, `removal`, `others` and `every_made` each
 //!   mark for Linux their tests of a worker that is not root, which rest on
 //!   a user namespace, and `entries` its test of a systemd unit.
+//! - `notices` holds what a worker started with `--notices` prints, and
+//!   that it is refused beside another flag.
 //! - `staged` holds the command lines about a staged directory that a
 //!   worker refuses before it looks for one. A worker built for Windows
 //!   refuses a staged directory by name, so each test there whose
@@ -129,6 +131,7 @@ mod held;
 // `/etc`, which Linux alone has.
 #[cfg(target_os = "linux")]
 mod list;
+mod notices;
 // Rests on a type or a handler that is not for Windows: every plan here
 // holds one.
 #[cfg(unix)]

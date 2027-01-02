@@ -267,7 +267,7 @@ An operation is an action that actually runs on your computer - installing a pac
 - Arch: `sudo pacman -S aarch64-linux-gnu-gcc aarch64-linux-gnu-glibc`
 - All: `rustup target add x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu`
 
-The tests need [`cargo-nextest`](https://nexte.st) as well: `cargo install cargo-nextest --locked`.
+The tests need [`cargo-nextest`](https://nexte.st) as well: `cargo install cargo-nextest --locked`. The license check, `just licenses`, needs [`cargo-deny`](https://github.com/EmbarkStudios/cargo-deny) and `jq`: [contributing](./docs/contributing.md#licenses-and-notices) has it.
 
 The aarch64 linker is wired up in `.cargo/config.toml`. CI builds each arch on a native runner, so this isn't needed in `release.yml`.
 

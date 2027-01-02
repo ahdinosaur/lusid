@@ -895,7 +895,10 @@ lusid-apply [--log info] --stage-of <user> --hold-staged <name>
 lusid-apply [--log info] [--sets <dir>] --session
 lusid-apply --keep-set <name> --of-plan <plan file's name>
 lusid-apply --secrets-of <name>
+lusid-apply --notices
 ```
+
+`--notices` prints what the worker is built from and under which licenses, and exits 0, or 2 where stdout took no more: lusid's license and where its source is, each package the worker is made from with the license it declares, and the license files of those packages. It takes no other argument and reads nothing. `docs/reference/cli.md`, "`notices`", has the rest.
 
 An apply asks before each epoch that has something to do, and `--yes` answers each ask itself. `--parse-only` stops once the plan is a tree of atoms in epochs, and probes nothing. `--preview` probes every atom and changes nothing, and is refused beside either of the other two. `--change-set` applies exactly the change set a preview gave, and is refused beside each of the other three. It asks nothing, but for a change the preview could not know. `--answers` says that whoever started the worker answers on its stdin. An apply takes it, under `--yes` too, and so does a preview: beside `--yes` and beside `--preview` it is for the one ask such a run may make, [the password's](#the-passwords-ask). It is refused beside `--parse-only`, which asks nothing: see [Who answers an ask](#who-answers-an-ask). `--select` has an apply or a preview cover a part of the plan, and is refused beside `--parse-only` and `--change-set`.
 

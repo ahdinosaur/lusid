@@ -144,6 +144,7 @@ mod landed;
 mod list;
 mod lock;
 mod message;
+pub mod notices;
 mod offline;
 mod opening;
 mod output;

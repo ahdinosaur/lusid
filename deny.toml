@@ -1,0 +1,34 @@
+# The licenses lusid takes a package under, read by `cargo deny --locked
+# check licenses`, which `just licenses` runs. A package whose license
+# none of these satisfies fails the check, by its name.
+#
+# lusid ships under the EUPL-1.2, with what it links built in. So each
+# license here but lusid's own lets its work be passed on inside a
+# program under other terms, and asks at most that its notice goes along,
+# which the notices of each binary give (`notices.sh`). A license that is
+# not here is added only with that read of it, in the change that brings
+# the package.
+
+[graph]
+# Every feature and every target, so a package taken on one system or
+# behind one feature is held too.
+all-features = true
+
+[licenses]
+# A package of the tests is held as one that ships is: cargo-deny leaves
+# them out unless told.
+include-dev = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    # The terms of `webpki-root-certs`, a list of root certificates.
+    "CDLA-Permissive-2.0",
+    # lusid's own license. A package of another's under it is allowed
+    # too: it ships under the terms lusid does.
+    "EUPL-1.2",
+]

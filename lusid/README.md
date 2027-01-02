@@ -14,6 +14,7 @@ User-facing CLI. Reads `lusid.toml`, spawns the [`lusid-apply`](../lusid-apply) 
 - `--select <name>`, on `apply` and `preview`, covers a part of the plan: the atoms a key or a path selects, and every atom those require.
 - `runs <machine>` - the runs the machine keeps a record of, newest first, with how each ended: a table on stdout, or one JSON object under `--json`. `runs <machine> <run>` shows one run from its record, in the TUI on a terminal, else as a plain log on stderr, or as the record's lines under `--json`, and follows a run in flight to its end: it exits as that run ended. The TUI there answers an ask that stands, and cancels the run on `x`, once it has asked. Under `--json`, `--from <seq>` starts at a line. The worker reads its own records there and runs no plan. It takes `--dev` too.
 - `ssh <machine>` - a shell on the machine over SSH, for an entry with a `remote = { host = "..." }` block, or in its dev VM under `--dev`. An entry with no `remote` is this machine, and is refused. So is a strict box, whose sshd opens no shell.
+- `notices` - what this `lusid` is built from and under which licenses, with the license files of those packages, on stdout. It reads no project. `docs/reference/cli.md`, "`notices`", has the rest.
 - `mcp` - a Model Context Protocol server on stdin and stdout, for an agent to read the project through. Its reading tools change nothing a plan manages. Of its four writing tools, `change_set_apply` applies a change set a preview gave, and asks a person on every call, and `plan_rehearse` applies a plan in a machine's dev VM and nowhere else, and asks nobody. `run_cancel` tells a run on a machine to stop, and asks a person on every call, and `dev_run_cancel` one in a machine's dev VM, and asks nobody. `mcp --reading` serves the reading tools alone, and has no writing tool to call.
 
 ## Architecture
@@ -27,7 +28,7 @@ lusid CLI ──spawn──> lusid-apply ──stdout: AppUpdate JSON──> TUI
 
 `lusid` watches a run, and the worker owns it: a run goes on when `lusid` goes, on this machine, in a dev VM and over SSH alike. The stdout it renders is then that of a second `lusid-apply`, in its reading mode, which follows the run through its record, and the first one's names the run and no more. See [A run outlives lusid](#a-run-outlives-lusid).
 
-`check` is the one command that starts no worker: it calls [`lusid_apply::check`](../lusid-apply/README.md#check) in this process ([`src/check.rs`](./src/check.rs)), which reads a plan and writes no stream.
+`check` is the one command over a project that starts no worker: it calls [`lusid_apply::check`](../lusid-apply/README.md#check) in this process ([`src/check.rs`](./src/check.rs)), which reads a plan and writes no stream.
 
 `lusid-apply` ships the structured domain types ([`ResourceParams`](../resource), [`Resource`](../resource), [`Operation`](../operation), …) on the wire; the TUI and the plain log fold them into [`AppView`](../apply-stdio) and lower them to text through [`lusid-render`](../render).
 
